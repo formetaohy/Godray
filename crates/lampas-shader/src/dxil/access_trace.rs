@@ -131,6 +131,9 @@ fn parse_index(arg: &str) -> IndexExpr {
 
 fn parse_res_bind(arg: &str) -> Option<(u32, u32, u32, u8)> {
     let rest = typed_operand(arg, "%dx.types.ResBind")?;
+    if rest.trim().ends_with("zeroinitializer") {
+        return Some((0, 0, 0, 0));
+    }
     let open = rest.find('{')?;
     let close = rest.rfind('}')?;
     let fields = split_top_level(&rest[open + 1..close]);
@@ -757,4 +760,21 @@ pub fn instrument_library(
     let module = ModuleText::parse(&lines[start..])?;
     let entry = module.library_entry(export, stage)?;
     instrument_entry(module, entry, stage, capacity, reserved_uav_slots, ir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn res_bind_accepts_zero_initializer() {
+        assert_eq!(
+            parse_res_bind("%dx.types.ResBind zeroinitializer"),
+            Some((0, 0, 0, 0))
+        );
+        assert_eq!(
+            parse_res_bind("%dx.types.ResBind { i32 1, i32 2, i32 3, i8 1 }"),
+            Some((1, 2, 3, 1))
+        );
+    }
 }

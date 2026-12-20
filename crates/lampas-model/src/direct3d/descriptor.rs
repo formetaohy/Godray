@@ -74,6 +74,12 @@ pub enum SrvDimension {
         structure_byte_stride: u32,
         flags: u32,
     },
+    BufferByteOffset {
+        offset: u64,
+        size: u64,
+        structure_byte_stride: u32,
+        flags: u32,
+    },
     Texture1D {
         most_detailed_mip: u32,
         mip_levels: u32,
@@ -139,6 +145,13 @@ pub enum UavDimension {
     Buffer {
         first_element: u64,
         num_elements: u32,
+        structure_byte_stride: u32,
+        counter_offset: u64,
+        flags: u32,
+    },
+    BufferByteOffset {
+        offset: u64,
+        size: u64,
         structure_byte_stride: u32,
         counter_offset: u64,
         flags: u32,
@@ -650,6 +663,18 @@ fn put_srv(writer: &mut Writer, desc: SrvDesc) {
             writer.u8(10);
             put_optional_buffer_address(writer, location);
         }
+        SrvDimension::BufferByteOffset {
+            offset,
+            size,
+            structure_byte_stride,
+            flags,
+        } => {
+            writer.u8(11);
+            writer.u64(offset);
+            writer.u64(size);
+            writer.u32(structure_byte_stride);
+            writer.u32(flags);
+        }
     }
 }
 
@@ -749,6 +774,12 @@ fn get_srv(reader: &mut Reader<'_>) -> Result<SrvDesc> {
         }
         10 => SrvDimension::AccelerationStructure {
             location: get_optional_buffer_address(reader)?,
+        },
+        11 => SrvDimension::BufferByteOffset {
+            offset: reader.u64()?,
+            size: reader.u64()?,
+            structure_byte_stride: reader.u32()?,
+            flags: reader.u32()?,
         },
         value => {
             return Err(Error::UnknownTag {
@@ -852,6 +883,20 @@ fn put_uav(writer: &mut Writer, desc: UavDesc) {
             writer.u32(first_w_slice);
             writer.u32(w_size);
         }
+        UavDimension::BufferByteOffset {
+            offset,
+            size,
+            structure_byte_stride,
+            counter_offset,
+            flags,
+        } => {
+            writer.u8(8);
+            writer.u64(offset);
+            writer.u64(size);
+            writer.u32(structure_byte_stride);
+            writer.u64(counter_offset);
+            writer.u32(flags);
+        }
     }
 }
 
@@ -892,6 +937,13 @@ fn get_uav(reader: &mut Reader<'_>) -> Result<UavDesc> {
             mip_slice: reader.u32()?,
             first_w_slice: reader.u32()?,
             w_size: reader.u32()?,
+        },
+        8 => UavDimension::BufferByteOffset {
+            offset: reader.u64()?,
+            size: reader.u64()?,
+            structure_byte_stride: reader.u32()?,
+            counter_offset: reader.u64()?,
+            flags: reader.u32()?,
         },
         value => {
             return Err(Error::UnknownTag {

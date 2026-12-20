@@ -307,6 +307,30 @@ fn install_device(device: *mut AnyObject) {
         sel!(functionHandleWithBinaryFunction:),
         replacement_device_binary_function_handle as *const () as usize,
     );
+    let _ = install_optional(
+        device,
+        "newFence",
+        sel!(newFence),
+        replacement_new_fence as *const () as usize,
+    );
+    let _ = install_optional(
+        device,
+        "newEvent",
+        sel!(newEvent),
+        replacement_new_event as *const () as usize,
+    );
+    let _ = install_optional(
+        device,
+        "newSharedEvent",
+        sel!(newSharedEvent),
+        replacement_new_shared_event as *const () as usize,
+    );
+    let _ = install_optional(
+        device,
+        "newSharedEventWithHandle:",
+        sel!(newSharedEventWithHandle:),
+        replacement_new_shared_event_handle as *const () as usize,
+    );
     super::tensor::install_device(device);
     super::mtl4::install_device(device);
 }
@@ -318,6 +342,112 @@ pub(super) fn install_label(pointer: *mut AnyObject) {
         sel!(setLabel:),
         replacement_set_label as *const () as usize,
     );
+}
+
+pub(super) fn install_buffer_write_hooks(pointer: *mut AnyObject) {
+    let _ = install_optional(
+        pointer,
+        "didModifyRange:",
+        sel!(didModifyRange:),
+        replacement_buffer_did_modify_range as *const () as usize,
+    );
+}
+
+pub(super) fn install_texture_write_hooks(pointer: *mut AnyObject) {
+    let _ = install_optional(
+        pointer,
+        "replaceRegion:mipmapLevel:withBytes:bytesPerRow:",
+        sel!(replaceRegion:mipmapLevel:withBytes:bytesPerRow:),
+        replacement_texture_replace_region as *const () as usize,
+    );
+    let _ = install_optional(
+        pointer,
+        "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
+        sel!(replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:),
+        replacement_texture_replace_region_slice as *const () as usize,
+    );
+}
+
+fn mark_cpu_content_write(resource: *mut AnyObject) {
+    state::observe(|capturer| {
+        let pointer = resource as usize;
+        let Some((id, kind)) = capturer.objects.get(&pointer).copied() else {
+            return;
+        };
+        if matches!(kind, ObjectKind::Buffer | ObjectKind::Texture) {
+            capturer.bump_content_generation(id);
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_buffer_did_modify_range(
+    this: *mut AnyObject,
+    sel: Sel,
+    range: NSRange,
+) {
+    let call = original!(
+        "didModifyRange:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, NSRange)
+    );
+    unsafe { call(this, sel, range) };
+    mark_cpu_content_write(this);
+}
+
+unsafe extern "C-unwind" fn replacement_texture_replace_region(
+    this: *mut AnyObject,
+    sel: Sel,
+    region: MTLRegion,
+    mipmap_level: usize,
+    bytes: *const c_void,
+    bytes_per_row: usize,
+) {
+    let call = original!(
+        "replaceRegion:mipmapLevel:withBytes:bytesPerRow:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, MTLRegion, usize, *const c_void, usize)
+    );
+    unsafe { call(this, sel, region, mipmap_level, bytes, bytes_per_row) };
+    mark_cpu_content_write(this);
+}
+
+unsafe extern "C-unwind" fn replacement_texture_replace_region_slice(
+    this: *mut AnyObject,
+    sel: Sel,
+    region: MTLRegion,
+    mipmap_level: usize,
+    slice: usize,
+    bytes: *const c_void,
+    bytes_per_row: usize,
+    bytes_per_image: usize,
+) {
+    let call = original!(
+        "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            MTLRegion,
+            usize,
+            usize,
+            *const c_void,
+            usize,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            region,
+            mipmap_level,
+            slice,
+            bytes,
+            bytes_per_row,
+            bytes_per_image,
+        )
+    };
+    mark_cpu_content_write(this);
 }
 
 unsafe extern "C-unwind" fn replacement_set_label(
@@ -351,10 +481,352 @@ unsafe extern "C-unwind" fn replacement_set_label(
                 | ObjectKind::IntersectionFunctionTable
                 | ObjectKind::TextureViewPool
                 | ObjectKind::ResidencySet
+                | ObjectKind::Fence
+                | ObjectKind::Event
         ) {
             capturer.record(md::Record::ObjectNamed { id, name: text });
         }
     });
+}
+
+unsafe extern "C-unwind" fn replacement_new_fence(
+    this: *mut AnyObject,
+    sel: Sel,
+) -> *mut AnyObject {
+    let call = original!(
+        "newFence",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            metadata::register_fence(capturer, result);
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_event(
+    this: *mut AnyObject,
+    sel: Sel,
+) -> *mut AnyObject {
+    let call = original!(
+        "newEvent",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            metadata::register_event(capturer, result, false);
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_shared_event(
+    this: *mut AnyObject,
+    sel: Sel,
+) -> *mut AnyObject {
+    let call = original!(
+        "newSharedEvent",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            metadata::register_event(capturer, result, true);
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_shared_event_handle(
+    this: *mut AnyObject,
+    sel: Sel,
+    handle: *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newSharedEventWithHandle:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, handle) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            metadata::register_event(capturer, result, true);
+        });
+    }
+    result
+}
+
+fn record_command_buffer_event(
+    command_buffer: *mut AnyObject,
+    event: *mut AnyObject,
+    value: u64,
+    signal: bool,
+) {
+    state::observe(|capturer| {
+        if !capturer.pending.contains_key(&(command_buffer as usize)) {
+            return;
+        }
+        let Some(event) = capturer.lookup(event as usize, ObjectKind::Event) else {
+            capturer
+                .note_blocker("Metal command buffer event was not created through a captured call");
+            return;
+        };
+        let command = if signal {
+            md::Command::SignalEvent { event, value }
+        } else {
+            md::Command::WaitEvent { event, value }
+        };
+        push_encoder_command(capturer, command_buffer as usize, command);
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_command_buffer_signal_event(
+    this: *mut AnyObject,
+    sel: Sel,
+    event: *mut AnyObject,
+    value: u64,
+) {
+    let call = original!(
+        "encodeSignalEvent:value:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, u64)
+    );
+    unsafe { call(this, sel, event, value) };
+    record_command_buffer_event(this, event, value, true);
+}
+
+unsafe extern "C-unwind" fn replacement_command_buffer_wait_event(
+    this: *mut AnyObject,
+    sel: Sel,
+    event: *mut AnyObject,
+    value: u64,
+) {
+    let call = original!(
+        "encodeWaitForEvent:value:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, u64)
+    );
+    unsafe { call(this, sel, event, value) };
+    record_command_buffer_event(this, event, value, false);
+}
+
+fn barrier_resource_ids(
+    capturer: &mut Capturer,
+    resources: *const *mut AnyObject,
+    count: usize,
+) -> Vec<lampas_core::ObjectId> {
+    let mut ids = Vec::with_capacity(count.min(1 << 16));
+    if resources.is_null() || count == 0 {
+        return ids;
+    }
+    for &pointer in unsafe { std::slice::from_raw_parts(resources, count) } {
+        match capturer.objects.get(&(pointer as usize)).copied() {
+            Some((id, ObjectKind::Buffer | ObjectKind::Texture)) => ids.push(id),
+            _ => capturer.note_blocker(
+                "Metal memory barrier targets a resource not created through a captured call",
+            ),
+        }
+    }
+    ids
+}
+
+fn record_fence_command(
+    encoder: *mut AnyObject,
+    fence: *mut AnyObject,
+    stages: Option<u64>,
+    update: bool,
+) {
+    with_encoder(encoder, |capturer, owner| {
+        let Some(fence) = capturer.lookup(fence as usize, ObjectKind::Fence) else {
+            capturer.note_blocker("Metal encoder fence was not created through a captured call");
+            return;
+        };
+        let command = if update {
+            md::Command::UpdateFence { fence, stages }
+        } else {
+            md::Command::WaitForFence { fence, stages }
+        };
+        push_encoder_command(capturer, owner, command);
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_render_memory_barrier_scope(
+    this: *mut AnyObject,
+    sel: Sel,
+    scope: usize,
+    after: usize,
+    before: usize,
+) {
+    let call = original!(
+        "memoryBarrierWithScope:afterStages:beforeStages:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize, usize)
+    );
+    unsafe { call(this, sel, scope, after, before) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::MemoryBarrier(md::MemoryBarrier {
+                scope: scope as u64,
+                after_stages: after as u64,
+                before_stages: before as u64,
+                resources: Vec::new(),
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_render_memory_barrier_resources(
+    this: *mut AnyObject,
+    sel: Sel,
+    resources: *const *mut AnyObject,
+    count: usize,
+    after: usize,
+    before: usize,
+) {
+    let call = original!(
+        "memoryBarrierWithResources:count:afterStages:beforeStages:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *const *mut AnyObject,
+            usize,
+            usize,
+            usize,
+        )
+    );
+    unsafe { call(this, sel, resources, count, after, before) };
+    with_encoder(this, |capturer, owner| {
+        let resources = barrier_resource_ids(capturer, resources, count);
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::MemoryBarrier(md::MemoryBarrier {
+                scope: 0,
+                after_stages: after as u64,
+                before_stages: before as u64,
+                resources,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_compute_memory_barrier_scope(
+    this: *mut AnyObject,
+    sel: Sel,
+    scope: usize,
+) {
+    let call = original!(
+        "memoryBarrierWithScope:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize)
+    );
+    unsafe { call(this, sel, scope) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::MemoryBarrier(md::MemoryBarrier {
+                scope: scope as u64,
+                after_stages: 0,
+                before_stages: 0,
+                resources: Vec::new(),
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_compute_memory_barrier_resources(
+    this: *mut AnyObject,
+    sel: Sel,
+    resources: *const *mut AnyObject,
+    count: usize,
+) {
+    let call = original!(
+        "memoryBarrierWithResources:count:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const *mut AnyObject, usize)
+    );
+    unsafe { call(this, sel, resources, count) };
+    with_encoder(this, |capturer, owner| {
+        let resources = barrier_resource_ids(capturer, resources, count);
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::MemoryBarrier(md::MemoryBarrier {
+                scope: 0,
+                after_stages: 0,
+                before_stages: 0,
+                resources,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_render_update_fence(
+    this: *mut AnyObject,
+    sel: Sel,
+    fence: *mut AnyObject,
+    stages: usize,
+) {
+    let call = original!(
+        "updateFence:afterStages:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize)
+    );
+    unsafe { call(this, sel, fence, stages) };
+    record_fence_command(this, fence, Some(stages as u64), true);
+}
+
+unsafe extern "C-unwind" fn replacement_render_wait_for_fence(
+    this: *mut AnyObject,
+    sel: Sel,
+    fence: *mut AnyObject,
+    stages: usize,
+) {
+    let call = original!(
+        "waitForFence:beforeStages:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize)
+    );
+    unsafe { call(this, sel, fence, stages) };
+    record_fence_command(this, fence, Some(stages as u64), false);
+}
+
+unsafe extern "C-unwind" fn replacement_encoder_update_fence(
+    this: *mut AnyObject,
+    sel: Sel,
+    fence: *mut AnyObject,
+) {
+    let call = original!(
+        "updateFence:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, fence) };
+    record_fence_command(this, fence, None, true);
+}
+
+unsafe extern "C-unwind" fn replacement_encoder_wait_for_fence(
+    this: *mut AnyObject,
+    sel: Sel,
+    fence: *mut AnyObject,
+) {
+    let call = original!(
+        "waitForFence:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, fence) };
+    record_fence_command(this, fence, None, false);
 }
 
 pub(super) fn install_queue(queue: *mut AnyObject) {
@@ -644,6 +1116,18 @@ fn install_command_buffer(command_buffer: *mut AnyObject) {
         sel!(commit),
         replacement_commit as *const () as usize,
     );
+    let _ = install_optional(
+        command_buffer,
+        "encodeSignalEvent:value:",
+        sel!(encodeSignalEvent:value:),
+        replacement_command_buffer_signal_event as *const () as usize,
+    );
+    let _ = install_optional(
+        command_buffer,
+        "encodeWaitForEvent:value:",
+        sel!(encodeWaitForEvent:value:),
+        replacement_command_buffer_wait_event as *const () as usize,
+    );
 }
 
 pub(super) fn install_debug_groups(encoder: *mut AnyObject) {
@@ -810,6 +1294,30 @@ unsafe extern "C-unwind" fn replacement_set_stencil_store_action(
 fn install_render_encoder(encoder: *mut AnyObject) {
     install_debug_groups(encoder);
     install_render_attachment_hooks(encoder);
+    let _ = install_optional(
+        encoder,
+        "memoryBarrierWithScope:afterStages:beforeStages:",
+        sel!(memoryBarrierWithScope:afterStages:beforeStages:),
+        replacement_render_memory_barrier_scope as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "memoryBarrierWithResources:count:afterStages:beforeStages:",
+        sel!(memoryBarrierWithResources:count:afterStages:beforeStages:),
+        replacement_render_memory_barrier_resources as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "updateFence:afterStages:",
+        sel!(updateFence:afterStages:),
+        replacement_render_update_fence as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "waitForFence:beforeStages:",
+        sel!(waitForFence:beforeStages:),
+        replacement_render_wait_for_fence as *const () as usize,
+    );
     let _ = install(
         encoder,
         "setRenderPipelineState:",
@@ -1194,6 +1702,30 @@ fn install_render_encoder(encoder: *mut AnyObject) {
 
 fn install_compute_encoder(encoder: *mut AnyObject) {
     install_debug_groups(encoder);
+    let _ = install_optional(
+        encoder,
+        "memoryBarrierWithScope:",
+        sel!(memoryBarrierWithScope:),
+        replacement_compute_memory_barrier_scope as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "memoryBarrierWithResources:count:",
+        sel!(memoryBarrierWithResources:count:),
+        replacement_compute_memory_barrier_resources as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "updateFence:",
+        sel!(updateFence:),
+        replacement_encoder_update_fence as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "waitForFence:",
+        sel!(waitForFence:),
+        replacement_encoder_wait_for_fence as *const () as usize,
+    );
     let _ = install(
         encoder,
         "setComputePipelineState:",
@@ -1282,6 +1814,18 @@ fn install_compute_encoder(encoder: *mut AnyObject) {
 
 fn install_blit_encoder(encoder: *mut AnyObject) {
     install_debug_groups(encoder);
+    let _ = install_optional(
+        encoder,
+        "updateFence:",
+        sel!(updateFence:),
+        replacement_encoder_update_fence as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "waitForFence:",
+        sel!(waitForFence:),
+        replacement_encoder_wait_for_fence as *const () as usize,
+    );
     let _ = install(
         encoder,
         "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
@@ -2012,6 +2556,11 @@ pub(super) fn collect_resource_ids(
         } => {
             out.insert(*acceleration_structure);
             out.insert(*buffer);
+        }
+        md::Command::MemoryBarrier(barrier) => {
+            for resource in &barrier.resources {
+                out.insert(*resource);
+            }
         }
         _ => {}
     }
@@ -4013,6 +4562,7 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
             if already {
                 continue;
             }
+            metadata::refresh_shared_buffer_baseline(capturer, id, pointer);
             if let Some(baseline) = capturer.reusable_baseline(id) {
                 reused_resources.push((id, kind, pointer, baseline));
             } else {

@@ -28,7 +28,7 @@ pub use address::{BufferAddress, BufferRange, BufferRangeStride, BufferStride};
 pub use agility::{
     ApplicationIdentity, PsdbBinding, RuntimeInfo, ShaderCacheFileDesc, ShaderCacheSessionDesc,
 };
-pub use capability::{DebugBreakSupport, DepthUavSupport};
+pub use capability::{ByteOffsetViewsSupport, DebugBreakSupport, DepthUavSupport};
 pub use command::{
     AtomicCopyDependency, BarrierSubresourceRange, BoundRenderTargetClear, Box3D, BufferFillDesc,
     BufferImmediateWrite, BufferRegionCopy, ClearTextureDesc, Command, CopyDescriptorsRange,
@@ -373,6 +373,7 @@ pub enum Record {
     Runtime(RuntimeInfo),
     DepthUavSupport(DepthUavSupport),
     DebugBreakSupport(DebugBreakSupport),
+    ByteOffsetViewsSupport(ByteOffsetViewsSupport),
     StateObjectDatabase {
         id: ObjectId,
         path: String,
@@ -456,6 +457,7 @@ impl Record {
             Self::Runtime(_) => ids::D3D_RUNTIME,
             Self::DepthUavSupport(_) => ids::D3D_DEPTH_UAV,
             Self::DebugBreakSupport(_) => ids::D3D_DEBUG_BREAK,
+            Self::ByteOffsetViewsSupport(_) => ids::D3D_BYTE_OFFSET_VIEW,
             Self::StateObjectDatabase { .. } => ids::D3D_STATE_OBJECT_DATABASE,
             Self::StateObjectDatabaseOperation { .. } => ids::D3D_STATE_OBJECT_DATABASE_OPERATION,
             Self::StateObjectDatabaseCapture(_) => ids::D3D_STATE_OBJECT_DATABASE_CAPTURE,
@@ -723,6 +725,7 @@ impl Record {
             Self::Runtime(runtime) => runtime.encode(&mut writer)?,
             Self::DepthUavSupport(support) => support.encode(&mut writer),
             Self::DebugBreakSupport(support) => support.encode(&mut writer),
+            Self::ByteOffsetViewsSupport(support) => support.encode(&mut writer),
             Self::StateObjectDatabase { id, path, desc } => {
                 writer.u32(id.raw());
                 writer.string(path)?;
@@ -1022,6 +1025,8 @@ impl Record {
             Self::DepthUavSupport(DepthUavSupport::decode(&mut reader)?)
         } else if id == ids::D3D_DEBUG_BREAK {
             Self::DebugBreakSupport(DebugBreakSupport::decode(&mut reader)?)
+        } else if id == ids::D3D_BYTE_OFFSET_VIEW {
+            Self::ByteOffsetViewsSupport(ByteOffsetViewsSupport::decode(&mut reader)?)
         } else if id == ids::D3D_STATE_OBJECT_DATABASE {
             Self::StateObjectDatabase {
                 id: ObjectId::from_raw(reader.u32()?),

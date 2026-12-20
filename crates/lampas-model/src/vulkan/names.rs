@@ -784,19 +784,58 @@ pub fn pipeline_create_flags2(value: u64) -> String {
         (0x4, "DERIVATIVE"),
         (0x8, "VIEW_INDEX_FROM_DEVICE_INDEX"),
         (0x10, "DISPATCH_BASE"),
-        (0x20, "FAIL_ON_PIPELINE_COMPILE_REQUIRED"),
-        (0x40, "EARLY_RETURN_ON_FAILURE"),
+        (0x20, "DEFER_COMPILE_BIT_NV"),
+        (0x40, "CAPTURE_STATISTICS_BIT_KHR"),
+        (0x80, "CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR"),
+        (0x100, "FAIL_ON_PIPELINE_COMPILE_REQUIRED"),
+        (0x200, "EARLY_RETURN_ON_FAILURE"),
+        (0x400, "LINK_TIME_OPTIMIZATION_BIT_EXT"),
+        (0x800, "LIBRARY_BIT_KHR"),
+        (0x1000, "RAY_TRACING_SKIP_TRIANGLES_BIT_KHR"),
+        (0x2000, "RAY_TRACING_SKIP_AABBS_BIT_KHR"),
+        (0x4000, "RAY_TRACING_NO_NULL_ANY_HIT_SHADERS_BIT_KHR"),
+        (0x8000, "RAY_TRACING_NO_NULL_CLOSEST_HIT_SHADERS_BIT_KHR"),
+        (0x1_0000, "RAY_TRACING_NO_NULL_MISS_SHADERS_BIT_KHR"),
+        (0x2_0000, "RAY_TRACING_NO_NULL_INTERSECTION_SHADERS_BIT_KHR"),
+        (0x4_0000, "INDIRECT_BINDABLE_BIT_NV"),
+        (
+            0x8_0000,
+            "RAY_TRACING_SHADER_GROUP_HANDLE_CAPTURE_REPLAY_BIT_KHR",
+        ),
+        (0x10_0000, "RAY_TRACING_ALLOW_MOTION_BIT_NV"),
+        (
+            0x20_0000,
+            "RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR",
+        ),
+        (
+            0x40_0000,
+            "RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_BIT_EXT",
+        ),
+        (0x80_0000, "RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT"),
+        (0x100_0000, "RAY_TRACING_OPACITY_MICROMAP_BIT_KHR"),
+        (0x200_0000, "COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT"),
+        (0x400_0000, "DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT"),
+        (0x800_0000, "NO_PROTECTED_ACCESS"),
+        (0x1000_0000, "RAY_TRACING_DISPLACEMENT_MICROMAP_BIT_NV"),
+        (0x2000_0000, "DESCRIPTOR_BUFFER_BIT_EXT"),
+        (0x4000_0000, "PROTECTED_ACCESS_ONLY"),
+        (0x8000_0000, "CAPTURE_DATA_BIT_KHR"),
         (0x1_0000_0000, "EXECUTION_GRAPH_BIT_AMDX"),
         (
             0x2_0000_0000,
             "RAY_TRACING_ALLOW_SPHERES_AND_LINEAR_SWEPT_SPHERES_BIT_NV",
         ),
-        (0x4_0000_0000, "DISABLE_SHADER_VALIDATION_CACHE"),
+        (0x4_0000_0000, "ENABLE_LEGACY_DITHERING_BIT_EXT"),
+        (0x10_0000_0000, "DESCRIPTOR_HEAP_BIT_EXT"),
+        (0x20_0000_0000, "DISALLOW_OPACITY_MICROMAP_BIT_ARM"),
+        (0x40_0000_0000, "INDIRECT_BINDABLE_BIT_EXT"),
         (0x80_0000_0000, "INSTRUMENT_SHADERS_BIT_ARM"),
+        (0x100_0000_0000, "PER_LAYER_FRAGMENT_DENSITY_BIT_VALVE"),
         (
-            0x800_0000_0000,
-            "RAY_TRACING_ALLOW_OPACITY_MICROMAPS_BIT_KHR",
+            0x200_0000_0000,
+            "OPACITY_MICROMAP_DISALLOW_MIXED_SPECIAL_INDEX_BIT_KHR",
         ),
+        (0x800_0000_0000, "64_BIT_INDEXING_BIT_EXT"),
         (
             0x8000_0000_0000,
             "RAY_TRACING_ALLOW_MULTI_LEVEL_ACCELERATION_STRUCTURES_BIT_AMDX",
@@ -886,5 +925,31 @@ pub fn ray_tracing_shader_group_type(value: u32) -> Option<&'static str> {
         1 => Some("TRIANGLES_HIT_GROUP"),
         2 => Some("PROCEDURAL_HIT_GROUP"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pipeline_create_flags2;
+
+    #[test]
+    fn pipeline_create_flags2_names_official_bits() {
+        assert_eq!(
+            pipeline_create_flags2(0x100),
+            "FAIL_ON_PIPELINE_COMPILE_REQUIRED"
+        );
+        assert_eq!(pipeline_create_flags2(0x200), "EARLY_RETURN_ON_FAILURE");
+        assert_eq!(pipeline_create_flags2(0x40), "CAPTURE_STATISTICS_BIT_KHR");
+        assert_eq!(
+            pipeline_create_flags2(0x1000000000),
+            "DESCRIPTOR_HEAP_BIT_EXT"
+        );
+        assert_eq!(
+            pipeline_create_flags2(0x100 | 0x200),
+            "FAIL_ON_PIPELINE_COMPILE_REQUIRED|EARLY_RETURN_ON_FAILURE"
+        );
+        assert_eq!(pipeline_create_flags2(0), "none");
+        assert_eq!(pipeline_create_flags2(0x800), "LIBRARY_BIT_KHR");
+        assert_eq!(pipeline_create_flags2(0x20), "DEFER_COMPILE_BIT_NV");
     }
 }

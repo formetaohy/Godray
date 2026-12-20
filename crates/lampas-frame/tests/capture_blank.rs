@@ -526,3 +526,335 @@ fn capture_merges_extension_properties_and_loads_shader_instrumentation_values()
     assert_eq!(capture.shader_instrumentation_values[0].metric_count, 1);
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+fn write_host_write_capture(
+    name: &str,
+    records: Vec<Record>,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let directory = std::env::temp_dir().join(format!(
+        "lampas-frame-host-write-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("capture.lcap");
+    let target = SpoolTarget::beside(&path);
+    let mut objects = ChunkSpool::new(&target);
+    let environment =
+        lampas_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
+    for record in records {
+        objects
+            .push(
+                record.chunk_id(),
+                record.category(),
+                &record.encode().unwrap(),
+            )
+            .unwrap();
+    }
+    lampas_format::write(
+        &path,
+        GraphicsApi::Vulkan,
+        &[Section {
+            kind: SectionKind::Objects,
+            spool: &objects,
+        }],
+    )
+    .unwrap();
+    (directory, path)
+}
+
+fn host_write_objects() -> Vec<Record> {
+    use lampas_model::vulkan::{Buffer, Memory, MemoryBinding, Object};
+    let memory = Object::Memory(Memory {
+        allocation_size: 64,
+        memory_type_index: 0,
+        dedicated: None,
+        external: None,
+        device_address_alignment: None,
+        allocation_flags: 0,
+        device_mask: 0,
+    });
+    let buffer = Object::Buffer(Buffer {
+        size: 32,
+        usage: 0,
+        usage_flags2: false,
+        flags: 0,
+        sharing_mode: 0,
+        queue_families: Vec::new(),
+        external_handle_types: 0,
+        device_address_alignment: None,
+        memory: MemoryBinding {
+            memory: Some(id(1)),
+            offset: 0,
+            size: 64,
+        },
+        memory_group: None,
+        video_profiles: Vec::new(),
+    });
+    vec![
+        Record::ObjectCreated {
+            id: id(1),
+            device: None,
+            name: String::new(),
+            object: Box::new(memory),
+        },
+        Record::ObjectCreated {
+            id: id(2),
+            device: None,
+            name: String::new(),
+            object: Box::new(buffer),
+        },
+        Record::FrameBegin(1),
+        Record::FrameEnd(1),
+    ]
+}
+
+fn host_write_record(
+    frame: u32,
+    resource: ObjectId,
+    offset: u64,
+    memory: ObjectId,
+    memory_offset: u64,
+    data: Vec<u8>,
+) -> Record {
+    Record::HostWrite(lampas_model::vulkan::HostWrite {
+        sequence: 7,
+        frame_index: frame,
+        resource,
+        offset,
+        memory,
+        memory_offset,
+        data,
+    })
+}
+
+#[test]
+fn capture_validates_host_write_records_across_frames() {
+    let (directory, path) = write_host_write_capture("valid", {
+        let mut records = host_write_objects();
+        records.push(host_write_record(1, id(2), 8, id(1), 8, vec![1; 8]));
+        records
+    });
+    let capture = Capture::load_metadata(&path).unwrap();
+    assert!(
+        capture
+            .frame_ops
+            .iter()
+            .any(|operation| matches!(operation, lampas_frame::FrameOp::HostWrite(_)))
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+
+    let (directory, path) = write_host_write_capture("memory-target", {
+        let mut records = host_write_objects();
+        records.push(host_write_record(1, id(1), 56, id(1), 56, vec![2; 8]));
+        records
+    });
+    Capture::load_metadata(&path).unwrap();
+    let _ = std::fs::remove_dir_all(&directory);
+
+    let (directory, path) = write_host_write_capture("missing-frame", {
+        let mut records = host_write_objects();
+        records.push(host_write_record(2, id(2), 8, id(1), 8, vec![1; 8]));
+        records
+    });
+    let error = Capture::load_metadata(&path).unwrap_err().to_string();
+    assert!(
+        error.contains("host write in frame 2 targets frame that the capture does not contain"),
+        "{error}"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+
+    let (directory, path) = write_host_write_capture("buffer-range", {
+        let mut records = host_write_objects();
+        records.push(host_write_record(1, id(2), 28, id(1), 28, vec![1; 8]));
+        records
+    });
+    let error = Capture::load_metadata(&path).unwrap_err().to_string();
+    assert!(error.contains("exceeds its 32-byte range"), "{error}");
+    let _ = std::fs::remove_dir_all(&directory);
+
+    let (directory, path) = write_host_write_capture("memory-range", {
+        let mut records = host_write_objects();
+        records.push(host_write_record(1, id(2), 8, id(1), 60, vec![1; 8]));
+        records
+    });
+    let error = Capture::load_metadata(&path).unwrap_err().to_string();
+    assert!(error.contains("exceeds its 64-byte allocation"), "{error}");
+    let _ = std::fs::remove_dir_all(&directory);
+
+    let (directory, path) = write_host_write_capture("invalid-target", {
+        let mut records = host_write_objects();
+        records.push(host_write_record(1, id(9), 0, id(1), 0, vec![1; 4]));
+        records
+    });
+    let error = Capture::load_metadata(&path).unwrap_err().to_string();
+    assert!(
+        error.contains("targets object 9, which is not a buffer, image or memory"),
+        "{error}"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+
+    let (directory, path) = write_host_write_capture("invalid-memory", {
+        let mut records = host_write_objects();
+        records.push(host_write_record(1, id(2), 0, id(2), 0, vec![1; 4]));
+        records
+    });
+    let error = Capture::load_metadata(&path).unwrap_err().to_string();
+    assert!(
+        error.contains("targets memory #2, which is not a memory object"),
+        "{error}"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+fn host_image_capture(
+    name: &str,
+    event: lampas_model::vulkan::HostImageEvent,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    use lampas_model::vulkan::{Image, MemoryBinding, Object};
+    let directory = std::env::temp_dir().join(format!(
+        "lampas-frame-host-image-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("capture.lcap");
+    let target = SpoolTarget::beside(&path);
+    let mut objects = ChunkSpool::new(&target);
+    let records = vec![
+        Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        Record::ObjectCreated {
+            id: id(1),
+            device: None,
+            name: String::new(),
+            object: Box::new(Object::Image(Image {
+                extent: [8, 8, 1],
+                format: 37,
+                external_format: None,
+                external_properties: None,
+                migration_format: None,
+                migration_sampled: false,
+                mip_levels: 1,
+                array_layers: 1,
+                samples: 1,
+                usage: 0,
+                flags: 0,
+                tiling: 0,
+                image_type: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                view_formats: Vec::new(),
+                stencil_usage: None,
+                external_handle_types: 0,
+                downsample_factors: None,
+                optical_flow_usage: None,
+                tiling_control: None,
+                compression: None,
+                initial_layout: 0,
+                memory: MemoryBinding::default(),
+                memory_group: None,
+                video_profiles: Vec::new(),
+            })),
+        },
+        Record::ObjectCreated {
+            id: id(2),
+            device: None,
+            name: String::new(),
+            object: Box::new(Object::Buffer(lampas_model::vulkan::Buffer {
+                size: 16,
+                usage: 0,
+                usage_flags2: false,
+                flags: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                external_handle_types: 0,
+                device_address_alignment: None,
+                memory: MemoryBinding::default(),
+                memory_group: None,
+                video_profiles: Vec::new(),
+            })),
+        },
+        Record::FrameBegin(1),
+        Record::FrameEnd(1),
+        Record::HostImage(event),
+    ];
+    for record in records {
+        objects
+            .push(
+                record.chunk_id(),
+                record.category(),
+                &record.encode().unwrap(),
+            )
+            .unwrap();
+    }
+    lampas_format::write(
+        &path,
+        GraphicsApi::Vulkan,
+        &[Section {
+            kind: SectionKind::Objects,
+            spool: &objects,
+        }],
+    )
+    .unwrap();
+    (directory, path)
+}
+
+fn host_image_transition(frame: u32, image: ObjectId) -> lampas_model::vulkan::HostImageEvent {
+    use lampas_model::vulkan::{
+        HostImageEvent, HostImageOp, HostLayoutTransition, SubresourceRange,
+    };
+    HostImageEvent {
+        sequence: 11,
+        frame_index: frame,
+        op: HostImageOp::Transition(vec![HostLayoutTransition {
+            image,
+            old_layout: 0,
+            new_layout: 1,
+            range: SubresourceRange {
+                aspect: 1,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+        }]),
+    }
+}
+
+#[test]
+fn capture_validates_host_image_events_across_frames() {
+    let (directory, path) = host_image_capture("valid", host_image_transition(1, id(1)));
+    let capture = Capture::load_metadata(&path).unwrap();
+    assert!(
+        capture
+            .frame_ops
+            .iter()
+            .any(|operation| matches!(operation, lampas_frame::FrameOp::HostImage(_)))
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+
+    let (directory, path) = host_image_capture("missing-frame", host_image_transition(3, id(1)));
+    let error = Capture::load_metadata(&path).unwrap_err().to_string();
+    assert!(
+        error.contains(
+            "host image operation in frame 3 targets frame that the capture does not contain"
+        ),
+        "{error}"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+
+    let (directory, path) = host_image_capture("invalid-image", host_image_transition(1, id(2)));
+    let error = Capture::load_metadata(&path).unwrap_err().to_string();
+    assert!(
+        error.contains("targets image #2, which is not an image in the capture"),
+        "{error}"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}

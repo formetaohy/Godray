@@ -516,6 +516,32 @@ pub fn command_description(command: &md::Command) -> String {
             "barrier kind {} stages 0x{:x}->0x{:x} visibility 0x{:x}",
             barrier.kind, barrier.after_stages, barrier.before_stages, barrier.visibility
         ),
+        md::Command::MemoryBarrier(barrier) => format!(
+            "memory-barrier scope 0x{:x} stages 0x{:x}->0x{:x} resources {}",
+            barrier.scope,
+            barrier.after_stages,
+            barrier.before_stages,
+            barrier
+                .resources
+                .iter()
+                .map(|resource| resource.raw().to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        md::Command::UpdateFence { fence, stages } => match stages {
+            Some(stages) => format!("update-fence {} after 0x{:x}", fence.raw(), stages),
+            None => format!("update-fence {}", fence.raw()),
+        },
+        md::Command::WaitForFence { fence, stages } => match stages {
+            Some(stages) => format!("wait-fence {} before 0x{:x}", fence.raw(), stages),
+            None => format!("wait-fence {}", fence.raw()),
+        },
+        md::Command::SignalEvent { event, value } => {
+            format!("signal-event {} value {}", event.raw(), value)
+        }
+        md::Command::WaitEvent { event, value } => {
+            format!("wait-event {} value {}", event.raw(), value)
+        }
         md::Command::CopyTextureToTexture {
             source,
             source_slice,

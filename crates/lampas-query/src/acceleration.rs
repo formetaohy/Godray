@@ -45,6 +45,9 @@ pub enum StructureKind {
     MidLevel,
     BottomLevel,
     OpacityMicromap,
+    Cluster,
+    ClusterTemplate,
+    ClusterBottomLevel,
 }
 
 impl StructureKind {
@@ -54,6 +57,9 @@ impl StructureKind {
             Self::MidLevel => "mid",
             Self::BottomLevel => "bottom",
             Self::OpacityMicromap => "opacity-micromap",
+            Self::Cluster => "cluster",
+            Self::ClusterTemplate => "cluster-template",
+            Self::ClusterBottomLevel => "cluster-bottom",
         }
     }
 }
@@ -108,6 +114,17 @@ impl IndexFormat {
 pub struct IndexBuffer {
     pub slice: BufferSlice,
     pub format: IndexFormat,
+    pub stride: u64,
+}
+
+impl IndexBuffer {
+    pub const fn tight(slice: BufferSlice, format: IndexFormat) -> Self {
+        Self {
+            slice,
+            format,
+            stride: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,10 +226,11 @@ pub enum GeometryInput {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum InstanceLayout {
     Vulkan,
     ArrayOfPointers,
+    Explicit(Vec<ExplicitInstance>),
     Metal {
         descriptor_type: u32,
         stride: u64,
@@ -220,6 +238,16 @@ pub enum InstanceLayout {
         structures: Vec<ObjectId>,
         resource_structures: BTreeMap<u64, ObjectId>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExplicitInstance {
+    pub transform: [[f32; 4]; 3],
+    pub custom_index: u32,
+    pub mask: u32,
+    pub sbt_offset: u32,
+    pub flags: u32,
+    pub reference: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,7 +264,7 @@ pub struct MotionTransformsInput {
     pub count: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct InstancesInput {
     pub data: BufferSlice,
     pub count: u32,
@@ -246,7 +274,7 @@ pub struct InstancesInput {
     pub indirect: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StructureInput {
     pub event: u32,
     pub key: StructureKey,
@@ -604,6 +632,12 @@ pub enum Error {
     MissingMotionTransformBuffer { id: ObjectId, offset: u64 },
     #[error("instance count {count} exceeds the descriptor's maximum {max}")]
     InstanceCountExceedsMax { count: u32, max: u64 },
+    #[error("acceleration structure {id}@{offset} {message}")]
+    InvalidStructure {
+        id: ObjectId,
+        offset: u64,
+        message: String,
+    },
 }
 
 impl Input {
@@ -815,7 +849,10 @@ impl<C: Contents> Decoder<'_, C> {
                     })?;
                 instances = self.instances(input.key, source)?;
             }
-            StructureKind::BottomLevel => {
+            StructureKind::BottomLevel
+            | StructureKind::Cluster
+            | StructureKind::ClusterTemplate
+            | StructureKind::ClusterBottomLevel => {
                 for (index, geometry) in input.geometries.iter().enumerate() {
                     geometries.push(self.geometry(input.key, index, geometry)?);
                 }
@@ -909,8 +946,21 @@ impl<C: Contents> Decoder<'_, C> {
                     let count = u64::from(input.primitive_count)
                         .checked_mul(3)
                         .ok_or(Error::OffsetOverflow)?;
-                    let size = count
-                        .checked_mul(u64::from(index.format.bytes()))
+                    let width = u64::from(index.format.bytes());
+                    let stride = if index.stride == 0 {
+                        width
+                    } else {
+                        index.stride
+                    };
+                    if stride < width {
+                        return Err(Error::ShortStride {
+                            stride,
+                            size: width,
+                        });
+                    }
+                    let size = stride
+                        .checked_mul(count - 1)
+                        .and_then(|value| value.checked_add(width))
                         .ok_or(Error::OffsetOverflow)?;
                     let offset = index
                         .slice
@@ -918,14 +968,12 @@ impl<C: Contents> Decoder<'_, C> {
                         .checked_add(u64::from(input.primitive_offset))
                         .ok_or(Error::OffsetOverflow)?;
                     let bytes = self.region(index.slice.buffer, offset, size)?;
-                    let width = index.format.bytes() as usize;
+                    let width = width as usize;
+                    let stride = stride as usize;
                     let mut values = Vec::with_capacity(count as usize);
                     for position in 0..count as usize {
-                        values.push(
-                            index
-                                .format
-                                .value(&bytes[position * width..(position + 1) * width]),
-                        );
+                        let start = position * stride;
+                        values.push(index.format.value(&bytes[start..start + width]));
                     }
                     Some(values)
                 }
@@ -1578,6 +1626,20 @@ impl<C: Contents> Decoder<'_, C> {
             .ok_or(Error::OffsetOverflow)?;
         let mut instances = Vec::new();
         match &source.layout {
+            InstanceLayout::Explicit(entries) => {
+                for entry in entries {
+                    instances.push(Instance {
+                        transform: entry.transform,
+                        custom_index: entry.custom_index,
+                        mask: entry.mask,
+                        sbt_offset: entry.sbt_offset,
+                        flags: entry.flags,
+                        reference: entry.reference,
+                        structure: self.resolve_reference(entry.reference),
+                        motion: None,
+                    });
+                }
+            }
             InstanceLayout::Vulkan | InstanceLayout::ArrayOfPointers => {
                 let array_of_pointers = matches!(source.layout, InstanceLayout::ArrayOfPointers);
                 for index in 0..source.count {
@@ -1977,6 +2039,7 @@ mod tests {
                 index: index.map(|slice| IndexBuffer {
                     slice,
                     format: IndexFormat::U16,
+                    stride: 0,
                 }),
                 index_stride: 2,
                 primitive_count: 2,
@@ -2003,6 +2066,7 @@ mod tests {
                 index: Some(IndexBuffer {
                     slice: index,
                     format: IndexFormat::U16,
+                    stride: 0,
                 }),
                 index_stride: 2,
                 indexing_mode,

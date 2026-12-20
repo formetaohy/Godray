@@ -74,7 +74,9 @@ fn resource_memory(kind: &md::ResourceKind) -> Option<ResourceMemory> {
             extent: None,
             backed: None,
         },
-        md::ResourceKind::Heap(_) => return None,
+        md::ResourceKind::Heap(_) | md::ResourceKind::Fence | md::ResourceKind::Event(_) => {
+            return None;
+        }
     })
 }
 

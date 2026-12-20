@@ -473,6 +473,7 @@ pub fn query_frame_with_access(
             md::ResourceKind::AccelerationStructure(_) => (None, None),
             md::ResourceKind::VisibleFunctionTable(_) => (None, None),
             md::ResourceKind::IntersectionFunctionTable(_) => (None, None),
+            md::ResourceKind::Fence | md::ResourceKind::Event(_) => (None, None),
         };
         result.resources.insert(
             resource.id,
@@ -497,6 +498,8 @@ pub fn query_frame_with_access(
                     }
                     md::ResourceKind::Tensor(_) => "tensor".to_owned(),
                     md::ResourceKind::Heap(_) => "heap".to_owned(),
+                    md::ResourceKind::Fence => "fence".to_owned(),
+                    md::ResourceKind::Event(_) => "event".to_owned(),
                 },
                 name: resource.resource.name.clone(),
                 pixel,

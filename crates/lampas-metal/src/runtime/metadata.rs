@@ -388,6 +388,39 @@ pub fn collect_command_writes(
     crate::access::collect_command_writes(&context, commands, out);
 }
 
+pub const STORAGE_MODE_SHARED: u64 = 0;
+
+pub fn storage_mode(options: u64) -> u64 {
+    (options >> 4) & 0xf
+}
+
+pub fn refresh_shared_buffer_baseline(capturer: &mut Capturer, id: ObjectId, pointer: usize) {
+    let Some(md::ResourceKind::Buffer(desc)) = capturer.resource_kinds.get(&id).cloned() else {
+        return;
+    };
+    if storage_mode(desc.options) != STORAGE_MODE_SHARED {
+        return;
+    }
+    let Some(baseline) = capturer.content_baselines.get(&id) else {
+        return;
+    };
+    if baseline.generation != capturer.content_generations.get(&id).copied().unwrap_or(0) {
+        return;
+    }
+    let matches = usize::try_from(desc.length).ok().is_some_and(|length| {
+        let mtl_buffer = unsafe { buffer(pointer as *mut AnyObject) };
+        let raw = mtl_buffer.contents().as_ptr();
+        if raw.is_null() {
+            return false;
+        }
+        (unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), length) })
+            == baseline.data.as_slice()
+    });
+    if !matches {
+        capturer.bump_content_generation(id);
+    }
+}
+
 pub fn register_buffer(
     capturer: &mut Capturer,
     pointer: *mut AnyObject,
@@ -403,6 +436,7 @@ pub fn register_buffer(
     capturer.object_kinds.insert(id, ObjectKind::Buffer);
     retain(capturer, pointer);
     hook::install_label(pointer);
+    hook::install_buffer_write_hooks(pointer);
     super::tensor::install_buffer(pointer);
     let desc = md::BufferDesc { length, options };
     capturer.resource_ptrs.insert(id, raw);
@@ -499,6 +533,71 @@ pub fn register_indirect_command_buffer(
     id
 }
 
+pub fn register_fence(capturer: &mut Capturer, pointer: *mut AnyObject) -> ObjectId {
+    let raw = pointer as usize;
+    if let Some(id) = capturer.lookup(raw, ObjectKind::Fence) {
+        return id;
+    }
+    let id = capturer.allocate();
+    capturer.objects.insert(raw, (id, ObjectKind::Fence));
+    capturer.object_kinds.insert(id, ObjectKind::Fence);
+    retain(capturer, pointer);
+    hook::install_label(pointer);
+    capturer.resource_ptrs.insert(id, raw);
+    capturer.resource_kinds.insert(id, md::ResourceKind::Fence);
+    let created = capturer.frames_presented.saturating_add(1);
+    capturer.record(md::Record::Resource {
+        id,
+        created,
+        resource: md::ResourceDesc {
+            name: String::new(),
+            kind: md::ResourceKind::Fence,
+        },
+    });
+    let stack = capturer.capture_stack();
+    if stack != 0 {
+        capturer.record(md::Record::ResourceStack {
+            resource: id,
+            stack,
+        });
+    }
+    id
+}
+
+pub fn register_event(capturer: &mut Capturer, pointer: *mut AnyObject, shared: bool) -> ObjectId {
+    let raw = pointer as usize;
+    if let Some(id) = capturer.lookup(raw, ObjectKind::Event) {
+        return id;
+    }
+    let id = capturer.allocate();
+    capturer.objects.insert(raw, (id, ObjectKind::Event));
+    capturer.object_kinds.insert(id, ObjectKind::Event);
+    retain(capturer, pointer);
+    hook::install_label(pointer);
+    capturer.resource_ptrs.insert(id, raw);
+    let desc = md::EventDesc { shared };
+    capturer
+        .resource_kinds
+        .insert(id, md::ResourceKind::Event(desc));
+    let created = capturer.frames_presented.saturating_add(1);
+    capturer.record(md::Record::Resource {
+        id,
+        created,
+        resource: md::ResourceDesc {
+            name: String::new(),
+            kind: md::ResourceKind::Event(desc),
+        },
+    });
+    let stack = capturer.capture_stack();
+    if stack != 0 {
+        capturer.record(md::Record::ResourceStack {
+            resource: id,
+            stack,
+        });
+    }
+    id
+}
+
 pub fn register_texture(capturer: &mut Capturer, pointer: *mut AnyObject) -> ObjectId {
     let raw = pointer as usize;
     if let Some(id) = capturer.lookup(raw, ObjectKind::Texture) {
@@ -509,6 +608,7 @@ pub fn register_texture(capturer: &mut Capturer, pointer: *mut AnyObject) -> Obj
     capturer.object_kinds.insert(id, ObjectKind::Texture);
     retain(capturer, pointer);
     hook::install_label(pointer);
+    hook::install_texture_write_hooks(pointer);
     let desc = texture_desc(pointer);
     capturer.resource_ptrs.insert(id, raw);
     capturer

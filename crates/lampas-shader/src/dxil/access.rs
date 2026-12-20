@@ -340,6 +340,14 @@ pub(crate) fn call_parts(line: &str) -> Option<(&str, Vec<String>)> {
 }
 
 fn parse_res_bind(text: &str) -> Option<Range> {
+    if text.trim().ends_with("zeroinitializer") {
+        return Some(Range {
+            class: class_of(0),
+            space: 0,
+            lower: 0,
+            upper: 0,
+        });
+    }
     let open = text.find('{')?;
     let close = text.rfind('}')?;
     let fields = split_top_level(&text[open + 1..close]);
@@ -543,4 +551,30 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
         write_ranges,
         complete,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::BindingClass;
+
+    #[test]
+    fn access_accepts_zero_initialized_resource_binding() {
+        let ir = r#"
+define void @main() {
+  %1 = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind zeroinitializer, i32 0, i1 false)
+  %2 = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %1, %dx.types.ResourceProperties { i32 10, i32 265 })
+  %3 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle %2, i32 0, i32 undefined)
+  ret void
+}
+"#;
+        let access = access(ir).expect("access set");
+        assert!(access.complete);
+        assert!(
+            access
+                .reads
+                .contains(&Binding::new(BindingClass::ShaderResource, 0, 0))
+        );
+        assert!(access.writes.is_empty());
+    }
 }

@@ -154,6 +154,7 @@ pub mod ids {
     pub const D3D_RUNTIME: ChunkId = chunk_id(b"D3RT");
     pub const D3D_DEPTH_UAV: ChunkId = chunk_id(b"D3DU");
     pub const D3D_DEBUG_BREAK: ChunkId = chunk_id(b"D3BR");
+    pub const D3D_BYTE_OFFSET_VIEW: ChunkId = chunk_id(b"D3BO");
     pub const D3D11_CAPTURE_INFO: ChunkId = chunk_id(b"D1CI");
     pub const D3D11_DEVICE: ChunkId = chunk_id(b"D1DV");
     pub const D3D11_RESOURCE: ChunkId = chunk_id(b"D1DR");
@@ -227,7 +228,7 @@ pub mod ids {
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
     pub const SHADER_DEBUG_FILE: ChunkId = chunk_id(b"SHDB");
 
-    pub const KNOWN: [ChunkId; 184] = [
+    pub const KNOWN: [ChunkId; 185] = [
         CAPTURE_INFO,
         CAPTURE_ENVIRONMENT,
         INSTANCE,
@@ -340,6 +341,7 @@ pub mod ids {
         D3D_RUNTIME,
         D3D_DEPTH_UAV,
         D3D_DEBUG_BREAK,
+        D3D_BYTE_OFFSET_VIEW,
         D3D11_CAPTURE_INFO,
         D3D11_DEVICE,
         D3D11_RESOURCE,

@@ -278,6 +278,7 @@ struct MappedWrite {
     row_pitch: u32,
     depth_pitch: u32,
     inner: usize,
+    shadow: Option<Vec<u8>>,
 }
 
 struct DeferredContextState {
@@ -549,6 +550,18 @@ fn capture_start_resources(guard: &mut State, resources: &[u32]) -> Result<(), S
         if content::is_tile_pool(&desc) && guard.pool_texture_mapped(id) {
             continue;
         }
+        let mapped = guard
+            .mapped
+            .iter()
+            .find(|mapped| mapped.resource == id && mapped.subresource == 0)
+            .map(|mapped| {
+                (
+                    mapped.subresource,
+                    mapped.p_data,
+                    mapped.row_pitch,
+                    mapped.depth_pitch,
+                )
+            });
         let data = if content::is_tile_pool(&desc) {
             let md::ResourceKind::Buffer(buffer) = &desc.kind else {
                 unreachable!("tile pool is a buffer");
@@ -561,6 +574,10 @@ fn capture_start_resources(guard: &mut State, resources: &[u32]) -> Result<(), S
                     u64::from(buffer.byte_width),
                 )
             }
+        } else if let Some((subresource, pointer, row_pitch, depth_pitch)) =
+            mapped.filter(|_| mapped_snapshot_supported(&desc))
+        {
+            unsafe { capture_mapped_data(&desc, subresource, pointer, row_pitch, depth_pitch) }
         } else {
             let key = guard.keyed_mutex_key(id);
             let held = guard.keyed_mutex_acquired(id);
@@ -6407,6 +6424,7 @@ fn poll_live_trigger(guard: &mut State) {
 }
 
 fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
+    refresh_mapped_shadows(guard)?;
     let context = ManuallyDrop::new(unsafe {
         ID3D11DeviceContext::from_raw(guard.context_inner as *mut c_void)
     });
@@ -6433,6 +6451,66 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         .map(|mapped| ObjectId::from_raw(mapped.resource))
         .collect();
     capture_start_ids(guard, &mapped)?;
+    Ok(())
+}
+
+fn mapped_snapshot_supported(desc: &md::ResourceDesc) -> bool {
+    match &desc.kind {
+        md::ResourceKind::Buffer(_) => true,
+        md::ResourceKind::Texture1D(texture) => {
+            texture.mip_levels.saturating_mul(texture.array_size) <= 1
+        }
+        md::ResourceKind::Texture2D(texture) => {
+            texture.mip_levels.saturating_mul(texture.array_size) <= 1
+        }
+        md::ResourceKind::Texture3D(texture) => texture.mip_levels <= 1,
+    }
+}
+
+fn refresh_mapped_shadows(guard: &mut State) -> Result<(), String> {
+    let mut observed = Vec::with_capacity(guard.mapped.len());
+    for mapped in &guard.mapped {
+        if mapped.shadow.is_none() {
+            continue;
+        }
+        let Some(desc) = guard
+            .resources
+            .get(&mapped.resource)
+            .map(|resource| resource.desc.clone())
+        else {
+            continue;
+        };
+        if !mapped_snapshot_supported(&desc) {
+            continue;
+        }
+        let data = unsafe {
+            capture_mapped_data(
+                &desc,
+                mapped.subresource,
+                mapped.p_data,
+                mapped.row_pitch,
+                mapped.depth_pitch,
+            )
+        }?;
+        observed.push((mapped.resource, mapped.subresource, mapped.inner, data));
+    }
+    let mut changed = Vec::new();
+    for (resource, subresource, inner, data) in observed {
+        let Some(mapped) = guard.mapped.iter_mut().find(|mapped| {
+            mapped.resource == resource
+                && mapped.subresource == subresource
+                && mapped.inner == inner
+        }) else {
+            continue;
+        };
+        if mapped.shadow.as_deref() != Some(data.as_slice()) {
+            mapped.shadow = Some(data);
+            changed.push(resource);
+        }
+    }
+    for resource in changed {
+        bump_content_generation(guard, resource);
+    }
     Ok(())
 }
 
@@ -10793,7 +10871,32 @@ unsafe extern "system" fn context_map(
     };
     if result.0 >= 0 && !mapped.is_null() && map_type.0 != D3D11_MAP_READ.0 {
         let mapped = unsafe { &*mapped };
-        state().mapped.push(MappedWrite {
+        let mut guard = state();
+        let desc = guard
+            .resources
+            .get(&id)
+            .map(|resource| resource.desc.clone());
+        let shadow = match desc {
+            Some(desc) if mapped_snapshot_supported(&desc) => {
+                match unsafe {
+                    capture_mapped_data(
+                        &desc,
+                        subresource,
+                        mapped.pData as usize,
+                        mapped.RowPitch,
+                        mapped.DepthPitch,
+                    )
+                } {
+                    Ok(data) => Some(data),
+                    Err(message) => {
+                        drop(guard);
+                        abort_capture(&message);
+                    }
+                }
+            }
+            _ => None,
+        };
+        guard.mapped.push(MappedWrite {
             resource: id,
             subresource,
             map_type: map_type.0 as u32,
@@ -10801,6 +10904,7 @@ unsafe extern "system" fn context_map(
             row_pitch: mapped.RowPitch,
             depth_pitch: mapped.DepthPitch,
             inner,
+            shadow,
         });
     }
     result

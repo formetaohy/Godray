@@ -384,6 +384,8 @@ struct SummaryView {
     memory: lampas_query::MemoryTotals,
     #[serde(skip_serializing_if = "Option::is_none")]
     debug_break: Option<DebugBreakView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    byte_offset_views: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -462,6 +464,7 @@ fn summary_view(
                 content_reuse: reuse,
                 memory: lampas_query::adapter::vulkan::memory_report(&data, index).totals,
                 debug_break: None,
+                byte_offset_views: None,
             }
         }
         GraphicsApi::Direct3D12 => {
@@ -491,6 +494,7 @@ fn summary_view(
                 content_reuse: embedded_content_reuse(&data.content_reuses),
                 memory: lampas_query::adapter::direct3d::memory_report(&data, index).totals,
                 debug_break: data.debug_break.map(Into::into),
+                byte_offset_views: data.byte_offset_views.map(|support| support.supported),
             }
         }
         GraphicsApi::Direct3D11 => {
@@ -520,6 +524,7 @@ fn summary_view(
                 content_reuse: embedded_content_reuse(&data.content_reuses),
                 memory: lampas_query::adapter::direct3d11::memory_report(&data, index).totals,
                 debug_break: None,
+                byte_offset_views: None,
             }
         }
         GraphicsApi::Metal => {
@@ -549,6 +554,7 @@ fn summary_view(
                 content_reuse: embedded_content_reuse(&data.content_reuses),
                 memory: lampas_query::adapter::metal::memory_report(&data, index).totals,
                 debug_break: None,
+                byte_offset_views: None,
             }
         }
     })

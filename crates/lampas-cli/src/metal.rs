@@ -1482,6 +1482,9 @@ fn metal_check_resource_content(capture: &Capture, resource: ObjectId) -> Result
         md::ResourceKind::Heap(_) => Err(metal_error(format!(
             "Metal resource {resource} is a heap and has no content"
         ))),
+        md::ResourceKind::Fence | md::ResourceKind::Event(_) => Err(metal_error(format!(
+            "Metal resource {resource} is a synchronization object and has no content"
+        ))),
         _ => Ok(()),
     }
 }
@@ -1787,6 +1790,9 @@ fn export_content(
         md::ResourceKind::Heap(_) => Err(metal_error(format!(
             "Metal resource {resource} is a heap and has no content"
         ))),
+        md::ResourceKind::Fence | md::ResourceKind::Event(_) => Err(metal_error(format!(
+            "Metal resource {resource} is a synchronization object and has no content"
+        ))),
         md::ResourceKind::Tensor(_) => {
             if mip != 0 || layer != 0 || sample != 0 || slice.is_some() || aspect_choice.is_some() {
                 return Err(metal_error(format!(
@@ -1846,6 +1852,11 @@ fn statistics_data(
         md::ResourceKind::Heap(_) => {
             return Err(metal_error(format!(
                 "Metal resource {resource} is a heap and has no content"
+            )));
+        }
+        md::ResourceKind::Fence | md::ResourceKind::Event(_) => {
+            return Err(metal_error(format!(
+                "Metal resource {resource} is a synchronization object and has no content"
             )));
         }
         _ => {}
@@ -2144,6 +2155,8 @@ fn kind_matches(kind: Option<&str>, resource: &md::ResourceDesc) -> bool {
             }
             md::ResourceKind::Tensor(_) => kind == "tensor",
             md::ResourceKind::Heap(_) => kind == "heap",
+            md::ResourceKind::Fence => kind == "fence",
+            md::ResourceKind::Event(_) => kind == "event",
         },
     }
 }
@@ -2366,6 +2379,17 @@ fn resources_text(
                     heap.resource_options,
                     heap.sparse_page_size,
                     heap.max_compatible_placement_sparse_page_size
+                );
+            }
+            md::ResourceKind::Fence => {
+                let _ = writeln!(out, "resource {} kind fence{name}", resource.id.raw());
+            }
+            md::ResourceKind::Event(event) => {
+                let _ = writeln!(
+                    out,
+                    "resource {} kind event shared {}{name}",
+                    resource.id.raw(),
+                    event.shared
                 );
             }
         }

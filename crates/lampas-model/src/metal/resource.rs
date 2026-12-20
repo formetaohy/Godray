@@ -44,6 +44,23 @@ pub struct HeapPlacement {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventDesc {
+    pub shared: bool,
+}
+
+impl EventDesc {
+    fn encode(&self, writer: &mut Writer) {
+        writer.bool(self.shared);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            shared: reader.bool()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferDesc {
     pub length: u64,
     pub options: u64,
@@ -540,6 +557,8 @@ pub enum ResourceKind {
     IntersectionFunctionTable(FunctionTableDesc),
     Tensor(TensorDesc),
     Heap(HeapDesc),
+    Fence,
+    Event(EventDesc),
 }
 
 impl ResourceKind {
@@ -553,6 +572,8 @@ impl ResourceKind {
             Self::IntersectionFunctionTable(_) => "intersection function table",
             Self::Tensor(_) => "tensor",
             Self::Heap(_) => "heap",
+            Self::Fence => "fence",
+            Self::Event(_) => "event",
         }
     }
 
@@ -590,6 +611,11 @@ impl ResourceKind {
                 writer.u8(7);
                 desc.encode(writer);
             }
+            Self::Fence => writer.u8(8),
+            Self::Event(desc) => {
+                writer.u8(9);
+                desc.encode(writer);
+            }
         }
         Ok(())
     }
@@ -612,6 +638,8 @@ impl ResourceKind {
             )?)),
             6 => Ok(Self::Tensor(TensorDesc::decode(reader)?)),
             7 => Ok(Self::Heap(HeapDesc::decode(reader)?)),
+            8 => Ok(Self::Fence),
+            9 => Ok(Self::Event(EventDesc::decode(reader)?)),
             value => Err(Error::UnknownTag {
                 kind: "metal resource kind",
                 value: u32::from(value),

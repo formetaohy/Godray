@@ -109,6 +109,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "MTLStageInputOutputDescriptor",
     "MTLTypes",
     "MTLEvent",
+    "MTLFence",
     "MTLGPUAddress",
     "block2",
     "objc2-core-foundation",

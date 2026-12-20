@@ -271,6 +271,7 @@ fn build_tasks(resources: &[(ObjectId, md::ResourceKind, usize)]) -> (Vec<Task>,
             md::ResourceKind::VisibleFunctionTable(_) => {}
             md::ResourceKind::IntersectionFunctionTable(_) => {}
             md::ResourceKind::Heap(_) => {}
+            md::ResourceKind::Fence | md::ResourceKind::Event(_) => {}
         }
     }
     (tasks, blockers)

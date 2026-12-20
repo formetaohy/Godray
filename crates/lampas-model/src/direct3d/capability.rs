@@ -44,3 +44,20 @@ impl DebugBreakSupport {
         })
     }
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ByteOffsetViewsSupport {
+    pub supported: bool,
+}
+
+impl ByteOffsetViewsSupport {
+    pub fn encode(self, writer: &mut Writer) {
+        writer.bool(self.supported);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            supported: reader.bool()?,
+        })
+    }
+}

@@ -150,6 +150,21 @@ pub fn barrier_stages_valid(stages: u64) -> bool {
     stages != 0 && (stages == BARRIER_ALL_STAGES || stages & !BARRIER_KNOWN_STAGES == 0)
 }
 
+pub const BARRIER_SCOPE_BUFFERS: u64 = 1 << 0;
+pub const BARRIER_SCOPE_TEXTURES: u64 = 1 << 1;
+pub const BARRIER_SCOPE_RENDER_TARGETS: u64 = 1 << 2;
+pub const BARRIER_SCOPE_KNOWN: u64 =
+    BARRIER_SCOPE_BUFFERS | BARRIER_SCOPE_TEXTURES | BARRIER_SCOPE_RENDER_TARGETS;
+pub const RENDER_STAGES_KNOWN: u64 = 0x1f;
+
+pub fn barrier_scope_valid(scope: u64) -> bool {
+    scope != 0 && scope & !BARRIER_SCOPE_KNOWN == 0
+}
+
+pub fn render_stages_valid(stages: u64) -> bool {
+    stages != 0 && stages & !RENDER_STAGES_KNOWN == 0
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColorAttachmentMapping {
     pub physical: [u32; MAX_COLOR_ATTACHMENTS],
@@ -201,6 +216,44 @@ impl Barrier {
             after_stages: reader.u64()?,
             before_stages: reader.u64()?,
             visibility: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryBarrier {
+    pub scope: u64,
+    pub after_stages: u64,
+    pub before_stages: u64,
+    pub resources: Vec<ObjectId>,
+}
+
+impl MemoryBarrier {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u64(self.scope);
+        writer.u64(self.after_stages);
+        writer.u64(self.before_stages);
+        writer.count(self.resources.len())?;
+        for resource in &self.resources {
+            writer.u32(resource.raw());
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let scope = reader.u64()?;
+        let after_stages = reader.u64()?;
+        let before_stages = reader.u64()?;
+        let count = reader.count()?;
+        let mut resources = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            resources.push(ObjectId::from_raw(reader.u32()?));
+        }
+        Ok(Self {
+            scope,
+            after_stages,
+            before_stages,
+            resources,
         })
     }
 }
@@ -675,6 +728,23 @@ pub enum Command {
     SetDepthStoreAction(u32),
     SetStencilStoreAction(u32),
     Barrier(Barrier),
+    MemoryBarrier(MemoryBarrier),
+    UpdateFence {
+        fence: ObjectId,
+        stages: Option<u64>,
+    },
+    WaitForFence {
+        fence: ObjectId,
+        stages: Option<u64>,
+    },
+    SignalEvent {
+        event: ObjectId,
+        value: u64,
+    },
+    WaitEvent {
+        event: ObjectId,
+        value: u64,
+    },
     CopyTextureToTexture {
         source: ObjectId,
         source_slice: u32,
@@ -1470,6 +1540,30 @@ impl Command {
                 writer.u8(95);
                 writer.u32(texture.raw());
             }
+            Self::MemoryBarrier(barrier) => {
+                writer.u8(96);
+                barrier.encode(writer)?;
+            }
+            Self::UpdateFence { fence, stages } => {
+                writer.u8(97);
+                writer.u32(fence.raw());
+                encode_optional_u64(writer, *stages)?;
+            }
+            Self::WaitForFence { fence, stages } => {
+                writer.u8(98);
+                writer.u32(fence.raw());
+                encode_optional_u64(writer, *stages)?;
+            }
+            Self::SignalEvent { event, value } => {
+                writer.u8(99);
+                writer.u32(event.raw());
+                writer.u64(*value);
+            }
+            Self::WaitEvent { event, value } => {
+                writer.u8(100);
+                writer.u32(event.raw());
+                writer.u64(*value);
+            }
         }
         Ok(())
     }
@@ -1876,6 +1970,23 @@ impl Command {
             },
             95 => Self::GenerateMipmaps {
                 texture: ObjectId::from_raw(reader.u32()?),
+            },
+            96 => Self::MemoryBarrier(MemoryBarrier::decode(reader)?),
+            97 => Self::UpdateFence {
+                fence: ObjectId::from_raw(reader.u32()?),
+                stages: decode_optional_u64(reader)?,
+            },
+            98 => Self::WaitForFence {
+                fence: ObjectId::from_raw(reader.u32()?),
+                stages: decode_optional_u64(reader)?,
+            },
+            99 => Self::SignalEvent {
+                event: ObjectId::from_raw(reader.u32()?),
+                value: reader.u64()?,
+            },
+            100 => Self::WaitEvent {
+                event: ObjectId::from_raw(reader.u32()?),
+                value: reader.u64()?,
             },
             value => return Err(unknown_tag("metal command", value)),
         };

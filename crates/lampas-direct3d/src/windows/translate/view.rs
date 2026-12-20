@@ -35,10 +35,99 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
-pub fn srv_from_windows(
-    desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+pub const SRV_DIMENSION_BUFFER_BYTE_OFFSET: i32 = 12;
+pub const UAV_DIMENSION_BUFFER_BYTE_OFFSET: i32 = 9;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ByteOffsetSrvDesc {
+    pub format: i32,
+    pub dimension: i32,
+    pub component_mapping: u32,
+    pub offset: u64,
+    pub size: u64,
+    pub structure_byte_stride: u32,
+    pub flags: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<ByteOffsetSrvDesc>() == 40);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ByteOffsetUavDesc {
+    pub format: i32,
+    pub dimension: i32,
+    pub offset: u64,
+    pub size: u64,
+    pub structure_byte_stride: u32,
+    pub counter_offset: u64,
+    pub flags: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<ByteOffsetUavDesc>() == 48);
+
+pub fn byte_offset_srv_desc(desc: SrvDesc) -> Option<ByteOffsetSrvDesc> {
+    let SrvDimension::BufferByteOffset {
+        offset,
+        size,
+        structure_byte_stride,
+        flags,
+    } = desc.dimension
+    else {
+        return None;
+    };
+    Some(ByteOffsetSrvDesc {
+        format: desc.format as i32,
+        dimension: SRV_DIMENSION_BUFFER_BYTE_OFFSET,
+        component_mapping: desc.component_mapping,
+        offset,
+        size,
+        structure_byte_stride,
+        flags: flags as i32,
+    })
+}
+
+pub fn byte_offset_uav_desc(desc: UavDesc) -> Option<ByteOffsetUavDesc> {
+    let UavDimension::BufferByteOffset {
+        offset,
+        size,
+        structure_byte_stride,
+        counter_offset,
+        flags,
+    } = desc.dimension
+    else {
+        return None;
+    };
+    Some(ByteOffsetUavDesc {
+        format: desc.format as i32,
+        dimension: UAV_DIMENSION_BUFFER_BYTE_OFFSET,
+        offset,
+        size,
+        structure_byte_stride,
+        counter_offset,
+        flags: flags as i32,
+    })
+}
+
+pub fn srv_from_raw(
+    desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC,
     acceleration_structure: Option<BufferAddress>,
 ) -> Result<SrvDesc, String> {
+    let raw = unsafe { &*desc };
+    if raw.ViewDimension.0 == SRV_DIMENSION_BUFFER_BYTE_OFFSET {
+        let raw = unsafe { std::ptr::read_unaligned(desc.cast::<ByteOffsetSrvDesc>()) };
+        return Ok(SrvDesc {
+            format: raw.format as u32,
+            component_mapping: raw.component_mapping,
+            dimension: SrvDimension::BufferByteOffset {
+                offset: raw.offset,
+                size: raw.size,
+                structure_byte_stride: raw.structure_byte_stride,
+                flags: raw.flags as u32,
+            },
+        });
+    }
+    let desc = raw;
     let dimension = if desc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
         let value = unsafe { desc.Anonymous.Buffer };
         SrvDimension::Buffer {
@@ -293,6 +382,9 @@ pub fn srv_to_windows(
                     },
             },
         ),
+        SrvDimension::BufferByteOffset { .. } => {
+            panic!("byte-offset buffer SRVs require TryCreateShaderResourceView")
+        }
     };
     D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT(desc.format as i32),
@@ -302,7 +394,22 @@ pub fn srv_to_windows(
     }
 }
 
-pub fn uav_from_windows(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> Result<UavDesc, String> {
+pub fn uav_from_raw(desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC) -> Result<UavDesc, String> {
+    let raw = unsafe { &*desc };
+    if raw.ViewDimension.0 == UAV_DIMENSION_BUFFER_BYTE_OFFSET {
+        let raw = unsafe { std::ptr::read_unaligned(desc.cast::<ByteOffsetUavDesc>()) };
+        return Ok(UavDesc {
+            format: raw.format as u32,
+            dimension: UavDimension::BufferByteOffset {
+                offset: raw.offset,
+                size: raw.size,
+                structure_byte_stride: raw.structure_byte_stride,
+                counter_offset: raw.counter_offset,
+                flags: raw.flags as u32,
+            },
+        });
+    }
+    let desc = raw;
     let dimension = if desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
         let value = unsafe { desc.Anonymous.Buffer };
         UavDimension::Buffer {
@@ -469,6 +576,9 @@ pub fn uav_to_windows(desc: UavDesc) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 },
             },
         ),
+        UavDimension::BufferByteOffset { .. } => {
+            panic!("byte-offset buffer UAVs require TryCreateUnorderedAccessView")
+        }
     };
     D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: DXGI_FORMAT(desc.format as i32),

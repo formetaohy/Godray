@@ -162,6 +162,7 @@ fn geometry_input(geometry: &md::GeometryDescriptor) -> Result<GeometryInput, Er
                 Some(index) => Some(IndexBuffer {
                     slice: slice(index),
                     format: index_format(triangles.index_type)?,
+                    stride: 0,
                 }),
                 None => None,
             };

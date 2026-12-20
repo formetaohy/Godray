@@ -2028,3 +2028,68 @@ fn metal_tensor_heap_and_machine_learning_round_trip() {
         reader.finish().unwrap();
     }
 }
+
+#[test]
+fn metal_sync_resources_and_commands_round_trip() {
+    for record in [
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "fence".to_owned(),
+                kind: md::ResourceKind::Fence,
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "event".to_owned(),
+                kind: md::ResourceKind::Event(md::EventDesc { shared: true }),
+            },
+        },
+    ] {
+        let payload = record.encode().unwrap();
+        assert_eq!(
+            md::Record::decode(record.chunk_id(), &payload).unwrap(),
+            record
+        );
+    }
+    for command in [
+        md::Command::MemoryBarrier(md::MemoryBarrier {
+            scope: md::BARRIER_SCOPE_BUFFERS | md::BARRIER_SCOPE_TEXTURES,
+            after_stages: 2,
+            before_stages: 1,
+            resources: Vec::new(),
+        }),
+        md::Command::MemoryBarrier(md::MemoryBarrier {
+            scope: 0,
+            after_stages: 0,
+            before_stages: 0,
+            resources: vec![id(1), id(2)],
+        }),
+        md::Command::UpdateFence {
+            fence: id(1),
+            stages: Some(1),
+        },
+        md::Command::WaitForFence {
+            fence: id(1),
+            stages: None,
+        },
+        md::Command::SignalEvent {
+            event: id(2),
+            value: 7,
+        },
+        md::Command::WaitEvent {
+            event: id(2),
+            value: 8,
+        },
+    ] {
+        let mut writer = lampas_core::binary::Writer::new();
+        command.encode(&mut writer).unwrap();
+        let payload = writer.finish();
+        let mut reader = lampas_core::binary::Reader::new(&payload);
+        assert_eq!(md::Command::decode(&mut reader).unwrap(), command);
+        reader.finish().unwrap();
+    }
+}

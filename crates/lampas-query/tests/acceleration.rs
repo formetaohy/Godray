@@ -90,6 +90,7 @@ fn decodes_indexed_triangles_with_range_semantics_and_transform() {
                         offset: 0,
                     },
                     format: IndexFormat::U16,
+                    stride: 0,
                 }),
                 transform: Some(BufferSlice {
                     buffer: id(3),
@@ -866,6 +867,7 @@ fn decodes_opacity_micromap_structures_and_omm_triangles() {
                                 offset: 0,
                             },
                             format: IndexFormat::U32,
+                            stride: 0,
                         }),
                         index_format: 42,
                         base_location: 2,
@@ -898,6 +900,7 @@ fn decodes_opacity_micromap_structures_and_omm_triangles() {
                     offset: 0,
                 },
                 format: IndexFormat::U32,
+                stride: 0,
             }),
             index_format: 42,
             base_location: 2,

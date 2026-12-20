@@ -25,10 +25,13 @@ pub use acceleration::{
 pub use argument::{ArgumentBufferBinding, ArgumentTableState};
 pub use command::{
     BARRIER_ALL_STAGES, BARRIER_CONSUMER, BARRIER_ENCODER, BARRIER_KNOWN_STAGES, BARRIER_PRODUCER,
-    Barrier, COLOR_ATTACHMENT_MAPPING_IDENTITY, COLOR_ATTACHMENT_MAPPING_INHERITED,
-    ColorAttachmentMapping, Command, DrawArguments, DrawIndexedArguments, IndirectRange,
-    MAX_COLOR_ATTACHMENTS, RENDER_ENCODER_OPTION_RESUMING, RENDER_ENCODER_OPTION_SUSPENDING,
-    RenderPassAttachment, RenderPassDesc, ScissorRect, Viewport, barrier_stages_valid,
+    BARRIER_SCOPE_BUFFERS, BARRIER_SCOPE_KNOWN, BARRIER_SCOPE_RENDER_TARGETS,
+    BARRIER_SCOPE_TEXTURES, Barrier, COLOR_ATTACHMENT_MAPPING_IDENTITY,
+    COLOR_ATTACHMENT_MAPPING_INHERITED, ColorAttachmentMapping, Command, DrawArguments,
+    DrawIndexedArguments, IndirectRange, MAX_COLOR_ATTACHMENTS, MemoryBarrier,
+    RENDER_ENCODER_OPTION_RESUMING, RENDER_ENCODER_OPTION_SUSPENDING, RENDER_STAGES_KNOWN,
+    RenderPassAttachment, RenderPassDesc, ScissorRect, Viewport, barrier_scope_valid,
+    barrier_stages_valid, render_stages_valid,
 };
 pub use function::{
     FunctionBufferBinding, FunctionHandle, FunctionTableDesc, FunctionTableState,
@@ -54,14 +57,14 @@ pub use pipeline::{
 };
 pub use resource::{
     ArgumentTableDesc, BinaryFunction, BufferDesc, CompileOptions, DynamicLibrary,
-    DynamicLibrarySource, Function, FunctionAttribute, FunctionConstant, FunctionConstantLocation,
-    FunctionDescriptor, FunctionGraph, FunctionNode, FunctionNodeArgument, HeapDesc, HeapPlacement,
-    INDIRECT_COMMAND_CONCURRENT_DISPATCH, INDIRECT_COMMAND_CONCURRENT_DISPATCH_THREADS,
-    IndirectCommandBufferDesc, LIBRARY_TYPE_DYNAMIC, LIBRARY_TYPE_EXECUTABLE, Library,
-    PreprocessorMacro, PreprocessorMacroValue, ResidencySetDesc, ResidencySetState, ResourceDesc,
-    ResourceKind, TEXTURE_USAGE_RENDER_TARGET, TEXTURE_USAGE_SHADER_READ,
-    TEXTURE_USAGE_SHADER_WRITE, TextureDesc, TextureViewDesc, TextureViewDescriptorDesc,
-    TextureViewPoolDesc, TextureViewSource, function_constant_data_size,
+    DynamicLibrarySource, EventDesc, Function, FunctionAttribute, FunctionConstant,
+    FunctionConstantLocation, FunctionDescriptor, FunctionGraph, FunctionNode,
+    FunctionNodeArgument, HeapDesc, HeapPlacement, INDIRECT_COMMAND_CONCURRENT_DISPATCH,
+    INDIRECT_COMMAND_CONCURRENT_DISPATCH_THREADS, IndirectCommandBufferDesc, LIBRARY_TYPE_DYNAMIC,
+    LIBRARY_TYPE_EXECUTABLE, Library, PreprocessorMacro, PreprocessorMacroValue, ResidencySetDesc,
+    ResidencySetState, ResourceDesc, ResourceKind, TEXTURE_USAGE_RENDER_TARGET,
+    TEXTURE_USAGE_SHADER_READ, TEXTURE_USAGE_SHADER_WRITE, TextureDesc, TextureViewDesc,
+    TextureViewDescriptorDesc, TextureViewPoolDesc, TextureViewSource, function_constant_data_size,
 };
 pub use tensor::{
     MAX_TENSOR_RANK, TENSOR_DATA_TYPE_BFLOAT16, TENSOR_DATA_TYPE_FLOAT16, TENSOR_DATA_TYPE_FLOAT32,

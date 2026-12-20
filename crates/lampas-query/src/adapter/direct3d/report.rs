@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::{
-    Access, AttachmentReport, BindingReport, BlendStateReport, BlendTargetReport,
+    Access, AccessRange, AttachmentReport, BindingReport, BlendStateReport, BlendTargetReport,
     DepthStencilStateReport, DrawParameters, Event, EventKind, Frame as QueryFrame, IndexStream,
     PipelineInfo, PixelInfo, QueryValues, RasterizerStateReport, ResourceAccess, ResourceInfo,
     RootParameterReport, ScissorStateReport, StencilFaceReport, SubmissionInfo, TimestampSample,
@@ -348,23 +348,137 @@ pub(crate) fn command_graphics_state(
     }
 }
 
+fn binding_access(binding: &BindingReport) -> Option<Access> {
+    Some(match binding.access {
+        Some(crate::BindingAccess::Unused) => return None,
+        Some(crate::BindingAccess::Read) => Access::Read,
+        Some(crate::BindingAccess::Write) => Access::Write,
+        Some(crate::BindingAccess::ReadWrite) => Access::ReadWrite,
+        Some(crate::BindingAccess::Unknown) | None => match binding.kind {
+            "uav" => Access::ReadWrite,
+            "cbuffer" | "srv" | "acceleration-structure" => Access::Read,
+            _ => return None,
+        },
+    })
+}
+
+fn merge_access_range(ranges: &mut Vec<AccessRange>, mut incoming: AccessRange) {
+    let mut merged = Vec::new();
+    for existing in ranges.drain(..) {
+        let existing_end = if existing.size == 0 {
+            u64::MAX
+        } else {
+            existing.offset.saturating_add(existing.size)
+        };
+        let incoming_end = if incoming.size == 0 {
+            u64::MAX
+        } else {
+            incoming.offset.saturating_add(incoming.size)
+        };
+        if existing.offset < incoming_end && incoming.offset < existing_end {
+            let start = existing.offset.min(incoming.offset);
+            let end = existing_end.max(incoming_end);
+            incoming = AccessRange {
+                offset: start,
+                size: if end == u64::MAX {
+                    0
+                } else {
+                    end.saturating_sub(start)
+                },
+                access: combine_access(existing.access, incoming.access),
+            };
+        } else {
+            merged.push(existing);
+        }
+    }
+    merged.push(incoming);
+    merged.sort_by_key(|range| (range.offset, range.size));
+    *ranges = merged;
+}
+
+fn buffer_size(capture: &Capture, resource: ObjectId) -> Option<u64> {
+    match &capture.resources.get(&resource)?.resource.kind {
+        md::ResourceKind::Buffer { size } => Some(*size),
+        md::ResourceKind::Texture(_) => None,
+    }
+}
+
+fn binding_ranges(
+    capture: &Capture,
+    report: &crate::DrawReport,
+) -> BTreeMap<ObjectId, Vec<AccessRange>> {
+    let mut ranges: BTreeMap<ObjectId, Vec<AccessRange>> = BTreeMap::new();
+    for binding in &report.bindings {
+        let Some(resource) = binding.resource else {
+            continue;
+        };
+        let Some(access) = binding_access(binding) else {
+            continue;
+        };
+        if binding.offset == 0 && binding.size.is_none() {
+            continue;
+        }
+        let capacity = buffer_size(capture, resource);
+        let offset = binding.offset;
+        let size = match binding.size {
+            Some(size) => size,
+            None => capacity.map_or(0, |capacity| capacity.saturating_sub(offset)),
+        };
+        let size = match capacity {
+            Some(capacity) => {
+                if offset > capacity {
+                    continue;
+                }
+                size.min(capacity - offset)
+            }
+            None => size,
+        };
+        if size == 0 && capacity.is_some() {
+            continue;
+        }
+        merge_access_range(
+            ranges.entry(resource).or_default(),
+            AccessRange {
+                offset,
+                size,
+                access,
+            },
+        );
+    }
+    ranges
+}
+
 fn push_binding_accesses(report: &crate::DrawReport, out: &mut Vec<(ObjectId, Access)>) {
     for binding in &report.bindings {
         let Some(resource) = binding.resource else {
             continue;
         };
-        let access = match binding.access {
-            Some(crate::BindingAccess::Unused) => continue,
-            Some(crate::BindingAccess::Read) => Access::Read,
-            Some(crate::BindingAccess::Write) => Access::Write,
-            Some(crate::BindingAccess::ReadWrite) => Access::ReadWrite,
-            Some(crate::BindingAccess::Unknown) | None => match binding.kind {
-                "uav" => Access::ReadWrite,
-                "cbuffer" | "srv" | "acceleration-structure" => Access::Read,
-                _ => continue,
-            },
+        let Some(access) = binding_access(binding) else {
+            continue;
         };
         push_access(out, resource, access);
+    }
+}
+
+fn push_ranges(
+    dynamic_out: &mut Vec<crate::ResourceDynamicAccess>,
+    ranges: BTreeMap<ObjectId, Vec<AccessRange>>,
+) {
+    for (resource, ranges) in ranges {
+        if ranges.is_empty() {
+            continue;
+        }
+        let access = ranges
+            .iter()
+            .map(|range| range.access)
+            .reduce(combine_access)
+            .unwrap_or(Access::Read);
+        dynamic_out.push(crate::ResourceDynamicAccess {
+            resource,
+            access,
+            elements: Vec::new(),
+            ranges,
+        });
     }
 }
 
@@ -437,12 +551,18 @@ fn push_program_accesses(
         if let Some(dynamic) = dynamic {
             let mapped = super::access::map_event_access(capture, command, state, dynamic);
             if !mapped.stages.is_empty() {
+                let ranges = binding_ranges(capture, &report);
                 report.bindings.retain(|binding| {
                     stage_from_report_name(binding.stage)
                         .is_none_or(|stage| !mapped.stages.contains(&stage))
                 });
                 push_binding_accesses(&report, out);
-                for (resource, detail) in mapped.resources {
+                for (resource, mut detail) in mapped.resources {
+                    if let Some(binding) = ranges.get(&resource) {
+                        for range in binding {
+                            merge_access_range(&mut detail.ranges, *range);
+                        }
+                    }
                     push_access(out, resource, detail.access);
                     dynamic_out.push(detail);
                 }
@@ -450,6 +570,7 @@ fn push_program_accesses(
             }
         }
         push_binding_accesses(&report, out);
+        push_ranges(dynamic_out, binding_ranges(capture, &report));
         return;
     };
     if state_object_program_bindings(
@@ -470,12 +591,18 @@ fn push_program_accesses(
         let mapped =
             super::access::map_state_object_access(capture, state, dynamic, &report.bindings);
         if !mapped.stages.is_empty() {
+            let ranges = binding_ranges(capture, &report);
             report.bindings.retain(|binding| {
                 stage_from_report_name(binding.stage)
                     .is_none_or(|stage| !mapped.stages.contains(&stage))
             });
             push_binding_accesses(&report, out);
-            for (resource, detail) in mapped.resources {
+            for (resource, mut detail) in mapped.resources {
+                if let Some(binding) = ranges.get(&resource) {
+                    for range in binding {
+                        merge_access_range(&mut detail.ranges, *range);
+                    }
+                }
                 push_access(out, resource, detail.access);
                 dynamic_out.push(detail);
             }
@@ -483,6 +610,7 @@ fn push_program_accesses(
         }
     }
     push_binding_accesses(&report, out);
+    push_ranges(dynamic_out, binding_ranges(capture, &report));
 }
 
 fn push_tile_copy_access(
@@ -2375,31 +2503,66 @@ fn d3d12_descriptor_binding(
             size: Some(u64::from(*size)),
             ..base
         },
-        md::Descriptor::ShaderResourceView { resource, desc } => BindingReport {
-            resource: *resource,
-            detail: Some(format!(
-                "{} format={}",
-                base.detail.unwrap_or_default(),
-                desc.as_ref()
-                    .map_or_else(|| "-".to_owned(), |desc| names::dxgi_format(desc.format))
-            )),
-            ..base
-        },
+        md::Descriptor::ShaderResourceView { resource, desc } => {
+            let byte_offset = desc.as_ref().and_then(|desc| match desc.dimension {
+                md::SrvDimension::BufferByteOffset {
+                    offset,
+                    size,
+                    structure_byte_stride,
+                    flags,
+                } => Some((offset, size, structure_byte_stride, flags)),
+                _ => None,
+            });
+            BindingReport {
+                resource: *resource,
+                offset: byte_offset.map_or(0, |(offset, _, _, _)| offset),
+                size: byte_offset.and_then(|(_, size, _, _)| (size != 0).then_some(size)),
+                detail: Some(format!(
+                    "{} format={}{}",
+                    base.detail.unwrap_or_default(),
+                    desc.as_ref()
+                        .map_or_else(|| "-".to_owned(), |desc| names::dxgi_format(desc.format)),
+                    byte_offset.map_or_else(String::new, |(_, size, stride, flags)| format!(
+                        " byteOffset size={size} stride={stride} flags={flags:#x}"
+                    ))
+                )),
+                ..base
+            }
+        }
         md::Descriptor::UnorderedAccessView {
             resource,
             counter_resource,
             desc,
-        } => BindingReport {
-            resource: *resource,
-            detail: Some(format!(
-                "{} format={} counter={}",
-                base.detail.unwrap_or_default(),
-                desc.as_ref()
-                    .map_or_else(|| "-".to_owned(), |desc| names::dxgi_format(desc.format)),
-                counter_resource.map_or_else(|| "-".to_owned(), |id| id.raw().to_string())
-            )),
-            ..base
-        },
+        } => {
+            let byte_offset = desc.as_ref().and_then(|desc| match desc.dimension {
+                md::UavDimension::BufferByteOffset {
+                    offset,
+                    size,
+                    structure_byte_stride,
+                    counter_offset,
+                    flags,
+                } => Some((offset, size, structure_byte_stride, counter_offset, flags)),
+                _ => None,
+            });
+            BindingReport {
+                resource: *resource,
+                offset: byte_offset.map_or(0, |(offset, _, _, _, _)| offset),
+                size: byte_offset.and_then(|(_, size, _, _, _)| (size != 0).then_some(size)),
+                detail: Some(format!(
+                    "{} format={} counter={}{}",
+                    base.detail.unwrap_or_default(),
+                    desc.as_ref()
+                        .map_or_else(|| "-".to_owned(), |desc| names::dxgi_format(desc.format)),
+                    counter_resource.map_or_else(|| "-".to_owned(), |id| id.raw().to_string()),
+                    byte_offset.map_or_else(String::new, |(_, size, stride, counter, flags)| {
+                        format!(
+                            " byteOffset size={size} stride={stride} counterOffset={counter} flags={flags:#x}"
+                        )
+                    })
+                )),
+                ..base
+            }
+        }
         md::Descriptor::Sampler(desc) => BindingReport {
             detail: Some(format!(
                 "{} filter={:#x} address={}/{}/{}",
@@ -2825,7 +2988,26 @@ fn mlir_program_bindings(
                                 |desc| names::dxgi_format(desc.format)
                             )
                         ));
-                        ("srv", *resource, 0, None)
+                        let byte_offset = desc.as_ref().and_then(|desc| match desc.dimension {
+                            md::SrvDimension::BufferByteOffset {
+                                offset,
+                                size,
+                                structure_byte_stride,
+                                flags,
+                            } => Some((offset, size, structure_byte_stride, flags)),
+                            _ => None,
+                        });
+                        if let Some((_, size, stride, flags)) = byte_offset {
+                            detail.push_str(&format!(
+                                " byteOffset size={size} stride={stride} flags={flags:#x}"
+                            ));
+                        }
+                        (
+                            "srv",
+                            *resource,
+                            byte_offset.map_or(0, |(offset, _, _, _)| offset),
+                            byte_offset.and_then(|(_, size, _, _)| (size != 0).then_some(size)),
+                        )
                     }
                     Some(md::Descriptor::UnorderedAccessView {
                         resource,
@@ -2843,7 +3025,27 @@ fn mlir_program_bindings(
                                 |resource| resource.raw().to_string()
                             )
                         ));
-                        ("uav", *resource, 0, None)
+                        let byte_offset = desc.as_ref().and_then(|desc| match desc.dimension {
+                            md::UavDimension::BufferByteOffset {
+                                offset,
+                                size,
+                                structure_byte_stride,
+                                counter_offset,
+                                flags,
+                            } => Some((offset, size, structure_byte_stride, counter_offset, flags)),
+                            _ => None,
+                        });
+                        if let Some((_, size, stride, counter, flags)) = byte_offset {
+                            detail.push_str(&format!(
+                                " byteOffset size={size} stride={stride} counterOffset={counter} flags={flags:#x}"
+                            ));
+                        }
+                        (
+                            "uav",
+                            *resource,
+                            byte_offset.map_or(0, |(offset, _, _, _, _)| offset),
+                            byte_offset.and_then(|(_, size, _, _, _)| (size != 0).then_some(size)),
+                        )
                     }
                     Some(md::Descriptor::Sampler(desc)) => {
                         detail.push_str(&format!(

@@ -1130,3 +1130,157 @@ fn metal_replay_validation_accepts_indirect_command_buffer_argument_binding() {
     );
     assert_eq!(report.errors, 0, "{report:?}");
 }
+
+#[test]
+fn metal_replay_validation_checks_classic_memory_barriers_fences_and_events() {
+    let dir = TempDir::new("classic-sync");
+    let mut capture = load(&dir);
+    capture.resources.insert(
+        id(90),
+        file::Resource {
+            id: id(90),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "fence".to_owned(),
+                kind: md::ResourceKind::Fence,
+            },
+        },
+    );
+    capture.resources.insert(
+        id(91),
+        file::Resource {
+            id: id(91),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "event".to_owned(),
+                kind: md::ResourceKind::Event(md::EventDesc { shared: true }),
+            },
+        },
+    );
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::BeginRenderPass(render_pass()),
+            md::Command::MemoryBarrier(md::MemoryBarrier {
+                scope: md::BARRIER_SCOPE_BUFFERS | md::BARRIER_SCOPE_TEXTURES,
+                after_stages: 2,
+                before_stages: 1,
+                resources: Vec::new(),
+            }),
+            md::Command::MemoryBarrier(md::MemoryBarrier {
+                scope: 0,
+                after_stages: 1,
+                before_stages: 2,
+                resources: vec![id(1)],
+            }),
+            md::Command::UpdateFence {
+                fence: id(90),
+                stages: Some(1),
+            },
+            md::Command::WaitForFence {
+                fence: id(90),
+                stages: Some(2),
+            },
+            md::Command::EndEncoding,
+            md::Command::SignalEvent {
+                event: id(91),
+                value: 3,
+            },
+            md::Command::WaitEvent {
+                event: id(91),
+                value: 4,
+            },
+            md::Command::BeginCompute,
+            md::Command::MemoryBarrier(md::MemoryBarrier {
+                scope: md::BARRIER_SCOPE_BUFFERS,
+                after_stages: 0,
+                before_stages: 0,
+                resources: Vec::new(),
+            }),
+            md::Command::UpdateFence {
+                fence: id(90),
+                stages: None,
+            },
+            md::Command::WaitForFence {
+                fence: id(90),
+                stages: None,
+            },
+            md::Command::EndEncoding,
+            md::Command::BeginBlit,
+            md::Command::UpdateFence {
+                fence: id(90),
+                stages: None,
+            },
+            md::Command::WaitForFence {
+                fence: id(90),
+                stages: None,
+            },
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_eq!(report.errors, 0, "{report:?}");
+
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::MemoryBarrier(md::MemoryBarrier {
+                scope: md::BARRIER_SCOPE_BUFFERS,
+                after_stages: 1,
+                before_stages: 1,
+                resources: Vec::new(),
+            }),
+            md::Command::UpdateFence {
+                fence: id(1),
+                stages: Some(1),
+            },
+            md::Command::SignalEvent {
+                event: id(1),
+                value: 1,
+            },
+        ],
+    );
+    assert_error(
+        &report,
+        "memory barrier is not valid outside a render or compute encoder",
+    );
+    assert_error(
+        &report,
+        "fence command is not valid outside a command encoder",
+    );
+    assert_error(&report, "fence 1 is not a fence resource");
+    assert_error(&report, "event 1 is not an event resource");
+
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::BeginCompute,
+            md::Command::MemoryBarrier(md::MemoryBarrier {
+                scope: md::BARRIER_SCOPE_BUFFERS,
+                after_stages: 1,
+                before_stages: 1,
+                resources: Vec::new(),
+            }),
+            md::Command::UpdateFence {
+                fence: id(90),
+                stages: Some(1),
+            },
+            md::Command::SignalEvent {
+                event: id(91),
+                value: 1,
+            },
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_error(
+        &report,
+        "compute memory barrier must not carry render stages",
+    );
+    assert_error(
+        &report,
+        "compute or blit fence command must not carry render stages",
+    );
+    assert_error(
+        &report,
+        "command buffer event command is not valid inside an encoder",
+    );
+}

@@ -1107,7 +1107,172 @@ fn metal_sync_lists_barrier_stages_and_visibility() {
     assert_eq!(row.event, 1);
     assert_eq!(row.kind, "metal-consumer-barrier");
     assert!(row.resource.is_none());
-    assert_eq!(row.source_stage.as_deref(), Some("0x8000000"));
-    assert_eq!(row.destination_stage.as_deref(), Some("0x1"));
+    assert_eq!(row.source_stage.as_deref(), Some("0x1"));
+    assert_eq!(row.destination_stage.as_deref(), Some("0x8000000"));
     assert_eq!(row.flags.as_deref(), Some("visibility=0x3"));
+}
+
+fn metal_sync_capture(commands: Vec<mdmetal::Command>) -> Vec<mdmetal::Record> {
+    vec![
+        mdmetal::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        mdmetal::Record::Device(mdmetal::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 1,
+        }),
+        mdmetal::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: mdmetal::ResourceDesc {
+                name: "data".to_owned(),
+                kind: mdmetal::ResourceKind::Buffer(mdmetal::BufferDesc {
+                    length: 16,
+                    options: 0,
+                }),
+            },
+        },
+        mdmetal::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: mdmetal::ResourceDesc {
+                name: "fence".to_owned(),
+                kind: mdmetal::ResourceKind::Fence,
+            },
+        },
+        mdmetal::Record::Resource {
+            id: id(3),
+            created: 1,
+            resource: mdmetal::ResourceDesc {
+                name: "event".to_owned(),
+                kind: mdmetal::ResourceKind::Event(mdmetal::EventDesc { shared: true }),
+            },
+        },
+        mdmetal::Record::FrameBegin(1),
+        mdmetal::Record::Commands { frame: 1, commands },
+        mdmetal::Record::FrameEnd(1),
+    ]
+}
+
+#[test]
+fn metal_sync_lists_memory_barriers_fences_and_events() {
+    let scratch = Scratch::new("metal-sync");
+    let path = scratch.0.join("capture.lcap");
+    let records = metal_sync_capture(vec![
+        mdmetal::Command::MemoryBarrier(mdmetal::MemoryBarrier {
+            scope: mdmetal::BARRIER_SCOPE_BUFFERS | mdmetal::BARRIER_SCOPE_TEXTURES,
+            after_stages: 2,
+            before_stages: 1,
+            resources: Vec::new(),
+        }),
+        mdmetal::Command::MemoryBarrier(mdmetal::MemoryBarrier {
+            scope: 0,
+            after_stages: 0,
+            before_stages: 0,
+            resources: vec![id(1)],
+        }),
+        mdmetal::Command::UpdateFence {
+            fence: id(2),
+            stages: Some(1),
+        },
+        mdmetal::Command::WaitForFence {
+            fence: id(2),
+            stages: Some(2),
+        },
+        mdmetal::Command::SignalEvent {
+            event: id(3),
+            value: 4,
+        },
+        mdmetal::Command::WaitEvent {
+            event: id(3),
+            value: 5,
+        },
+    ]);
+    metal_file::write(&path, &records).unwrap();
+    let capture = metal_file::Capture::load(&path, Verification::Complete).unwrap();
+    let report = lampas_query::adapter::metal::sync_report(&capture, 1);
+    assert_eq!(report.operations.len(), 6);
+    let scope = &report.operations[0];
+    assert_eq!(scope.kind, "metal-memory-barrier");
+    assert!(scope.resource.is_none());
+    assert_eq!(scope.source_stage.as_deref(), Some("0x2"));
+    assert_eq!(scope.destination_stage.as_deref(), Some("0x1"));
+    assert_eq!(scope.flags.as_deref(), Some("scope=0x3"));
+    let resource = &report.operations[1];
+    assert_eq!(resource.kind, "metal-memory-barrier");
+    assert_eq!(resource.resource, Some(id(1)));
+    assert_eq!(resource.flags.as_deref(), Some("scope=resource"));
+    let update = &report.operations[2];
+    assert_eq!(update.kind, "metal-fence-update");
+    assert_eq!(update.resource, Some(id(2)));
+    assert_eq!(update.source_stage.as_deref(), Some("0x1"));
+    assert!(update.destination_stage.is_none());
+    assert_eq!(update.flags.as_deref(), Some("stages=0x1"));
+    let wait = &report.operations[3];
+    assert_eq!(wait.kind, "metal-fence-wait");
+    assert_eq!(wait.resource, Some(id(2)));
+    assert!(wait.source_stage.is_none());
+    assert_eq!(wait.destination_stage.as_deref(), Some("0x2"));
+    let signal = &report.operations[4];
+    assert_eq!(signal.kind, "metal-event-signal");
+    assert_eq!(signal.resource, Some(id(3)));
+    assert_eq!(signal.flags.as_deref(), Some("value=4"));
+    let event_wait = &report.operations[5];
+    assert_eq!(event_wait.kind, "metal-event-wait");
+    assert_eq!(event_wait.resource, Some(id(3)));
+    assert_eq!(event_wait.flags.as_deref(), Some("value=5"));
+}
+
+#[test]
+fn metal_sync_rejects_invalid_barriers_and_sync_objects() {
+    let scratch = Scratch::new("metal-invalid");
+    let cases = [
+        (
+            vec![mdmetal::Command::MemoryBarrier(mdmetal::MemoryBarrier {
+                scope: 0,
+                after_stages: 1,
+                before_stages: 1,
+                resources: Vec::new(),
+            })],
+            "memory barrier scope 0x0 is invalid",
+        ),
+        (
+            vec![mdmetal::Command::MemoryBarrier(mdmetal::MemoryBarrier {
+                scope: 0,
+                after_stages: 0,
+                before_stages: 0,
+                resources: vec![id(2)],
+            })],
+            "is not a buffer or texture",
+        ),
+        (
+            vec![mdmetal::Command::UpdateFence {
+                fence: id(1),
+                stages: Some(1),
+            }],
+            "is not a fence",
+        ),
+        (
+            vec![mdmetal::Command::SignalEvent {
+                event: id(2),
+                value: 1,
+            }],
+            "is not an event",
+        ),
+        (
+            vec![mdmetal::Command::MemoryBarrier(mdmetal::MemoryBarrier {
+                scope: mdmetal::BARRIER_SCOPE_BUFFERS,
+                after_stages: 0x20,
+                before_stages: 1,
+                resources: Vec::new(),
+            })],
+            "memory barrier stages",
+        ),
+    ];
+    for (index, (commands, expected)) in cases.into_iter().enumerate() {
+        let path = scratch.0.join(format!("capture-{index}.lcap"));
+        metal_file::write(&path, &metal_sync_capture(commands)).unwrap();
+        let error = metal_file::Capture::load(&path, Verification::Complete)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+    }
 }

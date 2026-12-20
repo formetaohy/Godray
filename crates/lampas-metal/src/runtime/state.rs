@@ -57,6 +57,8 @@ pub enum ObjectKind {
     TextureView,
     TextureViewPool,
     ResidencySet,
+    Fence,
+    Event,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -231,6 +233,7 @@ pub struct Capturer {
     pub residency_sets: BTreeMap<ObjectId, ResidencySetRuntime>,
     pub content_generations: BTreeMap<ObjectId, u64>,
     pub content_baselines: BTreeMap<ObjectId, ContentBaseline>,
+    pub queue_events: Vec<(md::Command, u32)>,
 }
 
 fn failure_path(destination: &Path) -> PathBuf {
@@ -305,6 +308,7 @@ impl Capturer {
             residency_sets: BTreeMap::new(),
             content_generations: BTreeMap::new(),
             content_baselines: BTreeMap::new(),
+            queue_events: Vec::new(),
         }))
     }
 

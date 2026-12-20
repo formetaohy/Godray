@@ -416,3 +416,128 @@ fn pipelines_report_state_objects_alongside_stream_pipelines() {
     assert!(text.contains("libraries=1 exports=1"), "{text}");
     assert!(text.contains("hitGroups=1 workGraphs=1"), "{text}");
 }
+
+#[test]
+fn byte_offset_views_propagate_ranges_to_usage_and_dynamic_events() {
+    let scratch = Scratch::new("byte-offset");
+    let shader = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../lampas-shader/tests/fixtures/readonly_uav_cs68.dxil"
+    ))
+    .expect("DXIL read/write UAV fixture");
+    let root = id(4);
+    let pipeline = id(7);
+    let heap = id(8);
+    let mut records = header();
+    records.push(md::Record::ByteOffsetViewsSupport(
+        md::ByteOffsetViewsSupport { supported: true },
+    ));
+    records.push(buffer(id(1), "input", 64));
+    records.push(buffer(id(2), "output", 64));
+    records.push(md::Record::RootSignature {
+        id: root,
+        root_signature: md::RootSignature {
+            node_mask: 0,
+            blob: two_uav_root_signature(),
+            library: None,
+        },
+    });
+    records.push(md::Record::Pipeline {
+        id: pipeline,
+        pipeline: md::PipelineDesc::Compute(Box::new(md::ComputePipeline {
+            root_signature: Some(root),
+            cs: shader,
+            node_mask: 0,
+            cached_pso: Vec::new(),
+            flags: 0,
+        })),
+    });
+    records.push(md::Record::DescriptorHeap {
+        id: heap,
+        heap: md::DescriptorHeapDesc {
+            heap_type: 2,
+            num_descriptors: 2,
+            flags: 0,
+            node_mask: 0,
+            gpu_start: 0,
+            increment: 0,
+        },
+    });
+    for (index, resource, offset) in [(0u32, id(1), 16u64), (1, id(2), 32)] {
+        records.push(md::Record::Descriptor {
+            frame: 1,
+            heap,
+            index,
+            descriptor: md::Descriptor::UnorderedAccessView {
+                resource: Some(resource),
+                counter_resource: None,
+                desc: Some(md::UavDesc {
+                    format: 41,
+                    dimension: md::UavDimension::BufferByteOffset {
+                        offset,
+                        size: 16,
+                        structure_byte_stride: 0,
+                        counter_offset: 0,
+                        flags: 0,
+                    },
+                }),
+            },
+        });
+    }
+    records.push(queue());
+    records.extend(frame(vec![
+        md::Command::SetDescriptorHeaps { heaps: vec![heap] },
+        md::Command::SetComputeRootSignature {
+            root_signature: Some(root),
+        },
+        md::Command::SetComputeRootDescriptorTable {
+            root_parameter: 0,
+            base: md::DescriptorRef { heap, index: 0 },
+        },
+        md::Command::SetPipelineState {
+            pipeline: Some(pipeline),
+        },
+        md::Command::Dispatch { x: 1, y: 1, z: 1 },
+        md::Command::SetComputeRootDescriptorTable {
+            root_parameter: 0,
+            base: md::DescriptorRef { heap, index: 1 },
+        },
+        md::Command::Dispatch { x: 1, y: 1, z: 1 },
+    ]));
+    let path = scratch.dir.join("byte-offset.lcap");
+    write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    let query = lampas_query::adapter::direct3d::query_frame(&capture, 1);
+    let dispatch = query
+        .events
+        .iter()
+        .find(|event| event.id == 5)
+        .expect("first dispatch event");
+    let range = |resource| {
+        dispatch
+            .dynamic_access(resource)
+            .map(|access| access.ranges.clone())
+    };
+    let input = range(id(1)).expect("input dynamic ranges");
+    assert_eq!(input.len(), 1);
+    assert_eq!(input[0].offset, 16);
+    assert_eq!(input[0].size, 16);
+    let output = range(id(2)).expect("output dynamic ranges");
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0].offset, 32);
+    assert_eq!(output[0].size, 16);
+    let input_usage = lampas_query::adapter::direct3d::usage_text(&capture, 1, id(1)).unwrap();
+    assert!(input_usage.contains("ranges=16+16:"), "{input_usage}");
+    let output_usage = lampas_query::adapter::direct3d::usage_text(&capture, 1, id(2)).unwrap();
+    assert!(output_usage.contains("ranges=32+16:"), "{output_usage}");
+    let flow = lampas_query::flow(&query, 7, 2).unwrap();
+    assert_eq!(flow.event, 7);
+    let edge = flow
+        .upstream
+        .iter()
+        .find(|edge| edge.from == dispatch.id && edge.resource == id(2))
+        .expect("flow edge from first dispatch to second dispatch");
+    assert_eq!(edge.ranges.len(), 1);
+    assert_eq!(edge.ranges[0].offset, 32);
+    assert_eq!(edge.ranges[0].size, 16);
+}

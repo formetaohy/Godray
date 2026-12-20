@@ -112,6 +112,46 @@ pub enum Error {
         "frame {frame} content capture statistics count more reused content than captured content"
     )]
     InvalidContentStats { frame: u32 },
+    #[error("host write in frame {frame} targets frame that the capture does not contain")]
+    HostWriteFrameMissing { frame: u32 },
+    #[error(
+        "host write in frame {frame} targets object {object}, which is not a buffer, image or memory in the capture"
+    )]
+    HostWriteTargetInvalid { frame: u32, object: u32 },
+    #[error(
+        "host write in frame {frame} to object #{resource} at offset {offset} with {size} bytes exceeds its {capacity}-byte range"
+    )]
+    HostWriteOutOfRange {
+        frame: u32,
+        resource: u32,
+        offset: u64,
+        size: u64,
+        capacity: u64,
+    },
+    #[error(
+        "host write in frame {frame} targets memory #{memory}, which is not a memory object in the capture"
+    )]
+    HostWriteMemoryInvalid { frame: u32, memory: u32 },
+    #[error(
+        "host write in frame {frame} to memory #{memory} at offset {offset} with {size} bytes exceeds its {capacity}-byte allocation"
+    )]
+    HostWriteMemoryOutOfRange {
+        frame: u32,
+        memory: u32,
+        offset: u64,
+        size: u64,
+        capacity: u64,
+    },
+    #[error(
+        "host image operation in frame {frame} targets frame that the capture does not contain"
+    )]
+    HostImageFrameMissing { frame: u32 },
+    #[error(
+        "host image operation in frame {frame} targets image #{image}, which is not an image in the capture"
+    )]
+    HostImageTargetInvalid { frame: u32, image: u32 },
+    #[error("host image upload in frame {frame} carries no bytes for image #{image}")]
+    HostImageUploadEmpty { frame: u32, image: u32 },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1352,9 +1392,104 @@ impl Capture {
             );
         }
         capture.frame_ops.sort_by_key(FrameOp::sequence);
+        capture.validate_host_writes()?;
         capture.build_query_index();
         capture.environment = environment.ok_or(Error::MissingEnvironment)?;
         Ok(capture)
+    }
+
+    fn validate_host_writes(&self) -> Result<(), Error> {
+        let frames: BTreeSet<u32> = self.frames.iter().copied().collect();
+        for operation in &self.frame_ops {
+            let FrameOp::HostWrite(write) = operation else {
+                continue;
+            };
+            if !frames.contains(&write.frame_index) {
+                return Err(Error::HostWriteFrameMissing {
+                    frame: write.frame_index,
+                });
+            }
+            let size = u64::try_from(write.data.len()).unwrap_or(u64::MAX);
+            let resource_capacity = match self.objects.get(write.resource) {
+                Some(entry) => match &entry.object {
+                    Object::Buffer(buffer) => Some(buffer.size),
+                    Object::Image(image) => Some(image.memory.size),
+                    Object::Memory(memory) => Some(memory.allocation_size),
+                    _ => None,
+                },
+                None => None,
+            };
+            let Some(capacity) = resource_capacity else {
+                return Err(Error::HostWriteTargetInvalid {
+                    frame: write.frame_index,
+                    object: write.resource.raw(),
+                });
+            };
+            if write.offset.saturating_add(size) > capacity {
+                return Err(Error::HostWriteOutOfRange {
+                    frame: write.frame_index,
+                    resource: write.resource.raw(),
+                    offset: write.offset,
+                    size,
+                    capacity,
+                });
+            }
+            let memory_capacity = match self.objects.get(write.memory) {
+                Some(entry) => match &entry.object {
+                    Object::Memory(memory) => Some(memory.allocation_size),
+                    _ => None,
+                },
+                None => None,
+            };
+            let Some(capacity) = memory_capacity else {
+                return Err(Error::HostWriteMemoryInvalid {
+                    frame: write.frame_index,
+                    memory: write.memory.raw(),
+                });
+            };
+            if write.memory_offset.saturating_add(size) > capacity {
+                return Err(Error::HostWriteMemoryOutOfRange {
+                    frame: write.frame_index,
+                    memory: write.memory.raw(),
+                    offset: write.memory_offset,
+                    size,
+                    capacity,
+                });
+            }
+        }
+        for operation in &self.frame_ops {
+            let FrameOp::HostImage(event) = operation else {
+                continue;
+            };
+            if !frames.contains(&event.frame_index) {
+                return Err(Error::HostImageFrameMissing {
+                    frame: event.frame_index,
+                });
+            }
+            for image in event.images() {
+                let valid = self
+                    .objects
+                    .get(image)
+                    .is_some_and(|entry| matches!(&entry.object, Object::Image(_)));
+                if !valid {
+                    return Err(Error::HostImageTargetInvalid {
+                        frame: event.frame_index,
+                        image: image.raw(),
+                    });
+                }
+            }
+            if let lampas_model::vulkan::HostImageOp::Upload(writes) = &event.op {
+                for write in writes {
+                    if write.data.is_empty() {
+                        return Err(Error::HostImageUploadEmpty {
+                            frame: event.frame_index,
+                            image: write.image.raw(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn build_query_index(&mut self) {

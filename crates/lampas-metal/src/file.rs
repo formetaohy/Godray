@@ -1556,6 +1556,8 @@ impl Capture {
                     | md::ResourceKind::VisibleFunctionTable(_)
                     | md::ResourceKind::IntersectionFunctionTable(_)
                     | md::ResourceKind::Heap(_)
+                    | md::ResourceKind::Fence
+                    | md::ResourceKind::Event(_)
             ) {
                 return Err(Error::Metal(format!(
                     "metal frame {frame} reuses content for resource {} that carries no content",
@@ -1601,6 +1603,8 @@ impl Capture {
                     | md::ResourceKind::VisibleFunctionTable(_)
                     | md::ResourceKind::IntersectionFunctionTable(_)
                     | md::ResourceKind::Heap(_)
+                    | md::ResourceKind::Fence
+                    | md::ResourceKind::Event(_)
             ) {
                 return Err(Error::Metal(format!(
                     "metal frame {frame} holds content for resource {} that carries no content",
@@ -2757,6 +2761,60 @@ impl Capture {
                     )));
                 }
             }
+            md::Command::MemoryBarrier(barrier) => {
+                if barrier.resources.is_empty() {
+                    if !md::barrier_scope_valid(barrier.scope) {
+                        return Err(Error::Metal(format!(
+                            "metal frame {frame} memory barrier scope {:#x} is invalid",
+                            barrier.scope
+                        )));
+                    }
+                } else {
+                    if barrier.scope != 0 {
+                        return Err(Error::Metal(format!(
+                            "metal frame {frame} resource memory barrier carries scope {:#x}",
+                            barrier.scope
+                        )));
+                    }
+                    for resource in &barrier.resources {
+                        let entry = self.require_resource(*resource)?;
+                        if !matches!(
+                            entry.resource.kind,
+                            md::ResourceKind::Buffer(_) | md::ResourceKind::Texture(_)
+                        ) {
+                            return Err(Error::Metal(format!(
+                                "metal frame {frame} memory barrier targets resource {} of kind {}, which is not a buffer or texture",
+                                resource.raw(),
+                                entry.resource.kind.kind_name()
+                            )));
+                        }
+                    }
+                }
+                if (barrier.after_stages == 0) != (barrier.before_stages == 0)
+                    || (barrier.after_stages != 0
+                        && (!md::render_stages_valid(barrier.after_stages)
+                            || !md::render_stages_valid(barrier.before_stages)))
+                {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} memory barrier stages 0x{:x}->0x{:x} are invalid",
+                        barrier.after_stages, barrier.before_stages
+                    )));
+                }
+            }
+            md::Command::UpdateFence { fence, stages }
+            | md::Command::WaitForFence { fence, stages } => {
+                self.require_fence(*fence)?;
+                if let Some(stages) = stages
+                    && !md::render_stages_valid(*stages)
+                {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} fence stages 0x{stages:x} are invalid"
+                    )));
+                }
+            }
+            md::Command::SignalEvent { event, .. } | md::Command::WaitEvent { event, .. } => {
+                self.require_event(*event)?;
+            }
             md::Command::DispatchNetwork { intermediates_heap } => {
                 let entry = self.require_resource(*intermediates_heap)?;
                 let md::ResourceKind::Heap(desc) = entry.resource.kind else {
@@ -3159,6 +3217,30 @@ impl Capture {
         } else {
             Err(Error::Metal(format!(
                 "metal resource {} is not a buffer",
+                resource.raw()
+            )))
+        }
+    }
+
+    fn require_fence(&self, resource: ObjectId) -> Result<&Resource, Error> {
+        let entry = self.require_resource(resource)?;
+        if matches!(entry.resource.kind, md::ResourceKind::Fence) {
+            Ok(entry)
+        } else {
+            Err(Error::Metal(format!(
+                "metal resource {} is not a fence",
+                resource.raw()
+            )))
+        }
+    }
+
+    fn require_event(&self, resource: ObjectId) -> Result<&Resource, Error> {
+        let entry = self.require_resource(resource)?;
+        if matches!(entry.resource.kind, md::ResourceKind::Event(_)) {
+            Ok(entry)
+        } else {
+            Err(Error::Metal(format!(
+                "metal resource {} is not an event",
                 resource.raw()
             )))
         }
@@ -4010,6 +4092,15 @@ impl Capture {
                 resource.raw()
             )));
         }
+        if matches!(
+            entry.resource.kind,
+            md::ResourceKind::Fence | md::ResourceKind::Event(_)
+        ) {
+            return Err(Error::Metal(format!(
+                "Metal resource {} is a synchronization object and has no content",
+                resource.raw()
+            )));
+        }
         let expected = layout::content_size(&entry.resource).map_err(Error::Metal)?;
         if data.len() as u64 != expected {
             return Err(Error::Metal(format!(
@@ -4116,6 +4207,15 @@ impl Capture {
         ) {
             return Err(Error::InvalidOverride(format!(
                 "resource {} is an acceleration structure or heap and has no editable content",
+                resource.raw()
+            )));
+        }
+        if matches!(
+            entry.resource.kind,
+            md::ResourceKind::Fence | md::ResourceKind::Event(_)
+        ) {
+            return Err(Error::InvalidOverride(format!(
+                "resource {} is a synchronization object and has no editable content",
                 resource.raw()
             )));
         }

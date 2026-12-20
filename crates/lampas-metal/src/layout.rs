@@ -274,6 +274,7 @@ pub fn content_size(resource: &md::ResourceDesc) -> Result<u64, String> {
         md::ResourceKind::VisibleFunctionTable(_) => Ok(0),
         md::ResourceKind::IntersectionFunctionTable(_) => Ok(0),
         md::ResourceKind::Heap(_) => Ok(0),
+        md::ResourceKind::Fence | md::ResourceKind::Event(_) => Ok(0),
     }
 }
 

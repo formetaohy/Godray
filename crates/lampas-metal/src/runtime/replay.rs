@@ -59,7 +59,7 @@ use objc2_metal::{
     MTLCounterSampleBufferDescriptor, MTLCounterSamplingPoint, MTLCounterSet,
     MTLCreateSystemDefaultDevice, MTLCullMode, MTLDataType, MTLDepthClipMode,
     MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDynamicLibrary, MTLEvent,
-    MTLFunction, MTLFunctionConstantValues, MTLFunctionDescriptor, MTLFunctionHandle,
+    MTLFence, MTLFunction, MTLFunctionConstantValues, MTLFunctionDescriptor, MTLFunctionHandle,
     MTLFunctionOptions, MTLFunctionStitchingAttributeAlwaysInline,
     MTLFunctionStitchingFunctionNode, MTLFunctionStitchingGraph, MTLFunctionStitchingInputNode,
     MTLHeap, MTLHeapDescriptor, MTLHeapType, MTLIndexType, MTLIndirectCommandBuffer,
@@ -74,13 +74,13 @@ use objc2_metal::{
     MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineColorAttachmentDescriptorArray,
     MTLRenderPipelineDescriptor, MTLRenderPipelineFunctionsDescriptor, MTLRenderPipelineState,
-    MTLRenderStages, MTLResidencySet, MTLResidencySetDescriptor, MTLResourceID, MTLResourceOptions,
-    MTLResourceViewPoolDescriptor, MTLSamplerAddressMode, MTLSamplerBorderColor,
-    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerReductionMode,
-    MTLSamplerState, MTLScissorRect, MTLSharedEvent, MTLSize, MTLSparsePageSize, MTLStages,
-    MTLStencilDescriptor, MTLStencilOperation, MTLStorageMode, MTLStoreAction, MTLTensor,
-    MTLTensorDataType, MTLTensorDescriptor, MTLTensorExtents, MTLTensorUsage,
-    MTLTessellationControlPointIndexType, MTLTessellationFactorFormat,
+    MTLRenderStages, MTLResidencySet, MTLResidencySetDescriptor, MTLResource, MTLResourceID,
+    MTLResourceOptions, MTLResourceViewPoolDescriptor, MTLSamplerAddressMode,
+    MTLSamplerBorderColor, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
+    MTLSamplerReductionMode, MTLSamplerState, MTLScissorRect, MTLSharedEvent, MTLSize,
+    MTLSparsePageSize, MTLStages, MTLStencilDescriptor, MTLStencilOperation, MTLStorageMode,
+    MTLStoreAction, MTLTensor, MTLTensorDataType, MTLTensorDescriptor, MTLTensorExtents,
+    MTLTensorUsage, MTLTessellationControlPointIndexType, MTLTessellationFactorFormat,
     MTLTessellationFactorStepFunction, MTLTessellationPartitionMode, MTLTexture,
     MTLTextureDescriptor, MTLTextureSwizzle, MTLTextureSwizzleChannels, MTLTextureType,
     MTLTextureUsage, MTLTextureViewDescriptor, MTLTextureViewPool,
@@ -1460,6 +1460,20 @@ struct PatchedInstanceBuffer {
     offset: u64,
 }
 
+enum ReplayEvent {
+    Plain(Retained<ProtocolObject<dyn MTLEvent>>),
+    Shared(Retained<ProtocolObject<dyn MTLSharedEvent>>),
+}
+
+impl ReplayEvent {
+    fn event(&self) -> &ProtocolObject<dyn MTLEvent> {
+        match self {
+            Self::Plain(event) => event,
+            Self::Shared(event) => event.as_ref(),
+        }
+    }
+}
+
 struct Replay {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -1479,6 +1493,10 @@ struct Replay {
     intersection_tables:
         BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLIntersectionFunctionTable>>>,
     function_handles: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLFunctionHandle>>>,
+    fences: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLFence>>>,
+    events: BTreeMap<ObjectId, ReplayEvent>,
+    updated_fences: RefCell<std::collections::BTreeSet<ObjectId>>,
+    signaled_events: RefCell<BTreeMap<ObjectId, u64>>,
     libraries: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLLibrary>>>,
     dynamic_libraries: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLDynamicLibrary>>>,
     functions: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLFunction>>>,
@@ -1552,6 +1570,10 @@ impl Replay {
             visible_tables: BTreeMap::new(),
             intersection_tables: BTreeMap::new(),
             function_handles: BTreeMap::new(),
+            fences: BTreeMap::new(),
+            events: BTreeMap::new(),
+            updated_fences: RefCell::new(std::collections::BTreeSet::new()),
+            signaled_events: RefCell::new(BTreeMap::new()),
             libraries: BTreeMap::new(),
             dynamic_libraries: BTreeMap::new(),
             functions: BTreeMap::new(),
@@ -1846,6 +1868,27 @@ impl Replay {
                         ))
                     })?;
                     replay.acceleration_structures.insert(id, structure);
+                }
+                md::ResourceKind::Fence => {
+                    let fence = device.newFence().ok_or_else(|| {
+                        metal(format!("Metal could not recreate fence {}", id.raw()))
+                    })?;
+                    replay.fences.insert(id, fence);
+                }
+                md::ResourceKind::Event(desc) => {
+                    let event = if desc.shared {
+                        ReplayEvent::Shared(device.newSharedEvent().ok_or_else(|| {
+                            metal(format!(
+                                "Metal could not recreate shared event {}",
+                                id.raw()
+                            ))
+                        })?)
+                    } else {
+                        ReplayEvent::Plain(device.newEvent().ok_or_else(|| {
+                            metal(format!("Metal could not recreate event {}", id.raw()))
+                        })?)
+                    };
+                    replay.events.insert(id, event);
                 }
                 md::ResourceKind::VisibleFunctionTable(_)
                 | md::ResourceKind::IntersectionFunctionTable(_)
@@ -2314,6 +2357,12 @@ impl Replay {
             }
             md::ResourceKind::Tensor(_) => raw_pointer(self.tensor(id)?),
             md::ResourceKind::Heap(_) => raw_pointer(self.heap(id)?),
+            md::ResourceKind::Fence | md::ResourceKind::Event(_) => {
+                return Err(metal(format!(
+                    "Metal replay resource {} is not a residency allocation",
+                    id.raw()
+                )));
+            }
         };
         Ok(unsafe { &*(raw as *const ProtocolObject<dyn MTLAllocation>) })
     }
@@ -5286,6 +5335,20 @@ impl Replay {
         self.texture(id)
     }
 
+    fn fence(&self, id: ObjectId) -> Result<&ProtocolObject<dyn MTLFence>, file::Error> {
+        self.fences
+            .get(&id)
+            .map(|value| &**value)
+            .ok_or_else(|| metal(format!("Metal replay has no fence {}", id.raw())))
+    }
+
+    fn event(&self, id: ObjectId) -> Result<&ProtocolObject<dyn MTLEvent>, file::Error> {
+        self.events
+            .get(&id)
+            .map(ReplayEvent::event)
+            .ok_or_else(|| metal(format!("Metal replay has no event {}", id.raw())))
+    }
+
     fn heap(&self, id: ObjectId) -> Result<&ProtocolObject<dyn MTLHeap>, file::Error> {
         self.heaps
             .get(&id)
@@ -6513,6 +6576,7 @@ impl Replay {
                     tensor_writes.push((id, desc.clone(), data));
                 }
                 md::ResourceKind::Heap(_) => {}
+                md::ResourceKind::Fence | md::ResourceKind::Event(_) => {}
             }
         }
         encoder.endEncoding();
@@ -8938,6 +9002,105 @@ impl Replay {
             (ReplayEncoder::Render(encoder), md::Command::SetStencilStoreAction(action)) => {
                 encoder.setStencilStoreAction(self.store_action(*action));
             }
+            (ReplayEncoder::Render(encoder), md::Command::MemoryBarrier(barrier)) => {
+                let after = MTLRenderStages(barrier.after_stages as usize);
+                let before = MTLRenderStages(barrier.before_stages as usize);
+                if barrier.resources.is_empty() {
+                    encoder.memoryBarrierWithScope_afterStages_beforeStages(
+                        MTLBarrierScope(barrier.scope as usize),
+                        after,
+                        before,
+                    );
+                } else {
+                    let resources = self.memory_barrier_resources(&barrier.resources)?;
+                    let pointer = NonNull::new(resources.as_ptr().cast_mut())
+                        .expect("memory barrier resource list is non-empty");
+                    unsafe {
+                        encoder.memoryBarrierWithResources_count_afterStages_beforeStages(
+                            pointer,
+                            resources.len(),
+                            after,
+                            before,
+                        );
+                    }
+                }
+            }
+            (ReplayEncoder::Compute(encoder), md::Command::MemoryBarrier(barrier)) => {
+                if barrier.resources.is_empty() {
+                    encoder.memoryBarrierWithScope(MTLBarrierScope(barrier.scope as usize));
+                } else {
+                    let resources = self.memory_barrier_resources(&barrier.resources)?;
+                    let pointer = NonNull::new(resources.as_ptr().cast_mut())
+                        .expect("memory barrier resource list is non-empty");
+                    unsafe {
+                        encoder.memoryBarrierWithResources_count(pointer, resources.len());
+                    }
+                }
+            }
+            (ReplayEncoder::Render(encoder), md::Command::UpdateFence { fence, stages }) => {
+                let stages = stages
+                    .ok_or_else(|| metal("Metal replay render fence update is missing stages"))?;
+                encoder
+                    .updateFence_afterStages(self.fence(*fence)?, MTLRenderStages(stages as usize));
+                self.updated_fences.borrow_mut().insert(*fence);
+            }
+            (ReplayEncoder::Render(encoder), md::Command::WaitForFence { fence, stages }) => {
+                let stages = stages
+                    .ok_or_else(|| metal("Metal replay render fence wait is missing stages"))?;
+                if !self.updated_fences.borrow().contains(fence) {
+                    return Err(metal(
+                        "Metal replay render fence wait occurs before its fence update",
+                    ));
+                }
+                encoder.waitForFence_beforeStages(
+                    self.fence(*fence)?,
+                    MTLRenderStages(stages as usize),
+                );
+            }
+            (ReplayEncoder::Compute(encoder), md::Command::UpdateFence { fence, stages }) => {
+                if stages.is_some() {
+                    return Err(metal(
+                        "Metal replay compute fence update must not carry render stages",
+                    ));
+                }
+                encoder.updateFence(self.fence(*fence)?);
+                self.updated_fences.borrow_mut().insert(*fence);
+            }
+            (ReplayEncoder::Compute(encoder), md::Command::WaitForFence { fence, stages }) => {
+                if stages.is_some() {
+                    return Err(metal(
+                        "Metal replay compute fence wait must not carry render stages",
+                    ));
+                }
+                if !self.updated_fences.borrow().contains(fence) {
+                    return Err(metal(
+                        "Metal replay compute fence wait occurs before its fence update",
+                    ));
+                }
+                encoder.waitForFence(self.fence(*fence)?);
+            }
+            (ReplayEncoder::Blit(encoder), md::Command::UpdateFence { fence, stages }) => {
+                if stages.is_some() {
+                    return Err(metal(
+                        "Metal replay blit fence update must not carry render stages",
+                    ));
+                }
+                encoder.updateFence(self.fence(*fence)?);
+                self.updated_fences.borrow_mut().insert(*fence);
+            }
+            (ReplayEncoder::Blit(encoder), md::Command::WaitForFence { fence, stages }) => {
+                if stages.is_some() {
+                    return Err(metal(
+                        "Metal replay blit fence wait must not carry render stages",
+                    ));
+                }
+                if !self.updated_fences.borrow().contains(fence) {
+                    return Err(metal(
+                        "Metal replay blit fence wait occurs before its fence update",
+                    ));
+                }
+                encoder.waitForFence(self.fence(*fence)?);
+            }
             (_, md::Command::Barrier(barrier)) => match barrier.kind {
                 md::BARRIER_PRODUCER => {
                     self.pending_producer_barrier.borrow_mut().push((
@@ -8979,6 +9142,26 @@ impl Replay {
             }
         }
         Ok(())
+    }
+
+    fn memory_barrier_resources(
+        &self,
+        resources: &[ObjectId],
+    ) -> Result<Vec<NonNull<ProtocolObject<dyn MTLResource>>>, file::Error> {
+        let mut list = Vec::with_capacity(resources.len());
+        for id in resources {
+            if let Ok(buffer) = self.buffer(*id) {
+                list.push(NonNull::from(buffer).cast());
+            } else if let Ok(texture) = self.texture(*id) {
+                list.push(NonNull::from(texture).cast());
+            } else {
+                return Err(metal(format!(
+                    "Metal replay memory barrier references resource {} which is not a buffer or texture",
+                    id.raw()
+                )));
+            }
+        }
+        Ok(list)
     }
 
     fn mtl4_render_pass_descriptor(
@@ -10210,6 +10393,36 @@ impl Replay {
                             color_attachment_maps: Vec::new(),
                         });
                     }
+                    md::Command::SignalEvent { event, value } => {
+                        if !blocks.is_empty() {
+                            let queue = self.mtl4_queue()?;
+                            self.commit_mtl4_command_buffers(&queue, &blocks)?;
+                            blocks.clear();
+                        }
+                        let queue = self.mtl4_queue()?;
+                        queue.signalEvent_value(self.event(*event)?, *value);
+                        let mut signaled = self.signaled_events.borrow_mut();
+                        let current = signaled.entry(*event).or_insert(0);
+                        *current = (*current).max(*value);
+                    }
+                    md::Command::WaitEvent { event, value } => {
+                        if *value
+                            <= self
+                                .signaled_events
+                                .borrow()
+                                .get(event)
+                                .copied()
+                                .unwrap_or(0)
+                        {
+                            if !blocks.is_empty() {
+                                let queue = self.mtl4_queue()?;
+                                self.commit_mtl4_command_buffers(&queue, &blocks)?;
+                                blocks.clear();
+                            }
+                            let queue = self.mtl4_queue()?;
+                            queue.waitForEvent_value(self.event(*event)?, *value);
+                        }
+                    }
                     md::Command::BeginBlit | md::Command::BeginAccelerationStructure => {
                         return Err(metal(
                             "Metal replay cannot replay a legacy blit or acceleration encoder inside a Metal 4 indirect encoding frame",
@@ -10547,6 +10760,12 @@ impl Replay {
                 md::ResourceKind::Heap(_) => {
                     return Err(metal(format!(
                         "Metal resource {} is a heap and has no editable content",
+                        id.raw()
+                    )));
+                }
+                md::ResourceKind::Fence | md::ResourceKind::Event(_) => {
+                    return Err(metal(format!(
+                        "Metal resource {} is a synchronization object and has no editable content",
                         id.raw()
                     )));
                 }
@@ -10982,6 +11201,39 @@ impl Replay {
                     context = None;
                     continue;
                 }
+                md::Command::SignalEvent { event, value } => {
+                    if current.is_some() || ml.is_some() {
+                        return Err(metal(
+                            "Metal replay saw a command buffer event inside an encoder",
+                        ));
+                    }
+                    command_buffer.encodeSignalEvent_value(self.event(*event)?, *value);
+                    let mut signaled = self.signaled_events.borrow_mut();
+                    let current = signaled.entry(*event).or_insert(0);
+                    *current = (*current).max(*value);
+                    drop(signaled);
+                    dirty = true;
+                    continue;
+                }
+                md::Command::WaitEvent { event, value } => {
+                    if current.is_some() || ml.is_some() {
+                        return Err(metal(
+                            "Metal replay saw a command buffer event inside an encoder",
+                        ));
+                    }
+                    if *value
+                        <= self
+                            .signaled_events
+                            .borrow()
+                            .get(event)
+                            .copied()
+                            .unwrap_or(0)
+                    {
+                        command_buffer.encodeWaitForEvent_value(self.event(*event)?, *value);
+                        dirty = true;
+                    }
+                    continue;
+                }
                 md::Command::EndEncoding => {
                     if matches!(
                         &context,
@@ -11209,6 +11461,10 @@ impl Replay {
             )),
             md::ResourceKind::Heap(_) => Err(format!(
                 "Metal replay does not read heap {} content",
+                id.raw()
+            )),
+            md::ResourceKind::Fence | md::ResourceKind::Event(_) => Err(format!(
+                "Metal replay does not read synchronization object {} content",
                 id.raw()
             )),
         }

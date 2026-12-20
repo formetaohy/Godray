@@ -3448,3 +3448,148 @@ fn direct3d12_capture_file_resolves_cross_frame_content_reuse_chains() {
         "{error}"
     );
 }
+
+#[test]
+fn capture_file_validates_byte_offset_view_descriptors() {
+    let scratch = Scratch::new("byte-offset");
+    let heap = id(9);
+    let srv = |offset, size, stride, flags, format| md::Descriptor::ShaderResourceView {
+        resource: Some(id(1)),
+        desc: Some(md::SrvDesc {
+            format,
+            component_mapping: 0x1688,
+            dimension: md::SrvDimension::BufferByteOffset {
+                offset,
+                size,
+                structure_byte_stride: stride,
+                flags,
+            },
+        }),
+    };
+    let records = |capability: Option<bool>, descriptor: md::Descriptor| {
+        let mut records = vec![
+            md::Record::Resource {
+                id: id(1),
+                created: 1,
+                resource: buffer_resource("buffer", 64, md::HeapType::Default),
+            },
+            md::Record::DescriptorHeap {
+                id: heap,
+                heap: md::DescriptorHeapDesc {
+                    heap_type: 2,
+                    num_descriptors: 4,
+                    flags: 0,
+                    node_mask: 0,
+                    gpu_start: 0,
+                    increment: 0,
+                },
+            },
+            md::Record::Descriptor {
+                frame: 1,
+                heap,
+                index: 0,
+                descriptor,
+            },
+        ];
+        if let Some(supported) = capability {
+            records.insert(
+                0,
+                md::Record::ByteOffsetViewsSupport(md::ByteOffsetViewsSupport { supported }),
+            );
+        }
+        records
+    };
+    let error = load_records(
+        &scratch.dir,
+        "byte-offset-missing-capability",
+        &records(None, srv(16, 16, 0, 0, 41)),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("does not record byte-offset"),
+        "{error}"
+    );
+    let error = load_records(
+        &scratch.dir,
+        "byte-offset-unsupported",
+        &records(Some(false), srv(16, 16, 0, 0, 41)),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("does not support byte-offset"),
+        "{error}"
+    );
+    load_records(
+        &scratch.dir,
+        "byte-offset-valid",
+        &records(Some(true), srv(16, 16, 0, 0, 41)),
+    )
+    .unwrap();
+    for (name, descriptor, expected) in [
+        (
+            "out-of-range",
+            srv(48, 32, 0, 0, 41),
+            "exceeds buffer 1 size 64",
+        ),
+        ("raw-alignment", srv(8, 16, 0, 1, 0), "16-byte aligned"),
+        ("raw-size", srv(0, 6, 0, 1, 0), "multiple of 4 bytes"),
+        ("raw-stride", srv(0, 16, 4, 1, 0), "zero stride"),
+        (
+            "structured-size",
+            srv(0, 10, 4, 0, 0),
+            "multiple of stride 4",
+        ),
+        (
+            "structured-alignment",
+            srv(2, 12, 12, 0, 0),
+            "not aligned to 4",
+        ),
+        (
+            "structured-format",
+            srv(0, 12, 12, 0, 41),
+            "must use UNKNOWN format",
+        ),
+        ("typed-alignment", srv(2, 12, 0, 0, 6), "not aligned to 4"),
+        (
+            "typed-no-kind",
+            srv(0, 10, 0, 0, 0),
+            "neither raw, structured nor typed",
+        ),
+        ("unknown-flags", srv(16, 16, 0, 2, 41), "unknown flags"),
+    ] {
+        let error = load_records(
+            &scratch.dir,
+            &format!("byte-offset-{name}"),
+            &records(Some(true), descriptor),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(expected),
+            "{name}: expected {expected:?}, got {error}"
+        );
+    }
+    let uav = md::Descriptor::UnorderedAccessView {
+        resource: Some(id(1)),
+        counter_resource: None,
+        desc: Some(md::UavDesc {
+            format: 41,
+            dimension: md::UavDimension::BufferByteOffset {
+                offset: 0,
+                size: 16,
+                structure_byte_stride: 0,
+                counter_offset: 4,
+                flags: 0,
+            },
+        }),
+    };
+    let error = load_records(
+        &scratch.dir,
+        "byte-offset-counter-missing",
+        &records(Some(true), uav),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("without a counter resource"),
+        "{error}"
+    );
+}

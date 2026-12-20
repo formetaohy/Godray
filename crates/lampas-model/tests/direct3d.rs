@@ -4000,3 +4000,56 @@ fn direct3d_depth_uav_capability_and_resource_rules_round_trip() {
         both
     )));
 }
+
+#[test]
+fn direct3d_byte_offset_view_capability_and_descriptors_round_trip() {
+    let record = md::Record::ByteOffsetViewsSupport(md::ByteOffsetViewsSupport { supported: true });
+    assert_eq!(record.chunk_id(), lampas_format::ids::D3D_BYTE_OFFSET_VIEW);
+    let bytes = record.encode().unwrap();
+    assert_eq!(
+        md::Record::decode(lampas_format::ids::D3D_BYTE_OFFSET_VIEW, &bytes).unwrap(),
+        record
+    );
+    let heap = ObjectId::from_raw(9);
+    let srv = md::Record::Descriptor {
+        frame: 1,
+        heap,
+        index: 0,
+        descriptor: md::Descriptor::ShaderResourceView {
+            resource: Some(ObjectId::from_raw(1)),
+            desc: Some(md::SrvDesc {
+                format: 41,
+                component_mapping: 0x1688,
+                dimension: md::SrvDimension::BufferByteOffset {
+                    offset: 16,
+                    size: 0,
+                    structure_byte_stride: 12,
+                    flags: 0,
+                },
+            }),
+        },
+    };
+    let bytes = srv.encode().unwrap();
+    assert_eq!(md::Record::decode(srv.chunk_id(), &bytes).unwrap(), srv);
+    let uav = md::Record::Descriptor {
+        frame: 1,
+        heap,
+        index: 1,
+        descriptor: md::Descriptor::UnorderedAccessView {
+            resource: Some(ObjectId::from_raw(2)),
+            counter_resource: None,
+            desc: Some(md::UavDesc {
+                format: 41,
+                dimension: md::UavDimension::BufferByteOffset {
+                    offset: 32,
+                    size: 64,
+                    structure_byte_stride: 4,
+                    counter_offset: 8,
+                    flags: 1,
+                },
+            }),
+        },
+    };
+    let bytes = uav.encode().unwrap();
+    assert_eq!(md::Record::decode(uav.chunk_id(), &bytes).unwrap(), uav);
+}

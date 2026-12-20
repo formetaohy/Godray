@@ -12,9 +12,9 @@ struct ResourceSpan {
 
 fn resource_span(resource: ObjectId) -> Option<ResourceSpan> {
     let object = state::object_clone_of(resource)?;
-    let (memory, sparse, fallback) = match object {
+    let (memory, sparse, size) = match object {
         Object::Buffer(buffer) => (buffer.memory, buffer.sparse(), buffer.size),
-        Object::Image(image) => (image.memory, image.sparse(), 0),
+        Object::Image(image) => (image.memory, image.sparse(), image.memory.size),
         _ => return None,
     };
     if sparse {
@@ -24,7 +24,7 @@ fn resource_span(resource: ObjectId) -> Option<ResourceSpan> {
     Some(ResourceSpan {
         memory: bind,
         bind: memory.offset,
-        size: memory.size.max(fallback),
+        size,
     })
 }
 

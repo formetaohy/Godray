@@ -2388,7 +2388,14 @@ pub(super) fn plan_access(
         target.export.as_deref(),
         PlanMode::Access { capacity },
     )?;
-    let unresolved = plan.instrumented.access_unresolved;
+    let unresolved = plan.instrumented.access_unresolved
+        || (plan.instrumented.access_sites == 0
+            && plan.static_access.as_ref().is_some_and(|access| {
+                !access.reads.is_empty()
+                    || !access.writes.is_empty()
+                    || !access.read_ranges.is_empty()
+                    || !access.write_ranges.is_empty()
+            }));
     let static_access = plan.static_access.take();
     let trace = (plan.instrumented.access_sites > 0 && !unresolved).then_some(plan);
     Ok(AccessPlan {

@@ -2189,6 +2189,102 @@ impl Validator<'_> {
                     );
                 }
             }
+            md::Command::MemoryBarrier(barrier) => {
+                if barrier.resources.is_empty() {
+                    if !md::barrier_scope_valid(barrier.scope) {
+                        self.error(
+                            event,
+                            format!("memory barrier scope {:#x} is invalid", barrier.scope),
+                        );
+                    }
+                } else {
+                    if barrier.scope != 0 {
+                        self.error(
+                            event,
+                            format!("resource memory barrier carries scope {:#x}", barrier.scope),
+                        );
+                    }
+                    for resource in &barrier.resources {
+                        match self.resource_kind(*resource) {
+                            Some(md::ResourceKind::Buffer(_) | md::ResourceKind::Texture(_)) => {}
+                            _ => self.error(
+                                event,
+                                format!(
+                                    "memory barrier resource {} is not a buffer or texture",
+                                    resource.raw()
+                                ),
+                            ),
+                        }
+                    }
+                }
+                match self.encoder {
+                    Encoder::Render => {
+                        if !md::render_stages_valid(barrier.after_stages)
+                            || !md::render_stages_valid(barrier.before_stages)
+                        {
+                            self.error(
+                                event,
+                                format!(
+                                    "memory barrier stages 0x{:x}->0x{:x} are invalid",
+                                    barrier.after_stages, barrier.before_stages
+                                ),
+                            );
+                        }
+                    }
+                    Encoder::Compute => {
+                        if barrier.after_stages != 0 || barrier.before_stages != 0 {
+                            self.error(
+                                event,
+                                "compute memory barrier must not carry render stages",
+                            );
+                        }
+                    }
+                    _ => self.error(
+                        event,
+                        "memory barrier is not valid outside a render or compute encoder",
+                    ),
+                }
+            }
+            md::Command::UpdateFence { fence, stages }
+            | md::Command::WaitForFence { fence, stages } => {
+                if !matches!(self.resource_kind(*fence), Some(md::ResourceKind::Fence)) {
+                    self.error(
+                        event,
+                        format!("fence {} is not a fence resource", fence.raw()),
+                    );
+                }
+                match (self.encoder, stages) {
+                    (Encoder::Render, Some(stages)) if md::render_stages_valid(*stages) => {}
+                    (Encoder::Render, _) => self.error(
+                        event,
+                        "render encoder fence command requires valid render stages",
+                    ),
+                    (Encoder::Compute | Encoder::Blit, None) => {}
+                    (Encoder::Compute | Encoder::Blit, Some(_)) => self.error(
+                        event,
+                        "compute or blit fence command must not carry render stages",
+                    ),
+                    _ => self.error(
+                        event,
+                        "fence command is not valid outside a command encoder",
+                    ),
+                }
+            }
+            md::Command::SignalEvent { event: id, .. }
+            | md::Command::WaitEvent { event: id, .. } => {
+                if self.encoder != Encoder::None {
+                    self.error(
+                        event,
+                        "command buffer event command is not valid inside an encoder",
+                    );
+                }
+                if !matches!(self.resource_kind(*id), Some(md::ResourceKind::Event(_))) {
+                    self.error(
+                        event,
+                        format!("event {} is not an event resource", id.raw()),
+                    );
+                }
+            }
             md::Command::Barrier(barrier) => {
                 if self.encoder == Encoder::None {
                     self.error(event, "barrier is not valid outside a command encoder");

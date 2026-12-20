@@ -378,7 +378,10 @@ fn write_instances(
                 String::new()
             };
             match reference.kind {
-                StructureKind::BottomLevel => {
+                StructureKind::BottomLevel
+                | StructureKind::Cluster
+                | StructureKind::ClusterTemplate
+                | StructureKind::ClusterBottomLevel => {
                     let inner_path = format!(
                         "{path}_instance_{instance_index}_blas_{}_{}{suffix}",
                         key.id.raw(),
@@ -457,7 +460,10 @@ pub fn write_obj(
                 structure.key.offset
             );
             match structure.kind {
-                StructureKind::BottomLevel => {
+                StructureKind::BottomLevel
+                | StructureKind::Cluster
+                | StructureKind::ClusterTemplate
+                | StructureKind::ClusterBottomLevel => {
                     for (geometry_index, geometry) in structure.geometries.iter().enumerate() {
                         let keyframes = geometry.triangle_keyframes();
                         if keyframes.is_empty() {

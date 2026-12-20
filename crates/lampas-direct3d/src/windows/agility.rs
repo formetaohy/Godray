@@ -117,6 +117,15 @@ pub const DEVICE16_CHECK_FEATURE_SUPPORT1: usize = 9;
 pub const DEVICE17_GET_LINEAR_ALGEBRA_MATRIX_CONVERSION_DESTINATION_INFO: usize = 0;
 pub const DEVICE17_SET_DEFAULT_PRECOMPILED_SHADER_CACHE_SESSION: usize = 1;
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Options22FeatureData {
+    pub shader_execution_reordering_actually_reorders: i32,
+    pub create_byte_offset_views_supported: i32,
+    pub max_1d_dispatch_size: u32,
+    pub max_1d_dispatch_mesh_size: u32,
+}
+
 pub const COMMAND_LIST11_WAIT_BARRIER: usize = 0;
 pub const COMMAND_LIST11_SIGNAL_BARRIER: usize = 1;
 pub const COMMAND_LIST12_COPY_BUFFER_REGIONS: usize = 0;

@@ -1378,6 +1378,9 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> Option<*m
         guard
             .records
             .push(md::Record::DebugBreakSupport(debug_break_support(inner)));
+        guard.records.push(md::Record::ByteOffsetViewsSupport(
+            byte_offset_views_support(inner),
+        ));
         if let Some(runtime) = crate::windows::runtime::current_runtime() {
             guard.records.push(md::Record::Runtime(runtime));
         }
@@ -1683,6 +1686,26 @@ pub(crate) fn depth_uav_support(device: *mut c_void) -> md::DepthUavSupport {
     md::DepthUavSupport {
         supported: data.supported != 0,
         d32s8_interleaved: data.d32s8_interleaved != 0,
+    }
+}
+
+const D3D12_FEATURE_OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
+
+pub(crate) fn byte_offset_views_support(device: *mut c_void) -> md::ByteOffsetViewsSupport {
+    let mut data = agility::Options22FeatureData::default();
+    let result = unsafe {
+        (device_vtable(device).CheckFeatureSupport)(
+            device,
+            D3D12_FEATURE_OPTIONS22,
+            (&mut data as *mut agility::Options22FeatureData).cast(),
+            std::mem::size_of::<agility::Options22FeatureData>() as u32,
+        )
+    };
+    if result.0 < 0 {
+        return md::ByteOffsetViewsSupport::default();
+    }
+    md::ByteOffsetViewsSupport {
+        supported: data.create_byte_offset_views_supported != 0,
     }
 }
 
@@ -6241,7 +6264,7 @@ unsafe extern "system" fn device15_try_create_shader_resource_view(
             } else {
                 None
             };
-            Some(view::srv_from_windows(desc_ref, acceleration_structure)?)
+            Some(view::srv_from_raw(desc, acceleration_structure)?)
         };
         store_descriptor(
             &mut guard,
@@ -6299,7 +6322,7 @@ unsafe extern "system" fn device15_try_create_unordered_access_view(
         let view_desc = if desc.is_null() {
             None
         } else {
-            Some(view::uav_from_windows(unsafe { &*desc })?)
+            Some(view::uav_from_raw(desc)?)
         };
         store_descriptor(
             &mut guard,
@@ -9255,7 +9278,7 @@ unsafe extern "system" fn device_create_shader_resource_view(
             } else {
                 None
             };
-            Some(view::srv_from_windows(desc_ref, acceleration_structure)?)
+            Some(view::srv_from_raw(desc, acceleration_structure)?)
         };
         store_descriptor(
             &mut guard,
@@ -9310,7 +9333,7 @@ unsafe extern "system" fn device_create_unordered_access_view(
         let view_desc = if desc.is_null() {
             None
         } else {
-            Some(view::uav_from_windows(unsafe { &*desc })?)
+            Some(view::uav_from_raw(desc)?)
         };
         store_descriptor(
             &mut guard,

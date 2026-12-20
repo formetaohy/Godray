@@ -12,9 +12,9 @@ use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::sel;
 use objc2_foundation::{NSError, NSRange, NSURL};
 use objc2_metal::{
-    MTL4BinaryFunction, MTL4BufferRange, MTL4CommandQueue, MTL4CommitFeedback, MTL4CommitOptions,
-    MTL4MachineLearningPipelineState, MTL4RenderEncoderOptions, MTLComputePipelineState, MTLDevice,
-    MTLDynamicLibrary, MTLEvent, MTLLibrary, MTLRenderPipelineState, MTLResourceID, MTLScissorRect,
+    MTL4BinaryFunction, MTL4BufferRange, MTL4CommitFeedback, MTL4CommitOptions,
+    MTL4MachineLearningPipelineState, MTL4RenderEncoderOptions, MTLComputePipelineState,
+    MTLDynamicLibrary, MTLLibrary, MTLRenderPipelineState, MTLResourceID, MTLScissorRect,
     MTLSharedEvent, MTLSize, MTLTensorExtents, MTLViewport,
 };
 use objc2_quartz_core::CAMetalDrawable;
@@ -910,6 +910,18 @@ fn install_queue(queue: *mut AnyObject) {
         "signalDrawable:",
         sel!(signalDrawable:),
         replacement_mtl4_signal_drawable as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        queue,
+        "signalEvent:value:",
+        sel!(signalEvent:value:),
+        replacement_mtl4_queue_signal_event as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        queue,
+        "waitForEvent:value:",
+        sel!(waitForEvent:value:),
+        replacement_mtl4_queue_wait_event as *const () as usize,
     );
     hook::install_residency_queue_hooks(queue);
 }
@@ -3102,7 +3114,21 @@ fn mtl4_commit(
         }
         let frame = capturer.frames_presented.saturating_add(1);
         if frame < capturer.first_frame || frame > capturer.last_frame {
+            capturer.queue_events.clear();
             return;
+        }
+        let queued = std::mem::take(&mut capturer.queue_events);
+        if !queued.is_empty() {
+            let mut combined_commands = Vec::with_capacity(queued.len() + commands.len());
+            let mut combined_stacks = Vec::with_capacity(queued.len() + command_stacks.len());
+            for (command, stack) in queued {
+                combined_commands.push(command);
+                combined_stacks.push(stack);
+            }
+            combined_commands.append(&mut commands);
+            combined_stacks.append(&mut command_stacks);
+            commands = combined_commands;
+            command_stacks = combined_stacks;
         }
         let mut ids = BTreeSet::new();
         for command in &commands {
@@ -3156,6 +3182,7 @@ fn mtl4_commit(
             if already {
                 continue;
             }
+            metadata::refresh_shared_buffer_baseline(capturer, id, pointer);
             if let Some(baseline) = capturer.reusable_baseline(id) {
                 reused_resources.push((id, kind, pointer, baseline));
             } else {
@@ -3394,17 +3421,72 @@ fn wait_queue_completion(queue: *mut AnyObject, device: usize) -> Result<(), Str
     if device == 0 {
         return Err("Metal 4 capture has no device pointer".to_owned());
     }
-    let device = unsafe { &*(device as *const ProtocolObject<dyn objc2_metal::MTLDevice>) };
-    let event = device
-        .newSharedEvent()
-        .ok_or_else(|| "Metal 4 capture could not create a shared event".to_owned())?;
-    let queue = unsafe { &*(queue as *const ProtocolObject<dyn MTL4CommandQueue>) };
-    let event_ref: &ProtocolObject<dyn MTLEvent> = event.as_ref();
-    queue.signalEvent_value(event_ref, 1);
+    let device_pointer = device as *mut AnyObject;
+    let new_shared_event_imp = hook::original_imp("newSharedEvent", device_pointer);
+    let new_shared_event: unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject =
+        unsafe { std::mem::transmute(new_shared_event_imp) };
+    let event_pointer = unsafe { new_shared_event(device_pointer, sel!(newSharedEvent)) };
+    if event_pointer.is_null() {
+        return Err("Metal 4 capture could not create a shared event".to_owned());
+    }
+    let event = unsafe {
+        Retained::from_raw(event_pointer as *mut ProtocolObject<dyn MTLSharedEvent>)
+            .ok_or_else(|| "Metal 4 capture could not create a shared event".to_owned())?
+    };
+    let signal_imp = hook::original_imp("signalEvent:value:", queue);
+    let signal: unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, u64) =
+        unsafe { std::mem::transmute(signal_imp) };
+    unsafe { signal(queue, sel!(signalEvent:value:), event_pointer, 1) };
     if !event.waitUntilSignaledValue_timeoutMS(1, 60_000) {
         return Err("Metal 4 queue completion timed out".to_owned());
     }
     Ok(())
+}
+
+fn record_mtl4_queue_event(event: *mut AnyObject, value: u64, signal: bool) {
+    state::observe(|capturer| {
+        let Some(event) = capturer.lookup(event as usize, ObjectKind::Event) else {
+            capturer.note_blocker("Metal 4 queue event was not created through a captured call");
+            return;
+        };
+        let stack = capturer.capture_stack();
+        let command = if signal {
+            md::Command::SignalEvent { event, value }
+        } else {
+            md::Command::WaitEvent { event, value }
+        };
+        capturer.queue_events.push((command, stack));
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_queue_signal_event(
+    this: *mut AnyObject,
+    sel: Sel,
+    event: *mut AnyObject,
+    value: u64,
+) {
+    let call = orig!(
+        "signalEvent:value:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, u64)
+    );
+    unsafe { call(this, sel, event, value) };
+    record_mtl4_queue_event(event, value, true);
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_queue_wait_event(
+    this: *mut AnyObject,
+    sel: Sel,
+    event: *mut AnyObject,
+    value: u64,
+) {
+    let call = orig!(
+        "waitForEvent:value:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, u64)
+    );
+    unsafe { call(this, sel, event, value) };
+    record_mtl4_queue_event(event, value, false);
 }
 
 unsafe extern "C-unwind" fn replacement_mtl4_signal_drawable(
@@ -3427,6 +3509,7 @@ unsafe extern "C-unwind" fn replacement_mtl4_signal_drawable(
         let frame = capturer.frames_presented.saturating_add(1);
         if frame < capturer.first_frame || frame > capturer.last_frame {
             capturer.frames_presented = frame;
+            capturer.queue_events.clear();
             return;
         }
         let drawable_object = unsafe { &*(drawable as *const ProtocolObject<dyn CAMetalDrawable>) };
@@ -3491,6 +3574,11 @@ unsafe extern "C-unwind" fn replacement_mtl4_signal_drawable(
                     capturer.fail("Metal 4 capture frame has no presented texture");
                     return;
                 };
+                let queued = std::mem::take(&mut capturer.queue_events);
+                for (command, stack) in queued {
+                    active.commands.push(command);
+                    active.command_stacks.push(stack);
+                }
                 capturer.record(md::Record::FrameBegin(frame));
                 let table_states: Vec<(ObjectId, md::FunctionTableState)> = capturer
                     .function_table_states

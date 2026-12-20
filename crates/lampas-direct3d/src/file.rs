@@ -401,6 +401,7 @@ pub struct Capture {
     pub runtime: Option<md::RuntimeInfo>,
     pub depth_uav: Option<md::DepthUavSupport>,
     pub debug_break: Option<md::DebugBreakSupport>,
+    pub byte_offset_views: Option<md::ByteOffsetViewsSupport>,
     pub application_identity: Option<md::ApplicationIdentity>,
     pub state_object_databases: BTreeMap<ObjectId, StateObjectDatabase>,
     pub state_object_database_capture: Option<md::StateObjectDatabaseCapture>,
@@ -466,6 +467,7 @@ impl Capture {
             runtime: None,
             depth_uav: None,
             debug_break: None,
+            byte_offset_views: None,
             application_identity: None,
             state_object_databases: BTreeMap::new(),
             state_object_database_capture: None,
@@ -567,6 +569,9 @@ impl Capture {
                 md::Record::Runtime(runtime) => capture.runtime = Some(runtime),
                 md::Record::DepthUavSupport(support) => capture.depth_uav = Some(support),
                 md::Record::DebugBreakSupport(support) => capture.debug_break = Some(support),
+                md::Record::ByteOffsetViewsSupport(support) => {
+                    capture.byte_offset_views = Some(support);
+                }
                 md::Record::ApplicationIdentity(identity) => {
                     capture.application_identity = Some(identity);
                 }
@@ -1106,6 +1111,7 @@ impl Capture {
         for descriptor in capture.descriptors.values() {
             capture.require_descriptor_content(descriptor)?;
             capture.validate_depth_uav_descriptor(descriptor)?;
+            capture.validate_byte_offset_view_descriptor(descriptor)?;
         }
         for resource in capture.resources.values() {
             if let md::ResourcePlacement::Placed { heap, .. } = resource.resource.placement {
@@ -2005,6 +2011,7 @@ impl Capture {
                     self.require_descriptor_bounds(write.reference, 1)?;
                     if let Some(descriptor) = &write.descriptor {
                         self.require_descriptor_content(descriptor)?;
+                        self.validate_byte_offset_view_descriptor(descriptor)?;
                         descriptors.insert(write.reference);
                     } else {
                         descriptors.remove(&write.reference);
@@ -2931,6 +2938,240 @@ impl Capture {
         Ok(())
     }
 
+    fn validate_byte_offset_view_descriptor(
+        &self,
+        descriptor: &md::Descriptor,
+    ) -> Result<(), Error> {
+        let (
+            resource,
+            counter_resource,
+            format,
+            offset,
+            size,
+            structure_byte_stride,
+            counter_offset,
+            flags,
+            kind,
+        ) = match descriptor {
+            md::Descriptor::ShaderResourceView {
+                resource: Some(resource),
+                desc:
+                    Some(md::SrvDesc {
+                        format,
+                        dimension:
+                            md::SrvDimension::BufferByteOffset {
+                                offset,
+                                size,
+                                structure_byte_stride,
+                                flags,
+                            },
+                        ..
+                    }),
+            } => (
+                *resource,
+                None,
+                *format,
+                *offset,
+                *size,
+                *structure_byte_stride,
+                0,
+                *flags,
+                "shader resource view",
+            ),
+            md::Descriptor::UnorderedAccessView {
+                resource: Some(resource),
+                counter_resource,
+                desc:
+                    Some(md::UavDesc {
+                        format,
+                        dimension:
+                            md::UavDimension::BufferByteOffset {
+                                offset,
+                                size,
+                                structure_byte_stride,
+                                counter_offset,
+                                flags,
+                            },
+                    }),
+            } => (
+                *resource,
+                *counter_resource,
+                *format,
+                *offset,
+                *size,
+                *structure_byte_stride,
+                *counter_offset,
+                *flags,
+                "unordered access view",
+            ),
+            _ => return Ok(()),
+        };
+        let Some(capabilities) = self.byte_offset_views else {
+            return Err(Error::Windows(format!(
+                "direct3d descriptor creates a byte-offset {kind}, but the capture does not record byte-offset view support"
+            )));
+        };
+        if !capabilities.supported {
+            return Err(Error::Windows(format!(
+                "direct3d descriptor creates a byte-offset {kind}, but the captured device does not support byte-offset views"
+            )));
+        }
+        if flags & !1 != 0 {
+            return Err(Error::Windows(format!(
+                "direct3d byte-offset {kind} carries unknown flags {flags:#x}"
+            )));
+        }
+        let Some(entry) = self.resources.get(&resource) else {
+            return Err(Error::MissingResource {
+                resource: resource.raw(),
+            });
+        };
+        let md::ResourceKind::Buffer { size: buffer_size } = entry.resource.kind else {
+            return Err(Error::Windows(format!(
+                "direct3d descriptor creates a byte-offset {kind} on resource {}, which is not a buffer",
+                resource.raw()
+            )));
+        };
+        if offset > buffer_size {
+            return Err(Error::Windows(format!(
+                "direct3d byte-offset {kind} offset {offset} exceeds buffer {} size {buffer_size}",
+                resource.raw()
+            )));
+        }
+        let effective_size = if size == 0 {
+            buffer_size - offset
+        } else {
+            size
+        };
+        let end = offset.checked_add(effective_size).ok_or_else(|| {
+            Error::Windows(format!(
+                "direct3d byte-offset {kind} range overflows for buffer {}",
+                resource.raw()
+            ))
+        })?;
+        if end > buffer_size {
+            return Err(Error::Windows(format!(
+                "direct3d byte-offset {kind} range {offset}..{end} exceeds buffer {} size {buffer_size}",
+                resource.raw()
+            )));
+        }
+        let raw = flags & 1 != 0;
+        if raw {
+            if structure_byte_stride != 0 {
+                return Err(Error::Windows(format!(
+                    "direct3d raw byte-offset {kind} for buffer {} must use zero stride",
+                    resource.raw()
+                )));
+            }
+            if offset % 16 != 0 {
+                return Err(Error::Windows(format!(
+                    "direct3d raw byte-offset {kind} offset {offset} for buffer {} is not 16-byte aligned",
+                    resource.raw()
+                )));
+            }
+            if effective_size % 4 != 0 {
+                return Err(Error::Windows(format!(
+                    "direct3d raw byte-offset {kind} size {effective_size} for buffer {} is not a multiple of 4 bytes",
+                    resource.raw()
+                )));
+            }
+        } else if structure_byte_stride != 0 {
+            if format != 0 {
+                return Err(Error::Windows(format!(
+                    "direct3d structured byte-offset {kind} for buffer {} must use UNKNOWN format",
+                    resource.raw()
+                )));
+            }
+            if effective_size % u64::from(structure_byte_stride) != 0 {
+                return Err(Error::Windows(format!(
+                    "direct3d structured byte-offset {kind} size {effective_size} for buffer {} is not a multiple of stride {structure_byte_stride}",
+                    resource.raw()
+                )));
+            }
+            let alignment = u64::from(structure_byte_stride.isolate_lowest_one()).min(16);
+            if offset % alignment != 0 {
+                return Err(Error::Windows(format!(
+                    "direct3d structured byte-offset {kind} offset {offset} for buffer {} is not aligned to {alignment}",
+                    resource.raw()
+                )));
+            }
+        } else if format == 0 {
+            return Err(Error::Windows(format!(
+                "direct3d byte-offset {kind} for buffer {} is neither raw, structured nor typed",
+                resource.raw()
+            )));
+        } else {
+            let Some(pixel_format) =
+                lampas_image::PixelFormat::from_dxgi_resource_code(format, false)
+            else {
+                return Err(Error::Windows(format!(
+                    "direct3d typed byte-offset {kind} for buffer {} uses unknown format {format}",
+                    resource.raw()
+                )));
+            };
+            if pixel_format.is_compressed() {
+                return Err(Error::Windows(format!(
+                    "direct3d typed byte-offset {kind} for buffer {} uses block-compressed format {format}",
+                    resource.raw()
+                )));
+            }
+            let element = u64::from(pixel_format.block().bytes);
+            if element > 0 {
+                if effective_size % element != 0 {
+                    return Err(Error::Windows(format!(
+                        "direct3d typed byte-offset {kind} size {effective_size} for buffer {} is not a multiple of element size {element}",
+                        resource.raw()
+                    )));
+                }
+                let alignment = if element.is_power_of_two() {
+                    element
+                } else {
+                    element.isolate_lowest_one()
+                };
+                if alignment != 0 && offset % alignment != 0 {
+                    return Err(Error::Windows(format!(
+                        "direct3d typed byte-offset {kind} offset {offset} for buffer {} is not aligned to {alignment}",
+                        resource.raw()
+                    )));
+                }
+            }
+        }
+        if let Some(counter) = counter_resource {
+            let Some(counter_entry) = self.resources.get(&counter) else {
+                return Err(Error::MissingResource {
+                    resource: counter.raw(),
+                });
+            };
+            let md::ResourceKind::Buffer { size: counter_size } = counter_entry.resource.kind
+            else {
+                return Err(Error::Windows(format!(
+                    "direct3d byte-offset {kind} counter resource {} is not a buffer",
+                    counter.raw()
+                )));
+            };
+            if counter_offset % 4 != 0 {
+                return Err(Error::Windows(format!(
+                    "direct3d byte-offset {kind} counter offset {counter_offset} for buffer {} is not 4-byte aligned",
+                    counter.raw()
+                )));
+            }
+            if counter_offset
+                .checked_add(4)
+                .is_none_or(|counter_end| counter_end > counter_size)
+            {
+                return Err(Error::Windows(format!(
+                    "direct3d byte-offset {kind} counter range {counter_offset}..+4 exceeds buffer {} size {counter_size}",
+                    counter.raw()
+                )));
+            }
+        } else if counter_offset != 0 {
+            return Err(Error::Windows(format!(
+                "direct3d byte-offset {kind} declares counter offset {counter_offset} without a counter resource"
+            )));
+        }
+        Ok(())
+    }
+
     fn require_descriptor_content(&self, descriptor: &md::Descriptor) -> Result<(), Error> {
         match descriptor {
             md::Descriptor::ConstantBufferView { buffer, .. } => {
@@ -3573,6 +3814,17 @@ pub fn summary(capture: &Capture) -> String {
             debug_break.cpu_supported
         );
     }
+    if let Some(byte_offset) = capture.byte_offset_views {
+        let _ = writeln!(
+            out,
+            "byteOffsetViews {}\n",
+            if byte_offset.supported {
+                "supported"
+            } else {
+                "unsupported"
+            }
+        );
+    }
     let database_operations: usize = capture
         .state_object_databases
         .values()
@@ -3686,6 +3938,17 @@ pub fn validate_text(capture: &Capture) -> String {
             debug_break.halt_supported,
             debug_break.live_debugging_supported,
             debug_break.cpu_supported
+        );
+    }
+    if let Some(byte_offset) = capture.byte_offset_views {
+        let _ = writeln!(
+            out,
+            "byteOffsetViews {}\n",
+            if byte_offset.supported {
+                "supported"
+            } else {
+                "unsupported"
+            }
         );
     }
     let _ = writeln!(out, "resources {}\n", capture.resources.len());

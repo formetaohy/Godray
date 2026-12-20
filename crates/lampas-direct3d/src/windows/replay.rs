@@ -792,6 +792,79 @@ fn verify_depth_uav_support(capture: &Capture, device: &ID3D12Device) -> Result<
     Ok(())
 }
 
+fn replay_byte_offset_views_support(device: &ID3D12Device) -> md::ByteOffsetViewsSupport {
+    let mut data = agility::Options22FeatureData::default();
+    let result = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE(65),
+            (&mut data as *mut agility::Options22FeatureData).cast(),
+            std::mem::size_of::<agility::Options22FeatureData>() as u32,
+        )
+    };
+    if result.is_err() {
+        return md::ByteOffsetViewsSupport::default();
+    }
+    md::ByteOffsetViewsSupport {
+        supported: data.create_byte_offset_views_supported != 0,
+    }
+}
+
+fn descriptor_uses_byte_offset_views(descriptor: &md::Descriptor) -> bool {
+    matches!(
+        descriptor,
+        md::Descriptor::ShaderResourceView {
+            desc: Some(md::SrvDesc {
+                dimension: md::SrvDimension::BufferByteOffset { .. },
+                ..
+            }),
+            ..
+        } | md::Descriptor::UnorderedAccessView {
+            desc: Some(md::UavDesc {
+                dimension: md::UavDimension::BufferByteOffset { .. },
+                ..
+            }),
+            ..
+        }
+    )
+}
+
+fn capture_uses_byte_offset_views(capture: &Capture) -> bool {
+    capture
+        .descriptors
+        .values()
+        .any(descriptor_uses_byte_offset_views)
+        || capture.frames.values().any(|frame| {
+            frame.commands().any(|command| {
+                let md::Command::DescriptorWrites { writes } = command else {
+                    return false;
+                };
+                writes
+                    .iter()
+                    .filter_map(|write| write.descriptor.as_ref())
+                    .any(descriptor_uses_byte_offset_views)
+            })
+        })
+}
+
+fn verify_byte_offset_views_support(capture: &Capture, device: &ID3D12Device) -> Result<(), Error> {
+    if !capture_uses_byte_offset_views(capture) {
+        return Ok(());
+    }
+    if !replay_byte_offset_views_support(device).supported {
+        return Err(Error::Windows(
+            "replay device does not support Direct3D 12 byte-offset buffer views captured by this frame"
+                .to_owned(),
+        ));
+    }
+    if !unsafe { agility::supports_interface(Interface::as_raw(device), &agility::IID_DEVICE15) } {
+        return Err(Error::Windows(
+            "replay device does not expose ID3D12Device15 for byte-offset buffer views captured by this frame"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn bytes_to_guid(bytes: [u8; 16]) -> windows::core::GUID {
     let mut guid = windows::core::GUID::default();
     unsafe {
@@ -1310,6 +1383,7 @@ impl ReplayState {
         let device = create_replay_device(factory.as_ref(), capture, feature)?;
         verify_depth_uav_support(capture, &device)?;
         verify_debug_break_support(capture, &device)?;
+        verify_byte_offset_views_support(capture, &device)?;
         apply_annotation_mode(&device, capture.annotation_mode)?;
         apply_dump_file(&device, capture.dump_file.as_ref())?;
         let info_queue = if validate {
@@ -2515,12 +2589,30 @@ fn create_descriptor(
                 },
                 None => 0,
             };
-            let view_desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC> =
-                desc.map(|desc| view::srv_to_windows(desc, acceleration_structure_location));
-            let pointer = view_desc
-                .as_ref()
-                .map_or(std::ptr::null(), std::ptr::from_ref);
-            unsafe { (vtable.CreateShaderResourceView)(device_raw, raw, pointer, handle) };
+            if let Some(byte_offset) = desc.and_then(view::byte_offset_srv_desc) {
+                let result = unsafe {
+                    agility::device15_try_create_shader_resource_view(
+                        device_raw,
+                        raw,
+                        (&byte_offset as *const view::ByteOffsetSrvDesc)
+                            .cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>(),
+                        handle,
+                    )
+                };
+                if result.0 < 0 {
+                    return Err(Error::Windows(format!(
+                        "TryCreateShaderResourceView failed for byte-offset view: 0x{:08x}",
+                        result.0
+                    )));
+                }
+            } else {
+                let view_desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC> =
+                    desc.map(|desc| view::srv_to_windows(desc, acceleration_structure_location));
+                let pointer = view_desc
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref);
+                unsafe { (vtable.CreateShaderResourceView)(device_raw, raw, pointer, handle) };
+            }
         }
         md::Descriptor::UnorderedAccessView {
             resource,
@@ -2535,14 +2627,33 @@ fn create_descriptor(
                 Some(id) => state.resource_raw(*id)?,
                 None => std::ptr::null_mut(),
             };
-            let view_desc: Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> =
-                desc.map(view::uav_to_windows);
-            let pointer = view_desc
-                .as_ref()
-                .map_or(std::ptr::null(), std::ptr::from_ref);
-            unsafe {
-                (vtable.CreateUnorderedAccessView)(device_raw, raw, counter, pointer, handle)
-            };
+            if let Some(byte_offset) = desc.and_then(view::byte_offset_uav_desc) {
+                let result = unsafe {
+                    agility::device15_try_create_unordered_access_view(
+                        device_raw,
+                        raw,
+                        counter,
+                        (&byte_offset as *const view::ByteOffsetUavDesc)
+                            .cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>(),
+                        handle,
+                    )
+                };
+                if result.0 < 0 {
+                    return Err(Error::Windows(format!(
+                        "TryCreateUnorderedAccessView failed for byte-offset view: 0x{:08x}",
+                        result.0
+                    )));
+                }
+            } else {
+                let view_desc: Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> =
+                    desc.map(view::uav_to_windows);
+                let pointer = view_desc
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref);
+                unsafe {
+                    (vtable.CreateUnorderedAccessView)(device_raw, raw, counter, pointer, handle)
+                };
+            }
         }
         md::Descriptor::RenderTargetView { resource, desc } => {
             let raw = match resource {
