@@ -1001,6 +1001,7 @@ pub(crate) fn dispatch(
         Command::Profile {
             capture,
             validate,
+            counters,
             json,
             ..
         } => {
@@ -1009,7 +1010,7 @@ pub(crate) fn dispatch(
             }
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            let profile = lampas_direct3d::windows::profile(&data, index, *validate)?;
+            let profile = lampas_direct3d::windows::profile(&data, index, *validate, *counters)?;
             let text = if *json {
                 crate::views::json(&lampas_query::adapter::direct3d::profile_view(
                     &data, index, &profile,

@@ -142,12 +142,118 @@ pub struct ProfileSpan {
     pub pass: Option<u32>,
     pub label: String,
     pub nanos: Option<f64>,
+    pub counters: Vec<CounterValue>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProfileSample {
     pub event: u32,
     pub nanos: Option<f64>,
+    pub counters: Vec<CounterValue>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PipelineCounter {
+    InputAssemblyVertices,
+    InputAssemblyPrimitives,
+    VertexShaderInvocations,
+    GeometryShaderInvocations,
+    GeometryShaderPrimitives,
+    ClippingInvocations,
+    ClippingPrimitives,
+    FragmentShaderInvocations,
+    TessellationControlShaderPatches,
+    TessellationEvaluationShaderInvocations,
+    ComputeShaderInvocations,
+    FragmentsPassed,
+}
+
+impl PipelineCounter {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::InputAssemblyVertices => "input assembly vertices",
+            Self::InputAssemblyPrimitives => "input assembly primitives",
+            Self::VertexShaderInvocations => "vertex shader invocations",
+            Self::GeometryShaderInvocations => "geometry shader invocations",
+            Self::GeometryShaderPrimitives => "geometry shader primitives",
+            Self::ClippingInvocations => "clipping invocations",
+            Self::ClippingPrimitives => "clipping primitives",
+            Self::FragmentShaderInvocations => "fragment shader invocations",
+            Self::TessellationControlShaderPatches => "tessellation control shader patches",
+            Self::TessellationEvaluationShaderInvocations => {
+                "tessellation evaluation shader invocations"
+            }
+            Self::ComputeShaderInvocations => "compute shader invocations",
+            Self::FragmentsPassed => "fragments passed",
+        }
+    }
+}
+
+pub const PIPELINE_STATISTICS: [PipelineCounter; 11] = [
+    PipelineCounter::InputAssemblyVertices,
+    PipelineCounter::InputAssemblyPrimitives,
+    PipelineCounter::VertexShaderInvocations,
+    PipelineCounter::GeometryShaderInvocations,
+    PipelineCounter::GeometryShaderPrimitives,
+    PipelineCounter::ClippingInvocations,
+    PipelineCounter::ClippingPrimitives,
+    PipelineCounter::FragmentShaderInvocations,
+    PipelineCounter::TessellationControlShaderPatches,
+    PipelineCounter::TessellationEvaluationShaderInvocations,
+    PipelineCounter::ComputeShaderInvocations,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CounterValue {
+    pub counter: PipelineCounter,
+    pub value: u64,
+}
+
+impl CounterValue {
+    pub const fn new(counter: PipelineCounter, value: u64) -> Self {
+        Self { counter, value }
+    }
+}
+
+pub const METAL_STATISTICS: [PipelineCounter; 8] = [
+    PipelineCounter::TessellationControlShaderPatches,
+    PipelineCounter::VertexShaderInvocations,
+    PipelineCounter::TessellationEvaluationShaderInvocations,
+    PipelineCounter::ClippingInvocations,
+    PipelineCounter::ClippingPrimitives,
+    PipelineCounter::FragmentShaderInvocations,
+    PipelineCounter::FragmentsPassed,
+    PipelineCounter::ComputeShaderInvocations,
+];
+
+pub fn metal_statistics(values: &[u64; 8], kind: ProfileKind) -> Vec<CounterValue> {
+    match kind {
+        ProfileKind::Draw => METAL_STATISTICS[..7]
+            .iter()
+            .zip(values[..7].iter())
+            .map(|(counter, value)| CounterValue::new(*counter, *value))
+            .collect(),
+        ProfileKind::Dispatch => vec![CounterValue::new(
+            PipelineCounter::ComputeShaderInvocations,
+            values[7],
+        )],
+        ProfileKind::Pass | ProfileKind::Copy | ProfileKind::Clear => Vec::new(),
+    }
+}
+
+pub fn pipeline_statistics(values: &[u64; 11], kind: ProfileKind) -> Vec<CounterValue> {
+    match kind {
+        ProfileKind::Draw => PIPELINE_STATISTICS[..10]
+            .iter()
+            .zip(values[..10].iter())
+            .map(|(counter, value)| CounterValue::new(*counter, *value))
+            .collect(),
+        ProfileKind::Dispatch => vec![CounterValue::new(
+            PipelineCounter::ComputeShaderInvocations,
+            values[10],
+        )],
+        ProfileKind::Pass | ProfileKind::Copy | ProfileKind::Clear => Vec::new(),
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -305,6 +411,7 @@ mod tests {
                 pass: None,
                 label: "pass".to_owned(),
                 nanos: Some(100.0),
+                counters: Vec::new(),
             },
             ProfileSpan {
                 event: 2,
@@ -313,6 +420,7 @@ mod tests {
                 pass: Some(1),
                 label: "draw".to_owned(),
                 nanos: Some(60.0),
+                counters: Vec::new(),
             },
             ProfileSpan {
                 event: 3,
@@ -321,6 +429,7 @@ mod tests {
                 pass: None,
                 label: "copy".to_owned(),
                 nanos: Some(30.0),
+                counters: Vec::new(),
             },
             ProfileSpan {
                 event: 4,
@@ -329,9 +438,38 @@ mod tests {
                 pass: None,
                 label: "clear".to_owned(),
                 nanos: None,
+                counters: Vec::new(),
             },
         ]);
         assert_eq!(profile.measured, 3);
         assert_eq!(profile.total_nanos, 130.0);
+    }
+
+    #[test]
+    fn pipeline_statistics_select_graphics_and_compute_counters() {
+        let values = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        let draw = pipeline_statistics(&values, ProfileKind::Draw);
+        assert_eq!(draw.len(), 10);
+        for (index, counter) in draw.iter().enumerate() {
+            assert_eq!(counter.counter, PIPELINE_STATISTICS[index]);
+            assert_eq!(counter.value, values[index]);
+        }
+        assert_eq!(
+            pipeline_statistics(&values, ProfileKind::Dispatch),
+            vec![CounterValue::new(
+                PipelineCounter::ComputeShaderInvocations,
+                11
+            )]
+        );
+        assert!(pipeline_statistics(&values, ProfileKind::Pass).is_empty());
+        let metal = [1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(metal_statistics(&metal, ProfileKind::Draw).len(), 7);
+        assert_eq!(
+            metal_statistics(&metal, ProfileKind::Dispatch),
+            vec![CounterValue::new(
+                PipelineCounter::ComputeShaderInvocations,
+                8
+            )]
+        );
     }
 }

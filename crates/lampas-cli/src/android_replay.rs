@@ -319,11 +319,17 @@ impl Plan {
                     builder.arg(format!("{event}:{}={remote}", id.raw()));
                 }
             }
-            crate::Command::Profile { validate, json, .. } => {
+            crate::Command::Profile {
+                validate,
+                counters,
+                json,
+                ..
+            } => {
                 builder.arg("profile");
                 builder.arg(capture_remote);
                 builder.frame(frame);
                 builder.flag(*validate, "--validate");
+                builder.flag(*counters, "--counters");
                 builder.flag(*json, "--json");
             }
             crate::Command::Geometry {
@@ -2174,7 +2180,7 @@ mod tests {
         let capture = capture_fixture(&directory);
         let apk = apk_fixture(&directory);
         let capture_text = capture.display().to_string();
-        let parsed = command(&["lampas", "profile", &capture_text]);
+        let parsed = command(&["lampas", "profile", &capture_text, "--counters"]);
         let mut fake = FakeAdb::new();
         fake.run_stdout = "gpu total=1us\n".to_owned();
         let result = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk)
@@ -2182,6 +2188,10 @@ mod tests {
         assert_eq!(result, "gpu total=1us\n");
         let executed = fake.executed.borrow().clone().expect("helper executed");
         assert_eq!(executed[0], "profile");
+        assert!(
+            executed.iter().any(|argument| argument == "--counters"),
+            "{executed:?}"
+        );
         assert!(
             executed[1].starts_with(HELPER_FILES) && executed[1].ends_with("-capture.lcap"),
             "{executed:?}"

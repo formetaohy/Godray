@@ -293,8 +293,9 @@ pub fn profile(
     capture: &file::Capture,
     frame: u32,
     validate: bool,
+    counters: bool,
 ) -> Result<Profile, file::Error> {
-    runtime::profile(capture, frame, validate)
+    runtime::profile(capture, frame, validate, counters)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -302,6 +303,7 @@ pub fn profile(
     _capture: &file::Capture,
     _frame: u32,
     _validate: bool,
+    _counters: bool,
 ) -> Result<Profile, file::Error> {
     Err(file::Error::Metal(
         "Metal profile is only available on macOS".to_owned(),

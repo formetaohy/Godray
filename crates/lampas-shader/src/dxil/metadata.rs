@@ -145,6 +145,7 @@ pub struct DxilMetadata {
     pub samplers: Vec<SamplerResource>,
     pub structs: Vec<StructAnnotation>,
     pub nodes: Vec<NodeReflection>,
+    pub linalg_matrices: Vec<crate::dxil::linalg::MatrixType>,
 }
 
 fn tags(module: &Module, index: u64) -> Vec<(i64, u64)> {
@@ -574,6 +575,38 @@ fn sampler_resources(module: &Module) -> Vec<SamplerResource> {
     out
 }
 
+fn linalg_matrices(module: &Module) -> Vec<crate::dxil::linalg::MatrixType> {
+    let mut out = Vec::new();
+    for tuple in module.named("dx.targetTypes") {
+        let Some(node) = module.md_node(u64::from(tuple)) else {
+            continue;
+        };
+        if node.len() < 6 {
+            continue;
+        }
+        let (Some(component), Some(rows), Some(columns), Some(usage), Some(scope)) = (
+            module.md_int(node[1]),
+            module.md_int(node[2]),
+            module.md_int(node[3]),
+            module.md_int(node[4]),
+            module.md_int(node[5]),
+        ) else {
+            continue;
+        };
+        let entry = crate::dxil::linalg::MatrixType {
+            component: component as u32,
+            rows: rows as u32,
+            columns: columns as u32,
+            usage: usage as u32,
+            scope: scope as u32,
+        };
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
 pub fn decode(module: &Module) -> Result<DxilMetadata> {
     Ok(DxilMetadata {
         validator: validator_version(module),
@@ -585,6 +618,7 @@ pub fn decode(module: &Module) -> Result<DxilMetadata> {
         samplers: sampler_resources(module),
         structs: type_annotations(module),
         nodes: node_reflections(module),
+        linalg_matrices: linalg_matrices(module),
     })
 }
 
@@ -629,6 +663,22 @@ pub fn scalar_for(comp_type: i64) -> Option<ScalarType> {
         COMP_TYPE_F64 => ScalarType {
             kind: ScalarKind::Float,
             width: 64,
+        },
+        19 => ScalarType {
+            kind: ScalarKind::SignedInt,
+            width: 8,
+        },
+        20 => ScalarType {
+            kind: ScalarKind::UnsignedInt,
+            width: 8,
+        },
+        21 | 22 => ScalarType {
+            kind: ScalarKind::Float,
+            width: 8,
+        },
+        23 => ScalarType {
+            kind: ScalarKind::Float,
+            width: 16,
         },
         _ => return None,
     })

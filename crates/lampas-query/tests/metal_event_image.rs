@@ -202,18 +202,22 @@ fn metal_profile_report_renders_gpu_timestamps_by_event() {
             lampas_model::profile::ProfileSample {
                 event: 1,
                 nanos: Some(100.0),
+                counters: Vec::new(),
             },
             lampas_model::profile::ProfileSample {
                 event: 2,
                 nanos: Some(60.0),
+                counters: Vec::new(),
             },
             lampas_model::profile::ProfileSample {
                 event: 5,
                 nanos: Some(30.0),
+                counters: Vec::new(),
             },
             lampas_model::profile::ProfileSample {
                 event: 6,
                 nanos: None,
+                counters: Vec::new(),
             },
         ]),
     };

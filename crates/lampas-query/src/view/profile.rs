@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
 use crate::view::ValidationView;
@@ -20,6 +22,8 @@ pub struct ProfileSpanView {
     pub nanos: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share: Option<f64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub counters: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -45,6 +49,11 @@ impl GpuProfileView {
                     .nanos
                     .filter(|_| profile.total_nanos > 0.0)
                     .map(|nanos| nanos / profile.total_nanos * 100.0),
+                counters: span
+                    .counters
+                    .iter()
+                    .map(|counter| (counter.counter.name().to_owned(), counter.value))
+                    .collect(),
             })
             .collect();
         Self {
@@ -120,7 +129,7 @@ impl ProfileView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lampas_model::profile::{GpuProfile, ProfileKind, ProfileSpan};
+    use lampas_model::profile::{CounterValue, GpuProfile, ProfileKind, ProfileSpan};
 
     #[test]
     fn profile_view_reports_phases_spans_and_validation() {
@@ -132,6 +141,7 @@ mod tests {
                 pass: None,
                 label: "pass".to_owned(),
                 nanos: Some(100.0),
+                counters: Vec::new(),
             },
             ProfileSpan {
                 event: 2,
@@ -140,6 +150,10 @@ mod tests {
                 pass: Some(1),
                 label: "draw".to_owned(),
                 nanos: Some(60.0),
+                counters: vec![CounterValue::new(
+                    lampas_model::profile::PipelineCounter::FragmentShaderInvocations,
+                    128,
+                )],
             },
             ProfileSpan {
                 event: 3,
@@ -148,6 +162,7 @@ mod tests {
                 pass: None,
                 label: "copy".to_owned(),
                 nanos: None,
+                counters: Vec::new(),
             },
         ]);
         let view = ProfileView::new(
@@ -175,6 +190,11 @@ mod tests {
         assert_eq!(json["gpu"]["spans"][0]["kind"], "pass");
         assert_eq!(json["gpu"]["spans"][1]["pass"], 1);
         assert_eq!(json["gpu"]["spans"][1]["nanos"], 60.0);
+        assert_eq!(
+            json["gpu"]["spans"][1]["counters"]["fragment shader invocations"],
+            128
+        );
+        assert!(json["gpu"]["spans"][0].get("counters").is_none());
         assert!(json["gpu"]["spans"][2]["nanos"].is_null());
         let gpu_only = ProfileView::gpu_only(7, &gpu);
         let json = serde_json::to_value(&gpu_only).unwrap();

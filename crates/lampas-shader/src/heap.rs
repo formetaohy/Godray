@@ -4,6 +4,7 @@ use rspirv::dr::{Instruction, Module};
 use rspirv::spirv::{BuiltIn, Op, StorageClass};
 
 use crate::binding::{BindingKind, WriteMode};
+use crate::cooperative;
 use crate::layout::LayoutType;
 use crate::reflect::LayoutBuilder;
 use crate::rewrite::{ConstantIndex, DecorationIndex, TypeIndex, TypeNode, id_ref};
@@ -620,6 +621,7 @@ impl<'a> Collector<'a> {
                 && opcode != Op::ImageWrite
                 && opcode != Op::SampledImage
                 && !is_atomic_opcode(opcode)
+                && !cooperative::is_memory_opcode(opcode)
                 && !allowed_pointer_ops.contains(&opcode)
             {
                 for id in id_operands(instruction) {
@@ -660,6 +662,27 @@ impl<'a> Collector<'a> {
                 | Op::Phi
                 | Op::Select
                 | Op::FunctionCall => {}
+                opcode if cooperative::is_memory_opcode(opcode) => {
+                    for operand in cooperative::memory_operands(opcode) {
+                        if let Some(pointer) =
+                            instruction.operands.get(operand.index).and_then(id_ref)
+                        {
+                            self.record_pointer_access(
+                                pointer,
+                                None,
+                                if cooperative::is_accumulate(opcode) && operand.index == 0 {
+                                    WriteState::AtomicCommutative
+                                } else if operand.write {
+                                    WriteState::General
+                                } else if operand.read {
+                                    WriteState::None
+                                } else {
+                                    continue;
+                                },
+                            );
+                        }
+                    }
+                }
                 opcode if is_atomic_opcode(opcode) => self.record_atomic(instruction),
                 _ => {}
             }

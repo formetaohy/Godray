@@ -34,6 +34,7 @@ pub fn history(capture: &Capture, args: Args) -> Result<HistoryReport, Error> {
         compare: false,
         validate: args.validate,
         profile: false,
+        profile_counters: false,
         boundary: None,
         target: None,
         frame: Some(args.frame),
@@ -256,6 +257,7 @@ fn read_group(
             compare: false,
             validate: options.validate,
             profile: false,
+            profile_counters: false,
             boundary: Some(Boundary {
                 event,
                 depth,
@@ -294,6 +296,7 @@ fn read_writer(
             compare: false,
             validate: options.validate,
             profile: false,
+            profile_counters: false,
             boundary: Some(Boundary {
                 event: writer.event,
                 depth: writer.depth,

@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use rspirv::dr::Instruction;
 use rspirv::spirv::{Decoration, Op, StorageClass};
 
+use crate::cooperative;
 use crate::rewrite::{DecorationIndex, TypeIndex, TypeNode, id_ref, load_compatible_module};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -378,6 +379,34 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
                     record(&origins, pointer, true, &mut reads);
                 }
             }
+            opcode if cooperative::is_memory_opcode(opcode) => {
+                for operand in cooperative::memory_operands(opcode) {
+                    let Some(pointer) = instruction.operands.get(operand.index).and_then(id_ref)
+                    else {
+                        continue;
+                    };
+                    let has_pointer = origins
+                        .get(&pointer)
+                        .is_some_and(|entries| entries.iter().any(|(_, pointer)| *pointer));
+                    if has_pointer {
+                        if operand.read {
+                            record(&origins, pointer, true, &mut reads);
+                        }
+                        if operand.write {
+                            record(&origins, pointer, true, &mut writes);
+                        }
+                    } else if pointer_storage.get(&pointer).is_some_and(|storage| {
+                        matches!(
+                            storage,
+                            StorageClass::StorageBuffer
+                                | StorageClass::Uniform
+                                | StorageClass::UniformConstant
+                        )
+                    }) {
+                        incomplete = true;
+                    }
+                }
+            }
             opcode if is_atomic_opcode(opcode) => {
                 if let Some(pointer) = instruction.operands.first().and_then(id_ref) {
                     if opcode == Op::AtomicLoad {
@@ -592,6 +621,16 @@ fn propagate(
             add_origins(origins, result_id, incoming)
         }
         Op::Load => {
+            let Some(pointer) = instruction.operands.first().and_then(id_ref) else {
+                return false;
+            };
+            let incoming: Vec<(u32, bool)> = origins_of(origins, pointer)
+                .into_iter()
+                .map(|(variable, _)| (variable, false))
+                .collect();
+            add_origins(origins, result_id, incoming)
+        }
+        opcode if cooperative::is_load(opcode) => {
             let Some(pointer) = instruction.operands.first().and_then(id_ref) else {
                 return false;
             };

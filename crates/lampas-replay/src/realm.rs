@@ -5,7 +5,7 @@ use ash::vk::{self, Handle};
 use lampas_frame::Capture;
 use lampas_model::vulkan::SamplerCustomBorderColor;
 
-use crate::device::{DevicePlan, Profile};
+use crate::device::{DevicePlan, Profile, Requirements};
 use crate::error::{Error, check};
 
 const BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE: i32 = 1_000_709_002;
@@ -48,6 +48,7 @@ pub struct Realm {
     pub buffer_image_granularity: u64,
     pub timestamp_period: f32,
     pub timestamp_valid_bits: BTreeMap<u32, u32>,
+    pub queue_family_flags: BTreeMap<u32, vk::QueueFlags>,
     pub separate_depth_stencil_layouts: bool,
     pub memory_requirements2: bool,
     pub render_pass2: bool,
@@ -64,7 +65,7 @@ impl Realm {
         instance: &ash::Instance,
         capture: &Capture,
         device_index: usize,
-        probe_features: bool,
+        requirements: Requirements,
         warnings: &mut Vec<String>,
     ) -> Result<Self, Error> {
         let plan = DevicePlan::of(capture, device_index)?;
@@ -87,7 +88,7 @@ impl Realm {
             &plan,
             &selected,
             assigned[0].primary,
-            probe_features,
+            requirements,
         )?;
         warnings.extend(realm.warnings.iter().cloned());
         Ok(realm)
@@ -99,7 +100,7 @@ impl Realm {
         plan: &DevicePlan,
         physical_devices: &[vk::PhysicalDevice],
         primary: usize,
-        probe_features: bool,
+        requirements: Requirements,
     ) -> Result<Self, Error> {
         let Some(&physical) = physical_devices.get(primary) else {
             return Err(Error::NoPhysicalDevice);
@@ -109,8 +110,11 @@ impl Realm {
         }
         let device_index = plan.device_index;
         let mut profile = plan.profile.clone();
-        if probe_features {
+        if requirements.probe_features {
             profile.require_probe_features();
+        }
+        if requirements.profile_counters {
+            profile.require_pipeline_statistics_query();
         }
         profile.require_timeline_semaphore();
         trace(&format!("device {device_index} physical selected"));
@@ -414,6 +418,10 @@ impl Realm {
                 )
             })
             .collect();
+        let queue_family_flags: BTreeMap<u32, vk::QueueFlags> = families
+            .keys()
+            .map(|family| (*family, family_properties[*family as usize].queue_flags))
+            .collect();
         let acceleration = ash::khr::acceleration_structure::Device::new(instance, &device);
         let ray_tracing = ash::khr::ray_tracing_pipeline::Device::new(instance, &device);
         let nv_ray_tracing = ash::nv::ray_tracing::Device::new(instance, &device);
@@ -467,6 +475,7 @@ impl Realm {
             buffer_image_granularity,
             timestamp_period,
             timestamp_valid_bits,
+            queue_family_flags,
             separate_depth_stencil_layouts: profile.separate_depth_stencil_layouts(),
             memory_requirements2: profile.memory_requirements2(),
             render_pass2: profile.render_pass2(),

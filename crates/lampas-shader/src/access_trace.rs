@@ -4,6 +4,7 @@ use rspirv::dr::{Block, Function, Instruction, Operand};
 use rspirv::spirv::{Decoration, MemoryAccess, MemorySemantics, Op, Scope, StorageClass, Word};
 
 use crate::access::{Binding, BindingAccess, BindingClass};
+use crate::cooperative;
 use crate::error::{Error, Result};
 use crate::reflect::ShaderStage;
 use crate::rewrite::{
@@ -387,29 +388,30 @@ fn index_operand(
 }
 
 fn propagation_opcode(opcode: Op) -> bool {
-    matches!(
-        opcode,
-        Op::AccessChain
-            | Op::InBoundsAccessChain
-            | Op::PtrAccessChain
-            | Op::InBoundsPtrAccessChain
-            | Op::UntypedAccessChainKHR
-            | Op::UntypedInBoundsAccessChainKHR
-            | Op::UntypedPtrAccessChainKHR
-            | Op::UntypedInBoundsPtrAccessChainKHR
-            | Op::CopyObject
-            | Op::Bitcast
-            | Op::Load
-            | Op::Phi
-            | Op::Select
-            | Op::SampledImage
-            | Op::Image
-            | Op::FunctionCall
-            | Op::ReturnValue
-            | Op::BufferPointerEXT
-            | Op::ImageTexelPointer
-            | Op::UntypedImageTexelPointerEXT
-    )
+    cooperative::is_load(opcode)
+        || matches!(
+            opcode,
+            Op::AccessChain
+                | Op::InBoundsAccessChain
+                | Op::PtrAccessChain
+                | Op::InBoundsPtrAccessChain
+                | Op::UntypedAccessChainKHR
+                | Op::UntypedInBoundsAccessChainKHR
+                | Op::UntypedPtrAccessChainKHR
+                | Op::UntypedInBoundsPtrAccessChainKHR
+                | Op::CopyObject
+                | Op::Bitcast
+                | Op::Load
+                | Op::Phi
+                | Op::Select
+                | Op::SampledImage
+                | Op::Image
+                | Op::FunctionCall
+                | Op::ReturnValue
+                | Op::BufferPointerEXT
+                | Op::ImageTexelPointer
+                | Op::UntypedImageTexelPointerEXT
+        )
 }
 
 fn compute_origins(
@@ -545,6 +547,20 @@ fn compute_origins(
                             changed |= add_origins(&mut origins, result_id, incoming);
                         }
                         Op::Load => {
+                            let Some(pointer) = instruction.operands.first().and_then(id_ref)
+                            else {
+                                continue;
+                            };
+                            let incoming: Vec<Origin> = origins_of(&origins, pointer)
+                                .into_iter()
+                                .map(|origin| Origin {
+                                    pointer: false,
+                                    ..origin
+                                })
+                                .collect();
+                            changed |= add_origins(&mut origins, result_id, incoming);
+                        }
+                        opcode if cooperative::is_load(opcode) => {
                             let Some(pointer) = instruction.operands.first().and_then(id_ref)
                             else {
                                 continue;
@@ -749,6 +765,18 @@ fn type_size(
             end
         }
         TypeNode::Pointer { .. } => 8,
+        TypeNode::CooperativeVector { component, count } => {
+            type_size(types, decorations, constants, *component, depth + 1)?
+                .checked_mul(u64::from(*count))?
+        }
+        TypeNode::CooperativeMatrix {
+            component,
+            rows,
+            columns,
+            ..
+        } => type_size(types, decorations, constants, *component, depth + 1)?
+            .checked_mul(u64::from(*rows))?
+            .checked_mul(u64::from(*columns))?,
         _ => return None,
     })
 }
@@ -1004,6 +1032,29 @@ fn collect_sites(
                             true,
                             BindingAccess::from_bools(true, false),
                         );
+                    }
+                    opcode if cooperative::is_memory_opcode(opcode) => {
+                        for operand in cooperative::memory_operands(opcode) {
+                            let pointer = instruction.operands.get(operand.index).and_then(id_ref);
+                            let access = BindingAccess::from_bools(operand.read, operand.write);
+                            emit_binding_sites(
+                                &mut emissions,
+                                origins,
+                                descriptors,
+                                pointer,
+                                true,
+                                access,
+                            );
+                            emit_address_site(
+                                &mut emissions,
+                                types,
+                                decorations,
+                                constants,
+                                values,
+                                pointer,
+                                access,
+                            );
+                        }
                     }
                     opcode if is_atomic_opcode(opcode) => {
                         let read = opcode == Op::AtomicLoad;

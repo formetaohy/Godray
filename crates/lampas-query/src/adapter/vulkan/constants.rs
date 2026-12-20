@@ -545,6 +545,7 @@ pub fn constants_report_with_dynamic(
                 compare: false,
                 validate: false,
                 profile: false,
+                profile_counters: false,
                 boundary: Some(lampas_replay::Boundary {
                     event: event_id,
                     depth: event.depth,

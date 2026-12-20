@@ -167,6 +167,7 @@ pub struct LibraryReflection {
     pub resources: Vec<rdat::Resource>,
     pub functions: Vec<rdat::Function>,
     pub subobjects: Vec<rdat::Subobject>,
+    pub linear_algebra: rdat::LinearAlgebraTables,
 }
 
 pub fn parse_runtime_data(code: &[u8]) -> Result<Option<RuntimeData>> {
@@ -535,5 +536,6 @@ pub fn library_reflection(code: &[u8], stage: ShaderStage) -> Result<Option<Libr
         resources: data.resources,
         functions: data.functions,
         subobjects: data.subobjects,
+        linear_algebra: data.linear_algebra,
     }))
 }

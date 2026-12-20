@@ -6,7 +6,7 @@ use std::mem::ManuallyDrop;
 use lampas_core::ObjectId;
 use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
-use lampas_model::profile::{ProfileCommand, ProfileSample};
+use lampas_model::profile::{ProfileCommand, ProfileKind, ProfileSample};
 use lampas_shader::trace::{Invocation, TraceStage};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL, D3D_PRIMITIVE_TOPOLOGY};
@@ -92,11 +92,24 @@ struct ProfileSlot {
     frequency: u64,
 }
 
+struct ProfileCounterSlot {
+    query: u32,
+    kind: ProfileKind,
+}
+
+struct D3d12ProfileCounters {
+    heap: ID3D12QueryHeap,
+    readback: ID3D12Resource,
+    queries: BTreeMap<u32, ProfileCounterSlot>,
+    count: u32,
+}
+
 struct D3d12Profiler {
     heap: ID3D12QueryHeap,
     readback: ID3D12Resource,
     writes: BTreeMap<u32, ProfileWrite>,
     slots: Vec<ProfileSlot>,
+    counters: Option<D3d12ProfileCounters>,
 }
 
 #[derive(Default)]
@@ -10069,6 +10082,8 @@ fn run_commands_until(
                 apply_initial_state_override(state, &list)?;
                 let mut profile_first: Option<u32> = None;
                 let mut profile_end = 0u32;
+                let mut counter_first: Option<u32> = None;
+                let mut counter_end = 0u32;
                 for command in commands.iter().take(allowed) {
                     event += 1;
                     if state
@@ -10133,8 +10148,44 @@ fn run_commands_until(
                         profile_first = Some(profile_first.map_or(query, |first| first.min(query)));
                         profile_end = profile_end.max(query + 1);
                     }
+                    let counter_query = state
+                        .profile
+                        .as_ref()
+                        .and_then(|profile| profile.counters.as_ref())
+                        .and_then(|counters| counters.queries.get(&event))
+                        .map(|slot| slot.query);
+                    if let Some(query) = counter_query
+                        && let Some(counters) = state
+                            .profile
+                            .as_ref()
+                            .and_then(|profile| profile.counters.as_ref())
+                    {
+                        unsafe {
+                            list.BeginQuery(
+                                &counters.heap,
+                                D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+                                query,
+                            )
+                        };
+                        counter_first = Some(counter_first.map_or(query, |first| first.min(query)));
+                        counter_end = counter_end.max(query + 1);
+                    }
                     if !mesh_handled {
                         record_command(state, &list, command)?;
+                    }
+                    if let Some(query) = counter_query
+                        && let Some(counters) = state
+                            .profile
+                            .as_ref()
+                            .and_then(|profile| profile.counters.as_ref())
+                    {
+                        unsafe {
+                            list.EndQuery(
+                                &counters.heap,
+                                D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+                                query,
+                            )
+                        };
                     }
                     if let Some((query, kind)) = instrument {
                         let instrumentation = state
@@ -10174,6 +10225,28 @@ fn run_commands_until(
                                 count,
                                 &profile.readback,
                                 u64::from(first) * 8,
+                            )
+                        };
+                    }
+                }
+                if let Some(first) = counter_first
+                    && let Some(counters) = state
+                        .profile
+                        .as_ref()
+                        .and_then(|profile| profile.counters.as_ref())
+                {
+                    let count = counter_end.saturating_sub(first);
+                    if count > 0 {
+                        let stride =
+                            std::mem::size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>() as u64;
+                        unsafe {
+                            list.ResolveQueryData(
+                                &counters.heap,
+                                D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+                                first,
+                                count,
+                                &counters.readback,
+                                u64::from(first) * stride,
                             )
                         };
                     }
@@ -11237,6 +11310,7 @@ fn plan_profile(
     capture: &Capture,
     frame_entry: &Frame,
     device: &ID3D12Device,
+    counters: bool,
 ) -> Result<Option<D3d12Profiler>, Error> {
     struct PendingPass {
         start: u32,
@@ -11244,6 +11318,8 @@ fn plan_profile(
     }
     let mut writes = BTreeMap::new();
     let mut slots = Vec::new();
+    let mut counter_slots = BTreeMap::new();
+    let mut next_counters = 0u32;
     let mut pending_passes: BTreeMap<u32, PendingPass> = BTreeMap::new();
     let mut passes: Vec<u32> = Vec::new();
     let mut next = 0u32;
@@ -11267,7 +11343,7 @@ fn plan_profile(
                 continue;
             };
             match command_kind {
-                ProfileCommand::Action(_) => {
+                ProfileCommand::Action(kind) => {
                     let start = next;
                     next = next.checked_add(2).ok_or_else(|| {
                         Error::Windows("Direct3D 12 profile query count exceeds u32".to_owned())
@@ -11285,6 +11361,18 @@ fn plan_profile(
                         end: start + 1,
                         frequency: queue_info.timestamp_frequency,
                     });
+                    if counters
+                        && matches!(kind, ProfileKind::Draw | ProfileKind::Dispatch)
+                        && queue_info.desc.queue_type == 0
+                    {
+                        let query = next_counters;
+                        next_counters = next_counters.checked_add(1).ok_or_else(|| {
+                            Error::Windows(
+                                "Direct3D 12 profile counter count exceeds u32".to_owned(),
+                            )
+                        })?;
+                        counter_slots.insert(event, ProfileCounterSlot { query, kind });
+                    }
                 }
                 ProfileCommand::PassBegin => {
                     if let md::Command::BeginRenderPass { flags, .. } = command
@@ -11369,11 +11457,42 @@ fn plan_profile(
         u64::from(next) * 8,
         D3D12_RESOURCE_STATE_COPY_DEST,
     )?;
+    let counters = if counter_slots.is_empty() {
+        None
+    } else {
+        let desc = D3D12_QUERY_HEAP_DESC {
+            Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,
+            Count: next_counters,
+            NodeMask: 0,
+        };
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        unsafe { device.CreateQueryHeap(&desc, &mut heap) }
+            .map_err(windows_error("CreateQueryHeap"))?;
+        let heap = heap.ok_or_else(|| {
+            Error::Windows(
+                "Direct3D 12 profile CreateQueryHeap returned no counter heap".to_owned(),
+            )
+        })?;
+        let stride = std::mem::size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>() as u64;
+        let readback = create_buffer(
+            device,
+            md::HeapType::Readback,
+            u64::from(next_counters) * stride,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )?;
+        Some(D3d12ProfileCounters {
+            heap,
+            readback,
+            queries: counter_slots,
+            count: next_counters,
+        })
+    };
     Ok(Some(D3d12Profiler {
         heap,
         readback,
         writes,
         slots,
+        counters,
     }))
 }
 
@@ -11393,6 +11512,14 @@ fn finish_profile(state: &mut ReplayState) -> Result<Option<Vec<ProfileSample>>,
         let bytes = data.get(offset..offset + 8)?;
         Some(u64::from_le_bytes(bytes.try_into().ok()?))
     };
+    let stride = std::mem::size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>() as u64;
+    let counter_data = match &profile.counters {
+        Some(counters) if counters.count != 0 => Some(map_read(
+            &counters.readback,
+            u64::from(counters.count) * stride,
+        )?),
+        _ => None,
+    };
     let mut samples = Vec::with_capacity(profile.slots.len());
     for slot in &profile.slots {
         let nanos = match (read(slot.start), read(slot.end)) {
@@ -11401,9 +11528,36 @@ fn finish_profile(state: &mut ReplayState) -> Result<Option<Vec<ProfileSample>>,
             }
             _ => None,
         };
+        let counters = match (
+            counter_data.as_deref(),
+            profile
+                .counters
+                .as_ref()
+                .and_then(|counters| counters.queries.get(&slot.event)),
+        ) {
+            (Some(bytes), Some(counter)) => {
+                let stride = stride as usize;
+                let start = counter.query as usize * stride;
+                match bytes.get(start..start + stride) {
+                    Some(entry) => {
+                        let mut values = [0u64; 11];
+                        for (index, value) in values.iter_mut().enumerate() {
+                            let offset = index * 8;
+                            *value = u64::from_le_bytes(
+                                entry[offset..offset + 8].try_into().expect("eight bytes"),
+                            );
+                        }
+                        lampas_model::profile::pipeline_statistics(&values, counter.kind)
+                    }
+                    None => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
         samples.push(ProfileSample {
             event: slot.event,
             nanos,
+            counters,
         });
     }
     Ok(Some(samples))
@@ -11553,7 +11707,12 @@ pub fn instrumentation(
     Ok(report)
 }
 
-pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile, Error> {
+pub fn profile(
+    capture: &Capture,
+    frame: u32,
+    validate: bool,
+    counters: bool,
+) -> Result<Profile, Error> {
     let frame_ref = capture.check_replayable(frame)?;
     let total = std::time::Instant::now();
     let phase_start = std::time::Instant::now();
@@ -11567,7 +11726,7 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
     let phase_start = std::time::Instant::now();
     upload_start(&mut state, capture, frame)?;
     let upload_nanos = phase_start.elapsed().as_nanos() as u64;
-    state.profile = plan_profile(capture, frame_ref, &state.device)?;
+    state.profile = plan_profile(capture, frame_ref, &state.device, counters)?;
     let phase_start = std::time::Instant::now();
     run_commands(&mut state, capture, frame, frame_ref)?;
     let samples = finish_profile(&mut state)?;

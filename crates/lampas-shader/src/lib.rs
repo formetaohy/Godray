@@ -3,6 +3,7 @@ pub mod access;
 pub mod access_trace;
 pub mod bda;
 pub mod binding;
+mod cooperative;
 pub mod counts;
 pub mod debug;
 pub mod direct3d;

@@ -463,6 +463,12 @@ const ASTC_DECODE_FEATURES: u32 = 1_000_067_001;
 const ACCELERATION_STRUCTURE_FEATURES: u32 = 1_000_150_013;
 
 #[derive(Clone, Copy, Debug, Default)]
+pub struct Requirements {
+    pub probe_features: bool,
+    pub profile_counters: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub struct FormatCapabilities {
     pub bc: bool,
     pub etc2: bool,
@@ -652,6 +658,13 @@ impl Profile {
         let shader_int64 = std::mem::offset_of!(vk::PhysicalDeviceFeatures, shader_int64) / 4;
         self.core[shader_int64] = 1;
         self.normalize();
+    }
+
+    pub fn require_pipeline_statistics_query(&mut self) {
+        self.core.resize(CORE_WORDS, 0);
+        let pipeline_statistics =
+            std::mem::offset_of!(vk::PhysicalDeviceFeatures, pipeline_statistics_query) / 4;
+        self.core[pipeline_statistics] = 1;
     }
 
     pub fn relax_features(

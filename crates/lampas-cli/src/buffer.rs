@@ -228,6 +228,7 @@ fn vulkan(parameters: &Parameters<'_>, session: &mut Session) -> Result<String, 
                 compare: false,
                 validate: parameters.validate,
                 profile: false,
+                profile_counters: false,
                 boundary: Some(lampas_replay::Boundary {
                     event: event_id,
                     depth: event.depth,

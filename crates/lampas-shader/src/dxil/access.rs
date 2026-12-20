@@ -19,18 +19,35 @@ pub(crate) fn class_of(code: u8) -> BindingClass {
 }
 
 pub(crate) fn is_write_intrinsic(name: &str) -> bool {
-    matches!(
+    super::linalg::is_write_intrinsic(name)
+        || matches!(
+            name,
+            "bufferStore"
+                | "rawBufferStore"
+                | "typedBufferStore"
+                | "textureStore"
+                | "bufferUpdateCounter"
+                | "atomicBinOp"
+                | "atomicCompareExchange"
+                | "atomicCompareExchangeWeak"
+                | "tiledStore"
+        )
+}
+
+pub(crate) fn intrinsic_access(name: &str) -> (bool, bool) {
+    if matches!(
         name,
-        "bufferStore"
-            | "rawBufferStore"
-            | "typedBufferStore"
-            | "textureStore"
-            | "bufferUpdateCounter"
-            | "atomicBinOp"
+        "atomicBinOp"
             | "atomicCompareExchange"
             | "atomicCompareExchangeWeak"
-            | "tiledStore"
-    )
+            | "linAlgMatrixAccumulateToDescriptor"
+            | "linAlgMatrixAccumulateToMemory"
+            | "linAlgVectorAccumulateToDescriptor"
+    ) {
+        return (true, true);
+    }
+    let write = is_write_intrinsic(name);
+    (!write, write)
 }
 
 fn split_top_level(text: &str) -> Vec<String> {
@@ -514,32 +531,32 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
         if handles.is_empty() {
             continue;
         }
-        let write = is_write_intrinsic(name);
+        let (read, write) = intrinsic_access(name);
         for handle in handles {
             if opaque.contains(&handle) {
                 continue;
             }
             let Some(range) = origins.get(&handle).copied() else {
-                if write {
-                    complete = false;
-                }
+                complete = false;
                 continue;
             };
             let span = BindingSpan::new(range.class, range.space, range.lower, range.upper);
             if range.upper == u32::MAX || range.upper.saturating_sub(range.lower) > 4096 {
+                if read {
+                    read_ranges.insert(span);
+                }
                 if write {
                     write_ranges.insert(span);
-                } else {
-                    read_ranges.insert(span);
                 }
                 continue;
             }
             for register in range.lower..=range.upper {
                 let binding = Binding::new(range.class, range.space, register);
+                if read {
+                    reads.insert(binding);
+                }
                 if write {
                     writes.insert(binding);
-                } else {
-                    reads.insert(binding);
                 }
             }
         }

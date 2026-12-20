@@ -88,6 +88,7 @@ pub(crate) fn dispatch(
                 compare: false,
                 validate: *validate,
                 profile: false,
+                profile_counters: false,
                 boundary: Some(lampas_replay::Boundary {
                     event: *event,
                     depth,
@@ -183,6 +184,7 @@ pub(crate) fn dispatch(
                 compare: false,
                 validate: *validate,
                 profile: false,
+                profile_counters: false,
                 boundary: Some(lampas_replay::Boundary {
                     event: *event,
                     depth,

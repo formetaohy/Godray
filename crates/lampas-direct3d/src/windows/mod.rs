@@ -261,6 +261,7 @@ pub fn profile(
     _capture: &crate::file::Capture,
     _frame: u32,
     _validate: bool,
+    _counters: bool,
 ) -> Result<Profile, crate::file::Error> {
     Err(crate::file::Error::Windows(
         "Direct3D 12 replay is only available on Windows".to_owned(),
@@ -288,6 +289,7 @@ pub fn profile_d3d11(
     _capture: &crate::d3d11::Capture,
     _frame: u32,
     _validate: bool,
+    _counters: bool,
 ) -> Result<Profile, crate::file::Error> {
     Err(crate::file::Error::Windows(
         "Direct3D 11 replay is only available on Windows".to_owned(),

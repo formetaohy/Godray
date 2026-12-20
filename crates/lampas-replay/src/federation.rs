@@ -4,7 +4,7 @@ use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 
-use crate::device::DevicePlan;
+use crate::device::{DevicePlan, Requirements};
 use crate::error::Error;
 use crate::realm::Realm;
 
@@ -90,13 +90,13 @@ unsafe extern "system" fn validation_message(
 
 impl Federation {
     pub fn create(capture: &Capture, validate: bool) -> Result<Self, Error> {
-        Self::create_with(capture, validate, false)
+        Self::create_with(capture, validate, Requirements::default())
     }
 
     pub fn create_with(
         capture: &Capture,
         validate: bool,
-        probe_features: bool,
+        requirements: Requirements,
     ) -> Result<Self, Error> {
         if capture.devices.is_empty() {
             return Err(Error::NoDevice);
@@ -104,13 +104,13 @@ impl Federation {
         let plans: Vec<DevicePlan> = (0..capture.devices.len())
             .map(|index| DevicePlan::of(capture, index))
             .collect::<Result<_, Error>>()?;
-        Self::create_planned(&plans, validate, probe_features)
+        Self::create_planned(&plans, validate, requirements)
     }
 
     pub fn create_planned(
         plans: &[DevicePlan],
         validate: bool,
-        probe_features: bool,
+        requirements: Requirements,
     ) -> Result<Self, Error> {
         if plans.is_empty() {
             return Err(Error::NoDevice);
@@ -357,7 +357,7 @@ impl Federation {
                         plan,
                         &selected,
                         primary,
-                        probe_features,
+                        requirements,
                     )
                 }));
             }

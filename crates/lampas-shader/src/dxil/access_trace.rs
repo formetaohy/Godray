@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 use crate::trace::TraceStage;
 
 use super::access::{
-    class_of, global_range, is_write_intrinsic, mentions_op, operand_value, parse_resource_globals,
+    class_of, global_range, intrinsic_access, mentions_op, operand_value, parse_resource_globals,
     parse_resources,
 };
 use super::text::{EntryPoint, ModuleText, function_definition_symbol, split_top_level};
@@ -539,8 +539,8 @@ fn collect_sites(
             ) {
                 continue;
             }
-            let write = is_write_intrinsic(&base);
-            let access = BindingAccess::from_bools(!write, write);
+            let (read, write) = intrinsic_access(&base);
+            let access = BindingAccess::from_bools(read, write);
             let before = writer.site;
             let mut seen = BTreeSet::new();
             for arg in &args {

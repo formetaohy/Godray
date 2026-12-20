@@ -1489,6 +1489,8 @@ enum Command {
         capture: PathBuf,
         #[arg(long, help = "Enable the validation layer during replay")]
         validate: bool,
+        #[arg(long, help = "Measure pipeline statistics counters alongside GPU time")]
+        counters: bool,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
         #[command(flatten)]
@@ -2660,6 +2662,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 compare: !no_compare,
                 validate,
                 profile: false,
+                profile_counters: false,
                 boundary,
                 target: Some(readback),
                 frame: Some(index),
@@ -2672,7 +2675,11 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 std::thread::scope(|scope| -> Result<lampas_replay::Federation, Error> {
                     let plans_ref = &plans;
                     let federation_thread = scope.spawn(|| {
-                        lampas_replay::Federation::create_planned(plans_ref, validate, false)
+                        lampas_replay::Federation::create_planned(
+                            plans_ref,
+                            validate,
+                            Default::default(),
+                        )
                     });
                     let attach_result = data.attach_content(&capture, |frame, id, stage| {
                         frame == index
@@ -2884,6 +2891,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         Command::Profile {
             capture,
             validate,
+            counters,
             json,
             ..
         } => {
@@ -2899,6 +2907,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     compare: false,
                     validate,
                     profile: true,
+                    profile_counters: counters,
                     boundary: None,
                     target: None,
                     frame: Some(index),

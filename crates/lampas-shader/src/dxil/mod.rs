@@ -2,6 +2,7 @@ mod access;
 pub mod access_trace;
 pub mod bitcode;
 pub mod counts;
+pub mod linalg;
 pub mod meshout;
 pub mod message;
 pub mod metadata;

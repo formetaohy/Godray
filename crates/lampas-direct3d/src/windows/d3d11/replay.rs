@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use lampas_core::ObjectId;
 use lampas_model::direct3d11 as md;
-use lampas_model::profile::ProfileSample;
+use lampas_model::profile::{ProfileKind, ProfileSample, pipeline_statistics};
 use windows::Win32::Foundation::{HANDLE, HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_PRIMITIVE_TOPOLOGY,
@@ -492,23 +492,49 @@ pub(super) struct SceneVertexMirror {
     pub(super) alternate: ID3D11VertexShader,
 }
 
+struct SceneProfileEvent {
+    start: ID3D11Query,
+    end: ID3D11Query,
+    counters: Option<(ID3D11Query, ProfileKind)>,
+}
+
 struct SceneProfile {
-    events: BTreeMap<u32, (ID3D11Query, ID3D11Query)>,
+    events: BTreeMap<u32, SceneProfileEvent>,
     disjoint: ID3D11Query,
 }
 
 fn create_scene_profile(
     scene: &Scene,
     commands: &[md::Command],
+    counters: bool,
 ) -> Result<Option<SceneProfile>, Error> {
     let mut events = BTreeMap::new();
     for (index, command) in commands.iter().enumerate() {
-        if lampas_model::profile::direct3d11_command(command).is_none() {
+        let Some(kind) = lampas_model::profile::direct3d11_command(command) else {
             continue;
-        }
+        };
         let start = create_query(&scene.device, D3D11_QUERY_TIMESTAMP, "profile")?;
         let end = create_query(&scene.device, D3D11_QUERY_TIMESTAMP, "profile")?;
-        events.insert(index as u32 + 1, (start, end));
+        let counters = if counters && matches!(kind, ProfileKind::Draw | ProfileKind::Dispatch) {
+            Some((
+                create_query(
+                    &scene.device,
+                    D3D11_QUERY_PIPELINE_STATISTICS,
+                    "profile pipeline statistics",
+                )?,
+                kind,
+            ))
+        } else {
+            None
+        };
+        events.insert(
+            index as u32 + 1,
+            SceneProfileEvent {
+                start,
+                end,
+                counters,
+            },
+        );
     }
     if events.is_empty() {
         return Ok(None);
@@ -532,17 +558,39 @@ fn finish_scene_profile(
         wait_query(context, &profile.disjoint, "profile timestamp")?;
     let valid = !disjoint.Disjoint.as_bool() && disjoint.Frequency != 0;
     let mut samples = Vec::with_capacity(profile.events.len());
-    for (event, (start, end)) in &profile.events {
+    for (event, entry) in &profile.events {
         let nanos = if valid {
-            let start = wait_query::<u64>(context, start, "profile timestamp")?;
-            let end = wait_query::<u64>(context, end, "profile timestamp")?;
+            let start = wait_query::<u64>(context, &entry.start, "profile timestamp")?;
+            let end = wait_query::<u64>(context, &entry.end, "profile timestamp")?;
             Some(end.saturating_sub(start) as f64 * 1_000_000_000.0 / disjoint.Frequency as f64)
         } else {
             None
         };
+        let counters = match &entry.counters {
+            Some((query, kind)) => {
+                let data: D3D11_QUERY_DATA_PIPELINE_STATISTICS =
+                    wait_query(context, query, "profile pipeline statistics")?;
+                let values = [
+                    data.IAVertices,
+                    data.IAPrimitives,
+                    data.VSInvocations,
+                    data.GSInvocations,
+                    data.GSPrimitives,
+                    data.CInvocations,
+                    data.CPrimitives,
+                    data.PSInvocations,
+                    data.HSInvocations,
+                    data.DSInvocations,
+                    data.CSInvocations,
+                ];
+                pipeline_statistics(&values, *kind)
+            }
+            None => Vec::new(),
+        };
         samples.push(ProfileSample {
             event: *event,
             nanos,
+            counters,
         });
     }
     Ok(Some(samples))
@@ -4069,10 +4117,19 @@ impl Scene {
                 self.profile
                     .as_ref()
                     .and_then(|profile| profile.events.get(&event))
-                    .map(|(start, end)| {
-                        unsafe { (vtable.End)(context_raw, Interface::as_raw(start)) };
-                        end_query_guard(context, end)
+                    .map(|entry| {
+                        unsafe { (vtable.End)(context_raw, Interface::as_raw(&entry.start)) };
+                        end_query_guard(context, &entry.end)
                     })
+            } else {
+                None
+            };
+            let profile_counter_guard = if is_main_context {
+                self.profile
+                    .as_ref()
+                    .and_then(|profile| profile.events.get(&event))
+                    .and_then(|entry| entry.counters.as_ref())
+                    .map(|(query, _)| begin_query_guard(context, query))
             } else {
                 None
             };
@@ -5435,6 +5492,7 @@ impl Scene {
                     self.apply_video_command(context, command)?;
                 }
             }
+            drop(profile_counter_guard);
             drop(profile_guard);
             drop(statistics_guard);
             if let Some(applied) = applied {
@@ -6108,7 +6166,12 @@ pub fn replay(
     })
 }
 
-pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile, Error> {
+pub fn profile(
+    capture: &Capture,
+    frame: u32,
+    validate: bool,
+    counters: bool,
+) -> Result<Profile, Error> {
     let frame_entry = capture.check_replayable(frame)?;
     let started = Instant::now();
     let phase_started = Instant::now();
@@ -6119,7 +6182,7 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
     scene.upload_start(capture, frame)?;
     let upload_nanos = phase_started.elapsed().as_nanos() as u64;
     let context = scene.context.clone();
-    let profile = create_scene_profile(&scene, &frame_entry.commands)?;
+    let profile = create_scene_profile(&scene, &frame_entry.commands, counters)?;
     if let Some(profile) = profile.as_ref() {
         let context_raw = Interface::as_raw(&context);
         let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };

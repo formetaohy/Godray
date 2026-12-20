@@ -82,6 +82,7 @@ pub fn instrument(
         compare: false,
         validate,
         profile: false,
+        profile_counters: false,
         boundary: Some(Boundary {
             event: event_id,
             depth: target.depth,

@@ -2961,9 +2961,9 @@ pub fn timing_text(capture: &Capture, frame: u32) -> String {
 }
 
 fn profile_gpu(capture: &Capture, frame: u32, samples: &[ProfileSample]) -> GpuProfile {
-    let samples: BTreeMap<u32, Option<f64>> = samples
+    let samples: BTreeMap<u32, &ProfileSample> = samples
         .iter()
-        .map(|sample| (sample.event, sample.nanos))
+        .map(|sample| (sample.event, sample))
         .collect();
     let mut spans = Vec::new();
     if let Some(entry) = capture.frames.get(&frame) {
@@ -2972,13 +2972,17 @@ fn profile_gpu(capture: &Capture, frame: u32, samples: &[ProfileSample]) -> GpuP
             let Some(kind) = lampas_model::profile::direct3d11_command(command) else {
                 continue;
             };
+            let sample = samples.get(&event).copied();
             spans.push(ProfileSpan {
                 event,
                 kind,
                 depth: 0,
                 pass: None,
                 label: crate::adapter::direct3d11::command_description(command),
-                nanos: samples.get(&event).copied().flatten(),
+                nanos: sample.and_then(|sample| sample.nanos),
+                counters: sample
+                    .map(|sample| sample.counters.clone())
+                    .unwrap_or_default(),
             });
         }
     }

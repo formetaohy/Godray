@@ -94,6 +94,7 @@ fn vulkan(
             compare: false,
             validate,
             profile: false,
+            profile_counters: false,
             boundary: Some(lampas_replay::Boundary {
                 event: event_id,
                 depth: event.depth,

@@ -5,6 +5,7 @@ use rspirv::dr::{Instruction, Module, Operand};
 use rspirv::spirv::{Decoration, ExecutionMode, ExecutionModel, Op, StorageClass};
 
 use crate::binding::{ArrayShape, Binding, BindingKind, WriteMode};
+use crate::cooperative;
 use crate::error::{Error, Result};
 use crate::heap::{HeapBinding, collect_heap_bindings};
 use crate::interface::{ScalarKind, ScalarType};
@@ -566,6 +567,15 @@ fn collect_commutative_atomics(module: &Module, types: &TypeIndex) -> HashSet<u3
                             general.insert(variable);
                         }
                     }
+                    opcode if cooperative::is_accumulate(opcode) => {
+                        for (index, variable) in roots {
+                            if index == 0 {
+                                *atomic_counts.entry(variable).or_default() += 1;
+                            } else {
+                                general.insert(variable);
+                            }
+                        }
+                    }
                     opcode if commutative_atomic(opcode) => {
                         for (index, variable) in roots {
                             if index == 0
@@ -982,7 +992,9 @@ impl<'a> LayoutSolver<'a> {
             TypeNode::Image { .. }
             | TypeNode::Sampler
             | TypeNode::SampledImage { .. }
-            | TypeNode::AccelerationStructure => None,
+            | TypeNode::AccelerationStructure
+            | TypeNode::CooperativeMatrix { .. }
+            | TypeNode::CooperativeVector { .. } => None,
             TypeNode::Bool => Some(4),
             TypeNode::Vector { .. } | TypeNode::Void | TypeNode::Other => None,
         }
@@ -1017,6 +1029,8 @@ impl<'a> LayoutSolver<'a> {
             | TypeNode::Sampler
             | TypeNode::SampledImage { .. }
             | TypeNode::AccelerationStructure
+            | TypeNode::CooperativeMatrix { .. }
+            | TypeNode::CooperativeVector { .. }
             | TypeNode::Vector { .. }
             | TypeNode::Void
             | TypeNode::Other => None,

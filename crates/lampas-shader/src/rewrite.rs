@@ -50,6 +50,17 @@ pub enum TypeNode {
         image: u32,
     },
     AccelerationStructure,
+    CooperativeMatrix {
+        component: u32,
+        scope: u32,
+        rows: u32,
+        columns: u32,
+        usage: u32,
+    },
+    CooperativeVector {
+        component: u32,
+        count: u32,
+    },
     Other,
 }
 
@@ -79,6 +90,42 @@ pub struct UntypedVariable {
 
 impl TypeIndex {
     pub fn collect(module: &Module) -> Self {
+        let long_vectors = module.capabilities.iter().any(|instruction| {
+            matches!(
+                instruction.operands.first(),
+                Some(Operand::Capability(
+                    Capability::LongVectorEXT | Capability::CooperativeVectorNV
+                ))
+            )
+        });
+        let constants: HashMap<u32, u32> = module
+            .types_global_values
+            .iter()
+            .filter_map(|instruction| {
+                if instruction.class.opcode != Op::Constant
+                    && instruction.class.opcode != Op::SpecConstant
+                {
+                    return None;
+                }
+                let result = instruction.result_id?;
+                let value = match instruction.operands.as_slice() {
+                    [Operand::LiteralBit32(value)] => *value,
+                    [Operand::LiteralBit64(value)] => u32::try_from(*value).ok()?,
+                    _ => return None,
+                };
+                Some((result, value))
+            })
+            .collect();
+        let word = |operand: &Operand| match operand {
+            Operand::IdRef(id) | Operand::IdScope(id) | Operand::IdMemorySemantics(id) => Some(*id),
+            _ => None,
+        };
+        let constant = |operand: Option<&Operand>| {
+            operand
+                .and_then(word)
+                .map(|id| constants.get(&id).copied().unwrap_or(0))
+                .unwrap_or(0)
+        };
         let mut index = TypeIndex::default();
         for instruction in &module.types_global_values {
             let Some(result_id) = instruction.result_id else {
@@ -134,7 +181,7 @@ impl TypeIndex {
                     else {
                         continue;
                     };
-                    if !(2..=4).contains(count) {
+                    if *count < 2 || (*count > 4 && !long_vectors) {
                         continue;
                     }
                     TypeNode::Vector {
@@ -215,6 +262,49 @@ impl TypeIndex {
                     TypeNode::SampledImage { image: *image }
                 }
                 Op::TypeAccelerationStructureKHR => TypeNode::AccelerationStructure,
+                Op::TypeCooperativeMatrixKHR => {
+                    let operands = &instruction.operands;
+                    let [component, scope, rows, columns, usage] = operands.as_slice() else {
+                        continue;
+                    };
+                    let Some(component) = word(component) else {
+                        continue;
+                    };
+                    TypeNode::CooperativeMatrix {
+                        component,
+                        scope: constant(Some(scope)),
+                        rows: constant(Some(rows)),
+                        columns: constant(Some(columns)),
+                        usage: constant(Some(usage)),
+                    }
+                }
+                Op::TypeCooperativeMatrixNV => {
+                    let [component, scope, rows, columns] = instruction.operands.as_slice() else {
+                        continue;
+                    };
+                    let Some(component) = word(component) else {
+                        continue;
+                    };
+                    TypeNode::CooperativeMatrix {
+                        component,
+                        scope: constant(Some(scope)),
+                        rows: constant(Some(rows)),
+                        columns: constant(Some(columns)),
+                        usage: 0,
+                    }
+                }
+                Op::TypeVectorIdEXT => {
+                    let [component, count] = instruction.operands.as_slice() else {
+                        continue;
+                    };
+                    let Some(component) = word(component) else {
+                        continue;
+                    };
+                    TypeNode::CooperativeVector {
+                        component,
+                        count: constant(Some(count)),
+                    }
+                }
                 _ => continue,
             };
             index.nodes.insert(result_id, node);

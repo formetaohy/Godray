@@ -50,14 +50,19 @@ pub fn gpu_profile_text(profile: &GpuProfile) -> String {
     if profile.spans.is_empty() {
         return out;
     }
-    out.push_str("event kind gpu share pass label\n");
+    let has_counters = profile.spans.iter().any(|span| !span.counters.is_empty());
+    if has_counters {
+        out.push_str("event kind gpu share pass label counters\n");
+    } else {
+        out.push_str("event kind gpu share pass label\n");
+    }
     for span in &profile.spans {
         let share = if profile.total_nanos > 0.0 {
             span.nanos.unwrap_or_default() / profile.total_nanos * 100.0
         } else {
             0.0
         };
-        let _ = writeln!(
+        let _ = write!(
             out,
             "{} {} {} {}% {} {}",
             span.event,
@@ -71,6 +76,22 @@ pub fn gpu_profile_text(profile: &GpuProfile) -> String {
                 .unwrap_or_else(|| "-".to_owned()),
             quote(&span.label)
         );
+        if has_counters {
+            let counters = if span.counters.is_empty() {
+                "-".to_owned()
+            } else {
+                quote(
+                    &span
+                        .counters
+                        .iter()
+                        .map(|counter| format!("{}={}", counter.counter.name(), counter.value))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                )
+            };
+            let _ = write!(out, " {counters}");
+        }
+        out.push('\n');
     }
     out
 }

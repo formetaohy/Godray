@@ -4456,15 +4456,16 @@ pub fn timing_text(capture: &Capture, frame: u32) -> String {
 }
 
 fn profile_gpu(capture: &Capture, frame: u32, samples: &[ProfileSample]) -> GpuProfile {
-    let samples: BTreeMap<u32, Option<f64>> = samples
+    let samples: BTreeMap<u32, &ProfileSample> = samples
         .iter()
-        .map(|sample| (sample.event, sample.nanos))
+        .map(|sample| (sample.event, sample))
         .collect();
     let mut spans = Vec::new();
     let mut passes = Vec::new();
     if let Some(entry) = capture.frames.get(&frame) {
         for (index, command) in entry.commands.iter().enumerate() {
             let event = index as u32 + 1;
+            let sample = samples.get(&event).copied();
             match lampas_model::profile::metal_command(command) {
                 Some(ProfileCommand::Action(kind)) => spans.push(ProfileSpan {
                     event,
@@ -4472,7 +4473,10 @@ fn profile_gpu(capture: &Capture, frame: u32, samples: &[ProfileSample]) -> GpuP
                     depth: passes.len() as u32,
                     pass: passes.last().copied(),
                     label: crate::adapter::metal::command_description(command),
-                    nanos: samples.get(&event).copied().flatten(),
+                    nanos: sample.and_then(|sample| sample.nanos),
+                    counters: sample
+                        .map(|sample| sample.counters.clone())
+                        .unwrap_or_default(),
                 }),
                 Some(ProfileCommand::PassBegin) => {
                     spans.push(ProfileSpan {
@@ -4481,7 +4485,10 @@ fn profile_gpu(capture: &Capture, frame: u32, samples: &[ProfileSample]) -> GpuP
                         depth: passes.len() as u32,
                         pass: passes.last().copied(),
                         label: crate::adapter::metal::command_description(command),
-                        nanos: samples.get(&event).copied().flatten(),
+                        nanos: sample.and_then(|sample| sample.nanos),
+                        counters: sample
+                            .map(|sample| sample.counters.clone())
+                            .unwrap_or_default(),
                     });
                     passes.push(event);
                 }

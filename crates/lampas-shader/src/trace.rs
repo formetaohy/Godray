@@ -345,7 +345,8 @@ fn scalar_info(types: &TypeIndex, type_id: Word) -> Option<ScalarInfo> {
             signed: false,
         } => (ScalarKind::Uint64, type_id),
         TypeNode::Float { width: 64 } => (ScalarKind::Float64, type_id),
-        TypeNode::Vector { component, count } => {
+        TypeNode::Vector { component, count }
+        | TypeNode::CooperativeVector { component, count } => {
             let inner = scalar_info(types, *component)?;
             if inner.components != 1 {
                 return None;

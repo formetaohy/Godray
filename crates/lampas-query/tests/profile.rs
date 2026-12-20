@@ -129,18 +129,31 @@ fn direct3d_profile_text_renders_pass_nesting_and_share() {
             ProfileSample {
                 event: 1,
                 nanos: Some(10.0),
+                counters: Vec::new(),
             },
             ProfileSample {
                 event: 2,
                 nanos: Some(100.0),
+                counters: Vec::new(),
             },
             ProfileSample {
                 event: 3,
                 nanos: Some(60.0),
+                counters: vec![
+                    lampas_model::profile::CounterValue::new(
+                        lampas_model::profile::PipelineCounter::InputAssemblyVertices,
+                        3,
+                    ),
+                    lampas_model::profile::CounterValue::new(
+                        lampas_model::profile::PipelineCounter::FragmentShaderInvocations,
+                        128,
+                    ),
+                ],
             },
             ProfileSample {
                 event: 5,
                 nanos: Some(20.0),
+                counters: Vec::new(),
             },
         ]),
     };
@@ -162,7 +175,15 @@ fn direct3d_profile_text_renders_pass_nesting_and_share() {
         "{text}"
     );
     assert!(
-        text.contains("5 copy 20ns 15.4% - \"discard #2\""),
+        text.contains("5 copy 20ns 15.4% - \"discard #2\" -"),
+        "{text}"
+    );
+    assert!(
+        text.contains("event kind gpu share pass label counters"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\"input assembly vertices=3,fragment shader invocations=128\""),
         "{text}"
     );
 }
@@ -243,10 +264,12 @@ fn direct3d11_profile_text_renders_action_spans() {
             ProfileSample {
                 event: 1,
                 nanos: Some(40.0),
+                counters: Vec::new(),
             },
             ProfileSample {
                 event: 2,
                 nanos: Some(60.0),
+                counters: Vec::new(),
             },
         ]),
     };

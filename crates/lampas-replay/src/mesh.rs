@@ -371,6 +371,7 @@ fn run_pass(
         compare: false,
         validate,
         profile: false,
+        profile_counters: false,
         boundary: Some(Boundary {
             event,
             depth,

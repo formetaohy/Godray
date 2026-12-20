@@ -427,6 +427,7 @@ fn accepts_each_command_with_key_option_combinations() {
             "profile",
             "capture.lcap",
             "--validate",
+            "--counters",
             "--frame",
             "1",
         ],

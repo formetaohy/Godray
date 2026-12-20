@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use rspirv::dr::{Instruction, Operand};
 use rspirv::spirv::{Capability, Op, StorageClass};
 
+use crate::cooperative;
 use crate::rewrite::load_analysis_module;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -24,31 +25,34 @@ fn physical(capabilities: &[Instruction]) -> bool {
 }
 
 fn writes_to_pointer(opcode: Op) -> bool {
-    matches!(
-        opcode,
-        Op::Store
-            | Op::AtomicLoad
-            | Op::AtomicStore
-            | Op::AtomicExchange
-            | Op::AtomicCompareExchange
-            | Op::AtomicCompareExchangeWeak
-            | Op::AtomicIIncrement
-            | Op::AtomicIDecrement
-            | Op::AtomicIAdd
-            | Op::AtomicISub
-            | Op::AtomicSMin
-            | Op::AtomicUMin
-            | Op::AtomicSMax
-            | Op::AtomicUMax
-            | Op::AtomicAnd
-            | Op::AtomicOr
-            | Op::AtomicXor
-            | Op::AtomicFAddEXT
-            | Op::AtomicFMinEXT
-            | Op::AtomicFMaxEXT
-            | Op::CopyMemory
-            | Op::CopyMemorySized
-    )
+    cooperative::memory_operands(opcode)
+        .iter()
+        .any(|operand| operand.write && operand.index == 0)
+        || matches!(
+            opcode,
+            Op::Store
+                | Op::AtomicLoad
+                | Op::AtomicStore
+                | Op::AtomicExchange
+                | Op::AtomicCompareExchange
+                | Op::AtomicCompareExchangeWeak
+                | Op::AtomicIIncrement
+                | Op::AtomicIDecrement
+                | Op::AtomicIAdd
+                | Op::AtomicISub
+                | Op::AtomicSMin
+                | Op::AtomicUMin
+                | Op::AtomicSMax
+                | Op::AtomicUMax
+                | Op::AtomicAnd
+                | Op::AtomicOr
+                | Op::AtomicXor
+                | Op::AtomicFAddEXT
+                | Op::AtomicFMinEXT
+                | Op::AtomicFMaxEXT
+                | Op::CopyMemory
+                | Op::CopyMemorySized
+        )
 }
 
 fn storage_of(types: &HashMap<u32, u32>, values: &HashMap<u32, u32>, id: u32) -> Option<u32> {

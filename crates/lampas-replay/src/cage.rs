@@ -182,6 +182,7 @@ pub fn extract_cage(
         compare: false,
         validate,
         profile: false,
+        profile_counters: false,
         boundary: Some(Boundary {
             event,
             depth,

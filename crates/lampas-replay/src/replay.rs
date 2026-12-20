@@ -36,6 +36,7 @@ pub struct Options {
     pub compare: bool,
     pub validate: bool,
     pub profile: bool,
+    pub profile_counters: bool,
     pub boundary: Option<Boundary>,
     pub target: Option<ObjectId>,
     pub frame: Option<u32>,
@@ -65,6 +66,7 @@ impl Default for Options {
             compare: true,
             validate: false,
             profile: false,
+            profile_counters: false,
             boundary: None,
             target: None,
             frame: None,
@@ -644,9 +646,14 @@ fn execute_core_with(
     trace("create federation");
     let federation = match provided_federation {
         Some(federation) => federation,
-        None => {
-            crate::federation::Federation::create_with(capture, options.validate, probe.is_some())?
-        }
+        None => crate::federation::Federation::create_with(
+            capture,
+            options.validate,
+            crate::device::Requirements {
+                probe_features: probe.is_some(),
+                profile_counters: options.profile_counters,
+            },
+        )?,
     };
     trace("plan custom border colors");
     crate::bordercolor::plan_private(&federation, capture);
@@ -879,7 +886,14 @@ fn execute_core_with(
     trace("load sparse binds");
     let sparse_binds = sparse_binds(capture, frame);
     trace("execute");
-    replayer.execute(capture, frame, &sparse_binds, &model, options.profile)?;
+    replayer.execute(
+        capture,
+        frame,
+        &sparse_binds,
+        &model,
+        options.profile,
+        options.profile_counters,
+    )?;
     let bytes = match (instrumentation, extraction) {
         (Some(instrumentation), Some(state)) => {
             check("vkDeviceWaitIdle", unsafe {
@@ -1051,10 +1065,10 @@ fn profile_kind(kind: lampas_frame::EventKind) -> Option<lampas_model::profile::
 }
 
 fn profile_report(model: &lampas_frame::Frame, data: crate::profile::ProfileData) -> Profile {
-    let samples: BTreeMap<u32, Option<f64>> = data
+    let samples: BTreeMap<u32, crate::profile::Sample> = data
         .samples
         .into_iter()
-        .map(|sample| (sample.event, sample.nanos))
+        .map(|sample| (sample.event, sample))
         .collect();
     let mut pass_of: Vec<Option<u32>> = vec![None; model.events.len()];
     let mut stack: Vec<(u32, u32)> = Vec::new();
@@ -1075,7 +1089,11 @@ fn profile_report(model: &lampas_frame::Frame, data: crate::profile::ProfileData
         let Some(kind) = profile_kind(event.kind) else {
             continue;
         };
-        let nanos = samples.get(&event.id.raw()).copied().flatten();
+        let sample = samples.get(&event.id.raw());
+        let nanos = sample.and_then(|sample| sample.nanos);
+        let counters = sample
+            .map(|sample| sample.counters.clone())
+            .unwrap_or_default();
         spans.push(ProfileSpan {
             event: event.id.raw(),
             kind,
@@ -1083,6 +1101,7 @@ fn profile_report(model: &lampas_frame::Frame, data: crate::profile::ProfileData
             pass: pass_of[index],
             label: event.label.clone(),
             nanos,
+            counters,
         });
     }
     Profile::new(spans)
@@ -2622,11 +2641,22 @@ impl Replayer {
         }
         let pass = event.kind == lampas_frame::EventKind::Pass;
         let count = if pass { 1 } else { event.views };
+        let flags = self
+            .realm()
+            .queue_family_flags
+            .get(&family)
+            .copied()
+            .unwrap_or_default();
         let profiler = self.profilers[self.recording_realm]
             .as_mut()
             .expect("lampas profile is present when its events are indexed");
         let device = self.federation.realm(self.recording_realm).device.clone();
-        let mark = profiler.take(&device, event.event, count)?;
+        let kind = match event.kind {
+            lampas_frame::EventKind::Draw => Some(lampas_model::profile::ProfileKind::Draw),
+            lampas_frame::EventKind::Dispatch => Some(lampas_model::profile::ProfileKind::Dispatch),
+            _ => None,
+        };
+        let mark = profiler.take(&device, event.event, count, kind, family, flags)?;
         profiler.begin(&device, buffer, mark);
         Ok(Some((mark, pass)))
     }
@@ -9894,11 +9924,13 @@ impl Replayer {
         sparse_binds: &[lampas_model::vulkan::SparseBind],
         model: &lampas_frame::Frame,
         profile: bool,
+        profile_counters: bool,
     ) -> Result<(), Error> {
         if profile {
             for (index, profiler) in self.profilers.iter_mut().enumerate() {
                 *profiler = Some(crate::profile::Profiler::new(
                     self.federation.realm(index).timestamp_period,
+                    profile_counters,
                 ));
             }
             self.profile_events = profile_events(model);

@@ -55,9 +55,9 @@ use objc2_metal::{
     MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer, MTLClearColor, MTLColorWriteMask,
     MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
     MTLCompareFunction, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineDescriptor,
-    MTLComputePipelineState, MTLCounterErrorValue, MTLCounterSampleBuffer,
-    MTLCounterSampleBufferDescriptor, MTLCounterSamplingPoint, MTLCounterSet,
-    MTLCreateSystemDefaultDevice, MTLCullMode, MTLDataType, MTLDepthClipMode,
+    MTLComputePipelineState, MTLCounterErrorValue, MTLCounterResultStatistic,
+    MTLCounterSampleBuffer, MTLCounterSampleBufferDescriptor, MTLCounterSamplingPoint,
+    MTLCounterSet, MTLCreateSystemDefaultDevice, MTLCullMode, MTLDataType, MTLDepthClipMode,
     MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDynamicLibrary, MTLEvent,
     MTLFence, MTLFunction, MTLFunctionConstantValues, MTLFunctionDescriptor, MTLFunctionHandle,
     MTLFunctionOptions, MTLFunctionStitchingAttributeAlwaysInline,
@@ -91,7 +91,7 @@ use objc2_metal::{
     MTLVisibleFunctionTableDescriptor, MTLWinding,
 };
 
-use lampas_model::profile::{ProfileCommand, ProfileSample};
+use lampas_model::profile::{ProfileCommand, ProfileKind, ProfileSample, metal_statistics};
 
 use crate::file;
 use crate::layout;
@@ -954,10 +954,12 @@ struct MetalProfileSlot {
     event: u32,
     start: u32,
     end: u32,
+    kind: Option<ProfileKind>,
 }
 
 struct MetalProfiler {
     buffer: Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>,
+    statistics: Option<Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>>,
     writes: BTreeMap<u32, MetalProfileWrite>,
     slots: Vec<MetalProfileSlot>,
     sample_count: u32,
@@ -992,25 +994,50 @@ impl ProfileBoundaryUse {
     }
 }
 
-fn timestamp_counter_set(
+fn counter_set(
     device: &ProtocolObject<dyn MTLDevice>,
-) -> Option<Retained<ProtocolObject<dyn objc2_metal::MTLCounterSet>>> {
+    name: &NSString,
+) -> Option<Retained<ProtocolObject<dyn MTLCounterSet>>> {
     let sets = device.counterSets()?;
     for index in 0..sets.count() {
         let set = sets.objectAtIndex(index);
-        if unsafe {
-            set.name()
-                .isEqualToString(objc2_metal::MTLCommonCounterSetTimestamp)
-        } {
+        if set.name().isEqualToString(name) {
             return Some(set);
         }
     }
     None
 }
 
+fn create_sample_buffer(
+    device: &ProtocolObject<dyn MTLDevice>,
+    counter_set: &ProtocolObject<dyn MTLCounterSet>,
+    label: &str,
+    sample_count: u32,
+) -> Result<Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>, file::Error> {
+    let descriptor = MTLCounterSampleBufferDescriptor::new();
+    descriptor.setCounterSet(Some(counter_set));
+    descriptor.setLabel(&NSString::from_str(label));
+    descriptor.setStorageMode(MTLStorageMode::Shared);
+    unsafe {
+        descriptor.setSampleCount(
+            usize::try_from(sample_count)
+                .map_err(|_| metal("Metal profile sample count exceeds addressable memory"))?,
+        );
+    }
+    device
+        .newCounterSampleBufferWithDescriptor_error(&descriptor)
+        .map_err(|error| {
+            metal(format!(
+                "Metal profile could not create a {label} counter sample buffer: {}",
+                ns_error(&error)
+            ))
+        })
+}
+
 fn plan_profiler(
     device: &ProtocolObject<dyn MTLDevice>,
     commands: &[md::Command],
+    counters: bool,
 ) -> Result<Option<MetalProfiler>, file::Error> {
     let mut writes = BTreeMap::new();
     let mut slots = Vec::new();
@@ -1054,17 +1081,17 @@ fn plan_profiler(
                         event: begin,
                         start,
                         end: start + 1,
+                        kind: None,
                     });
                 }
                 active = ProfileEncoder::None;
             }
             _ => {
-                if !matches!(
-                    lampas_model::profile::metal_command(command),
-                    Some(ProfileCommand::Action(_))
-                ) {
+                let Some(ProfileCommand::Action(kind)) =
+                    lampas_model::profile::metal_command(command)
+                else {
                     continue;
-                }
+                };
                 if matches!(command, md::Command::DispatchThreadsPerTile { .. }) {
                     if active == ProfileEncoder::Render {
                         boundaries.tile = true;
@@ -1090,40 +1117,57 @@ fn plan_profiler(
                         after: Some(start + 1),
                     },
                 );
+                let kind =
+                    matches!(kind, ProfileKind::Draw | ProfileKind::Dispatch).then_some(kind);
                 slots.push(MetalProfileSlot {
                     event,
                     start,
                     end: start + 1,
+                    kind,
                 });
             }
         }
     }
-    if slots.is_empty() || !boundaries.supported(device) {
+    if slots.is_empty() {
         return Ok(None);
     }
-    let Some(counter_set) = timestamp_counter_set(device) else {
+    if !boundaries.supported(device) {
+        if counters {
+            return Err(metal(
+                "Metal profile counters require counter sampling at the frame's encoder boundaries, which this device does not support",
+            ));
+        }
+        return Ok(None);
+    }
+    let timestamp_name = unsafe { objc2_metal::MTLCommonCounterSetTimestamp };
+    let Some(timestamp_set) = counter_set(device, timestamp_name) else {
+        if counters {
+            return Err(metal(
+                "Metal profile counters require the timestamp counter set, which this device does not expose",
+            ));
+        }
         return Ok(None);
     };
-    let descriptor = MTLCounterSampleBufferDescriptor::new();
-    descriptor.setCounterSet(Some(&counter_set));
-    descriptor.setLabel(&NSString::from_str("lampas-profile"));
-    descriptor.setStorageMode(MTLStorageMode::Shared);
-    unsafe {
-        descriptor.setSampleCount(
-            usize::try_from(next)
-                .map_err(|_| metal("Metal profile sample count exceeds addressable memory"))?,
-        );
-    }
-    let buffer = device
-        .newCounterSampleBufferWithDescriptor_error(&descriptor)
-        .map_err(|error| {
-            metal(format!(
-                "Metal profile could not create a counter sample buffer: {}",
-                ns_error(&error)
-            ))
+    let buffer = create_sample_buffer(device, &timestamp_set, "lampas-profile", next)?;
+    let statistics = if counters {
+        let statistic_name = unsafe { objc2_metal::MTLCommonCounterSetStatistic };
+        let set = counter_set(device, statistic_name).ok_or_else(|| {
+            metal(
+                "Metal profile counters require the statistic counter set, which this device does not expose",
+            )
         })?;
+        Some(create_sample_buffer(
+            device,
+            &set,
+            "lampas-profile-counters",
+            next,
+        )?)
+    } else {
+        None
+    };
     Ok(Some(MetalProfiler {
         buffer,
+        statistics,
         writes,
         slots,
         sample_count: next,
@@ -1160,18 +1204,19 @@ fn calibrate_gpu_clock(device: &ProtocolObject<dyn MTLDevice>) -> Result<f64, fi
     ))
 }
 
-fn finish_profiler(
-    profiler: &MetalProfiler,
-    nanos_per_tick: f64,
-) -> Result<Vec<ProfileSample>, file::Error> {
+fn resolve_samples(
+    buffer: &ProtocolObject<dyn MTLCounterSampleBuffer>,
+    sample_count: u32,
+    stride: usize,
+) -> Result<Vec<u8>, file::Error> {
     let range = NSRange {
         location: 0,
-        length: profiler.sample_count as usize,
+        length: sample_count as usize,
     };
-    let data = unsafe { profiler.buffer.resolveCounterRange(range) }
+    let data = unsafe { buffer.resolveCounterRange(range) }
         .ok_or_else(|| metal("Metal profile could not resolve counter samples"))?;
-    let expected = (profiler.sample_count as usize)
-        .checked_mul(std::mem::size_of::<u64>())
+    let expected = (sample_count as usize)
+        .checked_mul(stride)
         .ok_or_else(|| metal("Metal profile sample data size overflow"))?;
     if data.length() != expected {
         return Err(metal(format!(
@@ -1183,14 +1228,51 @@ fn finish_profiler(
     let pointer = NonNull::new(bytes.as_mut_ptr().cast::<c_void>())
         .ok_or_else(|| metal("Metal profile resolved sample buffer pointer is null"))?;
     unsafe { data.getBytes_length(pointer, expected) };
-    let read = |index: u32| -> Option<u64> {
-        let offset = index as usize * std::mem::size_of::<u64>();
-        let slice = bytes.get(offset..offset + std::mem::size_of::<u64>())?;
-        Some(u64::from_ne_bytes(slice.try_into().ok()?))
+    Ok(bytes)
+}
+
+fn read_u64_at(bytes: &[u8], index: usize) -> Option<u64> {
+    let offset = index.checked_mul(std::mem::size_of::<u64>())?;
+    let slice = bytes.get(offset..offset + std::mem::size_of::<u64>())?;
+    Some(u64::from_ne_bytes(slice.try_into().ok()?))
+}
+
+fn finish_profiler(
+    profiler: &MetalProfiler,
+    nanos_per_tick: f64,
+) -> Result<Vec<ProfileSample>, file::Error> {
+    let timestamps = resolve_samples(
+        &profiler.buffer,
+        profiler.sample_count,
+        std::mem::size_of::<u64>(),
+    )?;
+    let statistics = profiler
+        .statistics
+        .as_ref()
+        .map(|buffer| {
+            resolve_samples(
+                buffer,
+                profiler.sample_count,
+                std::mem::size_of::<MTLCounterResultStatistic>(),
+            )
+        })
+        .transpose()?;
+    let read_statistic = |index: u32| -> Option<[u64; 8]> {
+        let bytes = statistics.as_deref()?;
+        let base = index as usize * std::mem::size_of::<MTLCounterResultStatistic>();
+        let entry = bytes.get(base..base + std::mem::size_of::<MTLCounterResultStatistic>())?;
+        let mut values = [0u64; 8];
+        for (field, value) in values.iter_mut().enumerate() {
+            *value = read_u64_at(entry, field)?;
+        }
+        Some(values)
     };
     let mut samples = Vec::with_capacity(profiler.slots.len());
     for slot in &profiler.slots {
-        let nanos = match (read(slot.start), read(slot.end)) {
+        let nanos = match (
+            read_u64_at(&timestamps, slot.start as usize),
+            read_u64_at(&timestamps, slot.end as usize),
+        ) {
             (Some(start), Some(end))
                 if start != MTLCounterErrorValue && end != MTLCounterErrorValue && end >= start =>
             {
@@ -1198,9 +1280,37 @@ fn finish_profiler(
             }
             _ => None,
         };
+        let counters = match (
+            slot.kind,
+            read_statistic(slot.start),
+            read_statistic(slot.end),
+        ) {
+            (Some(kind), Some(start), Some(end)) => {
+                let mut values = [0u64; 8];
+                let mut valid = true;
+                for (field, value) in values.iter_mut().enumerate() {
+                    let (begin, finish) = (start[field], end[field]);
+                    if begin == MTLCounterErrorValue
+                        || finish == MTLCounterErrorValue
+                        || finish < begin
+                    {
+                        valid = false;
+                        break;
+                    }
+                    *value = finish - begin;
+                }
+                if valid {
+                    metal_statistics(&values, kind)
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        };
         samples.push(ProfileSample {
             event: slot.event,
             nanos,
+            counters,
         });
     }
     Ok(samples)
@@ -1219,6 +1329,13 @@ fn sample_encoder(
                     index as usize,
                     true,
                 );
+                if let Some(statistics) = &profiler.statistics {
+                    encoder.sampleCountersInBuffer_atSampleIndex_withBarrier(
+                        statistics,
+                        index as usize,
+                        true,
+                    );
+                }
             }
             ReplayEncoder::Compute(encoder) => {
                 encoder.sampleCountersInBuffer_atSampleIndex_withBarrier(
@@ -1226,6 +1343,13 @@ fn sample_encoder(
                     index as usize,
                     true,
                 );
+                if let Some(statistics) = &profiler.statistics {
+                    encoder.sampleCountersInBuffer_atSampleIndex_withBarrier(
+                        statistics,
+                        index as usize,
+                        true,
+                    );
+                }
             }
             ReplayEncoder::Blit(encoder) => {
                 encoder.sampleCountersInBuffer_atSampleIndex_withBarrier(
@@ -1233,6 +1357,13 @@ fn sample_encoder(
                     index as usize,
                     true,
                 );
+                if let Some(statistics) = &profiler.statistics {
+                    encoder.sampleCountersInBuffer_atSampleIndex_withBarrier(
+                        statistics,
+                        index as usize,
+                        true,
+                    );
+                }
             }
             ReplayEncoder::Acceleration(_) => {
                 return Err(metal(
@@ -12250,6 +12381,7 @@ pub fn profile(
     capture: &file::Capture,
     frame: u32,
     validate: bool,
+    counters: bool,
 ) -> Result<Profile, file::Error> {
     capture.check_replayable(frame)?;
     let frame_data = capture
@@ -12281,7 +12413,7 @@ pub fn profile(
     let phase = Instant::now();
     replay.apply_indirect_commands(capture, frame)?;
     let indirect_nanos = phase.elapsed().as_nanos() as u64;
-    let profiler = plan_profiler(&replay.device, &frame_data.commands)?;
+    let profiler = plan_profiler(&replay.device, &frame_data.commands, counters)?;
     let calibration = profiler
         .as_ref()
         .map(|_| calibrate_gpu_clock(&replay.device))
