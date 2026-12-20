@@ -40,6 +40,7 @@ pub fn history(capture: &Capture, args: Args) -> Result<HistoryReport, Error> {
         variant: None,
         overrides: Default::default(),
         state: Default::default(),
+        image_compare: None,
     };
     let mut groups: std::collections::BTreeMap<(u32, u32, u32), Vec<usize>> =
         std::collections::BTreeMap::new();
@@ -266,6 +267,7 @@ fn read_group(
             variant: None,
             overrides: Default::default(),
             state: Default::default(),
+            image_compare: None,
         },
         &probes,
     )?;
@@ -306,6 +308,7 @@ fn read_writer(
             }),
             overrides: Default::default(),
             state: Default::default(),
+            image_compare: None,
         },
         &probes,
     )?;

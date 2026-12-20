@@ -1686,6 +1686,7 @@ fn geometry_output(
         variant: None,
         overrides: Default::default(),
         state: Default::default(),
+        image_compare: None,
     };
     let probe = lampas_replay::read_buffers(capture, &options(), plan.ranges())?;
     let mut validation = probe.validation;

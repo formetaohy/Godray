@@ -184,6 +184,7 @@ fn options_of(event: u32, depth: u32, frame: u32, validate: bool) -> Options {
         variant: None,
         overrides: Default::default(),
         state: Default::default(),
+        image_compare: None,
     }
 }
 

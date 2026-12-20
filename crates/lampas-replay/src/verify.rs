@@ -3,7 +3,9 @@ use std::collections::VecDeque;
 use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::{Capture, ResourceSpan, UnorderedSpan};
-use lampas_image::{ImageAspect, PixelFormat};
+use lampas_image::{
+    ImageAspect, ImageCompareOptions, ImageDifferenceRecord, ImageView, PixelFormat,
+};
 use lampas_model::vulkan::{Content, ContentLayer, ContentSnapshot, SubresourceRange};
 
 use crate::context::{Context, image_layout};
@@ -45,6 +47,8 @@ impl Skip {
 pub struct Totals {
     pub compared: u64,
     pub differing: u64,
+    pub tolerated: u64,
+    pub images: Vec<ImageDifferenceRecord>,
     pub unreadable: u64,
     pub unverified: u64,
     pub unproven: u64,
@@ -70,6 +74,8 @@ impl Totals {
         self.resources += other.resources;
         self.compared = self.compared.saturating_add(other.compared);
         self.differing = self.differing.saturating_add(other.differing);
+        self.tolerated = self.tolerated.saturating_add(other.tolerated);
+        self.images.extend(other.images.iter().cloned());
         self.unreadable = self.unreadable.saturating_add(other.unreadable);
         self.unverified = self.unverified.saturating_add(other.unverified);
         self.discarded = self.discarded.saturating_add(other.discarded);
@@ -794,10 +800,21 @@ impl Expected<'_> {
     }
 }
 
+struct ImageCompareMeta {
+    format: PixelFormat,
+    aspect: ImageAspect,
+    extent: [u32; 3],
+    mip_level: u32,
+    array_layer: u32,
+    sample: u32,
+    row_pitch: u32,
+}
+
 struct Compare<'a> {
     base: u64,
     expected: Expected<'a>,
     skips: Vec<SkipSpan>,
+    image: Option<ImageCompareMeta>,
 }
 
 struct Item<'a> {
@@ -893,6 +910,7 @@ impl<'s, 'a> Planner<'s, 'a> {
                 base: 0,
                 expected: Expected::Borrowed(expected),
                 skips,
+                image: None,
             },
         );
         Ok(())
@@ -931,6 +949,7 @@ impl<'s, 'a> Planner<'s, 'a> {
                 base: offset,
                 expected: Expected::Owned(expected),
                 skips,
+                image: None,
             },
         );
         Ok(())
@@ -953,10 +972,12 @@ impl<'s, 'a> Planner<'s, 'a> {
                     base: 0,
                     expected: Expected::Borrowed(&layer.data),
                     skips,
+                    image: None,
                 },
             );
             return Ok(());
         }
+        let no_skips = skips.is_empty();
         let layer_geometry = crate::content::layer_geometry(id, format, extent, layer)?;
         let geometry = layer_geometry.geometry;
         let padding = layer_padding_skips(layer_geometry);
@@ -1002,6 +1023,15 @@ impl<'s, 'a> Planner<'s, 'a> {
                 base: 0,
                 expected: Expected::Borrowed(&layer.data),
                 skips,
+                image: no_skips.then_some(ImageCompareMeta {
+                    format,
+                    aspect: layer.aspect,
+                    extent: format.level_extent(extent, layer.mip_level),
+                    mip_level: layer.mip_level,
+                    array_layer: layer.array_layer,
+                    sample: layer.sample,
+                    row_pitch: layer.row_pitch,
+                }),
             },
         );
         Ok(())
@@ -1015,6 +1045,7 @@ impl<'s, 'a> Planner<'s, 'a> {
         extent: [u32; 3],
         skips: Vec<SkipSpan>,
     ) -> Result<(), Error> {
+        let no_skips = skips.is_empty();
         let packing = lampas_multisample::SamplePacking::of(format, layer.aspect).ok_or(
             Error::UnreadableSample {
                 id,
@@ -1032,6 +1063,7 @@ impl<'s, 'a> Planner<'s, 'a> {
                     base: 0,
                     expected: Expected::Borrowed(&layer.data),
                     skips,
+                    image: None,
                 },
             );
             return Ok(());
@@ -1083,6 +1115,15 @@ impl<'s, 'a> Planner<'s, 'a> {
                 base: 0,
                 expected: Expected::Borrowed(&layer.data),
                 skips,
+                image: no_skips.then_some(ImageCompareMeta {
+                    format,
+                    aspect: layer.aspect,
+                    extent: format.level_extent(extent, layer.mip_level),
+                    mip_level: layer.mip_level,
+                    array_layer: layer.array_layer,
+                    sample: layer.sample,
+                    row_pitch: layer.row_pitch,
+                }),
             },
         );
         Ok(())
@@ -1986,6 +2027,43 @@ fn plan_samples<'a>(
     Ok(())
 }
 
+fn compare_image_layer(
+    resource: ObjectId,
+    meta: &ImageCompareMeta,
+    expected: &[u8],
+    actual: &[u8],
+    options: ImageCompareOptions,
+) -> Option<ImageDifferenceRecord> {
+    if expected.len() != actual.len() {
+        return None;
+    }
+    let left = ImageView::new(
+        meta.format,
+        meta.aspect,
+        meta.extent,
+        meta.row_pitch,
+        expected,
+    )
+    .ok()?;
+    let right = ImageView::new(
+        meta.format,
+        meta.aspect,
+        meta.extent,
+        meta.row_pitch,
+        actual,
+    )
+    .ok()?;
+    let difference = lampas_image::compare_images(&left, &right, options).ok()?;
+    Some(ImageDifferenceRecord {
+        resource: resource.raw(),
+        aspect: meta.aspect,
+        mip_level: meta.mip_level,
+        array_layer: meta.array_layer,
+        sample: meta.sample,
+        difference,
+    })
+}
+
 pub fn run(
     scene: &Scene,
     federation: &crate::federation::Federation,
@@ -1997,6 +2075,7 @@ pub fn run(
     relocated: &std::collections::BTreeMap<ObjectId, Vec<Span>>,
     nondeterministic: &std::collections::BTreeMap<ObjectId, Vec<Span>>,
     frame_resources: &std::collections::BTreeSet<ObjectId>,
+    image_compare: Option<ImageCompareOptions>,
 ) -> Result<Totals, Error> {
     let context = federation.realm(0);
     let mut totals = Totals {
@@ -2312,17 +2391,37 @@ pub fn run(
         &planner.items,
         &mut planner.reads,
     )?;
+    let apply_tolerance =
+        image_compare.is_some_and(|options| options != ImageCompareOptions::default());
     for work in works {
         let mut resource = work.totals;
         for index in &work.reads {
             let item = &planner.items[*index];
             let read = &planner.reads[item.read];
+            let before = resource.differing;
             resource.excluded_bytes(
                 item.compare.base,
                 item.compare.expected.bytes(),
                 &read.result,
                 &item.compare.skips,
             );
+            let item_differing = resource.differing.saturating_sub(before);
+            if item_differing > 0
+                && let Some(options) = image_compare
+                && let Some(meta) = &item.compare.image
+                && let Some(record) = compare_image_layer(
+                    work.id,
+                    meta,
+                    item.compare.expected.bytes(),
+                    &read.result,
+                    options,
+                )
+            {
+                if apply_tolerance && record.difference.within_tolerance {
+                    resource.tolerated = resource.tolerated.saturating_add(item_differing);
+                }
+                resource.images.push(record);
+            }
         }
         let id = work.id;
         if resource.differing != 0 {
@@ -2752,5 +2851,54 @@ mod tests {
         let whole =
             image_layer_unordered(format, extent, &layer, &[ResourceSpan::subresource(range)]);
         assert!(whole.whole);
+    }
+    #[test]
+    fn image_layer_comparison_reports_records_only_for_matching_layouts() {
+        let resource = ObjectId::from_raw(71);
+        let meta = ImageCompareMeta {
+            format: PixelFormat::R8G8B8A8Unorm,
+            aspect: ImageAspect::Color,
+            extent: [2, 1, 1],
+            mip_level: 0,
+            array_layer: 0,
+            sample: 0,
+            row_pitch: 8,
+        };
+        let expected = [0u8, 0, 0, 255, 10, 0, 0, 255];
+        let actual = [1u8, 0, 0, 255, 10, 0, 0, 255];
+        let strict = compare_image_layer(
+            resource,
+            &meta,
+            &expected,
+            &actual,
+            ImageCompareOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(strict.resource, 71);
+        assert_eq!(strict.mip_level, 0);
+        assert_eq!(strict.difference.differing_pixels, 1);
+        assert!(!strict.difference.within_tolerance);
+        let tolerant = compare_image_layer(
+            resource,
+            &meta,
+            &expected,
+            &actual,
+            ImageCompareOptions {
+                absolute_tolerance: 0.005,
+                ..ImageCompareOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(tolerant.difference.within_tolerance);
+        assert!(
+            compare_image_layer(
+                resource,
+                &meta,
+                &expected,
+                &actual[..4],
+                ImageCompareOptions::default()
+            )
+            .is_none()
+        );
     }
 }

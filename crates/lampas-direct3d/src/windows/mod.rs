@@ -106,6 +106,7 @@ pub struct ReplayOptions {
     pub readback: Vec<ObjectId>,
     pub variant: Option<ReplayVariant>,
     pub state: lampas_model::StateOverride,
+    pub image_compare: Option<lampas_image::ImageCompareOptions>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -214,8 +215,10 @@ pub struct Comparison {
     pub resources: usize,
     pub bytes: u64,
     pub differing: u64,
+    pub tolerated: u64,
     pub differing_resources: Vec<u32>,
     pub differences: Vec<ComparisonDifference>,
+    pub images: Vec<lampas_image::ImageDifferenceRecord>,
     pub identical: bool,
     pub validation: Option<ValidationReport>,
     pub warnings: Vec<String>,

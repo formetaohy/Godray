@@ -1,6 +1,10 @@
 use lampas_direct3d::d3d11::Capture;
 use lampas_model::direct3d11 as md;
 
+fn reference(id: impl std::borrow::Borrow<lampas_core::ObjectId>) -> String {
+    crate::adapter::format::reference(*id.borrow())
+}
+
 fn format_f32(value: f32) -> String {
     crate::adapter::format::short(f64::from(value))
 }
@@ -56,7 +60,7 @@ pub fn command_description(command: &md::Command) -> String {
     match command {
         md::Command::SetInputLayout(layout) => format!(
             "input-layout {}",
-            layout.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+            layout.map_or_else(|| "none".to_owned(), reference)
         ),
         md::Command::SetVertexBuffers { start_slot, slots } => {
             format!("vertex-buffers slot {start_slot} count {}", slots.len())
@@ -67,7 +71,7 @@ pub fn command_description(command: &md::Command) -> String {
             offset,
         } => format!(
             "index-buffer {}@{offset} format 0x{format:x}",
-            resource.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+            resource.map_or_else(|| "none".to_owned(), reference)
         ),
         md::Command::SetPrimitiveTopology(topology) => format!("topology {topology}"),
         md::Command::SetShader {
@@ -77,7 +81,7 @@ pub fn command_description(command: &md::Command) -> String {
         } => format!(
             "{} {}{}",
             stage.name(),
-            shader.map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            shader.map_or_else(|| "none".to_owned(), reference),
             if class_instances.is_empty() {
                 String::new()
             } else {
@@ -123,7 +127,7 @@ pub fn command_description(command: &md::Command) -> String {
         } => format!(
             "render-targets {} depth {}",
             render_targets.len(),
-            depth_stencil.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+            depth_stencil.map_or_else(|| "none".to_owned(), reference)
         ),
         md::Command::SetRenderTargetsAndUnorderedAccessViews {
             render_targets,
@@ -134,7 +138,7 @@ pub fn command_description(command: &md::Command) -> String {
         } => format!(
             "render-targets-and-uavs {} depth {} uav-slot {uav_start_slot} uavs {}",
             render_targets.as_ref().map_or(0, Vec::len),
-            depth_stencil.map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            depth_stencil.map_or_else(|| "none".to_owned(), reference),
             uavs.as_ref().map_or(0, Vec::len)
         ),
         md::Command::SetBlendState {
@@ -143,7 +147,7 @@ pub fn command_description(command: &md::Command) -> String {
             sample_mask,
         } => format!(
             "blend-state {} factor {} {} {} {} mask {sample_mask:#x}",
-            state.map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            state.map_or_else(|| "none".to_owned(), reference),
             format_f32(factor[0]),
             format_f32(factor[1]),
             format_f32(factor[2]),
@@ -151,17 +155,17 @@ pub fn command_description(command: &md::Command) -> String {
         ),
         md::Command::SetDepthStencilState { state, stencil_ref } => format!(
             "depth-stencil-state {} stencil-ref {stencil_ref}",
-            state.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+            state.map_or_else(|| "none".to_owned(), reference)
         ),
         md::Command::SetRasterizerState(state) => format!(
             "rasterizer-state {}",
-            state.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+            state.map_or_else(|| "none".to_owned(), reference)
         ),
         md::Command::SetViewports(viewports) => format!("viewports {}", viewports.len()),
         md::Command::SetScissorRects(rects) => format!("scissor-rects {}", rects.len()),
         md::Command::ClearRenderTargetView { view, color } => format!(
             "clear-render-target {} color {} {} {} {}",
-            view.raw(),
+            reference(view),
             format_f32(color[0]),
             format_f32(color[1]),
             format_f32(color[2]),
@@ -174,12 +178,12 @@ pub fn command_description(command: &md::Command) -> String {
             stencil,
         } => format!(
             "clear-depth-stencil {} flags {flags:#x} depth {} stencil {stencil}",
-            view.raw(),
+            reference(view),
             format_f32(*depth)
         ),
         md::Command::ClearUnorderedAccessViewUint { view, values } => format!(
             "clear-uav-uint {} {} {} {} {}",
-            view.raw(),
+            reference(view),
             values[0],
             values[1],
             values[2],
@@ -187,7 +191,7 @@ pub fn command_description(command: &md::Command) -> String {
         ),
         md::Command::ClearUnorderedAccessViewFloat { view, values } => format!(
             "clear-uav-float {} {} {} {} {}",
-            view.raw(),
+            reference(view),
             format_f32(values[0]),
             format_f32(values[1]),
             format_f32(values[2]),
@@ -225,7 +229,11 @@ pub fn command_description(command: &md::Command) -> String {
         md::Command::CopyResource {
             destination,
             source,
-        } => format!("copy-resource {} -> {}", source.raw(), destination.raw()),
+        } => format!(
+            "copy-resource {} -> {}",
+            reference(source),
+            reference(destination)
+        ),
         md::Command::CopySubresourceRegion {
             destination,
             destination_subresource,
@@ -237,9 +245,9 @@ pub fn command_description(command: &md::Command) -> String {
             source_box,
         } => format!(
             "copy-subresource {}#{}@{destination_x},{destination_y},{destination_z} -> {}#{} box {}",
-            source.raw(),
+            reference(source),
             source_subresource,
-            destination.raw(),
+            reference(destination),
             destination_subresource,
             source_box
                 .as_ref()
@@ -252,7 +260,7 @@ pub fn command_description(command: &md::Command) -> String {
             data,
         } => format!(
             "update-subresource {}#{} bytes {} box {}",
-            destination.raw(),
+            reference(destination),
             destination_subresource,
             data.len(),
             destination_box
@@ -266,7 +274,7 @@ pub fn command_description(command: &md::Command) -> String {
             data,
         } => format!(
             "map-write {}#{} type {map_type} bytes {}",
-            resource.raw(),
+            reference(resource),
             subresource,
             data.len()
         ),
@@ -278,12 +286,12 @@ pub fn command_description(command: &md::Command) -> String {
             format,
         } => format!(
             "resolve-subresource {}:{} -> {}:{} format 0x{format:x}",
-            source.raw(),
+            reference(source),
             source_subresource,
-            destination.raw(),
+            reference(destination),
             destination_subresource
         ),
-        md::Command::GenerateMips(view) => format!("generate-mips {}", view.raw()),
+        md::Command::GenerateMips(view) => format!("generate-mips {}", reference(view)),
         md::Command::SetConstantBufferRanges {
             stage,
             start_slot,
@@ -296,29 +304,32 @@ pub fn command_description(command: &md::Command) -> String {
         ),
         md::Command::DrawAuto => "draw-auto".to_owned(),
         md::Command::DrawInstancedIndirect { buffer, offset } => {
-            format!("draw-instanced-indirect {}@{offset}", buffer.raw())
+            format!("draw-instanced-indirect {}@{offset}", reference(buffer))
         }
         md::Command::DrawIndexedInstancedIndirect { buffer, offset } => {
-            format!("draw-indexed-instanced-indirect {}@{offset}", buffer.raw())
+            format!(
+                "draw-indexed-instanced-indirect {}@{offset}",
+                reference(buffer)
+            )
         }
         md::Command::DispatchIndirect { buffer, offset } => {
-            format!("dispatch-indirect {}@{offset}", buffer.raw())
+            format!("dispatch-indirect {}@{offset}", reference(buffer))
         }
         md::Command::SetStreamOutputTargets { targets } => format!(
             "stream-output-targets {} count {}",
             targets
                 .iter()
-                .filter_map(|target| target.map(|target| target.buffer.raw()))
+                .filter_map(|target| target.map(|target| reference(target.buffer)))
                 .map(|raw| raw.to_string())
                 .collect::<Vec<_>>()
                 .join(","),
             targets.len()
         ),
-        md::Command::BeginQuery(query) => format!("begin-query {}", query.raw()),
-        md::Command::EndQuery(query) => format!("end-query {}", query.raw()),
+        md::Command::BeginQuery(query) => format!("begin-query {}", reference(query)),
+        md::Command::EndQuery(query) => format!("end-query {}", reference(query)),
         md::Command::SetPredication { predicate, value } => format!(
             "predication {} value {value}",
-            predicate.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+            predicate.map_or_else(|| "none".to_owned(), reference)
         ),
         md::Command::CopyStructureCount {
             destination,
@@ -326,8 +337,8 @@ pub fn command_description(command: &md::Command) -> String {
             source,
         } => format!(
             "copy-structure-count {}@{destination_offset} <- {}",
-            destination.raw(),
-            source.raw()
+            reference(destination),
+            reference(source)
         ),
         md::Command::CopySubresourceRegion1 {
             destination,
@@ -341,9 +352,9 @@ pub fn command_description(command: &md::Command) -> String {
             copy_flags,
         } => format!(
             "copy-subresource1 {}#{}@{destination_x},{destination_y},{destination_z} -> {}#{} box {} flags {copy_flags:#x}",
-            source.raw(),
+            reference(source),
             source_subresource,
-            destination.raw(),
+            reference(destination),
             destination_subresource,
             source_box
                 .as_ref()
@@ -357,7 +368,7 @@ pub fn command_description(command: &md::Command) -> String {
             copy_flags,
         } => format!(
             "update-subresource1 {}#{} bytes {} box {} flags {copy_flags:#x}",
-            destination.raw(),
+            reference(destination),
             destination_subresource,
             data.len(),
             destination_box
@@ -366,20 +377,22 @@ pub fn command_description(command: &md::Command) -> String {
         ),
         md::Command::ClearView { view, color, rects } => format!(
             "clear-view {} color {} {} {} {} rects {}",
-            view.raw(),
+            reference(view),
             format_f32(color[0]),
             format_f32(color[1]),
             format_f32(color[2]),
             format_f32(color[3]),
             rects.len()
         ),
-        md::Command::DiscardResource(resource) => format!("discard-resource {}", resource.raw()),
+        md::Command::DiscardResource(resource) => {
+            format!("discard-resource {}", reference(resource))
+        }
         md::Command::DiscardView { view, rects } => {
-            format!("discard-view {} rects {}", view.raw(), rects.len())
+            format!("discard-view {} rects {}", reference(view), rects.len())
         }
         md::Command::SetResourceMinLOD { resource, min_lod } => format!(
             "resource-min-lod {} {}",
-            resource.raw(),
+            reference(resource),
             format_f32(*min_lod)
         ),
         md::Command::ExecuteCommandList {
@@ -387,31 +400,33 @@ pub fn command_description(command: &md::Command) -> String {
             restore_state,
         } => format!(
             "execute-command-list {} restore {restore_state}",
-            list.raw()
+            reference(list)
         ),
         md::Command::ClearState => "clear-state".to_owned(),
         md::Command::Flush => "flush".to_owned(),
         md::Command::SwapDeviceContextState { state, .. } => {
-            format!("swap-context-state {}", state.raw())
+            format!("swap-context-state {}", reference(state))
         }
         md::Command::SignalFence { fence, value } => {
-            format!("signal-fence {} {value}", fence.raw())
+            format!("signal-fence {} {value}", reference(fence))
         }
-        md::Command::WaitFence { fence, value } => format!("wait-fence {} {value}", fence.raw()),
+        md::Command::WaitFence { fence, value } => {
+            format!("wait-fence {} {value}", reference(fence))
+        }
         md::Command::Flush1 { context_type } => format!("flush1 {context_type}"),
         md::Command::SetHardwareProtectionState { enabled } => {
             format!("hardware-protection {enabled}")
         }
         md::Command::UpdateTileMappings { update } => format!(
             "tile-mappings resource {} regions {} ranges {}",
-            update.resource.raw(),
+            reference(update.resource),
             update.regions.len(),
             update.ranges.len()
         ),
         md::Command::CopyTileMappings { copy } => format!(
             "copy-tile-mappings {} -> {}",
-            copy.source.raw(),
-            copy.destination.raw()
+            reference(copy.source),
+            reference(copy.destination)
         ),
         md::Command::CopyTiles {
             tiled_resource,
@@ -420,8 +435,8 @@ pub fn command_description(command: &md::Command) -> String {
             ..
         } => format!(
             "copy-tiles {} <- {} flags {flags:#x}",
-            tiled_resource.raw(),
-            buffer.raw()
+            reference(tiled_resource),
+            reference(buffer)
         ),
         md::Command::UpdateTiles {
             destination,
@@ -431,18 +446,18 @@ pub fn command_description(command: &md::Command) -> String {
             ..
         } => format!(
             "update-tiles {} tiles {} bytes {} flags {flags:#x}",
-            destination.raw(),
+            reference(destination),
             tile_region_size.tile_count().unwrap_or(0),
             data.len()
         ),
         md::Command::ResizeTilePool {
             tile_pool,
             new_size,
-        } => format!("resize-tile-pool {} {new_size}", tile_pool.raw()),
+        } => format!("resize-tile-pool {} {new_size}", reference(tile_pool)),
         md::Command::TiledResourceBarrier { before, after } => format!(
             "tiled-resource-barrier {} -> {}",
-            before.map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
-            after.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+            before.map_or_else(|| "none".to_owned(), reference),
+            after.map_or_else(|| "none".to_owned(), reference)
         ),
         md::Command::SetMarker { label, data } => format!("marker \"{label}\" {data}"),
         md::Command::BeginEvent { label, data } => format!("begin-event \"{label}\" {data}"),
@@ -454,7 +469,7 @@ pub fn command_description(command: &md::Command) -> String {
             ..
         } => format!(
             "write-subresource {}#{} bytes {}",
-            resource.raw(),
+            reference(resource),
             subresource,
             data.len()
         ),
@@ -464,10 +479,10 @@ pub fn command_description(command: &md::Command) -> String {
             milliseconds,
         } => format!(
             "acquire-keyed-mutex {} key {key} timeout {milliseconds}",
-            resource.raw()
+            reference(resource)
         ),
         md::Command::ReleaseKeyedMutex { resource, key } => {
-            format!("release-keyed-mutex {} key {key}", resource.raw())
+            format!("release-keyed-mutex {} key {key}", reference(resource))
         }
         md::Command::VideoDecoderBeginFrame {
             decoder,
@@ -475,8 +490,8 @@ pub fn command_description(command: &md::Command) -> String {
             content_key,
         } => format!(
             "video-decoder-begin-frame {} view {} key-bytes {}",
-            decoder.raw(),
-            output_view.raw(),
+            reference(decoder),
+            reference(output_view),
             content_key.len()
         ),
         md::Command::VideoDecoderGetBuffer {
@@ -484,11 +499,11 @@ pub fn command_description(command: &md::Command) -> String {
             buffer_type,
         } => format!(
             "video-decoder-get-buffer {} type {buffer_type}",
-            decoder.raw()
+            reference(decoder)
         ),
         md::Command::VideoDecoderSubmitBuffers { decoder, buffers } => format!(
             "video-decoder-submit-buffers {} count {} bytes {}",
-            decoder.raw(),
+            reference(decoder),
             buffers.len(),
             buffers
                 .iter()
@@ -500,29 +515,29 @@ pub fn command_description(command: &md::Command) -> String {
             buffer_type,
         } => format!(
             "video-decoder-release-buffer {} type {buffer_type}",
-            decoder.raw()
+            reference(decoder)
         ),
         md::Command::VideoDecoderEndFrame { decoder } => {
-            format!("video-decoder-end-frame {}", decoder.raw())
+            format!("video-decoder-end-frame {}", reference(decoder))
         }
         md::Command::VideoProcessorSetOutputTargetRect {
             processor, enable, ..
         } => format!(
             "video-processor-output-target-rect {} enable {enable}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetOutputBackgroundColor {
             processor, ycbcr, ..
         } => format!(
             "video-processor-output-background-color {} ycbcr {ycbcr}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetOutputColorSpace {
             processor,
             color_space,
         } => format!(
             "video-processor-output-color-space {} {color_space:#x}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetOutputAlphaFillMode {
             processor,
@@ -530,7 +545,7 @@ pub fn command_description(command: &md::Command) -> String {
             stream_index,
         } => format!(
             "video-processor-output-alpha-fill-mode {} mode {mode} stream {stream_index}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetOutputConstriction {
             processor,
@@ -538,13 +553,13 @@ pub fn command_description(command: &md::Command) -> String {
             size,
         } => format!(
             "video-processor-output-constriction {} enable {enable} size {}x{}",
-            processor.raw(),
+            reference(processor),
             size.width,
             size.height
         ),
         md::Command::VideoProcessorSetOutputStereoMode { processor, enable } => format!(
             "video-processor-output-stereo-mode {} enable {enable}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetStreamFrameFormat {
             processor,
@@ -552,7 +567,7 @@ pub fn command_description(command: &md::Command) -> String {
             format,
         } => format!(
             "video-processor-stream-frame-format {} stream {stream} format {format}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetStreamColorSpace {
             processor,
@@ -560,7 +575,7 @@ pub fn command_description(command: &md::Command) -> String {
             color_space,
         } => format!(
             "video-processor-stream-color-space {} stream {stream} {color_space:#x}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetStreamOutputRate {
             processor,
@@ -570,7 +585,7 @@ pub fn command_description(command: &md::Command) -> String {
             ..
         } => format!(
             "video-processor-stream-output-rate {} stream {stream} rate {output_rate} repeat {repeat_frame}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetStreamSourceRect {
             processor,
@@ -579,7 +594,7 @@ pub fn command_description(command: &md::Command) -> String {
             ..
         } => format!(
             "video-processor-stream-source-rect {} stream {stream} enable {enable}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetStreamDestRect {
             processor,
@@ -588,7 +603,7 @@ pub fn command_description(command: &md::Command) -> String {
             ..
         } => format!(
             "video-processor-stream-dest-rect {} stream {stream} enable {enable}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetStreamAlpha {
             processor,
@@ -597,7 +612,7 @@ pub fn command_description(command: &md::Command) -> String {
             alpha,
         } => format!(
             "video-processor-stream-alpha {} stream {stream} enable {enable} alpha {}",
-            processor.raw(),
+            reference(processor),
             format_f32(*alpha)
         ),
         md::Command::VideoProcessorSetStreamPalette {
@@ -606,7 +621,7 @@ pub fn command_description(command: &md::Command) -> String {
             entries,
         } => format!(
             "video-processor-stream-palette {} stream {stream} entries {}",
-            processor.raw(),
+            reference(processor),
             entries.len()
         ),
         md::Command::VideoProcessorSetStreamPixelAspectRatio {
@@ -616,7 +631,7 @@ pub fn command_description(command: &md::Command) -> String {
             ..
         } => format!(
             "video-processor-stream-pixel-aspect-ratio {} stream {stream} enable {enable}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetStreamLumaKey {
             processor,
@@ -625,7 +640,7 @@ pub fn command_description(command: &md::Command) -> String {
             ..
         } => format!(
             "video-processor-stream-luma-key {} stream {stream} enable {enable}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetStreamStereoFormat {
             processor,
@@ -635,7 +650,7 @@ pub fn command_description(command: &md::Command) -> String {
             ..
         } => format!(
             "video-processor-stream-stereo-format {} stream {stream} enable {enable} format {format}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetStreamAutoProcessingMode {
             processor,
@@ -643,7 +658,7 @@ pub fn command_description(command: &md::Command) -> String {
             enable,
         } => format!(
             "video-processor-stream-auto-processing {} stream {stream} enable {enable}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetStreamFilter {
             processor,
@@ -653,7 +668,7 @@ pub fn command_description(command: &md::Command) -> String {
             level,
         } => format!(
             "video-processor-stream-filter {} stream {stream} filter {filter} enable {enable} level {level}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetStreamRotation {
             processor,
@@ -662,21 +677,21 @@ pub fn command_description(command: &md::Command) -> String {
             rotation,
         } => format!(
             "video-processor-stream-rotation {} stream {stream} enable {enable} rotation {rotation}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetOutputColorSpace1 {
             processor,
             color_space,
         } => format!(
             "video-processor-output-color-space1 {} {color_space}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetOutputShaderUsage {
             processor,
             shader_usage,
         } => format!(
             "video-processor-output-shader-usage {} {shader_usage}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetStreamColorSpace1 {
             processor,
@@ -684,7 +699,7 @@ pub fn command_description(command: &md::Command) -> String {
             color_space,
         } => format!(
             "video-processor-stream-color-space1 {} stream {stream} {color_space}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorSetStreamMirror {
             processor,
@@ -694,7 +709,7 @@ pub fn command_description(command: &md::Command) -> String {
             flip_vertical,
         } => format!(
             "video-processor-stream-mirror {} stream {stream} enable {enable} horizontal {flip_horizontal} vertical {flip_vertical}",
-            processor.raw()
+            reference(processor)
         ),
         md::Command::VideoProcessorBlt {
             processor,
@@ -703,8 +718,8 @@ pub fn command_description(command: &md::Command) -> String {
             streams,
         } => format!(
             "video-processor-blt {} view {} frame {output_frame} streams {}",
-            processor.raw(),
-            output_view.raw(),
+            reference(processor),
+            reference(output_view),
             streams.len()
         ),
         md::Command::VideoDecoderBeginFrame1 {
@@ -715,14 +730,14 @@ pub fn command_description(command: &md::Command) -> String {
             histogram_buffers,
         } => format!(
             "video-decoder-begin-frame1 {} view {} key-bytes {} histograms {}",
-            decoder.raw(),
-            output_view.raw(),
+            reference(decoder),
+            reference(output_view),
             content_key.len(),
             histogram_offsets.len().min(histogram_buffers.len())
         ),
         md::Command::VideoDecoderSubmitBuffers1 { decoder, buffers } => format!(
             "video-decoder-submit-buffers1 {} count {} bytes {}",
-            decoder.raw(),
+            reference(decoder),
             buffers.len(),
             buffers
                 .iter()
@@ -731,7 +746,7 @@ pub fn command_description(command: &md::Command) -> String {
         ),
         md::Command::VideoDecoderSubmitBuffers2 { decoder, buffers } => format!(
             "video-decoder-submit-buffers2 {} count {} bytes {}",
-            decoder.raw(),
+            reference(decoder),
             buffers.len(),
             buffers
                 .iter()
@@ -740,7 +755,7 @@ pub fn command_description(command: &md::Command) -> String {
         ),
         md::Command::VideoDecoderExtension { decoder, extension } => format!(
             "video-decoder-extension {} function {} input-bytes {} resources {}",
-            decoder.raw(),
+            reference(decoder),
             extension.function,
             extension.input.len(),
             extension.resources.len()
@@ -752,7 +767,7 @@ pub fn command_description(command: &md::Command) -> String {
             reference_frame_count,
         } => format!(
             "video-decoder-enable-downsampling {} color-space {input_color_space} output {}x{} format {} color-space {} refs {reference_frame_count}",
-            decoder.raw(),
+            reference(decoder),
             output.width,
             output.height,
             output.format,
@@ -760,7 +775,7 @@ pub fn command_description(command: &md::Command) -> String {
         ),
         md::Command::VideoDecoderUpdateDownsampling { decoder, output } => format!(
             "video-decoder-update-downsampling {} output {}x{} format {} color-space {}",
-            decoder.raw(),
+            reference(decoder),
             output.width,
             output.height,
             output.format,
@@ -772,7 +787,7 @@ pub fn command_description(command: &md::Command) -> String {
             data,
         } => format!(
             "video-processor-output-extension {} guid {guid:02x?} bytes {}",
-            processor.raw(),
+            reference(processor),
             data.len()
         ),
         md::Command::VideoProcessorSetStreamExtension {
@@ -782,7 +797,7 @@ pub fn command_description(command: &md::Command) -> String {
             data,
         } => format!(
             "video-processor-stream-extension {} stream {stream} guid {guid:02x?} bytes {}",
-            processor.raw(),
+            reference(processor),
             data.len()
         ),
         md::Command::VideoProcessorSetOutputHdrMetadata {
@@ -791,7 +806,7 @@ pub fn command_description(command: &md::Command) -> String {
             data,
         } => format!(
             "video-processor-output-hdr-metadata {} type {metadata_type} bytes {}",
-            processor.raw(),
+            reference(processor),
             data.len()
         ),
         md::Command::VideoProcessorSetStreamHdrMetadata {
@@ -801,12 +816,12 @@ pub fn command_description(command: &md::Command) -> String {
             data,
         } => format!(
             "video-processor-stream-hdr-metadata {} stream {stream} type {metadata_type} bytes {}",
-            processor.raw(),
+            reference(processor),
             data.len()
         ),
         md::Command::VideoCryptoNegotiateKeyExchange { session, data } => format!(
             "video-crypto-negotiate-key-exchange {} bytes {}",
-            session.raw(),
+            reference(session),
             data.len()
         ),
         md::Command::VideoCryptoEncryptionBlt {
@@ -816,9 +831,9 @@ pub fn command_description(command: &md::Command) -> String {
             iv,
         } => format!(
             "video-crypto-encryption-blt {} {} -> {} iv-bytes {}",
-            session.raw(),
-            source.raw(),
-            destination.raw(),
+            reference(session),
+            reference(source),
+            reference(destination),
             iv.len()
         ),
         md::Command::VideoCryptoDecryptionBlt {
@@ -830,9 +845,9 @@ pub fn command_description(command: &md::Command) -> String {
             iv,
         } => format!(
             "video-crypto-decryption-blt {} {} -> {} partial {} key-bytes {} iv-bytes {}",
-            session.raw(),
-            source.raw(),
-            destination.raw(),
+            reference(session),
+            reference(source),
+            reference(destination),
             encrypted_block_info.is_some(),
             content_key.len(),
             iv.len()
@@ -842,18 +857,21 @@ pub fn command_description(command: &md::Command) -> String {
             random_number_size,
         } => format!(
             "video-crypto-start-session-key-refresh {} bytes {random_number_size}",
-            session.raw()
+            reference(session)
         ),
         md::Command::VideoCryptoFinishSessionKeyRefresh { session } => {
-            format!("video-crypto-finish-session-key-refresh {}", session.raw())
+            format!(
+                "video-crypto-finish-session-key-refresh {}",
+                reference(session)
+            )
         }
         md::Command::VideoCryptoGetEncryptionBltKey { session, key_size } => format!(
             "video-crypto-get-encryption-blt-key {} bytes {key_size}",
-            session.raw()
+            reference(session)
         ),
         md::Command::VideoAuthNegotiateKeyExchange { channel, data } => format!(
             "video-auth-negotiate-key-exchange {} bytes {}",
-            channel.raw(),
+            reference(channel),
             data.len()
         ),
         md::Command::VideoAuthQuery {
@@ -862,12 +880,12 @@ pub fn command_description(command: &md::Command) -> String {
             output_size,
         } => format!(
             "video-auth-query {} input-bytes {} output-bytes {output_size}",
-            channel.raw(),
+            reference(channel),
             input.len()
         ),
         md::Command::VideoAuthConfigure { channel, input } => format!(
             "video-auth-configure {} input-bytes {}",
-            channel.raw(),
+            reference(channel),
             input.len()
         ),
     }

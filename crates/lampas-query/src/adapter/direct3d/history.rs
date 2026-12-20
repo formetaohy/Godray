@@ -697,6 +697,7 @@ fn history_output(
                 readback: resources.to_vec(),
                 variant: None,
                 state: Default::default(),
+                image_compare: None,
             },
         )?;
         Ok(outcome.readback)
@@ -767,6 +768,7 @@ fn history_output(
                         kind: kind.replay_kind(),
                     }),
                     state: Default::default(),
+                    image_compare: None,
                 },
             ) {
                 Ok(outcome) => outcome,
@@ -834,6 +836,7 @@ fn history_output(
                 readback: Vec::new(),
                 variant: None,
                 state: Default::default(),
+                image_compare: None,
             },
         )?;
         if let Some(validation) = outcome.comparison.validation {

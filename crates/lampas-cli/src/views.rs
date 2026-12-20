@@ -1419,19 +1419,19 @@ fn object_catalog(capture: &Path, session: &mut crate::session::Session) -> Resu
         GraphicsApi::Vulkan => {
             let entry = session.load(capture)?;
             let data = entry.borrow();
-            Ok(lampas_query::adapter::identity::vulkan(&data))
+            Ok(lampas_query::adapter::identity::vulkan(&data, None))
         }
         GraphicsApi::Direct3D12 => {
             let data = session.direct3d(capture)?;
-            Ok(lampas_query::adapter::identity::direct3d(&data))
+            Ok(lampas_query::adapter::identity::direct3d(&data, None))
         }
         GraphicsApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
-            Ok(lampas_query::adapter::identity::direct3d11(&data))
+            Ok(lampas_query::adapter::identity::direct3d11(&data, None))
         }
         GraphicsApi::Metal => {
             let data = session.metal(capture)?;
-            Ok(lampas_query::adapter::identity::metal(&data))
+            Ok(lampas_query::adapter::identity::metal(&data, None))
         }
     }
 }

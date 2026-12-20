@@ -6041,6 +6041,24 @@ pub fn replay(
                         max_difference,
                         first_difference: first_difference.unwrap_or(0),
                     });
+                    if let Some(options) = options.image_compare
+                        && let Some(desc) = capture.resources.get(&id).map(|entry| &entry.resource)
+                        && let (Ok(left), Ok(right)) = (
+                            crate::slices::direct3d11(desc, captured),
+                            crate::slices::direct3d11(desc, actual_data.as_slice()),
+                        )
+                        && let Some(records) =
+                            lampas_image::compare_image_slices(id.raw(), &left, &right, options)
+                    {
+                        if options != lampas_image::ImageCompareOptions::default()
+                            && records
+                                .iter()
+                                .all(|record| record.difference.within_tolerance)
+                        {
+                            comparison.tolerated += differing;
+                        }
+                        comparison.images.extend(records);
+                    }
                 }
             }
         }

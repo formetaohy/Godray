@@ -11775,8 +11775,10 @@ pub fn replay(
                 resources: 0,
                 bytes: 0,
                 differing: 0,
+                tolerated: 0,
                 differing_resources: Vec::new(),
                 differences: Vec::new(),
+                images: Vec::new(),
                 identical: false,
                 validation: Some(report.clone()),
                 warnings: capture.warnings.clone(),
@@ -11793,8 +11795,10 @@ pub fn replay(
         resources: 0,
         bytes: 0,
         differing: 0,
+        tolerated: 0,
         differing_resources: Vec::new(),
         differences: Vec::new(),
+        images: Vec::new(),
         identical: true,
         validation: None,
         warnings: capture.warnings.clone(),
@@ -11837,6 +11841,24 @@ pub fn replay(
                     max_difference,
                     first_difference: first_difference.unwrap_or(0),
                 });
+                if let Some(options) = options.image_compare
+                    && let Some(entry) = capture.resources.get(&resource)
+                    && let (Ok(left), Ok(right)) = (
+                        crate::slices::image_slices(&entry.resource, expected),
+                        crate::slices::image_slices(&entry.resource, &actual),
+                    )
+                    && let Some(records) =
+                        lampas_image::compare_image_slices(resource.raw(), &left, &right, options)
+                {
+                    if options != lampas_image::ImageCompareOptions::default()
+                        && records
+                            .iter()
+                            .all(|record| record.difference.within_tolerance)
+                    {
+                        comparison.tolerated += differing;
+                    }
+                    comparison.images.extend(records);
+                }
             }
         }
         comparison.identical = comparison.differing == 0 && comparison.resources > 0;

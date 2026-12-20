@@ -292,6 +292,10 @@ fn create_generic_program(
     ps: &[u8],
     cull: D3D12_CULL_MODE,
     name: &str,
+    sample_count: u32,
+    render_target_count: u32,
+    independent_blend: bool,
+    ps_entry: &str,
 ) -> Result<(ID3D12StateObject, D3D12_PROGRAM_IDENTIFIER), String> {
     let device5: ID3D12Device5 = device
         .cast()
@@ -317,10 +321,12 @@ fn create_generic_program(
         pExports: std::ptr::null(),
     };
     let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
-    formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    for format in formats.iter_mut().take(render_target_count.max(1) as usize) {
+        *format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
     let render_targets = D3D12_RT_FORMAT_ARRAY {
         RTFormats: formats,
-        NumRenderTargets: 1,
+        NumRenderTargets: render_target_count.max(1),
     };
     let primitive_topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     let rasterizer = D3D12_RASTERIZER_DESC {
@@ -336,15 +342,24 @@ fn create_generic_program(
         ForcedSampleCount: 0,
         ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
     };
-    let mut blend = D3D12_BLEND_DESC::default();
-    blend.RenderTarget[0].BlendEnable = windows::core::BOOL(1);
-    blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
-    blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
-    blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
-    blend.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
-    blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
-    blend.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
-    blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    let mut blend = D3D12_BLEND_DESC {
+        IndependentBlendEnable: windows::core::BOOL(i32::from(independent_blend)),
+        ..Default::default()
+    };
+    for target in blend
+        .RenderTarget
+        .iter_mut()
+        .take(render_target_count.max(1) as usize)
+    {
+        target.BlendEnable = windows::core::BOOL(1);
+        target.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        target.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        target.BlendOp = D3D12_BLEND_OP_ADD;
+        target.SrcBlendAlpha = D3D12_BLEND_ONE;
+        target.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+        target.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        target.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    }
     let default_stencil_op = D3D12_DEPTH_STENCILOP_DESC {
         StencilFailOp: D3D12_STENCIL_OP_KEEP,
         StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
@@ -363,7 +378,7 @@ fn create_generic_program(
     };
     let depth_format = DXGI_FORMAT_D24_UNORM_S8_UINT;
     let sample_desc = DXGI_SAMPLE_DESC {
-        Count: 1,
+        Count: sample_count.max(1),
         Quality: 0,
     };
     let mut subobjects = Vec::with_capacity(12);
@@ -416,7 +431,7 @@ fn create_generic_program(
         program_subobjects.push(unsafe { subobjects.as_ptr().add(index) });
     }
     let vs_name = wide("vs_main");
-    let ps_name = wide("ps_main");
+    let ps_name = wide(ps_entry);
     let export_names = [PCWSTR(vs_name.as_ptr()), PCWSTR(ps_name.as_ptr())];
     let program = D3D12_GENERIC_PROGRAM_DESC {
         ProgramName: PCWSTR(program_name.as_ptr()),
@@ -473,9 +488,413 @@ fn barrier(
     }
 }
 
+fn resource_desc(
+    format: DXGI_FORMAT,
+    sample_count: u32,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: WIDTH as u64,
+        Height: HEIGHT,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: sample_count,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: flags,
+    }
+}
+
+fn create_committed(
+    device: &ID3D12Device,
+    desc: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    clear: Option<&D3D12_CLEAR_VALUE>,
+) -> Result<ID3D12Resource, String> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut resource: Option<ID3D12Resource> = None;
+    unsafe {
+        device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            desc,
+            state,
+            clear.map(std::ptr::from_ref),
+            &mut resource,
+        )
+    }
+    .map_err(|error| format!("msaa texture: {error}"))?;
+    resource.ok_or_else(|| "msaa texture missing".to_owned())
+}
+
+fn copy_location(resource: &ID3D12Resource, subresource: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+    let mut location = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(resource.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        ..Default::default()
+    };
+    location.Anonymous.SubresourceIndex = subresource;
+    location
+}
+
+fn run_msaa_mrt(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    swapchain3: &IDXGISwapChain3,
+    vs: &[u8],
+    ps: &[u8],
+) -> Result<(), String> {
+    let root = create_root_signature(device)?;
+    let (state_object, program) = create_generic_program(
+        device,
+        &root,
+        vs,
+        ps,
+        D3D12_CULL_MODE_NONE,
+        "StateProbeMsaaMrt",
+        4,
+        2,
+        true,
+        "ps_mrt_main",
+    )?;
+    let _state_object = &state_object;
+    let color0 = create_committed(
+        device,
+        &resource_desc(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            4,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ),
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        None,
+    )?;
+    let color1 = create_committed(
+        device,
+        &resource_desc(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            4,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ),
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        None,
+    )?;
+    let resolve0 = create_committed(
+        device,
+        &resource_desc(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            1,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ),
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        None,
+    )?;
+    let resolve1 = create_committed(
+        device,
+        &resource_desc(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            1,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ),
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        None,
+    )?;
+    let depth_clear = D3D12_CLEAR_VALUE {
+        Format: DXGI_FORMAT_D24_UNORM_S8_UINT,
+        Anonymous: D3D12_CLEAR_VALUE_0 {
+            DepthStencil: D3D12_DEPTH_STENCIL_VALUE {
+                Depth: 1.0,
+                Stencil: 0,
+            },
+        },
+    };
+    let depth = create_committed(
+        device,
+        &resource_desc(
+            DXGI_FORMAT_D24_UNORM_S8_UINT,
+            4,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        ),
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        Some(&depth_clear),
+    )?;
+    let rtv_heap: ID3D12DescriptorHeap = unsafe {
+        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            NumDescriptors: 2,
+            ..Default::default()
+        })
+    }
+    .map_err(|error| format!("msaa rtv heap: {error}"))?;
+    let rtv_size =
+        unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) };
+    let rtv0 = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+    let mut rtv1 = rtv0;
+    rtv1.ptr += rtv_size as usize;
+    let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DMS,
+        ..Default::default()
+    };
+    unsafe {
+        device.CreateRenderTargetView(&color0, Some(&rtv_desc), rtv0);
+        device.CreateRenderTargetView(&color1, Some(&rtv_desc), rtv1);
+    }
+    let dsv_heap: ID3D12DescriptorHeap = unsafe {
+        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+            NumDescriptors: 1,
+            ..Default::default()
+        })
+    }
+    .map_err(|error| format!("msaa dsv heap: {error}"))?;
+    let dsv = unsafe { dsv_heap.GetCPUDescriptorHandleForHeapStart() };
+    let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        Format: DXGI_FORMAT_D24_UNORM_S8_UINT,
+        ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DMS,
+        Flags: D3D12_DSV_FLAG_NONE,
+        ..Default::default()
+    };
+    unsafe { device.CreateDepthStencilView(&depth, Some(&dsv_desc), dsv) };
+    let mut targets = Vec::new();
+    for index in 0..FRAMES as u32 {
+        let target: ID3D12Resource = unsafe { swapchain3.GetBuffer(index) }
+            .map_err(|error| format!("back buffer: {error}"))?;
+        targets.push(target);
+    }
+    let allocators: Vec<ID3D12CommandAllocator> = (0..FRAMES)
+        .map(|_| {
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+                .map_err(|error| format!("allocator: {error}"))
+        })
+        .collect::<Result<_, _>>()?;
+    let list: ID3D12GraphicsCommandList = unsafe {
+        device.CreateCommandList(
+            0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            &allocators[0],
+            None::<&ID3D12PipelineState>,
+        )
+    }
+    .map_err(|error| format!("command list: {error}"))?;
+    let list10: ID3D12GraphicsCommandList10 = list
+        .cast()
+        .map_err(|error| format!("command list10: {error}"))?;
+    unsafe { list.Close() }.map_err(|error| format!("close: {error}"))?;
+    let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+        .map_err(|error| format!("fence: {error}"))?;
+    let fence_event = unsafe { CreateEventW(None, false, false, None) }
+        .map_err(|error| format!("event: {error}"))?;
+    let mut fence_value = 0u64;
+    let limit = std::env::var("LAMPAS_PROBE_FRAMES")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok());
+    let mut frames = 0u32;
+    let result = (|| -> Result<(), String> {
+        while KEEP_RUNNING.load(Ordering::SeqCst) {
+            pump_messages();
+            let index = unsafe { swapchain3.GetCurrentBackBufferIndex() } as usize;
+            let allocator = &allocators[index];
+            unsafe {
+                allocator
+                    .Reset()
+                    .map_err(|error| format!("allocator reset: {error}"))?;
+                list.Reset(allocator, None::<&ID3D12PipelineState>)
+                    .map_err(|error| format!("list reset: {error}"))?;
+                if frames == 0 {
+                    list.ResourceBarrier(&[
+                        barrier(
+                            &resolve0,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                        ),
+                        barrier(
+                            &resolve1,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                        ),
+                    ]);
+                } else {
+                    list.ResourceBarrier(&[
+                        barrier(
+                            &color0,
+                            D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        ),
+                        barrier(
+                            &color1,
+                            D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        ),
+                        barrier(
+                            &resolve0,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                        ),
+                        barrier(
+                            &resolve1,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                        ),
+                    ]);
+                }
+                let handles = [rtv0, rtv1];
+                list.OMSetRenderTargets(2, Some(handles.as_ptr()), false, Some(&dsv));
+                let clear = [0.1f32, 0.2, 0.3, 1.0];
+                list.ClearRenderTargetView(rtv0, &clear, None);
+                list.ClearRenderTargetView(rtv1, &clear, None);
+                list.ClearDepthStencilView(
+                    dsv,
+                    D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+                    1.0,
+                    0,
+                    None,
+                );
+                list.SetGraphicsRootSignature(&root);
+                list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                let program_desc = D3D12_SET_PROGRAM_DESC {
+                    Type: D3D12_PROGRAM_TYPE_GENERIC_PIPELINE,
+                    Anonymous: D3D12_SET_PROGRAM_DESC_0 {
+                        GenericPipeline: D3D12_SET_GENERIC_PIPELINE_DESC {
+                            ProgramIdentifier: program,
+                        },
+                    },
+                };
+                let params = [
+                    0.5f32.to_bits(),
+                    0.25f32.to_bits(),
+                    0.75f32.to_bits(),
+                    0.5f32.to_bits(),
+                    0.5f32.to_bits(),
+                    0u32,
+                    0u32,
+                    0u32,
+                ];
+                list10.SetProgram(&program_desc);
+                list.SetGraphicsRoot32BitConstants(0, 8, params.as_ptr().cast(), 0);
+                let viewport = D3D12_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: WIDTH as f32,
+                    Height: HEIGHT as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                };
+                let scissor = windows::Win32::Foundation::RECT {
+                    left: 0,
+                    top: 0,
+                    right: WIDTH as i32,
+                    bottom: HEIGHT as i32,
+                };
+                list.RSSetViewports(&[viewport]);
+                list.RSSetScissorRects(&[scissor]);
+                list.DrawInstanced(3, 1, 0, 0);
+                list.ResourceBarrier(&[
+                    barrier(
+                        &color0,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+                    ),
+                    barrier(
+                        &color1,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+                    ),
+                ]);
+                list.ResolveSubresource(&resolve0, 0, &color0, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+                list.ResolveSubresource(&resolve1, 0, &color1, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+                list.ResourceBarrier(&[
+                    barrier(
+                        &resolve0,
+                        D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    ),
+                    barrier(
+                        &resolve1,
+                        D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    ),
+                    barrier(
+                        &targets[index],
+                        D3D12_RESOURCE_STATE_PRESENT,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    ),
+                ]);
+                let destination = copy_location(&targets[index], 0);
+                let source0 = copy_location(&resolve0, 0);
+                list.CopyTextureRegion(&destination, 0, 0, 0, &source0, None);
+                let source1 = copy_location(&resolve1, 0);
+                let source_box = D3D12_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: WIDTH / 2,
+                    bottom: HEIGHT,
+                    back: 1,
+                };
+                list.CopyTextureRegion(
+                    &destination,
+                    WIDTH / 2,
+                    0,
+                    0,
+                    &source1,
+                    Some(std::ptr::from_ref(&source_box)),
+                );
+                list.ResourceBarrier(&[barrier(
+                    &targets[index],
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                )]);
+                list.Close()
+                    .map_err(|error| format!("list close: {error}"))?;
+            }
+            let command_list: ID3D12CommandList =
+                list.cast().map_err(|error| format!("list cast: {error}"))?;
+            fence_value += 1;
+            unsafe {
+                queue.ExecuteCommandLists(&[Some(command_list)]);
+                queue
+                    .Signal(&fence, fence_value)
+                    .map_err(|error| format!("signal: {error}"))?;
+                if fence.GetCompletedValue() < fence_value {
+                    fence
+                        .SetEventOnCompletion(fence_value, fence_event)
+                        .map_err(|error| format!("fence wait: {error}"))?;
+                    WaitForSingleObject(fence_event, 20_000);
+                }
+                let present = swapchain3.Present(1, DXGI_PRESENT(0));
+                if present.is_err() {
+                    return Err(format!("present: {present:?}"));
+                }
+            }
+            frames += 1;
+            if limit.is_some_and(|limit| frames >= limit) {
+                break;
+            }
+        }
+        Ok(())
+    })();
+    unsafe {
+        let _ = CloseHandle(fence_event);
+    }
+    result
+}
+
 fn run() -> Result<(), String> {
+    let scenario = std::env::var("LAMPAS_PROBE_SCENARIO").unwrap_or_default();
     let vs = load_shader("state_vs.cso")?;
-    let ps = load_shader("state_ps.cso")?;
+    let ps = load_shader(if scenario == "msaa-mrt" {
+        "state_mrt_ps.cso"
+    } else {
+        "state_ps.cso"
+    })?;
     let window = Window::create()?;
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
         .map_err(|error| format!("dxgi factory: {error}"))?;
@@ -506,6 +925,9 @@ fn run() -> Result<(), String> {
     let swapchain3: IDXGISwapChain3 = swapchain
         .cast()
         .map_err(|error| format!("swapchain3: {error}"))?;
+    if scenario == "msaa-mrt" {
+        return run_msaa_mrt(&device, &queue, &swapchain3, &vs, &ps);
+    }
     let rtv_heap: ID3D12DescriptorHeap = unsafe {
         device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
@@ -595,6 +1017,10 @@ fn run() -> Result<(), String> {
         &ps,
         D3D12_CULL_MODE_BACK,
         "StateProbeBack",
+        1,
+        1,
+        false,
+        "ps_main",
     )?;
     let (state_none, none) = create_generic_program(
         &device,
@@ -603,6 +1029,10 @@ fn run() -> Result<(), String> {
         &ps,
         D3D12_CULL_MODE_NONE,
         "StateProbeNone",
+        1,
+        1,
+        false,
+        "ps_main",
     )?;
     let _keep_alive = (&state_back, &state_none);
 

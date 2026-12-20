@@ -1,8 +1,13 @@
 use lampas_core::ObjectId;
+
 use lampas_model::metal as md;
 
+fn reference(id: impl std::borrow::Borrow<ObjectId>) -> String {
+    crate::adapter::format::reference(*id.borrow())
+}
+
 fn option_id(value: Option<ObjectId>) -> String {
-    value.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+    value.map_or_else(|| "none".to_owned(), reference)
 }
 
 pub fn command_description(command: &md::Command) -> String {
@@ -122,7 +127,7 @@ pub fn command_description(command: &md::Command) -> String {
             option_id(draw.patch_index_buffer),
             draw.instance_count,
             draw.base_instance,
-            draw.tessellation_factor_buffer.raw(),
+            reference(draw.tessellation_factor_buffer),
             offset = draw.patch_index_buffer_offset,
             factor_offset = draw.tessellation_factor_buffer_offset,
             factor_stride = draw.tessellation_factor_buffer_instance_stride
@@ -133,10 +138,10 @@ pub fn command_description(command: &md::Command) -> String {
             draw.patch_start,
             draw.patch_start.saturating_add(draw.patch_count),
             option_id(draw.patch_index_buffer),
-            draw.control_point_index_buffer.raw(),
+            reference(draw.control_point_index_buffer),
             draw.instance_count,
             draw.base_instance,
-            draw.tessellation_factor_buffer.raw(),
+            reference(draw.tessellation_factor_buffer),
             offset = draw.patch_index_buffer_offset,
             control_offset = draw.control_point_index_buffer_offset,
             factor_offset = draw.tessellation_factor_buffer_offset,
@@ -177,8 +182,8 @@ pub fn command_description(command: &md::Command) -> String {
             size,
         } => format!(
             "copy-buffer {}@{source_offset} -> {}@{destination_offset} size {size}",
-            source.raw(),
-            destination.raw()
+            reference(source),
+            reference(destination)
         ),
         md::Command::FillBuffer {
             buffer,
@@ -187,7 +192,7 @@ pub fn command_description(command: &md::Command) -> String {
             value,
         } => format!(
             "fill-buffer {}@{location} size {length} value {value}",
-            buffer.raw()
+            reference(buffer)
         ),
         md::Command::DrawPrimitivesIndirect {
             primitive_type,
@@ -195,7 +200,7 @@ pub fn command_description(command: &md::Command) -> String {
             indirect_buffer_offset,
         } => format!(
             "draw primitives-indirect {primitive_type} indirect {}@{indirect_buffer_offset}",
-            indirect_buffer.raw()
+            reference(indirect_buffer)
         ),
         md::Command::DrawIndexedPrimitivesIndirect {
             primitive_type,
@@ -207,7 +212,7 @@ pub fn command_description(command: &md::Command) -> String {
         } => format!(
             "draw-indexed primitives-indirect {primitive_type} type {index_type} buffer {}@{index_buffer_offset} indirect {}@{indirect_buffer_offset}",
             option_id(*index_buffer),
-            indirect_buffer.raw()
+            reference(indirect_buffer)
         ),
         md::Command::DispatchThreadgroupsIndirect {
             indirect_buffer,
@@ -215,7 +220,7 @@ pub fn command_description(command: &md::Command) -> String {
             threads_per_threadgroup,
         } => format!(
             "dispatch-threadgroups-indirect {}@{indirect_buffer_offset} threadgroup {}x{}x{}",
-            indirect_buffer.raw(),
+            reference(indirect_buffer),
             threads_per_threadgroup[0],
             threads_per_threadgroup[1],
             threads_per_threadgroup[2]
@@ -223,7 +228,7 @@ pub fn command_description(command: &md::Command) -> String {
         md::Command::ExecuteIndirect { buffer, range } => match range {
             md::IndirectRange::Range { location, length } => format!(
                 "execute-indirect {} commands {location}..{}",
-                buffer.raw(),
+                reference(buffer),
                 location.saturating_add(*length)
             ),
             md::IndirectRange::Buffer {
@@ -231,19 +236,22 @@ pub fn command_description(command: &md::Command) -> String {
                 offset,
             } => format!(
                 "execute-indirect {} range-buffer {}@{offset}",
-                buffer.raw(),
-                range_buffer.raw()
+                reference(buffer),
+                reference(range_buffer)
             ),
         },
         md::Command::SetRenderArgumentTable { stages, table } => {
-            format!("render-argument-table {} stages 0x{stages:x}", table.raw())
+            format!(
+                "render-argument-table {} stages 0x{stages:x}",
+                reference(table)
+            )
         }
         md::Command::SetComputeArgumentTable(table) => {
             format!("compute-argument-table {}", option_id(*table))
         }
         md::Command::SetArgumentTableState { table, state } => format!(
             "argument-table-state {} buffers {} textures {} samplers {}",
-            table.raw(),
+            reference(table),
             state.buffers.len(),
             state.textures.len(),
             state.samplers.len()
@@ -300,7 +308,7 @@ pub fn command_description(command: &md::Command) -> String {
             threads_per_mesh,
         } => format!(
             "draw-mesh-threadgroups-indirect {}@{indirect_buffer_offset} object {}x{}x{} mesh {}x{}x{}",
-            indirect_buffer.raw(),
+            reference(indirect_buffer),
             threads_per_object[0],
             threads_per_object[1],
             threads_per_object[2],
@@ -317,7 +325,7 @@ pub fn command_description(command: &md::Command) -> String {
             indirect_buffer_offset,
         } => format!(
             "dispatch-threads-indirect {}@{indirect_buffer_offset}",
-            indirect_buffer.raw()
+            reference(indirect_buffer)
         ),
         md::Command::SetThreadgroupMemoryLength { length, index } => {
             format!("threadgroup-memory {index} length {length}")
@@ -330,8 +338,8 @@ pub fn command_description(command: &md::Command) -> String {
             ..
         } => format!(
             "build-acceleration-structure {} scratch {}@{scratch_offset}",
-            destination.raw(),
-            scratch_buffer.raw()
+            reference(destination),
+            reference(scratch_buffer)
         ),
         md::Command::RefitAccelerationStructure {
             source,
@@ -342,7 +350,7 @@ pub fn command_description(command: &md::Command) -> String {
             ..
         } => format!(
             "refit-acceleration-structure {} destination {} scratch {}@{scratch_offset} options {}",
-            source.raw(),
+            reference(source),
             option_id(*destination),
             option_id(*scratch_buffer),
             options.map_or_else(|| "-".to_owned(), |value| value.to_string())
@@ -352,16 +360,16 @@ pub fn command_description(command: &md::Command) -> String {
             destination,
         } => format!(
             "copy-acceleration-structure {} -> {}",
-            source.raw(),
-            destination.raw()
+            reference(source),
+            reference(destination)
         ),
         md::Command::CopyAndCompactAccelerationStructure {
             source,
             destination,
         } => format!(
             "copy-and-compact-acceleration-structure {} -> {}",
-            source.raw(),
-            destination.raw()
+            reference(source),
+            reference(destination)
         ),
         md::Command::WriteCompactedAccelerationStructureSize {
             acceleration_structure,
@@ -370,8 +378,8 @@ pub fn command_description(command: &md::Command) -> String {
             ..
         } => format!(
             "write-compacted-acceleration-structure-size {} -> {}@{offset}",
-            acceleration_structure.raw(),
-            buffer.raw()
+            reference(acceleration_structure),
+            reference(buffer)
         ),
         md::Command::SetObjectBuffer {
             index,
@@ -477,7 +485,7 @@ pub fn command_description(command: &md::Command) -> String {
             format!("machine-learning-argument-table {}", option_id(*table))
         }
         md::Command::DispatchNetwork { intermediates_heap } => {
-            format!("dispatch-network heap {}", intermediates_heap.raw())
+            format!("dispatch-network heap {}", reference(intermediates_heap))
         }
         md::Command::CopyTensor {
             source,
@@ -488,10 +496,10 @@ pub fn command_description(command: &md::Command) -> String {
             destination_dimensions,
         } => format!(
             "copy-tensor {} origin {} dims {} -> {} origin {} dims {}",
-            source.raw(),
+            reference(source),
             format_extents(source_origin),
             format_extents(source_dimensions),
-            destination.raw(),
+            reference(destination),
             format_extents(destination_origin),
             format_extents(destination_dimensions)
         ),
@@ -524,23 +532,23 @@ pub fn command_description(command: &md::Command) -> String {
             barrier
                 .resources
                 .iter()
-                .map(|resource| resource.raw().to_string())
+                .map(reference)
                 .collect::<Vec<_>>()
                 .join(",")
         ),
         md::Command::UpdateFence { fence, stages } => match stages {
-            Some(stages) => format!("update-fence {} after 0x{:x}", fence.raw(), stages),
-            None => format!("update-fence {}", fence.raw()),
+            Some(stages) => format!("update-fence {} after 0x{:x}", reference(fence), stages),
+            None => format!("update-fence {}", reference(fence)),
         },
         md::Command::WaitForFence { fence, stages } => match stages {
-            Some(stages) => format!("wait-fence {} before 0x{:x}", fence.raw(), stages),
-            None => format!("wait-fence {}", fence.raw()),
+            Some(stages) => format!("wait-fence {} before 0x{:x}", reference(fence), stages),
+            None => format!("wait-fence {}", reference(fence)),
         },
         md::Command::SignalEvent { event, value } => {
-            format!("signal-event {} value {}", event.raw(), value)
+            format!("signal-event {} value {}", reference(event), value)
         }
         md::Command::WaitEvent { event, value } => {
-            format!("wait-event {} value {}", event.raw(), value)
+            format!("wait-event {} value {}", reference(event), value)
         }
         md::Command::CopyTextureToTexture {
             source,
@@ -554,12 +562,12 @@ pub fn command_description(command: &md::Command) -> String {
             destination_origin,
         } => format!(
             "copy-texture {}@{}:{} origin {} size {} -> {}@{}:{} origin {}",
-            source.raw(),
+            reference(source),
             source_slice,
             source_level,
             format_vec3(*source_origin),
             format_vec3(*source_size),
-            destination.raw(),
+            reference(destination),
             destination_slice,
             destination_level,
             format_vec3(*destination_origin)
@@ -577,12 +585,12 @@ pub fn command_description(command: &md::Command) -> String {
             options,
         } => format!(
             "copy-texture-to-buffer {}@{}:{} origin {} size {} -> {}@{} row {} image {} options {}",
-            source.raw(),
+            reference(source),
             source_slice,
             source_level,
             format_vec3(*source_origin),
             format_vec3(*source_size),
-            destination.raw(),
+            reference(destination),
             destination_offset,
             destination_bytes_per_row,
             destination_bytes_per_image,
@@ -601,12 +609,12 @@ pub fn command_description(command: &md::Command) -> String {
             options,
         } => format!(
             "copy-buffer-to-texture {}@{} row {} image {} size {} -> {}@{}:{} origin {} options {}",
-            source.raw(),
+            reference(source),
             source_offset,
             source_bytes_per_row,
             source_bytes_per_image,
             format_vec3(*source_size),
-            destination.raw(),
+            reference(destination),
             destination_slice,
             destination_level,
             format_vec3(*destination_origin),
@@ -615,7 +623,11 @@ pub fn command_description(command: &md::Command) -> String {
         md::Command::CopyTextureWhole {
             source,
             destination,
-        } => format!("copy-texture {} -> {}", source.raw(), destination.raw()),
+        } => format!(
+            "copy-texture {} -> {}",
+            reference(source),
+            reference(destination)
+        ),
         md::Command::CopyTextureSlices {
             source,
             source_slice,
@@ -627,17 +639,17 @@ pub fn command_description(command: &md::Command) -> String {
             level_count,
         } => format!(
             "copy-texture-slices {}@{}:{} -> {}@{}:{} slices {} levels {}",
-            source.raw(),
+            reference(source),
             source_slice,
             source_level,
-            destination.raw(),
+            reference(destination),
             destination_slice,
             destination_level,
             slice_count,
             level_count
         ),
         md::Command::GenerateMipmaps { texture } => {
-            format!("generate-mipmaps {}", texture.raw())
+            format!("generate-mipmaps {}", reference(texture))
         }
     }
 }

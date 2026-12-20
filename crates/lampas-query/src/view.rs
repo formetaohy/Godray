@@ -8,6 +8,7 @@ pub mod acceleration;
 pub mod calls;
 pub mod database;
 pub mod geometry;
+pub mod image;
 pub mod profile;
 pub mod replay;
 pub mod shader;
@@ -29,10 +30,12 @@ pub use geometry::{
     GeometryExportView, GeometryRowView, GeometryStageColumnView, GeometryStageView, GeometryView,
     MeshGeometryView, MeshPrimitiveView, MeshVertexView, MeshletView, TessellationGeometryView,
 };
+pub use image::{ImageChannelDifferenceView, ImageDifferenceView};
 pub use profile::{GpuProfileView, ProfilePhaseView, ProfileSpanView, ProfileView};
 pub use replay::{
     ReplayCompareState, ReplayCompareView, ReplayCoverageView, ReplayDifferenceView,
-    ReplayFirstDifferenceView, ReplayImageView, ReplayQueryView, ReplayView,
+    ReplayFirstDifferenceView, ReplayImageDifferenceView, ReplayImageView, ReplayQueryView,
+    ReplayView,
 };
 pub use shader::{
     BindingReflectionView, EntryReflectionView, HeapBindingReflectionView, LayoutEntryView,

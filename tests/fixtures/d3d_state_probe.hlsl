@@ -30,3 +30,15 @@ VOut vs_main(uint vertex : SV_VertexID) {
 float4 ps_main(VOut input) : SV_Target {
     return input.color;
 }
+
+struct MrtOut {
+    float4 color0 : SV_Target0;
+    float4 color1 : SV_Target1;
+};
+
+MrtOut ps_mrt_main(VOut input) {
+    MrtOut result;
+    result.color0 = input.color;
+    result.color1 = input.color;
+    return result;
+}

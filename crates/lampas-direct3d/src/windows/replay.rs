@@ -51,8 +51,10 @@ pub struct Comparison {
     pub resources: usize,
     pub bytes: u64,
     pub differing: u64,
+    pub tolerated: u64,
     pub differing_resources: Vec<u32>,
     pub differences: Vec<ComparisonDifference>,
+    pub images: Vec<lampas_image::ImageDifferenceRecord>,
     pub identical: bool,
     pub validation: Option<ValidationReport>,
     pub warnings: Vec<String>,
@@ -10714,6 +10716,25 @@ pub fn replay(
                         max_difference: compared.max_difference,
                         first_difference: compared.first_difference.unwrap_or(0),
                     });
+                    if let Some(options) = options.image_compare
+                        && ranges.is_empty()
+                        && let Some(desc) = capture.resources.get(&id).map(|entry| &entry.resource)
+                        && let (Ok(left), Ok(right)) = (
+                            crate::slices::direct3d12(desc, &expected),
+                            crate::slices::direct3d12(desc, actual_data.as_slice()),
+                        )
+                        && let Some(records) =
+                            lampas_image::compare_image_slices(id.raw(), &left, &right, options)
+                    {
+                        if options != lampas_image::ImageCompareOptions::default()
+                            && records
+                                .iter()
+                                .all(|record| record.difference.within_tolerance)
+                        {
+                            comparison.tolerated += compared.differing;
+                        }
+                        comparison.images.extend(records);
+                    }
                 }
             }
             if excluded_spans > 0 {

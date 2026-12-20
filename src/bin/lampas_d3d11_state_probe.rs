@@ -225,8 +225,14 @@ fn run() -> Result<(), String> {
         std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
             .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?,
     );
+    let scenario = std::env::var("LAMPAS_PROBE_SCENARIO").unwrap_or_default();
     let vs_bytes = load_shader(&shader_directory, "d3d11_state_probe_vs.dxbc")?;
-    let ps_bytes = load_shader(&shader_directory, "d3d11_state_probe_ps.dxbc")?;
+    let ps_name = if scenario == "msaa-mrt" {
+        "d3d11_state_probe_mrt_ps.dxbc"
+    } else {
+        "d3d11_state_probe_ps.dxbc"
+    };
+    let ps_bytes = load_shader(&shader_directory, ps_name)?;
     let window = Window::create()?;
     let swap_desc = DXGI_SWAP_CHAIN_DESC {
         BufferDesc: DXGI_MODE_DESC {
@@ -319,6 +325,9 @@ fn run() -> Result<(), String> {
     unsafe { device.CreatePixelShader(&ps_bytes, None, Some(&mut ps)) }
         .map_err(|error| format!("pixel shader: {error}"))?;
     let ps = ps.ok_or_else(|| "CreatePixelShader returned no shader".to_owned())?;
+    if scenario == "msaa-mrt" {
+        return run_msaa_mrt(&device, &context, &swapchain, &back, &vs, &ps);
+    }
     let blend = blend_state(&device)?;
     let depth_state = depth_stencil_state(&device)?;
     let cull_none = rasterizer_state(&device, D3D11_CULL_NONE)?;
@@ -445,6 +454,171 @@ fn run() -> Result<(), String> {
         let present = unsafe { swapchain.Present(1, DXGI_PRESENT(0)) };
         if present.is_err() {
             return Err(format!("present: {present:?}"));
+        }
+        frames += 1;
+        if limit.is_some_and(|limit| frames >= limit) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn run_msaa_mrt(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    swapchain: &IDXGISwapChain,
+    back: &ID3D11Texture2D,
+    vs: &ID3D11VertexShader,
+    ps: &ID3D11PixelShader,
+) -> Result<(), String> {
+    let color_desc = D3D11_TEXTURE2D_DESC {
+        Width: WIDTH,
+        Height: HEIGHT,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 4,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let texture = |desc: &D3D11_TEXTURE2D_DESC| -> Result<ID3D11Texture2D, String> {
+        let mut texture: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(desc, None, Some(&mut texture)) }
+            .map_err(|error| format!("msaa texture: {error}"))?;
+        texture.ok_or_else(|| "CreateTexture2D returned no msaa texture".to_owned())
+    };
+    let color0 = texture(&color_desc)?;
+    let color1 = texture(&color_desc)?;
+    let view = |texture: &ID3D11Texture2D| -> Result<ID3D11RenderTargetView, String> {
+        let mut view: Option<ID3D11RenderTargetView> = None;
+        unsafe { device.CreateRenderTargetView(texture, None, Some(&mut view)) }
+            .map_err(|error| format!("msaa render target view: {error}"))?;
+        view.ok_or_else(|| "CreateRenderTargetView returned no msaa view".to_owned())
+    };
+    let rtv0 = view(&color0)?;
+    let rtv1 = view(&color1)?;
+    let resolve_desc = D3D11_TEXTURE2D_DESC {
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        ..color_desc
+    };
+    let resolve1 = texture(&resolve_desc)?;
+    let depth_desc = D3D11_TEXTURE2D_DESC {
+        Width: WIDTH,
+        Height: HEIGHT,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_D24_UNORM_S8_UINT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 4,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_DEPTH_STENCIL.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let depth = texture(&depth_desc)?;
+    let mut dsv: Option<ID3D11DepthStencilView> = None;
+    unsafe { device.CreateDepthStencilView(&depth, None, Some(&mut dsv)) }
+        .map_err(|error| format!("msaa depth stencil view: {error}"))?;
+    let dsv = dsv.ok_or_else(|| "CreateDepthStencilView returned no msaa view".to_owned())?;
+    let mut blend_desc = D3D11_BLEND_DESC {
+        IndependentBlendEnable: windows::core::BOOL(1),
+        ..Default::default()
+    };
+    for target in &mut blend_desc.RenderTarget[..2] {
+        target.BlendEnable = windows::core::BOOL(1);
+        target.SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        target.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        target.BlendOp = D3D11_BLEND_OP_ADD;
+        target.SrcBlendAlpha = D3D11_BLEND_ONE;
+        target.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        target.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        target.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    }
+    let mut blend: Option<ID3D11BlendState> = None;
+    unsafe { device.CreateBlendState(&blend_desc, Some(&mut blend)) }
+        .map_err(|error| format!("msaa blend state: {error}"))?;
+    let blend = blend.ok_or_else(|| "CreateBlendState returned no msaa state".to_owned())?;
+    let depth_state = depth_stencil_state(device)?;
+    let cull_none = rasterizer_state(device, D3D11_CULL_NONE)?;
+    let draw = Draw {
+        instance: 0,
+        x: 0,
+        y: 0,
+        cull: D3D11_CULL_NONE,
+        color: [0.5, 0.25, 0.75, 0.5],
+        z: 0.5,
+        reversed: false,
+    };
+    let buffer = constant_buffer(device, &draw)?;
+    let limit = std::env::var("LAMPAS_PROBE_FRAMES")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok());
+    let mut frames = 0u32;
+    while KEEP_RUNNING.load(Ordering::SeqCst) {
+        pump_messages();
+        unsafe {
+            let targets = [Some(rtv0.clone()), Some(rtv1.clone())];
+            context.OMSetRenderTargets(Some(&targets), Some(&dsv));
+            let clear = [0.1, 0.2, 0.3, 1.0];
+            context.ClearRenderTargetView(&rtv0, &clear);
+            context.ClearRenderTargetView(&rtv1, &clear);
+            context.ClearDepthStencilView(
+                &dsv,
+                (D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL).0,
+                1.0,
+                0,
+            );
+            let viewport = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: WIDTH as f32,
+                Height: HEIGHT as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let scissor = RECT {
+                left: 0,
+                top: 0,
+                right: WIDTH as i32,
+                bottom: HEIGHT as i32,
+            };
+            context.RSSetViewports(Some(&[viewport]));
+            context.RSSetScissorRects(Some(&[scissor]));
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.IASetInputLayout(None);
+            context.VSSetShader(vs, None);
+            context.PSSetShader(ps, None);
+            context.OMSetBlendState(&blend, Some(&[0.0; 4]), 0xffffffff);
+            context.OMSetDepthStencilState(&depth_state, 0);
+            context.RSSetState(&cull_none);
+            context.VSSetConstantBuffers(0, Some(&[Some(buffer.clone())]));
+            context.DrawInstanced(3, 1, 0, 0);
+            context.ResolveSubresource(back, 0, &color0, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+            context.ResolveSubresource(&resolve1, 0, &color1, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+            let source = D3D11_BOX {
+                left: WIDTH / 2,
+                top: 0,
+                front: 0,
+                right: WIDTH,
+                bottom: HEIGHT,
+                back: 1,
+            };
+            context.CopySubresourceRegion(back, 0, WIDTH / 2, 0, 0, &resolve1, 0, Some(&source));
+            let present = swapchain.Present(1, DXGI_PRESENT(0));
+            if present.is_err() {
+                return Err(format!("present: {present:?}"));
+            }
         }
         frames += 1;
         if limit.is_some_and(|limit| frames >= limit) {

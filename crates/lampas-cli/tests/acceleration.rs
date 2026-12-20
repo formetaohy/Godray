@@ -821,7 +821,7 @@ fn direct3d_acceleration_reports_opacity_micromaps_and_exports_omm_triangles() {
     assert_eq!(events.code, 0, "{}", events.text);
     assert!(
         events.text.contains(
-            "build-as omm histogram 1 flags 0x4 input 2@0 descs 3@0:8 -> 8@0 postbuild 0"
+            "build-as omm histogram 1 flags 0x4 input #2@0 descs #3@0:8 -> #8@0 postbuild 0"
         ),
         "{}",
         events.text

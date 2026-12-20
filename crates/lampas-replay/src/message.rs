@@ -282,6 +282,7 @@ pub fn collect(
         variant: None,
         overrides: Default::default(),
         state: Default::default(),
+        image_compare: None,
     };
     let output = crate::replay::execute_probed(capture, &options, &probe)?;
     let (records, truncated) = message::decode_records(&sites, &output.value, capacity)

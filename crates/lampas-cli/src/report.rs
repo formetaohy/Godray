@@ -1888,6 +1888,57 @@ fn metric(value: f64) -> String {
     crate::format::decimal(value, 4)
 }
 
+pub(crate) fn image_lines(out: &mut String, prefix: &str, image: &lampas_image::ImageDifference) {
+    out.push_str(&format!(
+        "image {prefix} leftFormat={} rightFormat={} aspect={} extent={}x{}x{} pixels={} differingPixels={} differingRatio={} maxAbs={} maxRel={} meanAbs={} rmse={} psnr={} withinTolerance={}",
+        image.left_format.name(),
+        image.right_format.name(),
+        image.aspect.name(),
+        image.extent[0],
+        image.extent[1],
+        image.extent[2],
+        image.pixels,
+        image.differing_pixels,
+        metric(image.differing_ratio),
+        metric(image.max_absolute_error),
+        image
+            .max_relative_error
+            .map_or_else(|| "-".to_owned(), metric),
+        metric(image.mean_absolute_error),
+        metric(image.rmse),
+        image.psnr.map_or_else(|| "-".to_owned(), metric),
+        crate::format::flag(image.within_tolerance)
+    ));
+    if let Some(first) = image.first_mismatch {
+        out.push_str(&format!(
+            " firstMismatch={},{},{}",
+            first[0], first[1], first[2]
+        ));
+    }
+    if let Some((minimum, maximum)) = image.bounds {
+        out.push_str(&format!(
+            " bounds={},{},{}..{},{},{}",
+            minimum[0], minimum[1], minimum[2], maximum[0], maximum[1], maximum[2]
+        ));
+    }
+    out.push('\n');
+    for channel in &image.channel_differences {
+        out.push_str(&format!(
+            "imageChannel {prefix} name={} differing={} nonfinite={} maxAbs={} maxRel={} meanAbs={} rmse={} psnr={}\n",
+            channel.name,
+            channel.differing,
+            channel.nonfinite_mismatches,
+            metric(channel.max_absolute_error),
+            channel
+                .max_relative_error
+                .map_or_else(|| "-".to_owned(), metric),
+            metric(channel.mean_absolute_error),
+            metric(channel.rmse),
+            channel.psnr.map_or_else(|| "-".to_owned(), metric)
+        ));
+    }
+}
+
 pub fn diff(
     left_path: &Path,
     right_path: &Path,
@@ -1916,8 +1967,13 @@ pub fn diff(
     row("resources", difference.resources);
     row("operations", difference.operations);
     out.push_str(&format!(
-        "eventDivergences {}\nresourceDivergences {}\ncontentDivergences {}\n",
-        difference.event_count, difference.resource_count, difference.content_count
+        "eventDivergences {}\nmovedEvents {}\nonlyLeftEvents {}\nonlyRightEvents {}\nresourceDivergences {}\ncontentDivergences {}\n",
+        difference.event_count,
+        difference.moved_events.len(),
+        difference.only_left_events.len(),
+        difference.only_right_events.len(),
+        difference.resource_count,
+        difference.content_count
     ));
     for message in &difference.structure {
         out.push_str(&format!("structure {}\n", quote(message)));
@@ -1928,6 +1984,9 @@ pub fn diff(
             event.index,
             quote(&event.left)
         ));
+        if event.right_index != event.index {
+            out.push_str(&format!("rightEvent {}\n", event.right_index));
+        }
         if event.left != event.right {
             out.push_str(&format!("rightLabel {}\n", quote(&event.right)));
         }
@@ -1939,6 +1998,37 @@ pub fn diff(
                 quote(&field.right)
             ));
         }
+    }
+    for event in &difference.moved_events {
+        out.push_str(&format!(
+            "movedEvent {} {} left={} right={}\n",
+            event.left_index,
+            event.right_index,
+            quote(&event.left),
+            quote(&event.right)
+        ));
+        for field in &event.fields {
+            out.push_str(&format!(
+                "movedField {} left={} right={}\n",
+                field.field,
+                quote(&field.left),
+                quote(&field.right)
+            ));
+        }
+    }
+    for event in &difference.only_left_events {
+        out.push_str(&format!(
+            "onlyLeftEvent {} {}\n",
+            event.index,
+            quote(&event.label)
+        ));
+    }
+    for event in &difference.only_right_events {
+        out.push_str(&format!(
+            "onlyRightEvent {} {}\n",
+            event.index,
+            quote(&event.label)
+        ));
     }
     for key in &difference.only_left {
         out.push_str(&format!("onlyLeft {}\n", quote(key)));
@@ -1987,64 +2077,11 @@ pub fn diff(
         }
         out.push('\n');
         if let Some(image) = &content.image {
-            out.push_str(&format!(
-                "image {} {} {} leftFormat={} rightFormat={} aspect={} extent={}x{}x{} pixels={} differingPixels={} differingRatio={} maxAbs={} maxRel={} meanAbs={} rmse={} psnr={} withinTolerance={}",
-                quote(&content.key),
-                content.stage,
-                quote(slot),
-                image.left_format.name(),
-                image.right_format.name(),
-                image.aspect.name(),
-                image.extent[0],
-                image.extent[1],
-                image.extent[2],
-                image.pixels,
-                image.differing_pixels,
-                metric(image.differing_ratio),
-                metric(image.max_absolute_error),
-                image
-                    .max_relative_error
-                    .map_or_else(|| "-".to_owned(), metric),
-                metric(image.mean_absolute_error),
-                metric(image.rmse),
-                image
-                    .psnr
-                    .map_or_else(|| "-".to_owned(), metric),
-                crate::format::flag(image.within_tolerance)
-            ));
-            if let Some(first) = image.first_mismatch {
-                out.push_str(&format!(
-                    " firstMismatch={},{},{}",
-                    first[0], first[1], first[2]
-                ));
-            }
-            if let Some((minimum, maximum)) = image.bounds {
-                out.push_str(&format!(
-                    " bounds={},{},{}..{},{},{}",
-                    minimum[0], minimum[1], minimum[2], maximum[0], maximum[1], maximum[2]
-                ));
-            }
-            out.push('\n');
-            for channel in &image.channel_differences {
-                out.push_str(&format!(
-                    "imageChannel {} {} {} name={} differing={} nonfinite={} maxAbs={} maxRel={} meanAbs={} rmse={} psnr={}\n",
-                    quote(&content.key),
-                    content.stage,
-                    quote(slot),
-                    channel.name,
-                    channel.differing,
-                    channel.nonfinite_mismatches,
-                    metric(channel.max_absolute_error),
-                    channel
-                        .max_relative_error
-                        .map_or_else(|| "-".to_owned(), metric),
-                    metric(channel.mean_absolute_error),
-                    metric(channel.rmse),
-                    channel
-                        .psnr
-                        .map_or_else(|| "-".to_owned(), metric)
-                ));
-            }
+            image_lines(
+                &mut out,
+                &format!("{} {} {}", quote(&content.key), content.stage, quote(slot)),
+                image,
+            );
         }
         if let Some(error) = &content.image_error {
             out.push_str(&format!(
@@ -2108,13 +2145,29 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
     }
     match &report.comparison {
         Some(comparison) => {
-            if comparison.differing_bytes > 0 {
+            let unresolved = comparison.unresolved_differing();
+            if unresolved > 0 {
                 out.push_str(&format!(
                     "compare differ={}/{} max={}\n",
-                    comparison.differing_bytes, comparison.total_bytes, comparison.max_difference
+                    unresolved, comparison.total_bytes, comparison.max_difference
                 ));
+                if comparison.tolerated_bytes > 0 {
+                    out.push_str(&format!(
+                        "compare tolerated={}/{}\n",
+                        comparison.tolerated_bytes, comparison.total_bytes
+                    ));
+                }
             } else if comparison.proven {
-                out.push_str("compare identical\n");
+                if comparison.differing_bytes == 0 {
+                    out.push_str("compare identical\n");
+                } else {
+                    out.push_str(&format!(
+                        "compare equivalent tolerated={}/{} max={}\n",
+                        comparison.tolerated_bytes,
+                        comparison.total_bytes,
+                        comparison.max_difference
+                    ));
+                }
             } else {
                 out.push_str("compare unproven\n");
             }
@@ -2240,6 +2293,17 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
                     "compare firstDifference=#{}@{offset}\n",
                     resource.raw()
                 ));
+            }
+            for record in &comparison.images {
+                image_lines(
+                    &mut out,
+                    &format!(
+                        "#{} {}",
+                        record.resource,
+                        quote(&crate::replay_image::slot(record))
+                    ),
+                    &record.difference,
+                );
             }
             if !comparison.unordered.is_empty() {
                 out.push_str(&format!(

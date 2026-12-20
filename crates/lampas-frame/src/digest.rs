@@ -8,8 +8,8 @@ use crate::frame::{DrawCall, EventAttachment, EventKind, Frame, ResourceEdge};
 
 pub use crate::diff::{
     ContentDigest, ContentDivergence, ContentSegment, ContentSlot, Difference, EventDigest,
-    EventDivergence, FieldDifference, FrameDigest, Limits, ResourceDigest, ResourceDivergence,
-    ResourceKey,
+    EventDivergence, EventMove, EventPresence, FieldDifference, FrameDigest, Limits,
+    ResourceDigest, ResourceDivergence, ResourceKey,
 };
 
 fn strip_timing(label: &str) -> &str {
@@ -552,8 +552,8 @@ impl crate::diff::ContentSource for Capture {
         frame: u32,
         stage: ContentStage,
         slot: ContentSlot,
-    ) -> Option<&[u8]> {
-        segment_bytes(self, resource, frame, stage, slot)
+    ) -> Option<crate::diff::ContentData<'_>> {
+        segment_bytes(self, resource, frame, stage, slot).map(crate::diff::ContentData::Borrowed)
     }
 
     fn segment_image(

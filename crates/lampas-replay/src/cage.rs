@@ -193,6 +193,7 @@ pub fn extract_cage(
         variant: None,
         overrides: Default::default(),
         state: Default::default(),
+        image_compare: None,
     };
     let mut contents: BTreeMap<ObjectId, Vec<u8>> = BTreeMap::new();
     let mut validation = None;

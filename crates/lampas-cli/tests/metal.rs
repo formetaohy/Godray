@@ -77,6 +77,10 @@ fn id(raw: u32) -> ObjectId {
 }
 
 fn capture_records() -> Vec<md::Record> {
+    capture_records_with(0, 3)
+}
+
+fn capture_records_with(base: u32, draw_vertices: u32) -> Vec<md::Record> {
     let texture = md::TextureDesc {
         texture_type: layout::TEXTURE_TYPE_2D,
         pixel_format: 70,
@@ -103,7 +107,7 @@ fn capture_records() -> Vec<md::Record> {
             registry_id: 3,
         }),
         md::Record::Resource {
-            id: id(1),
+            id: id(base + 1),
             created: 1,
             resource: md::ResourceDesc {
                 name: "buffer".to_owned(),
@@ -114,7 +118,7 @@ fn capture_records() -> Vec<md::Record> {
             },
         },
         md::Record::Resource {
-            id: id(2),
+            id: id(base + 2),
             created: 1,
             resource: md::ResourceDesc {
                 name: "image".to_owned(),
@@ -122,11 +126,11 @@ fn capture_records() -> Vec<md::Record> {
             },
         },
         md::Record::ObjectNamed {
-            id: id(2),
+            id: id(base + 2),
             name: "renamed".to_owned(),
         },
         md::Record::Library {
-            id: id(3),
+            id: id(base + 3),
             library: md::Library {
                 source: true,
                 data: b"source".to_vec(),
@@ -137,16 +141,16 @@ fn capture_records() -> Vec<md::Record> {
             },
         },
         md::Record::Function {
-            id: id(4),
+            id: id(base + 4),
             function: md::Function {
-                library: id(3),
+                library: id(base + 3),
                 name: "main".to_owned(),
             },
         },
         md::Record::RenderPipeline {
-            id: id(5),
+            id: id(base + 5),
             pipeline: md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
-                vertex_function: id(4),
+                vertex_function: id(base + 4),
                 fragment_function: None,
                 vertex_descriptor: None,
                 color_attachments: vec![Some(md::ColorAttachmentDesc {
@@ -177,7 +181,7 @@ fn capture_records() -> Vec<md::Record> {
             commands: vec![
                 md::Command::BeginRenderPass(md::RenderPassDesc {
                     color_attachments: vec![Some(md::RenderPassAttachment {
-                        texture: id(2),
+                        texture: id(base + 2),
                         level: 0,
                         slice: 0,
                         depth_plane: 0,
@@ -201,22 +205,22 @@ fn capture_records() -> Vec<md::Record> {
                     encoder_options: 0,
                     support_color_attachment_mapping: false,
                 }),
-                md::Command::SetRenderPipelineState(Some(id(5))),
+                md::Command::SetRenderPipelineState(Some(id(base + 5))),
                 md::Command::SetFragmentBuffer {
                     index: 0,
-                    resource: Some(id(1)),
+                    resource: Some(id(base + 1)),
                     offset: 0,
                 },
                 md::Command::DrawPrimitives(md::DrawArguments {
                     primitive_type: 3,
                     vertex_start: 0,
-                    vertex_count: 3,
+                    vertex_count: draw_vertices,
                     instance_count: 1,
                     base_instance: 0,
                 }),
                 md::Command::DrawPrimitivesIndirect {
                     primitive_type: 3,
-                    indirect_buffer: id(1),
+                    indirect_buffer: id(base + 1),
                     indirect_buffer_offset: 0,
                 },
                 md::Command::EndEncoding,
@@ -224,7 +228,7 @@ fn capture_records() -> Vec<md::Record> {
         },
         md::Record::Present {
             frame: 1,
-            texture: id(2),
+            texture: id(base + 2),
         },
         md::Record::CallStack {
             id: 1,
@@ -245,7 +249,7 @@ fn capture_records() -> Vec<md::Record> {
             },
         },
         md::Record::ResourceStack {
-            resource: id(1),
+            resource: id(base + 1),
             stack: 2,
         },
         md::Record::EventStacks {
@@ -257,13 +261,13 @@ fn capture_records() -> Vec<md::Record> {
         md::Record::Content {
             frame: 1,
             stage: ContentStage::End,
-            resource: id(1),
+            resource: id(base + 1),
             data: vec![1, 2, 3, 4, 5, 6, 7, 8],
         },
         md::Record::Content {
             frame: 1,
             stage: ContentStage::End,
-            resource: id(2),
+            resource: id(base + 2),
             data: texture_data,
         },
     ]
@@ -271,6 +275,10 @@ fn capture_records() -> Vec<md::Record> {
 
 fn write_capture(path: &Path) {
     metal_file::write(path, &capture_records()).unwrap();
+}
+
+fn write_capture_with(path: &Path, base: u32, draw_vertices: u32) {
+    metal_file::write(path, &capture_records_with(base, draw_vertices)).unwrap();
 }
 
 #[test]
@@ -423,12 +431,12 @@ fn metal_capture_reports_summary_resources_events_and_validation() {
     let events = run_command(format!("events {quoted_capture}"));
     assert_eq!(events.code, 0, "{}", events.text);
     assert!(events.text.contains("event 1 begin-render-pass colors 1"));
-    assert!(events.text.contains("event 2 render-pipeline 5"));
+    assert!(events.text.contains("event 2 render-pipeline #5"));
     assert!(events.text.contains("event 4 draw primitives 3"));
     assert!(
         events
             .text
-            .contains("event 5 draw primitives-indirect 3 indirect 1@0")
+            .contains("event 5 draw primitives-indirect 3 indirect #1@0")
     );
     assert!(events.text.contains("events 6"));
 
@@ -444,7 +452,7 @@ fn metal_capture_reports_summary_resources_events_and_validation() {
     assert!(
         calls
             .text
-            .contains("5 q0 0 draw primitives-indirect 3 indirect 1@0")
+            .contains("5 q0 0 draw primitives-indirect 3 indirect #1@0")
     );
 
     let indirect_resources = run_command(format!("resources {quoted_capture} --event 5"));
@@ -835,13 +843,13 @@ fn metal_capture_reports_multisample_textures_and_indirect_commands() {
     assert!(
         events
             .text
-            .contains("event 4 execute-indirect 3 commands 0..1")
+            .contains("event 4 execute-indirect #3 commands 0..1")
     );
     let draws = run_command(format!("events {quoted_capture} --draws"));
     assert!(
         draws
             .text
-            .contains("event 4 execute-indirect 3 commands 0..1")
+            .contains("event 4 execute-indirect #3 commands 0..1")
     );
     assert!(!draws.text.contains("event 1"));
 
@@ -1958,6 +1966,208 @@ fn metal_diff_compares_captures_and_content() {
 }
 
 #[test]
+fn metal_diff_reports_multisample_and_combined_depth_stencil_images() {
+    let dir = TempDir::new("diff-aspects");
+    let write = |path: &Path, texture: md::TextureDesc, data: Vec<u8>| {
+        let records = vec![
+            md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+            md::Record::Device(md::DeviceInfo {
+                name: "Apple GPU".to_owned(),
+                registry_id: 3,
+            }),
+            md::Record::Resource {
+                id: id(1),
+                created: 1,
+                resource: md::ResourceDesc {
+                    name: "image".to_owned(),
+                    kind: md::ResourceKind::Texture(texture),
+                },
+            },
+            md::Record::FrameBegin(1),
+            md::Record::Commands {
+                frame: 1,
+                commands: Vec::new(),
+            },
+            md::Record::FrameEnd(1),
+            md::Record::Content {
+                frame: 1,
+                stage: ContentStage::End,
+                resource: id(1),
+                data,
+            },
+        ];
+        metal_file::write(path, &records).unwrap();
+    };
+    let mut msaa = md::TextureDesc {
+        texture_type: layout::TEXTURE_TYPE_2D_MULTISAMPLE,
+        pixel_format: 70,
+        width: 2,
+        height: 2,
+        depth: 1,
+        mipmap_level_count: 1,
+        sample_count: 4,
+        array_length: 1,
+        usage: 5,
+        options: 0,
+    };
+    let left = dir.path().join("msaa-left.lcap");
+    let right = dir.path().join("msaa-right.lcap");
+    let mut data = Vec::new();
+    for sample in 0..4u8 {
+        for pixel in 0..4u8 {
+            data.extend_from_slice(&[sample * 20 + pixel, 10, 20, 255]);
+        }
+    }
+    let mut changed = data.clone();
+    changed[16] = changed[16].saturating_add(5);
+    write(&left, msaa, data);
+    write(&right, msaa, changed);
+    let json = run_command(format!(
+        "diff {} {} --content --json",
+        quoted(&left),
+        quoted(&right)
+    ));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["content_count"], 1, "{}", json.text);
+    assert_eq!(
+        parsed["content_divergences"][0]["slot"],
+        "color mip=0 layer=0 sample=1"
+    );
+    assert_eq!(
+        parsed["content_divergences"][0]["image"]["differing_pixels"],
+        1
+    );
+
+    msaa.texture_type = layout::TEXTURE_TYPE_2D;
+    msaa.sample_count = 1;
+    msaa.pixel_format = 255;
+    msaa.mipmap_level_count = 1;
+    let base_data = vec![1, 0, 0, 5, 2, 0, 0, 6, 3, 0, 0, 7, 4, 0, 0, 8];
+    let base = dir.path().join("ds-base.lcap");
+    let stencil = dir.path().join("ds-stencil.lcap");
+    let depth = dir.path().join("ds-depth.lcap");
+    let mut stencil_data = base_data.clone();
+    stencil_data[3] = 9;
+    let mut depth_data = base_data.clone();
+    depth_data[0] = 4;
+    write(&base, msaa, base_data);
+    write(&stencil, msaa, stencil_data);
+    write(&depth, msaa, depth_data);
+    let stencil_diff = run_command(format!(
+        "diff {} {} --content --json",
+        quoted(&base),
+        quoted(&stencil)
+    ));
+    assert_eq!(stencil_diff.code, 0, "{}", stencil_diff.text);
+    let parsed: serde_json::Value = serde_json::from_str(&stencil_diff.text).unwrap();
+    assert_eq!(parsed["content_count"], 1, "{}", stencil_diff.text);
+    assert_eq!(
+        parsed["content_divergences"][0]["slot"],
+        "stencil mip=0 layer=0 sample=0"
+    );
+    assert_eq!(
+        parsed["content_divergences"][0]["image"]["aspect"],
+        "stencil"
+    );
+    let depth_diff = run_command(format!(
+        "diff {} {} --content --json",
+        quoted(&base),
+        quoted(&depth)
+    ));
+    assert_eq!(depth_diff.code, 0, "{}", depth_diff.text);
+    let parsed: serde_json::Value = serde_json::from_str(&depth_diff.text).unwrap();
+    assert_eq!(parsed["content_count"], 1, "{}", depth_diff.text);
+    assert_eq!(
+        parsed["content_divergences"][0]["slot"],
+        "depth mip=0 layer=0 sample=0"
+    );
+    assert_eq!(parsed["content_divergences"][0]["image"]["aspect"], "depth");
+}
+
+#[test]
+fn metal_diff_reports_packed_ycbcr_images() {
+    let dir = TempDir::new("diff-ycbcr");
+    let write = |path: &Path, pixel_format: u32, data: Vec<u8>| {
+        let records = vec![
+            md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+            md::Record::Device(md::DeviceInfo {
+                name: "Apple GPU".to_owned(),
+                registry_id: 3,
+            }),
+            md::Record::Resource {
+                id: id(1),
+                created: 1,
+                resource: md::ResourceDesc {
+                    name: "video".to_owned(),
+                    kind: md::ResourceKind::Texture(md::TextureDesc {
+                        texture_type: layout::TEXTURE_TYPE_2D,
+                        pixel_format,
+                        width: 4,
+                        height: 1,
+                        depth: 1,
+                        mipmap_level_count: 1,
+                        sample_count: 1,
+                        array_length: 1,
+                        usage: 5,
+                        options: 0,
+                    }),
+                },
+            },
+            md::Record::FrameBegin(1),
+            md::Record::Commands {
+                frame: 1,
+                commands: Vec::new(),
+            },
+            md::Record::FrameEnd(1),
+            md::Record::Content {
+                frame: 1,
+                stage: ContentStage::End,
+                resource: id(1),
+                data,
+            },
+        ];
+        metal_file::write(path, &records).unwrap();
+    };
+    for (code, left_data, right_data) in [
+        (
+            240,
+            vec![16, 128, 235, 128, 16, 128, 235, 128],
+            vec![16, 129, 235, 128, 16, 128, 235, 128],
+        ),
+        (
+            241,
+            vec![128, 16, 128, 235, 128, 16, 128, 235],
+            vec![129, 16, 128, 235, 128, 16, 128, 235],
+        ),
+    ] {
+        let left = dir.path().join(format!("left-{code}.lcap"));
+        let right = dir.path().join(format!("right-{code}.lcap"));
+        write(&left, code, left_data);
+        write(&right, code, right_data);
+        let json = run_command(format!(
+            "diff {} {} --content --json",
+            quoted(&left),
+            quoted(&right)
+        ));
+        assert_eq!(json.code, 0, "{}", json.text);
+        let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+        assert_eq!(parsed["content_count"], 1, "{}", json.text);
+        let divergence = &parsed["content_divergences"][0];
+        assert_eq!(divergence["slot"], "color mip=0 layer=0 sample=0");
+        assert_eq!(divergence["image"]["aspect"], "color");
+        assert_eq!(divergence["image"]["extent"], serde_json::json!([4, 1, 1]));
+        assert_eq!(divergence["image"]["pixels"], 4);
+        assert_eq!(divergence["image"]["differing_pixels"], 2);
+        assert_eq!(divergence["image"]["channel_differences"][2]["name"], "b");
+        assert_eq!(
+            divergence["image"]["channel_differences"][2]["differing"],
+            2
+        );
+    }
+}
+
+#[test]
 fn metal_stack_reports_event_and_resource_module_offsets() {
     let dir = TempDir::new("stack");
     let capture = dir.path().join("metal.lcap");
@@ -2275,7 +2485,7 @@ fn metal_acceleration_command_inspects_and_exports_scene() {
     assert!(
         events
             .text
-            .contains("event 2 build-acceleration-structure 5 scratch 3@0"),
+            .contains("event 2 build-acceleration-structure #5 scratch #3@0"),
         "{}",
         events.text
     );
@@ -2964,7 +3174,7 @@ fn metal4_argument_table_binds_indirect_command_buffer() {
     assert!(
         events
             .text
-            .contains("argument-table-state 5 buffers 1 textures 0 samplers 0"),
+            .contains("argument-table-state #5 buffers 1 textures 0 samplers 0"),
         "{}",
         events.text
     );
@@ -3028,14 +3238,14 @@ fn metal4_argument_table_capture_reports_state_and_validation() {
     let events = run_command(format!("events {quoted_capture}"));
     assert_eq!(events.code, 0, "{}", events.text);
     assert!(
-        events.text.contains("render-argument-table 10 stages 0x1"),
+        events.text.contains("render-argument-table #10 stages 0x1"),
         "{}",
         events.text
     );
     assert!(
         events
             .text
-            .contains("argument-table-state 10 buffers 1 textures 1 samplers 0"),
+            .contains("argument-table-state #10 buffers 1 textures 1 samplers 0"),
         "{}",
         events.text
     );
@@ -3462,13 +3672,13 @@ fn metal_capture_reports_machine_learning_resources_pipelines_and_content() {
     assert_eq!(events.code, 0, "{}", events.text);
     for expected in [
         "event 1 begin-machine-learning",
-        "event 2 machine-learning-pipeline 7",
-        "event 3 machine-learning-argument-table 8",
-        "event 4 argument-table-state 8 buffers 2 textures 0 samplers 0",
-        "event 5 dispatch-network heap 1",
+        "event 2 machine-learning-pipeline #7",
+        "event 3 machine-learning-argument-table #8",
+        "event 4 argument-table-state #8 buffers 2 textures 0 samplers 0",
+        "event 5 dispatch-network heap #1",
         "event 6 end-encoding",
         "event 7 begin-compute",
-        "event 8 copy-tensor 2 origin 0x0 dims 4x2 -> 3 origin 0x0 dims 2x4",
+        "event 8 copy-tensor #2 origin 0x0 dims 4x2 -> #3 origin 0x0 dims 2x4",
     ] {
         assert!(
             events.text.contains(expected),
@@ -3478,7 +3688,7 @@ fn metal_capture_reports_machine_learning_resources_pipelines_and_content() {
     }
     let draws = run_command(format!("events {quoted_capture} --draws"));
     assert!(
-        draws.text.contains("event 5 dispatch-network heap 1"),
+        draws.text.contains("event 5 dispatch-network heap #1"),
         "{}",
         draws.text
     );
@@ -3496,14 +3706,14 @@ fn metal_capture_reports_machine_learning_resources_pipelines_and_content() {
     let usage = run_command(format!("usage {quoted_capture} 2"));
     assert_eq!(usage.code, 0, "{}", usage.text);
     assert!(
-        usage.text.contains("5 read dispatch-network heap 1"),
+        usage.text.contains("5 read dispatch-network heap #1"),
         "{}",
         usage.text
     );
     let usage = run_command(format!("usage {quoted_capture} 3"));
     assert_eq!(usage.code, 0, "{}", usage.text);
     assert!(
-        usage.text.contains("5 write dispatch-network heap 1"),
+        usage.text.contains("5 write dispatch-network heap #1"),
         "{}",
         usage.text
     );
@@ -3618,12 +3828,12 @@ fn metal_blit_texture_copy_and_mipmap_commands_report_and_validate() {
     assert_eq!(events.code, 0, "{}", events.text);
     for expected in [
         "event 7 begin-blit",
-        "event 8 copy-texture-to-buffer 2@0:0 origin 0,0,0 size 1,1,1 -> 1@0 row 4 image 0 options 1",
-        "event 9 copy-buffer-to-texture 1@0 row 4 image 0 size 1,1,1 -> 2@0:0 origin 1,1,0 options 2",
-        "event 10 copy-texture 2@0:0 origin 0,0,0 size 1,1,1 -> 2@0:0 origin 0,0,0",
-        "event 11 copy-texture 2 -> 2",
-        "event 12 copy-texture-slices 2@0:0 -> 2@0:0 slices 1 levels 1",
-        "event 13 generate-mipmaps 2",
+        "event 8 copy-texture-to-buffer #2@0:0 origin 0,0,0 size 1,1,1 -> #1@0 row 4 image 0 options 1",
+        "event 9 copy-buffer-to-texture #1@0 row 4 image 0 size 1,1,1 -> #2@0:0 origin 1,1,0 options 2",
+        "event 10 copy-texture #2@0:0 origin 0,0,0 size 1,1,1 -> #2@0:0 origin 0,0,0",
+        "event 11 copy-texture #2 -> #2",
+        "event 12 copy-texture-slices #2@0:0 -> #2@0:0 slices 1 levels 1",
+        "event 13 generate-mipmaps #2",
         "event 14 push-debug-group \"post-copy\"",
         "event 15 pop-debug-group",
         "event 16 end-encoding",
@@ -3637,9 +3847,9 @@ fn metal_blit_texture_copy_and_mipmap_commands_report_and_validate() {
     let usage = run_command(format!("usage {quoted_capture} 2"));
     assert_eq!(usage.code, 0, "{}", usage.text);
     for expected in [
-        "10 read-write copy-texture 2@0:0 origin 0,0,0 size 1,1,1 -> 2@0:0 origin 0,0,0",
-        "12 read-write copy-texture-slices 2@0:0 -> 2@0:0 slices 1 levels 1",
-        "13 read-write generate-mipmaps 2",
+        "10 read-write copy-texture #2@0:0 origin 0,0,0 size 1,1,1 -> #2@0:0 origin 0,0,0",
+        "12 read-write copy-texture-slices #2@0:0 -> #2@0:0 slices 1 levels 1",
+        "13 read-write generate-mipmaps #2",
     ] {
         assert!(
             usage.text.contains(expected),
@@ -3780,6 +3990,49 @@ fn metal_state_diff_compares_draw_events_and_cross_capture_identity() {
     let missing = run_command(format!("state-diff {quoted_capture} 4 99"));
     assert_eq!(missing.code, 1, "{}", missing.text);
     assert!(missing.text.contains("has no event 99"), "{}", missing.text);
+}
+
+#[test]
+fn metal_state_diff_normalizes_independent_capture_identity() {
+    let dir = TempDir::new("state-diff-identity");
+    let left = dir.path().join("left.lcap");
+    let right = dir.path().join("right.lcap");
+    let different = dir.path().join("different.lcap");
+    write_capture_with(&left, 0, 3);
+    write_capture_with(&right, 100, 3);
+    write_capture_with(&different, 0, 6);
+    let left_path = quoted(&left);
+    let right_path = quoted(&right);
+    let different_path = quoted(&different);
+
+    for event in [4, 5] {
+        let identical = run_command(format!(
+            "state-diff {left_path} {event} {event} --right-capture {right_path} --json"
+        ));
+        assert_eq!(identical.code, 0, "{}", identical.text);
+        let parsed: serde_json::Value = serde_json::from_str(&identical.text).unwrap();
+        assert_eq!(
+            parsed["identical"], true,
+            "event {event}: {}",
+            identical.text
+        );
+    }
+    let changed = run_command(format!(
+        "state-diff {left_path} 4 4 --right-capture {different_path}"
+    ));
+    assert_eq!(changed.code, 0, "{}", changed.text);
+    assert!(
+        changed.text.starts_with("state-diff identical=0"),
+        "{}",
+        changed.text
+    );
+    assert!(
+        changed
+            .text
+            .contains("difference category=state field=command"),
+        "{}",
+        changed.text
+    );
 }
 
 #[test]

@@ -2,6 +2,7 @@ pub mod d3d11;
 pub mod debug;
 pub mod file;
 pub mod layout;
+pub mod slices;
 pub mod standard_swizzle;
 pub mod subresource;
 pub mod windows;

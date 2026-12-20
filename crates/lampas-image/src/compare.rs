@@ -1,6 +1,7 @@
 use crate::error::{Error, Result};
 use crate::format::{Channel, NumericKind, PixelFormat};
 use crate::pixel::ImageAspect;
+use crate::slice::ImageSlice;
 use crate::view::ImageView;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -32,6 +33,16 @@ pub struct ChannelDifference {
     pub mean_absolute_error: f64,
     pub rmse: f64,
     pub psnr: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageDifferenceRecord {
+    pub resource: u32,
+    pub aspect: ImageAspect,
+    pub mip_level: u32,
+    pub array_layer: u32,
+    pub sample: u32,
+    pub difference: ImageDifference,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -401,6 +412,56 @@ pub fn compare(
     })
 }
 
+pub fn compare_image_slices(
+    resource: u32,
+    left: &[ImageSlice<'_>],
+    right: &[ImageSlice<'_>],
+    options: ImageCompareOptions,
+) -> Option<Vec<ImageDifferenceRecord>> {
+    if left.is_empty() || left.len() != right.len() {
+        return None;
+    }
+    let mut records = Vec::with_capacity(left.len());
+    for (left_slice, right_slice) in left.iter().zip(right.iter()) {
+        if left_slice.aspect != right_slice.aspect
+            || left_slice.mip_level != right_slice.mip_level
+            || left_slice.array_layer != right_slice.array_layer
+            || left_slice.sample != right_slice.sample
+            || left_slice.format != right_slice.format
+            || left_slice.extent != right_slice.extent
+            || left_slice.row_pitch != right_slice.row_pitch
+        {
+            return None;
+        }
+        let left_view = ImageView::new(
+            left_slice.format,
+            left_slice.aspect,
+            left_slice.extent,
+            left_slice.row_pitch,
+            left_slice.data.bytes(),
+        )
+        .ok()?;
+        let right_view = ImageView::new(
+            right_slice.format,
+            right_slice.aspect,
+            right_slice.extent,
+            right_slice.row_pitch,
+            right_slice.data.bytes(),
+        )
+        .ok()?;
+        let difference = compare(&left_view, &right_view, options).ok()?;
+        records.push(ImageDifferenceRecord {
+            resource,
+            aspect: left_slice.aspect,
+            mip_level: left_slice.mip_level,
+            array_layer: left_slice.array_layer,
+            sample: left_slice.sample,
+            difference,
+        });
+    }
+    Some(records)
+}
+
 impl ImageDifference {
     pub fn heatmap_rgba8(&self) -> Vec<u8> {
         let scale = self
@@ -624,6 +685,67 @@ mod tests {
             compare(&left, &depth, ImageCompareOptions::default()),
             Err(Error::CompareAspect { .. })
         ));
+    }
+
+    #[test]
+    fn compare_image_slices_reports_per_slice_metrics_and_validates_metadata() {
+        use crate::slice::{ImageSlice, SliceData};
+        let left_data = [10u8, 20, 30, 255, 40, 50, 60, 255];
+        let right_data = [11u8, 20, 30, 255, 40, 50, 60, 255];
+        fn slice(data: &[u8], mip: u32) -> ImageSlice<'_> {
+            ImageSlice {
+                aspect: ImageAspect::Color,
+                mip_level: mip,
+                array_layer: 0,
+                sample: 0,
+                format: PixelFormat::R8G8B8A8Unorm,
+                extent: [2, 1, 1],
+                row_pitch: 8,
+                data: SliceData::Borrowed(data),
+            }
+        }
+        let strict = compare_image_slices(
+            7,
+            &[slice(&left_data, 0)],
+            &[slice(&right_data, 0)],
+            ImageCompareOptions::default(),
+        )
+        .expect("compatible slices compare");
+        assert_eq!(strict.len(), 1);
+        assert_eq!(strict[0].resource, 7);
+        assert_eq!(strict[0].aspect, ImageAspect::Color);
+        assert_eq!(strict[0].difference.differing_pixels, 1);
+        assert!(!strict[0].difference.within_tolerance);
+        let tolerant = compare_image_slices(
+            7,
+            &[slice(&left_data, 0)],
+            &[slice(&right_data, 0)],
+            ImageCompareOptions {
+                absolute_tolerance: 0.005,
+                ..ImageCompareOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(tolerant[0].difference.within_tolerance);
+        assert_eq!(tolerant[0].difference.channel_differences[0].differing, 0);
+        assert!(
+            compare_image_slices(
+                7,
+                &[slice(&left_data, 0)],
+                &[slice(&right_data, 1)],
+                ImageCompareOptions::default(),
+            )
+            .is_none()
+        );
+        assert!(
+            compare_image_slices(
+                7,
+                &[slice(&left_data, 0)],
+                &[],
+                ImageCompareOptions::default(),
+            )
+            .is_none()
+        );
     }
 
     #[test]

@@ -99,6 +99,7 @@ pub(crate) fn dispatch(
                 variant: None,
                 overrides: Default::default(),
                 state: Default::default(),
+                image_compare: None,
             };
             let result = lampas_replay::read_content(&data, &options, resource_id)?;
             let aspect_choice = aspect.map(crate::content::aspect_choice);
@@ -193,6 +194,7 @@ pub(crate) fn dispatch(
                 variant: None,
                 overrides: Default::default(),
                 state: Default::default(),
+                image_compare: None,
             };
             let result = lampas_replay::read_content(&data, &options, resource_id)?;
             let selection = crate::content::Selection {

@@ -1,9 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use lampas_core::ObjectId;
 use lampas_image::{ImageAspect, ImageCompareOptions, ImageDifference, ImageView, PixelFormat};
 use lampas_model::ContentStage;
 use xxhash_rust::xxh3::xxh3_64;
+
+mod align;
 
 pub fn hash(bytes: &[u8]) -> u64 {
     xxh3_64(bytes)
@@ -202,6 +204,21 @@ pub struct ImageShape {
     pub row_pitch: u32,
 }
 
+#[derive(Clone, Debug)]
+pub enum ContentData<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl ContentData<'_> {
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
 pub trait ContentSource {
     fn segment_bytes(
         &self,
@@ -209,7 +226,7 @@ pub trait ContentSource {
         frame: u32,
         stage: ContentStage,
         slot: ContentSlot,
-    ) -> Option<&[u8]>;
+    ) -> Option<ContentData<'_>>;
 
     fn segment_image(
         &self,
@@ -317,9 +334,25 @@ pub struct FieldDifference {
 #[derive(Clone, Debug)]
 pub struct EventDivergence {
     pub index: usize,
+    pub right_index: usize,
     pub left: String,
     pub right: String,
     pub fields: Vec<FieldDifference>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EventMove {
+    pub left_index: usize,
+    pub right_index: usize,
+    pub left: String,
+    pub right: String,
+    pub fields: Vec<FieldDifference>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EventPresence {
+    pub index: usize,
+    pub label: String,
 }
 
 #[derive(Clone, Debug)]
@@ -352,6 +385,9 @@ pub struct Difference {
     pub structure: Vec<String>,
     pub first_event: Option<EventDivergence>,
     pub event_count: usize,
+    pub moved_events: Vec<EventMove>,
+    pub only_left_events: Vec<EventPresence>,
+    pub only_right_events: Vec<EventPresence>,
     pub resource_divergences: Vec<ResourceDivergence>,
     pub resource_count: usize,
     pub content_divergences: Vec<ContentDivergence>,
@@ -388,23 +424,82 @@ pub fn compare(
             left.operations, right.operations
         ));
     }
-    for (index, (left_event, right_event)) in
-        left.events.iter().zip(right.events.iter()).enumerate()
-    {
-        let fields = field_differences(&left_event.fields, &right_event.fields);
-        if fields.is_empty() {
-            continue;
+    let mut left_unmatched = Vec::new();
+    let mut right_unmatched = Vec::new();
+    for step in align_events(left, right) {
+        match step {
+            align::Step::Matched {
+                left: left_index,
+                right: right_index,
+            } => {
+                let fields = field_differences(
+                    &left.events[left_index].fields,
+                    &right.events[right_index].fields,
+                );
+                if fields.is_empty() {
+                    continue;
+                }
+                difference.event_count += 1;
+                if difference.first_event.is_none() {
+                    difference.first_event = Some(EventDivergence {
+                        index: left_index,
+                        right_index,
+                        left: event_display_label(&left.events[left_index]),
+                        right: event_display_label(&right.events[right_index]),
+                        fields: fields.into_iter().take(limits.divergences).collect(),
+                    });
+                }
+            }
+            align::Step::Removed(index) => left_unmatched.push(index),
+            align::Step::Inserted(index) => right_unmatched.push(index),
         }
-        difference.event_count += 1;
-        if difference.first_event.is_none() {
-            difference.first_event = Some(EventDivergence {
-                index,
-                left: left_event.label.clone(),
-                right: right_event.label.clone(),
+    }
+    let mut pending_right: BTreeMap<String, VecDeque<usize>> = BTreeMap::new();
+    for index in right_unmatched {
+        pending_right
+            .entry(event_match_key(&right.events[index]))
+            .or_default()
+            .push_back(index);
+    }
+    for left_index in left_unmatched {
+        let key = event_match_key(&left.events[left_index]);
+        if let Some(right_index) = pending_right.get_mut(&key).and_then(VecDeque::pop_front) {
+            let fields = field_differences(
+                &left.events[left_index].fields,
+                &right.events[right_index].fields,
+            );
+            difference.moved_events.push(EventMove {
+                left_index,
+                right_index,
+                left: event_display_label(&left.events[left_index]),
+                right: event_display_label(&right.events[right_index]),
                 fields: fields.into_iter().take(limits.divergences).collect(),
+            });
+        } else {
+            difference.only_left_events.push(EventPresence {
+                index: left_index,
+                label: event_display_label(&left.events[left_index]),
             });
         }
     }
+    let mut right_only: Vec<usize> = pending_right
+        .values()
+        .flat_map(|queue| queue.iter().copied())
+        .collect();
+    right_only.sort_unstable();
+    for index in right_only {
+        difference.only_right_events.push(EventPresence {
+            index,
+            label: event_display_label(&right.events[index]),
+        });
+    }
+    difference.only_left_events.sort_by_key(|event| event.index);
+    difference
+        .only_right_events
+        .sort_by_key(|event| event.index);
+    difference
+        .moved_events
+        .sort_by_key(|event| event.left_index);
     let left_resources: BTreeMap<String, &ResourceDigest> = left
         .resources
         .iter()
@@ -544,11 +639,106 @@ pub fn compare(
     }
     difference.identical = difference.structure.is_empty()
         && difference.event_count == 0
+        && difference.moved_events.is_empty()
+        && difference.only_left_events.is_empty()
+        && difference.only_right_events.is_empty()
         && difference.resource_count == 0
         && difference.content_count == 0
         && difference.only_left.is_empty()
         && difference.only_right.is_empty();
     difference
+}
+
+fn event_match_key(event: &EventDigest) -> String {
+    let kind = event
+        .fields
+        .iter()
+        .find(|(name, _)| name == "kind")
+        .map_or("", |(_, value)| value.as_str());
+    let opcode = event
+        .label
+        .split(['(', '{', ' '])
+        .next()
+        .unwrap_or(event.label.as_str());
+    format!("{kind}\u{1f}{opcode}")
+}
+
+fn event_exact_key(event: &EventDigest) -> String {
+    let mut fields: Vec<(&str, &str)> = event
+        .fields
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "depth" | "operation" | "state"))
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    fields.sort_unstable();
+    let mut key = event_match_key(event);
+    for (name, value) in fields {
+        key.push('\u{1e}');
+        key.push_str(name);
+        key.push('\u{1d}');
+        key.push_str(value);
+    }
+    key
+}
+
+fn event_display_label(event: &EventDigest) -> String {
+    event
+        .fields
+        .iter()
+        .find(|(name, _)| name == "label")
+        .map_or_else(|| event.label.clone(), |(_, value)| value.clone())
+}
+
+fn align_events(left: &FrameDigest, right: &FrameDigest) -> Vec<align::Step> {
+    let exact_left: Vec<String> = left.events.iter().map(event_exact_key).collect();
+    let exact_right: Vec<String> = right.events.iter().map(event_exact_key).collect();
+    let coarse_left: Vec<String> = left.events.iter().map(event_match_key).collect();
+    let coarse_right: Vec<String> = right.events.iter().map(event_match_key).collect();
+    let primary = align::align(&exact_left, &exact_right);
+    let mut output = Vec::with_capacity(primary.len());
+    let mut left_gap = Vec::new();
+    let mut right_gap = Vec::new();
+    let flush =
+        |left_gap: &mut Vec<usize>, right_gap: &mut Vec<usize>, output: &mut Vec<align::Step>| {
+            if left_gap.is_empty() && right_gap.is_empty() {
+                return;
+            }
+            let gap_left: Vec<&str> = left_gap
+                .iter()
+                .map(|index| coarse_left[*index].as_str())
+                .collect();
+            let gap_right: Vec<&str> = right_gap
+                .iter()
+                .map(|index| coarse_right[*index].as_str())
+                .collect();
+            for step in align::align(&gap_left, &gap_right) {
+                output.push(match step {
+                    align::Step::Matched {
+                        left: left_index,
+                        right: right_index,
+                    } => align::Step::Matched {
+                        left: left_gap[left_index],
+                        right: right_gap[right_index],
+                    },
+                    align::Step::Removed(index) => align::Step::Removed(left_gap[index]),
+                    align::Step::Inserted(index) => align::Step::Inserted(right_gap[index]),
+                });
+            }
+            left_gap.clear();
+            right_gap.clear();
+        };
+    for step in primary {
+        match step {
+            align::Step::Matched { left, right } => {
+                flush(&mut left_gap, &mut right_gap, &mut output);
+                output.push(align::Step::Matched { left, right });
+            }
+            align::Step::Removed(index) => left_gap.push(index),
+            align::Step::Inserted(index) => right_gap.push(index),
+        }
+    }
+    flush(&mut left_gap, &mut right_gap, &mut output);
+    output
 }
 
 fn field_differences(
@@ -627,7 +817,7 @@ fn compare_segment(
     slot: ContentSlot,
     options: ImageCompareOptions,
 ) -> SegmentComparison {
-    let (Some(left_bytes), Some(right_bytes)) = (
+    let (Some(left_data), Some(right_data)) = (
         left_source.segment_bytes(left_id, left_frame, stage, slot),
         right_source.segment_bytes(right_id, right_frame, stage, slot),
     ) else {
@@ -638,6 +828,8 @@ fn compare_segment(
             image_error: None,
         };
     };
+    let left_bytes = left_data.bytes();
+    let right_bytes = right_data.bytes();
     let mut first = None;
     let mut differing = 0u64;
     let shared = left_bytes.len().min(right_bytes.len());
@@ -718,10 +910,10 @@ mod tests {
             frame: u32,
             stage: ContentStage,
             slot: ContentSlot,
-        ) -> Option<&[u8]> {
+        ) -> Option<ContentData<'_>> {
             self.segments
                 .get(&(resource.raw(), frame, stage.code(), slot))
-                .map(Vec::as_slice)
+                .map(|bytes| ContentData::Borrowed(bytes.as_slice()))
         }
     }
 
@@ -778,6 +970,105 @@ mod tests {
             label: "draw".to_owned(),
             fields: vec![(field.to_owned(), value.to_owned())],
         }
+    }
+
+    fn labeled_event(kind: &str, label: &str, value: &str) -> EventDigest {
+        EventDigest {
+            id: 1,
+            label: label.to_owned(),
+            fields: vec![
+                ("kind".to_owned(), kind.to_owned()),
+                ("value".to_owned(), value.to_owned()),
+            ],
+        }
+    }
+
+    #[test]
+    fn compare_aligns_inserted_and_removed_events_without_cascading_field_differences() {
+        let source = Source::default();
+        let left = digest(
+            Vec::new(),
+            vec![
+                labeled_event("draw", "Draw", "vertices(3)"),
+                labeled_event("clear", "Clear", "color(0,0,0,1)"),
+            ],
+        );
+        let right = digest(
+            Vec::new(),
+            vec![
+                labeled_event("draw", "Draw", "vertices(3)"),
+                labeled_event("dispatch", "Dispatch", "groups(1,1,1)"),
+                labeled_event("clear", "Clear", "color(0,0,0,1)"),
+            ],
+        );
+        let difference = compare(&left, &right, &source, &source, Limits::default());
+        assert!(!difference.identical);
+        assert_eq!(difference.event_count, 0);
+        assert!(difference.moved_events.is_empty());
+        assert!(difference.only_left_events.is_empty());
+        assert_eq!(difference.only_right_events.len(), 1);
+        assert_eq!(difference.only_right_events[0].index, 1);
+        assert_eq!(difference.only_right_events[0].label, "Dispatch");
+        let reverse = compare(&right, &left, &source, &source, Limits::default());
+        assert_eq!(reverse.only_left_events.len(), 1);
+        assert_eq!(reverse.only_left_events[0].index, 1);
+        assert!(reverse.only_right_events.is_empty());
+    }
+
+    #[test]
+    fn compare_matches_shifted_events_and_reports_their_field_differences() {
+        let source = Source::default();
+        let left = digest(
+            Vec::new(),
+            vec![labeled_event("draw", "Draw", "vertices(3)")],
+        );
+        let right = digest(
+            Vec::new(),
+            vec![
+                labeled_event("marker", "Marker", "begin"),
+                labeled_event("draw", "Draw", "vertices(6)"),
+            ],
+        );
+        let difference = compare(&left, &right, &source, &source, Limits::default());
+        assert_eq!(difference.event_count, 1);
+        let first = difference.first_event.expect("shifted draw divergence");
+        assert_eq!(first.index, 0);
+        assert_eq!(first.right_index, 1);
+        assert_eq!(first.fields[0].field, "value");
+        assert_eq!(first.fields[0].left, "vertices(3)");
+        assert_eq!(first.fields[0].right, "vertices(6)");
+        assert_eq!(difference.only_right_events.len(), 1);
+        assert_eq!(difference.only_right_events[0].label, "Marker");
+    }
+
+    #[test]
+    fn compare_reports_moved_events_without_insert_remove_noise() {
+        let source = Source::default();
+        let left = digest(
+            Vec::new(),
+            vec![
+                labeled_event("draw", "Draw", "vertices(3)"),
+                labeled_event("dispatch", "Dispatch", "groups(1,1,1)"),
+                labeled_event("clear", "Clear", "color(0,0,0,1)"),
+            ],
+        );
+        let right = digest(
+            Vec::new(),
+            vec![
+                labeled_event("draw", "Draw", "vertices(3)"),
+                labeled_event("clear", "Clear", "color(0,0,0,1)"),
+                labeled_event("dispatch", "Dispatch", "groups(1,1,1)"),
+            ],
+        );
+        let difference = compare(&left, &right, &source, &source, Limits::default());
+        assert!(!difference.identical);
+        assert!(difference.only_left_events.is_empty());
+        assert!(difference.only_right_events.is_empty());
+        assert_eq!(difference.moved_events.len(), 1);
+        assert_eq!(difference.moved_events[0].left_index, 1);
+        assert_eq!(difference.moved_events[0].right_index, 2);
+        assert_eq!(difference.moved_events[0].left, "Dispatch");
+        assert!(difference.moved_events[0].fields.is_empty());
     }
 
     #[test]

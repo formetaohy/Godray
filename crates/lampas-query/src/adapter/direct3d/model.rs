@@ -1,6 +1,11 @@
 use lampas_core::ObjectId;
+
 use lampas_direct3d::file::Capture;
 use lampas_model::direct3d as md;
+
+fn reference(id: impl std::borrow::Borrow<ObjectId>) -> String {
+    crate::adapter::format::reference(*id.borrow())
+}
 
 pub fn descriptor_resource(
     capture: &Capture,
@@ -55,23 +60,23 @@ fn describe_barrier(barrier: &md::ResourceBarrier) -> String {
             ..
         } => {
             if *subresource == 0 || *subresource == u32::MAX {
-                format!("barrier {} {before:#x} -> {after:#x}", resource.raw())
+                format!("barrier {} {before:#x} -> {after:#x}", reference(resource))
             } else {
                 format!(
                     "barrier {}#{} {before:#x} -> {after:#x}",
-                    resource.raw(),
+                    reference(resource),
                     subresource
                 )
             }
         }
         md::ResourceBarrier::Uav { resource } => match resource {
-            Some(resource) => format!("barrier-uav {}", resource.raw()),
+            Some(resource) => format!("barrier-uav {}", reference(resource)),
             None => "barrier-uav global".to_owned(),
         },
         md::ResourceBarrier::Aliasing { before, after } => format!(
             "barrier-aliasing {} -> {}",
-            before.map_or_else(|| "global".to_owned(), |id| id.raw().to_string()),
-            after.map_or_else(|| "global".to_owned(), |id| id.raw().to_string())
+            before.map_or_else(|| "global".to_owned(), reference),
+            after.map_or_else(|| "global".to_owned(), reference)
         ),
     }
 }
@@ -98,7 +103,7 @@ fn describe_enhanced_barrier(barrier: &md::EnhancedBarrier) -> String {
             flags,
         } => format!(
             "texture {} mip {}x{} layer {}x{} plane {}x{} layout {layout_before:#x}->{layout_after:#x} sync {sync_before:#x}->{sync_after:#x} access {access_before:#x}->{access_after:#x} flags {flags:#x}",
-            resource.raw(),
+            reference(resource),
             range.index_or_first_mip,
             range.num_mip_levels,
             range.first_array_slice,
@@ -116,7 +121,7 @@ fn describe_enhanced_barrier(barrier: &md::EnhancedBarrier) -> String {
             access_after,
         } => format!(
             "buffer {}@{offset}+{size} sync {sync_before:#x}->{sync_after:#x} access {access_before:#x}->{access_after:#x}",
-            resource.raw()
+            reference(resource)
         ),
         md::EnhancedBarrier::DescriptorHeap {
             descriptor,
@@ -127,7 +132,7 @@ fn describe_enhanced_barrier(barrier: &md::EnhancedBarrier) -> String {
             access_after,
         } => format!(
             "descriptor-heap {}:{} count {num_descriptors} sync {sync_before:#x}->{sync_after:#x} access {access_before:#x}->{access_after:#x}",
-            descriptor.heap.raw(),
+            reference(descriptor.heap),
             descriptor.index
         ),
     }
@@ -138,10 +143,10 @@ fn describe_copy_location(location: &md::TextureCopyLocation) -> String {
         md::TextureCopyLocation::Resource {
             resource,
             subresource,
-        } => format!("{}#{}", resource.raw(), subresource),
+        } => format!("{}#{}", reference(resource), subresource),
         md::TextureCopyLocation::PlacedFootprint {
             resource, offset, ..
-        } => format!("{}@{}", resource.raw(), offset),
+        } => format!("{}@{}", reference(resource), offset),
     }
 }
 
@@ -155,9 +160,9 @@ pub fn command_description(command: &md::Command) -> String {
             size,
         } => format!(
             "copy {}@{} -> {}@{} bytes {size}",
-            source.raw(),
+            reference(source),
             source_offset,
-            destination.raw(),
+            reference(destination),
             destination_offset
         ),
         md::Command::Barrier(barrier) => describe_barrier(barrier),
@@ -173,22 +178,26 @@ pub fn command_description(command: &md::Command) -> String {
         md::Command::CopyResource {
             destination,
             source,
-        } => format!("copy-resource {} -> {}", source.raw(), destination.raw()),
+        } => format!(
+            "copy-resource {} -> {}",
+            reference(source),
+            reference(destination)
+        ),
         md::Command::SetPipelineState { pipeline } => format!(
             "pipeline {}",
-            pipeline.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+            pipeline.map_or_else(|| "none".to_owned(), reference)
         ),
         md::Command::SetDescriptorHeaps { heaps } => {
-            let list: Vec<String> = heaps.iter().map(|heap| heap.raw().to_string()).collect();
+            let list: Vec<String> = heaps.iter().map(reference).collect();
             format!("heaps {}", list.join(","))
         }
         md::Command::SetGraphicsRootSignature { root_signature } => format!(
             "graphics-root-signature {}",
-            root_signature.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+            root_signature.map_or_else(|| "none".to_owned(), reference)
         ),
         md::Command::SetComputeRootSignature { root_signature } => format!(
             "compute-root-signature {}",
-            root_signature.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+            root_signature.map_or_else(|| "none".to_owned(), reference)
         ),
         md::Command::SetGraphicsRootDescriptorTable {
             root_parameter,
@@ -205,7 +214,7 @@ pub fn command_description(command: &md::Command) -> String {
             };
             format!(
                 "{kind}-table root {root_parameter} {}:{}",
-                base.heap.raw(),
+                reference(base.heap),
                 base.index
             )
         }
@@ -273,7 +282,7 @@ pub fn command_description(command: &md::Command) -> String {
                 if resource.is_none() {
                     "null".to_owned()
                 } else {
-                    resource.raw().to_string()
+                    reference(resource)
                 },
                 offset
             )
@@ -284,7 +293,7 @@ pub fn command_description(command: &md::Command) -> String {
         }
         md::Command::IASetIndexBuffer { view } => format!(
             "index-buffer {}@{} format {}",
-            view.resource.raw(),
+            reference(view.resource),
             view.offset,
             view.format
         ),
@@ -301,10 +310,10 @@ pub fn command_description(command: &md::Command) -> String {
         } => {
             let targets: Vec<String> = render_targets
                 .iter()
-                .map(|target| format!("{}:{}", target.heap.raw(), target.index))
+                .map(|target| format!("{}:{}", reference(target.heap), target.index))
                 .collect();
             let depth = depth_stencil
-                .map(|target| format!("{}:{}", target.heap.raw(), target.index))
+                .map(|target| format!("{}:{}", reference(target.heap), target.index))
                 .unwrap_or_else(|| "none".to_owned());
             format!("render-targets {} depth {depth}", targets.join(","))
         }
@@ -316,13 +325,13 @@ pub fn command_description(command: &md::Command) -> String {
             rects,
         } => format!(
             "clear-depth-stencil {}:{} flags {flags:#x} depth {depth} stencil {stencil} rects {}",
-            view.heap.raw(),
+            reference(view.heap),
             view.index,
             rects.len()
         ),
         md::Command::ClearRenderTargetView { view, color, rects } => format!(
             "clear-render-target {}:{} color {} {} {} {} rects {}",
-            view.heap.raw(),
+            reference(view.heap),
             view.index,
             color[0],
             color[1],
@@ -351,11 +360,11 @@ pub fn command_description(command: &md::Command) -> String {
             };
             format!(
                 "clear-uav-{kind} {}:{} {}:{} {} rects {}",
-                gpu_view.heap.raw(),
+                reference(gpu_view.heap),
                 gpu_view.index,
-                cpu_view.heap.raw(),
+                reference(cpu_view.heap),
                 cpu_view.index,
-                resource.raw(),
+                reference(resource),
                 rects.len()
             )
         }
@@ -385,9 +394,9 @@ pub fn command_description(command: &md::Command) -> String {
             format,
         } => format!(
             "resolve-subresource {}:{} -> {}:{} format 0x{format:x}",
-            source.raw(),
+            reference(source),
             source_subresource,
-            destination.raw(),
+            reference(destination),
             destination_subresource
         ),
         md::Command::ExecuteIndirect {
@@ -400,12 +409,12 @@ pub fn command_description(command: &md::Command) -> String {
         } => {
             let count = count_buffer.map_or_else(
                 || "cpu".to_owned(),
-                |buffer| format!("{}@{}", buffer.raw(), count_buffer_offset),
+                |buffer| format!("{}@{}", reference(buffer), count_buffer_offset),
             );
             format!(
                 "execute-indirect signature {} max {max_command_count} args {}@{} count {count}",
-                command_signature.raw(),
-                argument_buffer.raw(),
+                reference(command_signature),
+                reference(argument_buffer),
                 argument_buffer_offset
             )
         }
@@ -428,7 +437,10 @@ pub fn command_description(command: &md::Command) -> String {
             } else {
                 "end-query"
             };
-            format!("{kind} heap {} type {query_type} index {index}", heap.raw())
+            format!(
+                "{kind} heap {} type {query_type} index {index}",
+                reference(heap)
+            )
         }
         md::Command::ResolveQueryData {
             heap,
@@ -439,8 +451,8 @@ pub fn command_description(command: &md::Command) -> String {
             destination_offset,
         } => format!(
             "resolve-query heap {} type {query_type} start {start_index} count {query_count} -> {}@{}",
-            heap.raw(),
-            destination.raw(),
+            reference(heap),
+            reference(destination),
             destination_offset
         ),
         md::Command::SetPredication {
@@ -450,7 +462,7 @@ pub fn command_description(command: &md::Command) -> String {
         } => {
             let buffer = buffer.map_or_else(
                 || "none".to_owned(),
-                |buffer| format!("{}@{}", buffer.raw(), offset),
+                |buffer| format!("{}@{}", reference(buffer), offset),
             );
             format!("predication {buffer} op {operation}")
         }
@@ -462,13 +474,13 @@ pub fn command_description(command: &md::Command) -> String {
             ..
         } => format!(
             "copy-tiles {} -> {}@{}",
-            resource.raw(),
-            buffer.raw(),
+            reference(resource),
+            reference(buffer),
             buffer_offset
         ),
         md::Command::ClearState { pipeline } => format!(
             "clear-state pipeline {}",
-            pipeline.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+            pipeline.map_or_else(|| "none".to_owned(), reference)
         ),
         md::Command::EnhancedBarriers { barriers } => {
             let items: Vec<String> = barriers.iter().map(describe_enhanced_barrier).collect();
@@ -502,11 +514,11 @@ pub fn command_description(command: &md::Command) -> String {
             ..
         } => format!(
             "resolve-region {}:{}@{},{} -> {}:{} format 0x{format:x} mode {resolve_mode}",
-            source.raw(),
+            reference(source),
             source_subresource,
             destination_x,
             destination_y,
-            destination.raw(),
+            reference(destination),
             destination_subresource
         ),
         md::Command::SetViewInstanceMask { mask } => format!("view-instance-mask {mask:#x}"),
@@ -519,7 +531,7 @@ pub fn command_description(command: &md::Command) -> String {
         },
         md::Command::RSSetShadingRateImage { resource } => format!(
             "shading-rate-image {}",
-            resource.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+            resource.map_or_else(|| "none".to_owned(), reference)
         ),
         md::Command::DispatchMesh { x, y, z } => format!("dispatch-mesh {x} {y} {z}"),
         md::Command::WriteBufferImmediate { values, modes } => {
@@ -528,7 +540,7 @@ pub fn command_description(command: &md::Command) -> String {
                 .map(|value| {
                     format!(
                         "{}@{}={:#x}",
-                        value.resource.raw(),
+                        reference(value.resource),
                         value.offset,
                         value.value
                     )
@@ -559,7 +571,7 @@ pub fn command_description(command: &md::Command) -> String {
         }
         md::Command::SetStateObject { state_object } => format!(
             "set-state-object {}",
-            state_object.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+            state_object.map_or_else(|| "none".to_owned(), reference)
         ),
         md::Command::BuildRaytracingAccelerationStructure { build } => match &build.inputs {
             md::AccelerationStructureInputs::TopLevel {
@@ -571,9 +583,9 @@ pub fn command_description(command: &md::Command) -> String {
                 "build-as top descs {num_descs} flags {flags:#x} instances {} -> {}@{} postbuild {}",
                 instance_descs.map_or_else(
                     || "none".to_owned(),
-                    |address| format!("{}@{}", address.resource.raw(), address.offset)
+                    |address| format!("{}@{}", reference(address.resource), address.offset)
                 ),
-                build.destination.resource.raw(),
+                reference(build.destination.resource),
                 build.destination.offset,
                 build.postbuild.len()
             ),
@@ -582,7 +594,7 @@ pub fn command_description(command: &md::Command) -> String {
             } => format!(
                 "build-as bottom geometries {} flags {flags:#x} -> {}@{} postbuild {}",
                 geometries.len(),
-                build.destination.resource.raw(),
+                reference(build.destination.resource),
                 build.destination.offset,
                 build.postbuild.len()
             ),
@@ -596,18 +608,18 @@ pub fn command_description(command: &md::Command) -> String {
                 histogram.len(),
                 input_buffer.map_or_else(
                     || "none".to_owned(),
-                    |address| format!("{}@{}", address.resource.raw(), address.offset)
+                    |address| format!("{}@{}", reference(address.resource), address.offset)
                 ),
                 per_omm_descs.map_or_else(
                     || "none".to_owned(),
                     |buffer| format!(
                         "{}@{}:{}",
-                        buffer.address.resource.raw(),
+                        reference(buffer.address.resource),
                         buffer.address.offset,
                         buffer.stride
                     )
                 ),
-                build.destination.resource.raw(),
+                reference(build.destination.resource),
                 build.destination.offset,
                 build.postbuild.len()
             ),
@@ -615,15 +627,15 @@ pub fn command_description(command: &md::Command) -> String {
         md::Command::EmitRaytracingPostbuildInfo { emit } => format!(
             "emit-postbuild type {} -> {}@{} sources {}",
             emit.info_type,
-            emit.destination.resource.raw(),
+            reference(emit.destination.resource),
             emit.destination.offset,
             emit.sources.len()
         ),
         md::Command::CopyRaytracingAccelerationStructure { copy } => format!(
             "copy-as {}@{} -> {}@{} mode {}",
-            copy.source.resource.raw(),
+            reference(copy.source.resource),
             copy.source.offset,
-            copy.destination.resource.raw(),
+            reference(copy.destination.resource),
             copy.destination.offset,
             copy.mode
         ),
@@ -661,7 +673,7 @@ pub fn command_description(command: &md::Command) -> String {
             ),
             md::DispatchGraphInput::NodeGpu(address) => format!(
                 "dispatch-graph node-gpu {}@{}",
-                address.resource.raw(),
+                reference(address.resource),
                 address.offset
             ),
             md::DispatchGraphInput::MultiNodeCpu(nodes) => {
@@ -669,7 +681,7 @@ pub fn command_description(command: &md::Command) -> String {
             }
             md::DispatchGraphInput::MultiNodeGpu(address) => format!(
                 "dispatch-graph multi-node-gpu {}@{}",
-                address.resource.raw(),
+                reference(address.resource),
                 address.offset
             ),
             md::DispatchGraphInput::MlirProgram(bindings) => {
@@ -685,7 +697,7 @@ pub fn command_description(command: &md::Command) -> String {
             render_targets.len(),
             depth_stencil.as_ref().map_or_else(
                 || "none".to_owned(),
-                |depth| format!("{}:{}", depth.view.heap.raw(), depth.view.index)
+                |depth| format!("{}:{}", reference(depth.view.heap), depth.view.index)
             )
         ),
         md::Command::EndRenderPass => "end-render-pass".to_owned(),
@@ -699,30 +711,30 @@ pub fn command_description(command: &md::Command) -> String {
         } => format!(
             "atomic-copy{} {}@{} -> {}@{} deps {}",
             if *wide { "-u64" } else { "" },
-            source.raw(),
+            reference(source),
             source_offset,
-            destination.raw(),
+            reference(destination),
             destination_offset,
             dependencies.len()
         ),
         md::Command::DiscardResource { resource, region } => match region {
             Some(region) => format!(
                 "discard {} subresources {}..{} rects {}",
-                resource.raw(),
+                reference(resource),
                 region.first_subresource,
                 region
                     .first_subresource
                     .saturating_add(region.num_subresources),
                 region.rects.len()
             ),
-            None => format!("discard {}", resource.raw()),
+            None => format!("discard {}", reference(resource)),
         },
         md::Command::InitializeMetaCommand {
             meta_command,
             payload,
         } => format!(
             "initialize-meta-command {} bytes {} refs {}",
-            meta_command.raw(),
+            reference(meta_command),
             payload.data.len(),
             payload.references.len()
         ),
@@ -731,7 +743,7 @@ pub fn command_description(command: &md::Command) -> String {
             payload,
         } => format!(
             "execute-meta-command {} bytes {} refs {}",
-            meta_command.raw(),
+            reference(meta_command),
             payload.data.len(),
             payload.references.len()
         ),
@@ -744,7 +756,11 @@ pub fn command_description(command: &md::Command) -> String {
         md::Command::CopyResources { pairs } => format!("copy-resources count {}", pairs.len()),
         md::Command::CopyTilesAsync {
             resource, buffer, ..
-        } => format!("copy-tiles-async {} -> {}", resource.raw(), buffer.raw()),
+        } => format!(
+            "copy-tiles-async {} -> {}",
+            reference(resource),
+            reference(buffer)
+        ),
         md::Command::ResolveSubresourceRegionAsync {
             destination,
             destination_subresource,
@@ -755,9 +771,9 @@ pub fn command_description(command: &md::Command) -> String {
             ..
         } => format!(
             "resolve-region-async {}:{} -> {}:{} format 0x{format:x} mode {resolve_mode}",
-            source.raw(),
+            reference(source),
             source_subresource,
-            destination.raw(),
+            reference(destination),
             destination_subresource
         ),
         md::Command::ResolveQueryDataAsync {
@@ -769,8 +785,8 @@ pub fn command_description(command: &md::Command) -> String {
             destination_offset,
         } => format!(
             "resolve-query-async heap {} type {query_type} start {start_index} count {query_count} -> {}@{}",
-            heap.raw(),
-            destination.raw(),
+            reference(heap),
+            reference(destination),
             destination_offset
         ),
         md::Command::ClearBoundDepthStencilView {
@@ -801,20 +817,20 @@ pub fn command_description(command: &md::Command) -> String {
         } => format!(
             "fence-signal-barrier barriers {} fence {} value {value}",
             barriers.len(),
-            fence.raw()
+            reference(fence)
         ),
         md::Command::LinearAlgebraMatrixConversion { conversions } => format!(
             "convert-linalg count {} first {} -> {}",
             conversions.len(),
             conversions.first().map_or_else(
                 || "none".to_owned(),
-                |item| format!("{}@{}", item.source.resource.raw(), item.source.offset)
+                |item| format!("{}@{}", reference(item.source.resource), item.source.offset)
             ),
             conversions.first().map_or_else(
                 || "none".to_owned(),
                 |item| format!(
                     "{}@{}",
-                    item.destination.resource.raw(),
+                    reference(item.destination.resource),
                     item.destination.offset
                 )
             )
@@ -822,7 +838,10 @@ pub fn command_description(command: &md::Command) -> String {
         md::Command::DescriptorWrites { writes } => format!(
             "descriptor-writes count {} first {}:{}",
             writes.len(),
-            writes.first().map_or(0, |write| write.reference.heap.raw()),
+            writes.first().map_or_else(
+                || "none".to_owned(),
+                |write| reference(write.reference.heap)
+            ),
             writes.first().map_or(0, |write| write.reference.index)
         ),
         md::Command::CopyDescriptors { heap_type, ranges } => format!(
@@ -847,10 +866,8 @@ pub fn command_description(command: &md::Command) -> String {
             input,
         } => format!(
             "video-decode decoder {} output {}#{} refs {} heaps {} arguments {} histograms {}",
-            decoder.raw(),
-            output
-                .texture
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            reference(decoder),
+            output.texture.map_or_else(|| "none".to_owned(), reference),
             output.subresource,
             input.reference_frames.len(),
             input.reference_heaps.as_ref().map_or(0, Vec::len),
@@ -863,11 +880,11 @@ pub fn command_description(command: &md::Command) -> String {
             inputs,
         } => format!(
             "video-process processor {} inputs {} output {}#{} lut {} field {}",
-            processor.raw(),
+            reference(processor),
             inputs.len(),
             output.streams[0]
                 .texture
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                .map_or_else(|| "none".to_owned(), reference),
             output.streams[0].subresource,
             inputs.iter().any(|input| input.lut.is_some()),
             inputs.iter().any(|input| input.field_type != 0)
@@ -878,29 +895,29 @@ pub fn command_description(command: &md::Command) -> String {
             input,
         } => format!(
             "video-estimate-motion estimator {} input {}#{} reference {}#{} -> heap {}",
-            estimator.raw(),
+            reference(estimator),
             input
                 .input_texture
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                .map_or_else(|| "none".to_owned(), reference),
             input.input_subresource,
             input
                 .reference_texture
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                .map_or_else(|| "none".to_owned(), reference),
             input.reference_subresource,
             output
                 .motion_vector_heap
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+                .map_or_else(|| "none".to_owned(), reference)
         ),
         md::Command::VideoResolveMotionVectorHeap { output, input } => format!(
             "video-resolve-motion heap {} {}x{} -> {}@{},{},{}#{}",
             input
                 .motion_vector_heap
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                .map_or_else(|| "none".to_owned(), reference),
             input.pixel_width,
             input.pixel_height,
             output
                 .motion_vector_texture
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                .map_or_else(|| "none".to_owned(), reference),
             output.coordinate.x,
             output.coordinate.y,
             output.coordinate.z,
@@ -913,24 +930,24 @@ pub fn command_description(command: &md::Command) -> String {
             output,
         } => format!(
             "video-encode encoder {} heap {} codec {} {}x{} input {}#{} -> bitstream {}@{} metadata {}@{}",
-            encoder.raw(),
-            heap.raw(),
+            reference(encoder),
+            reference(heap),
             md::encoder_codec_name(input.picture.data.codec()),
             input.sequence.resolution.width,
             input.sequence.resolution.height,
             input
                 .input_frame
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                .map_or_else(|| "none".to_owned(), reference),
             input.input_subresource,
             output
                 .bitstream
                 .buffer
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                .map_or_else(|| "none".to_owned(), reference),
             output.bitstream.frame_start_offset,
             output
                 .output_metadata
                 .buffer
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                .map_or_else(|| "none".to_owned(), reference),
             output.output_metadata.offset
         ),
         md::Command::VideoEncodeFrame1 {
@@ -945,7 +962,7 @@ pub fn command_description(command: &md::Command) -> String {
                     frame_start_offset,
                 } => format!(
                     "full {}@{frame_start_offset}",
-                    buffer.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+                    buffer.map_or_else(|| "none".to_owned(), reference)
                 ),
                 md::VideoEncoderBitstreamOutput::Subregions {
                     buffer_mode,
@@ -954,20 +971,20 @@ pub fn command_description(command: &md::Command) -> String {
             };
             format!(
                 "video-encode1 encoder {} heap {} codec {} {}x{} input {}#{} optional {:#x} -> {bitstream} metadata {}@{}",
-                encoder.raw(),
-                heap.raw(),
+                reference(encoder),
+                reference(heap),
                 md::encoder_codec_name(input.picture.data.codec()),
                 input.sequence.resolution.width,
                 input.sequence.resolution.height,
                 input
                     .input_frame
-                    .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                    .map_or_else(|| "none".to_owned(), reference),
                 input.input_subresource,
                 input.optional_metadata,
                 output
                     .output_metadata
                     .buffer
-                    .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                    .map_or_else(|| "none".to_owned(), reference),
                 output.output_metadata.offset
             )
         }
@@ -979,12 +996,12 @@ pub fn command_description(command: &md::Command) -> String {
             input
                 .hw_metadata
                 .buffer
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                .map_or_else(|| "none".to_owned(), reference),
             input.hw_metadata.offset,
             output
                 .resolved_layout
                 .buffer
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                .map_or_else(|| "none".to_owned(), reference),
             output.resolved_layout.offset
         ),
         md::Command::VideoResolveEncoderOutputMetadata1 { input, output } => format!(
@@ -996,22 +1013,22 @@ pub fn command_description(command: &md::Command) -> String {
             input
                 .hw_metadata
                 .buffer
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                .map_or_else(|| "none".to_owned(), reference),
             input.hw_metadata.offset,
             output
                 .resolved_layout
                 .buffer
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                .map_or_else(|| "none".to_owned(), reference),
             output.resolved_layout.offset,
             output
                 .output_qp_map
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                .map_or_else(|| "none".to_owned(), reference),
             output
                 .output_satd_map
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                .map_or_else(|| "none".to_owned(), reference),
             output
                 .output_bit_allocation_map
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                .map_or_else(|| "none".to_owned(), reference),
             output.resolved_frame_psnr.is_some()
         ),
         md::Command::VideoResolveEncoderInputParamLayout { output, input } => format!(
@@ -1029,14 +1046,14 @@ pub fn command_description(command: &md::Command) -> String {
             },
             output
                 .layout_buffer
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+                .map_or_else(|| "none".to_owned(), reference)
         ),
         md::Command::VideoInitializeExtensionCommand {
             extension_command,
             parameters,
         } => format!(
             "video-initialize-extension command {} bytes {} refs {}",
-            extension_command.raw(),
+            reference(extension_command),
             parameters.data.len(),
             parameters.references.len()
         ),
@@ -1045,13 +1062,13 @@ pub fn command_description(command: &md::Command) -> String {
             parameters,
         } => format!(
             "video-execute-extension command {} bytes {} refs {}",
-            extension_command.raw(),
+            reference(extension_command),
             parameters.data.len(),
             parameters.references.len()
         ),
         md::Command::VideoSetProtectedSession { session } => format!(
             "video-set-protected-session {}",
-            session.map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+            session.map_or_else(|| "none".to_owned(), reference)
         ),
     }
 }

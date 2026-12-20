@@ -240,7 +240,7 @@ fn metal_profile_report_renders_gpu_timestamps_by_event() {
         "{text}"
     );
     assert!(
-        text.contains("5 copy 30ns 23.1% - \"copy-buffer 1@0 -> 2@0 size 64\""),
+        text.contains("5 copy 30ns 23.1% - \"copy-buffer #1@0 -> #2@0 size 64\""),
         "{text}"
     );
     let _ = std::fs::remove_dir_all(directory);

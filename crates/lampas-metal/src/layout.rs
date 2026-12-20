@@ -143,6 +143,8 @@ pub fn pixel_format(code: u32) -> Option<PixelFormat> {
         234 => PixelFormat::ASTC10X10SfloatBlock,
         235 => PixelFormat::ASTC12X10SfloatBlock,
         236 => PixelFormat::ASTC12X12SfloatBlock,
+        240 => PixelFormat::G8B8G8R8422Unorm,
+        241 => PixelFormat::B8G8R8G8422Unorm,
         250 => PixelFormat::D16Unorm,
         252 => PixelFormat::D32Sfloat,
         253 => PixelFormat::S8Uint,
@@ -204,6 +206,18 @@ pub fn texture_layout(desc: &md::TextureDesc) -> Result<Vec<SubresourceLayout>, 
     if sample_count > 1 && (block.width != 1 || block.height != 1 || block.depth != 1) {
         return Err(format!(
             "Metal multisampled texture format {format} is compressed"
+        ));
+    }
+    if format.ycbcr_level_divisor().is_some()
+        && (desc.texture_type != TEXTURE_TYPE_2D
+            || desc.width == 0
+            || !desc.width.is_multiple_of(2)
+            || desc.mipmap_level_count.max(1) != 1
+            || desc.array_length.max(1) != 1
+            || sample_count != 1)
+    {
+        return Err(format!(
+            "Metal YUV texture format {format} requires a single-sample 2D even-width non-mipmap texture"
         ));
     }
     let mips = desc.mipmap_level_count.max(1);

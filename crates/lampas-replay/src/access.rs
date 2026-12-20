@@ -315,6 +315,7 @@ pub fn probe(
             variant: None,
             overrides: Default::default(),
             state: Default::default(),
+            image_compare: None,
         };
         let (output, replay_buffers) =
             crate::replay::execute_probed_with_addresses(capture, &options, &probe)?;

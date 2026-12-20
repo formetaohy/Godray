@@ -1019,6 +1019,36 @@ fn metal_capture_layout_covers_compressed_block_formats() {
 }
 
 #[test]
+fn metal_capture_layout_covers_packed_ycbcr_formats() {
+    for (code, name) in [(240, "G8B8G8R8_422_UNORM"), (241, "B8G8R8G8_422_UNORM")] {
+        assert_eq!(layout::pixel_format_name(code), name);
+        let desc = md::TextureDesc {
+            texture_type: layout::TEXTURE_TYPE_2D,
+            pixel_format: code,
+            width: 4,
+            height: 2,
+            depth: 1,
+            mipmap_level_count: 1,
+            sample_count: 1,
+            array_length: 1,
+            usage: 5,
+            options: 0,
+        };
+        let slices = layout::texture_layout(&desc).unwrap();
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].row_bytes, 8);
+        assert_eq!(slices[0].rows, 2);
+        assert_eq!(slices[0].len, 16);
+        let mut invalid = desc;
+        invalid.width = 3;
+        assert!(layout::texture_layout(&invalid).is_err());
+        let mut mipmapped = desc;
+        mipmapped.mipmap_level_count = 2;
+        assert!(layout::texture_layout(&mipmapped).is_err());
+    }
+}
+
+#[test]
 fn metal_capture_layout_orders_multisample_slices() {
     let mut desc = texture_desc();
     desc.texture_type = layout::TEXTURE_TYPE_2D_MULTISAMPLE;

@@ -2338,6 +2338,7 @@ fn history_output(
                 boundary: None,
                 target: None,
                 state: Default::default(),
+                image_compare: None,
             },
         )?;
         if let Some(validation) = output.comparison.validation {
@@ -3140,6 +3141,7 @@ fn geometry_output(
                 boundary: None,
                 target: None,
                 state: Default::default(),
+                image_compare: None,
             },
         )?;
         if let Some(validation) = output.comparison.validation {

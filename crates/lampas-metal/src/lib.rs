@@ -13,6 +13,7 @@ pub mod mesh;
 pub mod meshstage;
 pub mod message;
 mod probe;
+pub mod slices;
 pub mod tess;
 pub mod trace;
 pub mod validation;
@@ -129,8 +130,10 @@ pub struct Comparison {
     pub resources: usize,
     pub bytes: u64,
     pub differing: u64,
+    pub tolerated: u64,
     pub differing_resources: Vec<u32>,
     pub differences: Vec<ComparisonDifference>,
+    pub images: Vec<lampas_image::ImageDifferenceRecord>,
     pub identical: bool,
     pub validation: Option<ValidationReport>,
     pub warnings: Vec<String>,
@@ -159,6 +162,7 @@ pub struct ReplayOptions {
     pub boundary: Option<u32>,
     pub target: Option<ObjectId>,
     pub state: lampas_model::StateOverride,
+    pub image_compare: Option<lampas_image::ImageCompareOptions>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

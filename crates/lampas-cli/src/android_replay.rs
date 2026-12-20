@@ -251,6 +251,7 @@ impl Plan {
                 content,
                 edit,
                 state,
+                image_compare,
                 json,
                 ..
             } => {
@@ -262,6 +263,21 @@ impl Plan {
                 builder.flag(*json, "--json");
                 builder.value("--event", *event);
                 builder.value("--image", *image);
+                if image_compare.image_tolerance != 0.0 {
+                    builder.arg("--image-tolerance");
+                    builder.arg(image_compare.image_tolerance.to_string());
+                }
+                if image_compare.relative_tolerance != 0.0 {
+                    builder.arg("--relative-tolerance");
+                    builder.arg(image_compare.relative_tolerance.to_string());
+                }
+                builder.flag(image_compare.ignore_alpha, "--ignore-alpha");
+                builder.flag(image_compare.nan_equal, "--nan-equal");
+                if let Some(directory) = &image_compare.diff_out {
+                    let remote = builder.directory(directory, *force);
+                    builder.arg("--diff-out");
+                    builder.arg(remote);
+                }
                 for value in state {
                     builder.arg("--state");
                     builder.arg(value.clone());
@@ -1695,10 +1711,11 @@ mod tests {
             {
                 self.files.insert(output.clone(), payload);
             }
-            if let (Some(files), Some(position)) = (
-                self.directory_files.clone(),
-                arguments.iter().position(|argument| argument == "--dir"),
-            ) && let Some(directory) = arguments.get(position + 1)
+            let directory_flag = arguments
+                .iter()
+                .position(|argument| argument == "--dir" || argument == "--diff-out");
+            if let (Some(files), Some(position)) = (self.directory_files.clone(), directory_flag)
+                && let Some(directory) = arguments.get(position + 1)
             {
                 for (name, payload) in files {
                     self.files.insert(format!("{directory}/{name}"), payload);
@@ -2054,6 +2071,65 @@ mod tests {
                 .all(|path| !path.starts_with(HELPER_FILES) || path.contains(".lampas-replay-")),
             "staging files are cleaned up: {:?}",
             fake.files.keys().collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn replay_forwards_image_comparison_options_and_pulls_heatmaps() {
+        let directory = scratch("image-compare");
+        let capture = capture_fixture(&directory);
+        let apk = apk_fixture(&directory);
+        let heatmaps = directory.join("heatmaps");
+        let mut fake = FakeAdb::new();
+        fake.run_stdout = "heatmaps remote files=1\n".to_owned();
+        fake.directory_files = Some(vec![(
+            "000-7-color_mip_0_layer_0_sample_0.png".to_owned(),
+            b"heatmap-png".to_vec(),
+        )]);
+        let capture_text = capture.display().to_string();
+        let heatmaps_text = heatmaps.display().to_string();
+        let parsed = command(&[
+            "lampas",
+            "replay",
+            &capture_text,
+            "--image-tolerance",
+            "0.01",
+            "--relative-tolerance",
+            "0.02",
+            "--ignore-alpha",
+            "--nan-equal",
+            "--diff-out",
+            &heatmaps_text,
+            "--force",
+        ]);
+        let result = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk)
+            .expect("remote replay succeeds");
+        assert_eq!(result, "heatmaps remote files=1\n");
+        assert_eq!(
+            std::fs::read(heatmaps.join("000-7-color_mip_0_layer_0_sample_0.png")).unwrap(),
+            b"heatmap-png"
+        );
+        let executed = fake.executed.borrow().clone().expect("helper executed");
+        assert!(
+            executed
+                .iter()
+                .any(|argument| argument == "--image-tolerance")
+        );
+        assert!(
+            executed
+                .windows(2)
+                .any(|pair| pair == ["--relative-tolerance", "0.02"])
+        );
+        assert!(executed.iter().any(|argument| argument == "--ignore-alpha"));
+        assert!(executed.iter().any(|argument| argument == "--nan-equal"));
+        assert!(executed.iter().any(|argument| argument == "--diff-out"));
+        assert!(
+            executed
+                .iter()
+                .any(|argument| argument.contains(HELPER_FILES)
+                    && argument.ends_with("-output-dir-0")),
+            "{executed:?}"
         );
         let _ = std::fs::remove_dir_all(directory);
     }

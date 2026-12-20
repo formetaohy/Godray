@@ -33,9 +33,7 @@ fn align_range<T: Eq + Hash>(
     mut right_end: usize,
     steps: &mut Vec<Step>,
 ) {
-    while left_start < left_end
-        && right_start < right_end
-        && left[left_start] == right[right_start]
+    while left_start < left_end && right_start < right_end && left[left_start] == right[right_start]
     {
         steps.push(Step::Matched {
             left: left_start,
@@ -218,8 +216,8 @@ fn myers<T: Eq>(left: &[T], right: &[T]) -> Option<Vec<Step>> {
             let index = (candidate + reach - 1) / 2;
             previous.get(index as usize).copied().unwrap_or(0)
         };
-        let from_above = diagonal == -reach
-            || (diagonal != reach && prior(diagonal - 1) < prior(diagonal + 1));
+        let from_above =
+            diagonal == -reach || (diagonal != reach && prior(diagonal - 1) < prior(diagonal + 1));
         let prior_diagonal = if from_above {
             diagonal + 1
         } else {
@@ -301,7 +299,10 @@ mod tests {
             .count();
         assert_eq!(matches, 2);
         assert_eq!(
-            steps.iter().filter(|step| matches!(step, Step::Removed(_))).count(),
+            steps
+                .iter()
+                .filter(|step| matches!(step, Step::Removed(_)))
+                .count(),
             1
         );
         assert_eq!(
@@ -335,7 +336,10 @@ mod tests {
         let mut right_cursor = 0;
         for step in steps {
             match step {
-                Step::Matched { left: left_index, right: right_index } => {
+                Step::Matched {
+                    left: left_index,
+                    right: right_index,
+                } => {
                     assert_eq!(left_index, left_cursor);
                     assert_eq!(right_index, right_cursor);
                     assert_eq!(left[left_index], right[right_index]);
@@ -359,9 +363,15 @@ mod tests {
     #[test]
     fn align_falls_back_when_edit_distance_exceeds_myers_limit() {
         let left: Vec<u32> = (0..(MYERS_LIMIT as u32 + 64)).collect();
-        let right: Vec<u32> = (0..(MYERS_LIMIT as u32 + 64)).map(|value| value + 10_000).collect();
+        let right: Vec<u32> = (0..(MYERS_LIMIT as u32 + 64))
+            .map(|value| value + 10_000)
+            .collect();
         let steps = align(&left, &right);
         assert_eq!(steps.len(), left.len() + right.len());
-        assert!(steps.iter().all(|step| !matches!(step, Step::Matched { .. })));
+        assert!(
+            steps
+                .iter()
+                .all(|step| !matches!(step, Step::Matched { .. }))
+        );
     }
 }

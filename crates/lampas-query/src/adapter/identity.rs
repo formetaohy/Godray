@@ -20,27 +20,28 @@ fn dedup(entries: Vec<(ObjectId, String, String)>) -> Vec<(ObjectId, String, Str
         .collect()
 }
 
-pub fn vulkan(capture: &lampas_frame::Capture) -> Catalog {
-    let entries = capture
+pub fn vulkan_entries(capture: &lampas_frame::Capture) -> Vec<(ObjectId, String, String)> {
+    capture
         .objects
         .iter()
         .map(|entry| {
             (
                 entry.id,
-                normalize_resource_kind(entry.object.kind().name()),
+                entry.object.kind().name().to_owned(),
                 entry.name.clone(),
             )
         })
-        .collect();
-    Catalog::build(entries, None)
+        .collect()
 }
 
-pub fn direct3d(capture: &lampas_direct3d::file::Capture) -> Catalog {
+pub fn direct3d_entries(
+    capture: &lampas_direct3d::file::Capture,
+) -> Vec<(ObjectId, String, String)> {
     let mut entries = Vec::new();
     for resource in capture.resources.values() {
         entries.push((
             resource.id,
-            normalize_resource_kind(resource.resource.kind.kind_name()),
+            resource.resource.kind.kind_name().to_owned(),
             object_name(&capture.names, resource.id, &resource.name),
         ));
     }
@@ -162,15 +163,17 @@ pub fn direct3d(capture: &lampas_direct3d::file::Capture) -> Catalog {
             object_name(&capture.names, *id, ""),
         )
     }));
-    Catalog::build(dedup(entries), None)
+    dedup(entries)
 }
 
-pub fn direct3d11(capture: &lampas_direct3d::d3d11::Capture) -> Catalog {
+pub fn direct3d11_entries(
+    capture: &lampas_direct3d::d3d11::Capture,
+) -> Vec<(ObjectId, String, String)> {
     let mut entries = Vec::new();
     for resource in capture.resources.values() {
         entries.push((
             resource.id,
-            normalize_resource_kind(resource.resource.kind.kind_name()),
+            resource.resource.kind.kind_name().to_owned(),
             object_name(&capture.names, resource.id, ""),
         ));
     }
@@ -260,15 +263,15 @@ pub fn direct3d11(capture: &lampas_direct3d::d3d11::Capture) -> Catalog {
             object_name(&capture.names, *id, ""),
         )
     }));
-    Catalog::build(dedup(entries), None)
+    dedup(entries)
 }
 
-pub fn metal(capture: &lampas_metal::file::Capture) -> Catalog {
+pub fn metal_entries(capture: &lampas_metal::file::Capture) -> Vec<(ObjectId, String, String)> {
     let mut entries = Vec::new();
     for resource in capture.resources.values() {
         entries.push((
             resource.id,
-            normalize_resource_kind(resource.resource.kind.kind_name()),
+            resource.resource.kind.kind_name().to_owned(),
             object_name(&capture.names, resource.id, &resource.resource.name),
         ));
     }
@@ -401,5 +404,34 @@ pub fn metal(capture: &lampas_metal::file::Capture) -> Catalog {
             object_name(&capture.names, *id, ""),
         )
     }));
-    Catalog::build(dedup(entries), None)
+    dedup(entries)
+}
+
+fn normalized(entries: Vec<(ObjectId, String, String)>, presented: Option<ObjectId>) -> Catalog {
+    let entries = dedup(
+        entries
+            .into_iter()
+            .map(|(id, kind, name)| (id, normalize_resource_kind(&kind), name))
+            .collect(),
+    );
+    Catalog::build(entries, presented)
+}
+
+pub fn vulkan(capture: &lampas_frame::Capture, presented: Option<ObjectId>) -> Catalog {
+    normalized(vulkan_entries(capture), presented)
+}
+
+pub fn direct3d(capture: &lampas_direct3d::file::Capture, presented: Option<ObjectId>) -> Catalog {
+    normalized(direct3d_entries(capture), presented)
+}
+
+pub fn direct3d11(
+    capture: &lampas_direct3d::d3d11::Capture,
+    presented: Option<ObjectId>,
+) -> Catalog {
+    normalized(direct3d11_entries(capture), presented)
+}
+
+pub fn metal(capture: &lampas_metal::file::Capture, presented: Option<ObjectId>) -> Catalog {
+    normalized(metal_entries(capture), presented)
 }

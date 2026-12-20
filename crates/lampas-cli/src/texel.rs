@@ -105,6 +105,7 @@ fn vulkan(
             variant: None,
             overrides: Default::default(),
             state: Default::default(),
+            image_compare: None,
         };
         result = lampas_replay::read_content(&data, &options, resource)?;
         (
@@ -210,6 +211,7 @@ fn direct3d(
                     readback: vec![resource],
                     variant: None,
                     state: Default::default(),
+                    image_compare: None,
                 },
             )?;
             if let Some(validation) = &outcome.comparison.validation
@@ -296,6 +298,7 @@ fn direct3d11(
                     readback: vec![resource],
                     variant: None,
                     state: Default::default(),
+                    image_compare: None,
                 },
             )?;
             if let Some(validation) = &outcome.comparison.validation

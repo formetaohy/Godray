@@ -261,6 +261,239 @@ fn write_direct3d_capture_filled(path: &Path, blocker: Option<&str>, fill: u8) {
     direct3d_file::write(path, &records).unwrap();
 }
 
+fn write_d3d12_state_diff_capture(path: &Path, base: u32, viewport_width: f32) {
+    let buffer = ObjectId::from_raw(base + 1);
+    let root = ObjectId::from_raw(base + 8);
+    let pipeline = ObjectId::from_raw(base + 10);
+    let heap = ObjectId::from_raw(base + 30);
+    let queue = ObjectId::from_raw(base + 40);
+    let mut root_blob = Vec::new();
+    for word in [2u32, 1, 24, 0, 0, 0, 0, 5, 36, 1, 44, 2, 1, 0, 0, 0, 0] {
+        root_blob.extend_from_slice(&word.to_le_bytes());
+    }
+    let blend_target = md::RenderTargetBlend {
+        blend_enable: true,
+        logic_op_enable: false,
+        src_blend: 5,
+        dest_blend: 6,
+        blend_op: 1,
+        src_blend_alpha: 5,
+        dest_blend_alpha: 6,
+        blend_op_alpha: 1,
+        logic_op: 0,
+        render_target_write_mask: 0xf,
+    };
+    let stencil_op = md::DepthStencilOp {
+        stencil_fail_op: 2,
+        stencil_depth_fail_op: 3,
+        stencil_pass_op: 4,
+        stencil_func: 7,
+    };
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::Resource {
+            id: buffer,
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "cbuffer".to_owned(),
+                heap: md::HeapType::Upload,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
+                clear: None,
+                kind: md::ResourceKind::Buffer { size: 256 },
+                placement: md::ResourcePlacement::Committed,
+            },
+        },
+        md::Record::RootSignature {
+            id: root,
+            root_signature: md::RootSignature {
+                node_mask: 0,
+                blob: root_blob,
+                library: None,
+            },
+        },
+        md::Record::Pipeline {
+            id: pipeline,
+            pipeline: md::PipelineDesc::Graphics(Box::new(md::GraphicsPipeline {
+                root_signature: Some(root),
+                vs: Vec::new(),
+                ps: Vec::new(),
+                ds: Vec::new(),
+                hs: Vec::new(),
+                gs: Vec::new(),
+                stream_output: md::StreamOutput {
+                    entries: Vec::new(),
+                    buffer_strides: Vec::new(),
+                    rasterized_stream: 0,
+                },
+                blend_state: md::BlendDesc {
+                    alpha_to_coverage_enable: true,
+                    independent_blend_enable: false,
+                    render_targets: [blend_target; 8],
+                },
+                sample_mask: 0xf0f0f0f0,
+                rasterizer_state: md::RasterizerDesc {
+                    fill_mode: 2,
+                    cull_mode: 3,
+                    front_counter_clockwise: true,
+                    depth_bias: 7,
+                    depth_bias_clamp: 0.5,
+                    slope_scaled_depth_bias: 0.25,
+                    depth_clip_enable: false,
+                    multisample_enable: true,
+                    antialiased_line_enable: true,
+                    forced_sample_count: 2,
+                    conservative_raster: 1,
+                },
+                depth_stencil_state: md::DepthStencilDesc {
+                    depth_enable: true,
+                    depth_write_mask: 0,
+                    depth_func: 4,
+                    stencil_enable: true,
+                    stencil_read_mask: 0x3f,
+                    stencil_write_mask: 0x0f,
+                    front_face: stencil_op,
+                    back_face: stencil_op,
+                },
+                input_layout: Vec::new(),
+                ib_strip_cut_value: 0,
+                primitive_topology_type: 4,
+                num_render_targets: 0,
+                rtv_formats: [0; 8],
+                dsv_format: 0,
+                sample_count: 1,
+                sample_quality: 0,
+                node_mask: 0,
+                cached_pso: Vec::new(),
+                flags: 0,
+            })),
+        },
+        md::Record::DescriptorHeap {
+            id: heap,
+            heap: md::DescriptorHeapDesc {
+                heap_type: 1,
+                num_descriptors: 1,
+                flags: 0,
+                node_mask: 0,
+                gpu_start: 0,
+                increment: 0,
+            },
+        },
+        md::Record::Descriptor {
+            frame: 1,
+            heap,
+            index: 0,
+            descriptor: md::Descriptor::ConstantBufferView {
+                buffer: Some(buffer),
+                offset: 64,
+                size: 128,
+            },
+        },
+        md::Record::Queue {
+            id: queue,
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue,
+                commands: vec![
+                    md::Command::SetDescriptorHeaps { heaps: vec![heap] },
+                    md::Command::SetPipelineState {
+                        pipeline: Some(pipeline),
+                    },
+                    md::Command::SetGraphicsRootSignature {
+                        root_signature: Some(root),
+                    },
+                    md::Command::SetGraphicsRootDescriptorTable {
+                        root_parameter: 0,
+                        base: md::DescriptorRef { heap, index: 0 },
+                    },
+                    md::Command::RSSetViewports {
+                        viewports: vec![md::Viewport {
+                            top_left_x: 0.0,
+                            top_left_y: 0.0,
+                            width: viewport_width,
+                            height: 4.0,
+                            min_depth: 0.0,
+                            max_depth: 1.0,
+                        }],
+                    },
+                    md::Command::RSSetScissorRects {
+                        rects: vec![md::Rect {
+                            left: 0,
+                            top: 0,
+                            right: 100,
+                            bottom: 50,
+                        }],
+                    },
+                    md::Command::OMSetBlendFactor {
+                        factor: [0.5, 0.25, 0.125, 1.0],
+                    },
+                    md::Command::OMSetStencilRef { value: 9 },
+                    md::Command::DrawInstanced {
+                        vertex_count_per_instance: 3,
+                        instance_count: 1,
+                        start_vertex_location: 0,
+                        start_instance_location: 0,
+                    },
+                ],
+            },
+        },
+        md::Record::FrameEnd(1),
+    ];
+    direct3d_file::write(path, &records).unwrap();
+}
+
+#[test]
+fn direct3d_state_diff_normalizes_independent_capture_identity() {
+    let dir = TempDir::new("state-diff-identity");
+    let left = dir.path().join("left.lcap");
+    let right = dir.path().join("right.lcap");
+    let different = dir.path().join("different.lcap");
+    write_d3d12_state_diff_capture(&left, 0, 4.0);
+    write_d3d12_state_diff_capture(&right, 100, 4.0);
+    write_d3d12_state_diff_capture(&different, 0, 8.0);
+    let left_path = quoted(&left);
+    let right_path = quoted(&right);
+    let different_path = quoted(&different);
+
+    let identical = run_command(format!(
+        "state-diff {left_path} 9 9 --right-capture {right_path} --json"
+    ));
+    assert_eq!(identical.code, 0, "{}", identical.text);
+    let parsed: serde_json::Value = serde_json::from_str(&identical.text).unwrap();
+    assert_eq!(parsed["identical"], true, "{}", identical.text);
+
+    let changed = run_command(format!(
+        "state-diff {left_path} 9 9 --right-capture {different_path}"
+    ));
+    assert_eq!(changed.code, 0, "{}", changed.text);
+    assert!(
+        changed.text.starts_with("state-diff identical=0"),
+        "{}",
+        changed.text
+    );
+    assert!(
+        changed
+            .text
+            .contains("difference category=state field=viewport_rects[0].width left=4 right=8"),
+        "{}",
+        changed.text
+    );
+}
+
 fn write_vulkan_capture(path: &Path) {
     let target = SpoolTarget::beside(path);
     let mut objects = ChunkSpool::new(&target);
@@ -377,12 +610,12 @@ fn direct3d_capture_reports_summary_resources_events_and_validation() {
     assert_success(&replies[7], "resource 1");
     assert_success(&replies[7], "resource 2");
     assert_success(&replies[7], "resources 2");
-    assert_success(&replies[8], "event 1 barrier 2 0x0 -> 0x8");
-    assert_success(&replies[8], "event 2 copy 1@0 -> 2@0 bytes 64");
+    assert_success(&replies[8], "event 1 barrier #2 0x0 -> 0x8");
+    assert_success(&replies[8], "event 2 copy #1@0 -> #2@0 bytes 64");
     assert_success(&replies[8], "events 2");
     assert_success(&replies[9], "events 0");
     assert!(!replies[9].text.contains("event 1"), "{}", replies[9].text);
-    assert_success(&replies[10], "event 1 barrier 2 0x0 -> 0x8");
+    assert_success(&replies[10], "event 1 barrier #2 0x0 -> 0x8");
     assert!(
         !replies[10].text.contains("event 2"),
         "{}",
@@ -616,7 +849,7 @@ fn direct3d_unsupported_commands_leave_other_apis_unaffected() {
     assert_failure(&draw_missing, "has no event 9");
     let usage = run_command(format!("usage {quoted_capture} 1"));
     assert_success(&usage, "resource 1 buffer upload");
-    assert_success(&usage, "2 read copy 1@0 -> 2@0 bytes 64");
+    assert_success(&usage, "2 read copy #1@0 -> #2@0 bytes 64");
     let usage_missing = run_command(format!("usage {quoted_capture} 9"));
     assert_failure(&usage_missing, "has no resource 9");
     let shaders = run_command(format!("shaders {quoted_capture}"));
@@ -648,8 +881,8 @@ fn direct3d_unsupported_commands_leave_other_apis_unaffected() {
     }
     let calls = run_command(format!("events {quoted_capture} --calls"));
     assert_success(&calls, "seq queue depth call");
-    assert_success(&calls, "1 q10 0 barrier 2 0x0 -> 0x8");
-    assert_success(&calls, "1 q10 0 copy 1@0 -> 2@0 bytes 64");
+    assert_success(&calls, "1 q10 0 barrier #2 0x0 -> 0x8");
+    assert_success(&calls, "1 q10 0 copy #1@0 -> #2@0 bytes 64");
     assert_success(
         &run_command(format!("submissions {quoted_capture}")),
         "1 execute 10 commands 2",
@@ -910,21 +1143,24 @@ fn direct3d_capture_reports_extended_commands_and_queries() {
     direct3d_file::write(&capture, &records).unwrap();
     let quoted_capture = quoted(&capture);
     let reply = run_command(format!("events {quoted_capture}"));
-    assert_success(&reply, "event 1 resolve-subresource 1:0 -> 2:0 format 0x1c");
     assert_success(
         &reply,
-        "event 2 execute-indirect signature 9 max 2 args 1@16 count 1@32",
+        "event 1 resolve-subresource #1:0 -> #2:0 format 0x1c",
+    );
+    assert_success(
+        &reply,
+        "event 2 execute-indirect signature #9 max 2 args #1@16 count #1@32",
     );
     assert_success(&reply, "event 3 so-targets slot 0 count 1");
-    assert_success(&reply, "event 4 begin-query heap 10 type 2 index 0");
-    assert_success(&reply, "event 5 end-query heap 10 type 2 index 0");
+    assert_success(&reply, "event 4 begin-query heap #10 type 2 index 0");
+    assert_success(&reply, "event 5 end-query heap #10 type 2 index 0");
     assert_success(
         &reply,
-        "event 6 resolve-query heap 10 type 2 start 0 count 1 -> 1@0",
+        "event 6 resolve-query heap #10 type 2 start 0 count 1 -> #1@0",
     );
-    assert_success(&reply, "event 7 predication 1@0 op 0");
+    assert_success(&reply, "event 7 predication #1@0 op 0");
     assert_success(&reply, "event 8 marker \"A\"");
-    assert_success(&reply, "event 9 copy-tiles 2 -> 1@0");
+    assert_success(&reply, "event 9 copy-tiles #2 -> #1@0");
     assert_success(&reply, "event 10 clear-state pipeline none");
     assert_success(&reply, "events 10");
     let reply = run_command(format!("validate {quoted_capture}"));
@@ -943,7 +1179,10 @@ fn direct3d_capture_reports_extended_commands_and_queries() {
     assert_success(&reply, "query 10 type 2 counters 1 values 1");
     assert_success(&reply, "5 10 0 1 1000000000");
     let reply = run_command(format!("events {quoted_capture}"));
-    assert_success(&reply, "event 1 resolve-subresource 1:0 -> 2:0 format 0x1c");
+    assert_success(
+        &reply,
+        "event 1 resolve-subresource #1:0 -> #2:0 format 0x1c",
+    );
     assert_success(&reply, "event 8 marker \"A\"");
 }
 
@@ -1225,9 +1464,9 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
     assert_success(&reply, "event 8 dispatch 1 1 1");
     assert_success(&reply, "events 2");
     let reply = run_command(format!("events {quoted_capture}"));
-    assert_success(&reply, "event 1 heaps 30");
-    assert_success(&reply, "event 5 render-targets 30:0 depth none");
-    assert_success(&reply, "event 6 clear-render-target 30:0");
+    assert_success(&reply, "event 1 heaps #30");
+    assert_success(&reply, "event 5 render-targets #30:0 depth none");
+    assert_success(&reply, "event 6 clear-render-target #30:0");
     let reply = run_command(format!("validate {quoted_capture}"));
     assert_success(&reply, "rootSignatures 1");
     assert_success(&reply, "pipelines 1");
@@ -1245,8 +1484,8 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
     assert_success(&draw, "state-object none");
     let usage = run_command(format!("usage {quoted_capture} 3"));
     assert_success(&usage, "resource 3 texture2d target");
-    assert_success(&usage, "5 state render-targets 30:0 depth none");
-    assert_success(&usage, "6 write clear-render-target 30:0");
+    assert_success(&usage, "5 state render-targets #30:0 depth none");
+    assert_success(&usage, "6 write clear-render-target #30:0");
     assert_success(
         &usage,
         "7 write draw vertices 3 instances 1 first 0 first-instance 0",
@@ -1663,7 +1902,7 @@ fn direct3d_reports_neutral_geometry_and_indirect_draws() {
     assert!(
         indirect
             .text
-            .contains("event 6 draw \"execute-indirect signature 9 max 1 args 3@0 count cpu\""),
+            .contains("event 6 draw \"execute-indirect signature #9 max 1 args #3@0 count cpu\""),
         "{}",
         indirect.text
     );
@@ -2306,11 +2545,11 @@ fn direct3d_inspection_lists_calls_submissions_timing_pipelines_and_screenshot()
     let quoted_capture = quoted(&capture);
     let events = run_command(format!("events {quoted_capture}"));
     assert_success(&events, "event 1 barriers 3 global sync");
-    assert_success(&events, "event 4 resolve-region 1:0@0,0 -> 3:0");
+    assert_success(&events, "event 4 resolve-region #1:0@0,0 -> #3:0");
     assert_success(&events, "event 8 dispatch-mesh 2 3 4");
     assert_success(
         &events,
-        "event 9 write-buffer-immediate count 1 modes 1 values 1@0=0x7",
+        "event 9 write-buffer-immediate count 1 modes 1 values #1@0=0x7",
     );
     let calls = run_command(format!("events {quoted_capture} --calls"));
     assert_success(&calls, "seq queue depth call");
@@ -2677,10 +2916,10 @@ fn direct3d_inspection_lists_stream_pipelines_state_objects_and_raytracing_event
     let events = run_command(format!("events {quoted_capture}"));
     assert_success(
         &events,
-        "event 1 build-as bottom geometries 1 flags 0x4 -> 1@0 postbuild 0",
+        "event 1 build-as bottom geometries 1 flags 0x4 -> #1@0 postbuild 0",
     );
     assert_success(&events, "event 2 set-program work-graph flags 0x1");
-    assert_success(&events, "event 3 set-state-object 9");
+    assert_success(&events, "event 3 set-state-object #9");
     assert_success(
         &events,
         "event 4 dispatch-rays 2x3x1 raygen true miss false hit-group false callable false",
@@ -2903,7 +3142,7 @@ fn direct3d_preview_commands_report_mlir_gpu_copy_descriptors_and_indirect_rtas(
         &events,
         "event 3 copy-descriptors type 0 ranges 1 descriptors 2",
     );
-    assert_success(&events, "event 4 barriers 1 descriptor-heap 9:0 count 4");
+    assert_success(&events, "event 4 barriers 1 descriptor-heap #9:0 count 4");
     assert_success(
         &events,
         "event 5 execute-indirect-rtas count 1 flags 0x0 first 0x2",
@@ -3349,11 +3588,11 @@ fn direct3d_video_commands_report_events_resources_and_summary() {
     let events = run_command(format!("events {quoted_capture}"));
     assert_success(
         &events,
-        "event 1 video-decode decoder 31 output 2#0 refs 1 heaps 1 arguments 0 histograms 0",
+        "event 1 video-decode decoder #31 output #2#0 refs 1 heaps 1 arguments 0 histograms 0",
     );
     assert_success(
         &events,
-        "event 2 video-process processor 30 inputs 1 output 2#0 lut true field false",
+        "event 2 video-process processor #30 inputs 1 output #2#0 lut true field false",
     );
     let used = run_command(format!("resources {quoted_capture} --event 2"));
     assert_success(&used, "resource 1 kind buffer");
@@ -3683,23 +3922,23 @@ fn direct3d_video_encode_extension_and_cpu_resolve_cli() {
     let events = run_command(format!("events {quoted_capture}"));
     assert_success(
         &events,
-        "video-encode encoder 30 heap 31 codec h264 64x64 input 1#0 -> bitstream 3@0 metadata 5@0",
+        "video-encode encoder #30 heap #31 codec h264 64x64 input #1#0 -> bitstream #3@0 metadata #5@0",
     );
     assert_success(
         &events,
-        "video-resolve-metadata1 codec h264 64x64 optional 0x0 5@0 -> 6@0 maps none/none/none psnr false",
+        "video-resolve-metadata1 codec h264 64x64 optional 0x0 #5@0 -> #6@0 maps none/none/none psnr false",
     );
     assert_success(
         &events,
-        "video-resolve-input-layout codec h264 64x64 map quantization -> 8",
+        "video-resolve-input-layout codec h264 64x64 map quantization -> #8",
     );
     assert_success(
         &events,
-        "video-initialize-extension command 32 bytes 16 refs 1",
+        "video-initialize-extension command #32 bytes 16 refs 1",
     );
     assert_success(
         &events,
-        "video-execute-extension command 32 bytes 16 refs 1",
+        "video-execute-extension command #32 bytes 16 refs 1",
     );
     let used = run_command(format!("resources {quoted_capture} --event 1"));
     assert_success(&used, "resource 1 kind buffer");

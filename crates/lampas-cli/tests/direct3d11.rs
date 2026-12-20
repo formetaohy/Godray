@@ -392,22 +392,22 @@ fn direct3d11_inspects_dimensions_queries_lists_and_extended_commands() {
     assert_eq!(events.code, 0, "{}", events.text);
     for expected in [
         "event 1 gs-constant-buffer-ranges slot 0 count 1",
-        "event 2 stream-output-targets 4 count 1",
-        "event 3 begin-query 10",
-        "event 4 draw-instanced-indirect 4@0",
-        "event 5 end-query 10",
-        "event 6 predication 10 value true",
-        "event 7 draw-indexed-instanced-indirect 4@2",
-        "event 8 dispatch-indirect 4@4",
+        "event 2 stream-output-targets #4 count 1",
+        "event 3 begin-query #10",
+        "event 4 draw-instanced-indirect #4@0",
+        "event 5 end-query #10",
+        "event 6 predication #10 value true",
+        "event 7 draw-indexed-instanced-indirect #4@2",
+        "event 8 dispatch-indirect #4@4",
         "event 9 draw-auto",
-        "event 10 copy-structure-count 4@8 <- 5",
-        "event 11 copy-subresource1 1#0@1,0,0 -> 1#0 box full flags 0x1",
-        "event 12 update-subresource1 1#0 bytes 4 box full flags 0x2",
-        "event 13 clear-view 5 color 0.5 0.25 0.12 1 rects 1",
-        "event 14 discard-resource 4",
-        "event 15 discard-view 5 rects 0",
-        "event 16 resource-min-lod 3 1",
-        "event 17 execute-command-list 11 restore true",
+        "event 10 copy-structure-count #4@8 <- #5",
+        "event 11 copy-subresource1 #1#0@1,0,0 -> #1#0 box full flags 0x1",
+        "event 12 update-subresource1 #1#0 bytes 4 box full flags 0x2",
+        "event 13 clear-view #5 color 0.5 0.25 0.12 1 rects 1",
+        "event 14 discard-resource #4",
+        "event 15 discard-view #5 rects 0",
+        "event 16 resource-min-lod #3 1",
+        "event 17 execute-command-list #11 restore true",
         "events 17",
     ] {
         assert!(
@@ -1053,23 +1053,23 @@ fn direct3d11_reports_context_state_fence_tiled_and_annotation_commands() {
     let events = run_command(format!("events {quoted_capture}"));
     assert_eq!(events.code, 0, "{}", events.text);
     for expected in [
-        "swap-context-state 4",
-        "signal-fence 5 2",
-        "wait-fence 5 1",
+        "swap-context-state #4",
+        "signal-fence #5 2",
+        "wait-fence #5 1",
         "flush1 2",
         "hardware-protection false",
-        "tile-mappings resource 2 regions 0 ranges 0",
-        "copy-tile-mappings 2 -> 2",
-        "copy-tiles 2 <- 1 flags 0x2",
-        "update-tiles 2 tiles 1 bytes 8 flags 0x1",
-        "resize-tile-pool 1 131072",
-        "tiled-resource-barrier 2 -> none",
+        "tile-mappings resource #2 regions 0 ranges 0",
+        "copy-tile-mappings #2 -> #2",
+        "copy-tiles #2 <- #1 flags 0x2",
+        "update-tiles #2 tiles 1 bytes 8 flags 0x1",
+        "resize-tile-pool #1 131072",
+        "tiled-resource-barrier #2 -> none",
         "begin-event \"pass\" 1",
         "marker \"point\" 2",
         "end-event",
-        "write-subresource 2#0 bytes 8",
-        "acquire-keyed-mutex 2 key 4 timeout 10",
-        "release-keyed-mutex 2 key 5",
+        "write-subresource #2#0 bytes 8",
+        "acquire-keyed-mutex #2 key 4 timeout 10",
+        "release-keyed-mutex #2 key 5",
         "events 17",
     ] {
         assert!(
@@ -1124,6 +1124,15 @@ fn direct3d11_replay_validates_content_override_shape() {
         reply.text.contains("event 2 does not exist") || reply.text.contains("expected"),
         "{}",
         reply.text
+    );
+    let bad_tolerance = run_command(format!("replay {quoted_capture} --image-tolerance nan"));
+    assert_eq!(bad_tolerance.code, 1, "{}", bad_tolerance.text);
+    assert!(
+        bad_tolerance
+            .text
+            .contains("must be finite and nonnegative"),
+        "{}",
+        bad_tolerance.text
     );
     let missing_event = run_command(format!("replay {quoted_capture} --event 99"));
     assert_eq!(missing_event.code, 1, "{}", missing_event.text);
@@ -1562,7 +1571,7 @@ fn direct3d11_reports_neutral_draw_usage_history_geometry_pipelines_and_submissi
     assert!(
         usage
             .text
-            .contains("10 write clear-render-target 5 color 0 0 0 1"),
+            .contains("10 write clear-render-target #5 color 0 0 0 1"),
         "{}",
         usage.text
     );
@@ -1878,7 +1887,7 @@ fn direct3d11_diff_compares_image_content_with_tolerance_and_heatmaps() {
     assert!(
         strict
             .text
-            .contains("image texture2d#0 end \"color mip=0 layer=0 sample=0\""),
+            .contains("image texture#0 end \"color mip=0 layer=0 sample=0\""),
         "{}",
         strict.text
     );
@@ -1896,7 +1905,7 @@ fn direct3d11_diff_compares_image_content_with_tolerance_and_heatmaps() {
     );
     assert!(
         strict.text.contains(
-            "imageChannel texture2d#0 end \"color mip=0 layer=0 sample=0\" name=r differing=1"
+            "imageChannel texture#0 end \"color mip=0 layer=0 sample=0\" name=r differing=1"
         ),
         "{}",
         strict.text
@@ -1981,6 +1990,274 @@ fn direct3d11_diff_compares_image_content_with_tolerance_and_heatmaps() {
     let ignored = run_command(format!("diff {left} {alpha} --content --ignore-alpha"));
     assert_eq!(ignored.code, 0, "{}", ignored.text);
     assert!(ignored.text.contains("identical 1"), "{}", ignored.text);
+}
+
+#[test]
+fn direct3d11_diff_compares_multisample_planar_and_combined_depth_images() {
+    let dir = TempDir::new("diff-aspects");
+    let write = |path: &Path, texture: md::Texture2DDesc, data: Vec<u8>| {
+        let records = vec![
+            md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+            md::Record::Device(md::DeviceInfo {
+                name: "adapter".to_owned(),
+                adapter_luid: 1,
+                feature_level: 0xb000,
+            }),
+            md::Record::Resource {
+                id: id(4),
+                resource: md::ResourceDesc {
+                    kind: md::ResourceKind::Texture2D(texture),
+                    initial: None,
+                },
+            },
+            md::Record::FrameBegin(1),
+            md::Record::Commands {
+                frame: 1,
+                commands: Vec::new(),
+            },
+            md::Record::FrameEnd(1),
+            md::Record::Content {
+                frame: 1,
+                stage: ContentStage::End,
+                resource: id(4),
+                data,
+            },
+        ];
+        d3d11::write(path, &records).unwrap();
+    };
+    let texture = |format, sample_count, bind_flags| md::Texture2DDesc {
+        width: 2,
+        height: 2,
+        mip_levels: 1,
+        array_size: 1,
+        format,
+        sample_count,
+        sample_quality: 0,
+        usage: 0,
+        bind_flags,
+        cpu_access_flags: 0,
+        misc_flags: 0,
+        layout: 0,
+    };
+
+    let msaa_left = dir.path().join("msaa-left.lcap");
+    let msaa_right = dir.path().join("msaa-right.lcap");
+    let mut msaa_data = Vec::new();
+    for sample in 0..4u8 {
+        for pixel in 0..4u8 {
+            msaa_data.extend_from_slice(&[sample * 20 + pixel, 10, 20, 255]);
+        }
+    }
+    let mut changed_msaa = msaa_data.clone();
+    changed_msaa[2 * 16] = changed_msaa[2 * 16].saturating_add(5);
+    write(&msaa_left, texture(28, 4, 32), msaa_data);
+    write(&msaa_right, texture(28, 4, 32), changed_msaa);
+    let json = run_command(format!(
+        "diff {} {} --content --json",
+        quoted(&msaa_left),
+        quoted(&msaa_right)
+    ));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["content_count"], 1, "{}", json.text);
+    assert_eq!(
+        parsed["content_divergences"][0]["slot"],
+        "color mip=0 layer=0 sample=2"
+    );
+    assert_eq!(
+        parsed["content_divergences"][0]["image"]["differing_pixels"],
+        1
+    );
+    assert_eq!(
+        parsed["content_divergences"][0]["image"]["extent"],
+        serde_json::json!([2, 2, 1])
+    );
+    let tolerant = run_command(format!(
+        "diff {} {} --content --image-tolerance 0.02",
+        quoted(&msaa_left),
+        quoted(&msaa_right)
+    ));
+    assert_eq!(tolerant.code, 0, "{}", tolerant.text);
+    assert!(tolerant.text.contains("identical 1"), "{}", tolerant.text);
+
+    let planar_left = dir.path().join("planar-left.lcap");
+    let planar_right = dir.path().join("planar-right.lcap");
+    write(
+        &planar_left,
+        texture(103, 1, 32),
+        vec![16, 16, 235, 235, 128, 128],
+    );
+    write(
+        &planar_right,
+        texture(103, 1, 32),
+        vec![16, 16, 235, 235, 129, 128],
+    );
+    let planar = run_command(format!(
+        "diff {} {} --content --json",
+        quoted(&planar_left),
+        quoted(&planar_right)
+    ));
+    assert_eq!(planar.code, 0, "{}", planar.text);
+    let parsed: serde_json::Value = serde_json::from_str(&planar.text).unwrap();
+    assert_eq!(parsed["content_count"], 1, "{}", planar.text);
+    assert_eq!(
+        parsed["content_divergences"][0]["slot"],
+        "plane 1 mip=0 layer=0 sample=0"
+    );
+    assert_eq!(
+        parsed["content_divergences"][0]["image"]["aspect"],
+        "plane 1"
+    );
+    assert_eq!(
+        parsed["content_divergences"][0]["image"]["differing_pixels"],
+        1
+    );
+    assert_eq!(
+        parsed["content_divergences"][0]["image"]["channel_differences"][0]["name"],
+        "u"
+    );
+
+    let depth_stencil = vec![1, 0, 0, 5, 2, 0, 0, 6, 3, 0, 0, 7, 4, 0, 0, 8];
+    let base = dir.path().join("ds-base.lcap");
+    let stencil = dir.path().join("ds-stencil.lcap");
+    let depth = dir.path().join("ds-depth.lcap");
+    let mut stencil_data = depth_stencil.clone();
+    stencil_data[3] = 9;
+    let mut depth_data = depth_stencil.clone();
+    depth_data[0] = 4;
+    write(&base, texture(45, 1, 64), depth_stencil);
+    write(&stencil, texture(45, 1, 64), stencil_data);
+    write(&depth, texture(45, 1, 64), depth_data);
+    let stencil_diff = run_command(format!(
+        "diff {} {} --content --json",
+        quoted(&base),
+        quoted(&stencil)
+    ));
+    assert_eq!(stencil_diff.code, 0, "{}", stencil_diff.text);
+    let parsed: serde_json::Value = serde_json::from_str(&stencil_diff.text).unwrap();
+    assert_eq!(parsed["content_count"], 1, "{}", stencil_diff.text);
+    assert_eq!(
+        parsed["content_divergences"][0]["slot"],
+        "stencil mip=0 layer=0 sample=0"
+    );
+    assert_eq!(
+        parsed["content_divergences"][0]["image"]["aspect"],
+        "stencil"
+    );
+    assert_eq!(
+        parsed["content_divergences"][0]["image"]["differing_pixels"],
+        1
+    );
+    assert_eq!(
+        parsed["content_divergences"][0]["image"]["channel_differences"][0]["name"],
+        "stencil"
+    );
+    assert_eq!(
+        parsed["content_divergences"][0]["image"]["channel_differences"][0]["max_absolute_error"],
+        4.0
+    );
+    let depth_diff = run_command(format!(
+        "diff {} {} --content --json",
+        quoted(&base),
+        quoted(&depth)
+    ));
+    assert_eq!(depth_diff.code, 0, "{}", depth_diff.text);
+    let parsed: serde_json::Value = serde_json::from_str(&depth_diff.text).unwrap();
+    assert_eq!(parsed["content_count"], 1, "{}", depth_diff.text);
+    assert_eq!(
+        parsed["content_divergences"][0]["slot"],
+        "depth mip=0 layer=0 sample=0"
+    );
+    assert_eq!(parsed["content_divergences"][0]["image"]["aspect"], "depth");
+    assert_eq!(
+        parsed["content_divergences"][0]["image"]["channel_differences"][0]["differing"],
+        1
+    );
+    assert!(
+        parsed["content_divergences"][0]["image"]["max_absolute_error"]
+            .as_f64()
+            .unwrap()
+            > 1.0e-7
+    );
+}
+
+#[test]
+fn direct3d11_diff_aligns_inserted_and_moved_events() {
+    let dir = TempDir::new("diff-events");
+    let write = |path: &Path, commands: Vec<md::Command>| {
+        let records = vec![
+            md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+            md::Record::Device(md::DeviceInfo {
+                name: "adapter".to_owned(),
+                adapter_luid: 1,
+                feature_level: 0xb000,
+            }),
+            md::Record::FrameBegin(1),
+            md::Record::Commands { frame: 1, commands },
+            md::Record::FrameEnd(1),
+        ];
+        d3d11::write(path, &records).unwrap();
+    };
+    let draw = |vertex_count| md::Command::Draw {
+        vertex_count,
+        start_vertex: 0,
+    };
+    let dispatch = md::Command::Dispatch { x: 1, y: 1, z: 1 };
+    let left = dir.path().join("left.lcap");
+    let inserted = dir.path().join("inserted.lcap");
+    write(&left, vec![draw(3), draw(6), dispatch.clone()]);
+    write(&inserted, vec![draw(3), draw(9), draw(6), dispatch.clone()]);
+    let json = run_command(format!(
+        "diff {} {} --json",
+        quoted(&left),
+        quoted(&inserted)
+    ));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["identical"], false);
+    assert_eq!(parsed["event_count"], 0);
+    assert_eq!(parsed["only_left_events"].as_array().unwrap().len(), 0);
+    assert_eq!(parsed["only_right_events"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["only_right_events"][0]["index"], 1);
+    assert_eq!(parsed["only_right_events"][0]["label"], "Draw");
+    assert_eq!(parsed["moved_events"].as_array().unwrap().len(), 0);
+    let text = run_command(format!("diff {} {}", quoted(&left), quoted(&inserted)));
+    assert_eq!(text.code, 0, "{}", text.text);
+    assert!(text.text.contains("onlyRightEvent 1 Draw"), "{}", text.text);
+    assert!(
+        text.text.contains("onlyLeftEvents 0\nonlyRightEvents 1"),
+        "{}",
+        text.text
+    );
+
+    let moved = dir.path().join("moved.lcap");
+    write(&moved, vec![draw(3), dispatch.clone(), draw(6)]);
+    let left_moved = dir.path().join("left-moved.lcap");
+    write(&left_moved, vec![draw(3), draw(6), dispatch]);
+    let moved_json = run_command(format!(
+        "diff {} {} --json",
+        quoted(&left_moved),
+        quoted(&moved)
+    ));
+    assert_eq!(moved_json.code, 0, "{}", moved_json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&moved_json.text).unwrap();
+    assert_eq!(parsed["identical"], false);
+    assert_eq!(parsed["event_count"], 0);
+    assert_eq!(parsed["only_left_events"].as_array().unwrap().len(), 0);
+    assert_eq!(parsed["only_right_events"].as_array().unwrap().len(), 0);
+    assert_eq!(parsed["moved_events"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["moved_events"][0]["left_index"], 1);
+    assert_eq!(parsed["moved_events"][0]["right_index"], 2);
+    assert_eq!(parsed["moved_events"][0]["left"], "Draw");
+    let moved_text = run_command(format!("diff {} {}", quoted(&left_moved), quoted(&moved)));
+    assert_eq!(moved_text.code, 0, "{}", moved_text.text);
+    assert!(
+        moved_text
+            .text
+            .contains("movedEvent 1 2 left=Draw right=Draw"),
+        "{}",
+        moved_text.text
+    );
 }
 
 #[test]
@@ -2205,7 +2482,7 @@ fn direct3d11_geometry_expands_command_lists_with_per_draw_layouts() {
     let listing = run_command(format!("geometry {quoted_capture} 1"));
     assert_eq!(listing.code, 0, "{}", listing.text);
     for expected in [
-        "event 1 draw \"execute-command-list 20 restore true\"",
+        "event 1 draw \"execute-command-list #20 restore true\"",
         "draws=2 indexed=false columns: sub vertexCount indexCount instanceCount firstVertex firstIndex vertexOffset firstInstance instances",
         "0 2 0 1 0 0 0 0 0..1",
         "1 2 0 1 0 0 0 0 0..1",
@@ -2530,18 +2807,18 @@ fn direct3d11_reports_video_processor_and_decoder_events() {
     let events = run_command(format!("events {quoted_capture}"));
     assert_eq!(events.code, 0, "{}", events.text);
     for expected in [
-        "event 1 video-processor-output-target-rect 11 enable true",
-        "event 2 video-processor-blt 11 view 13 frame 0 streams 1",
-        "event 3 video-decoder-begin-frame 15 view 14 key-bytes 2",
-        "event 4 video-decoder-get-buffer 15 type 0",
-        "event 5 video-decoder-submit-buffers 15 count 1 bytes 1",
-        "event 6 video-decoder-release-buffer 15 type 0",
-        "event 7 video-decoder-end-frame 15",
-        "event 8 video-processor-output-hdr-metadata 11 type 1 bytes 28",
-        "event 9 video-decoder-begin-frame1 15 view 14 key-bytes 2 histograms 2",
-        "event 10 video-decoder-submit-buffers1 15 count 1 bytes 1",
-        "event 11 video-decoder-submit-buffers2 15 count 1 bytes 1",
-        "event 12 video-crypto-encryption-blt 16 1 -> 2 iv-bytes 2",
+        "event 1 video-processor-output-target-rect #11 enable true",
+        "event 2 video-processor-blt #11 view #13 frame 0 streams 1",
+        "event 3 video-decoder-begin-frame #15 view #14 key-bytes 2",
+        "event 4 video-decoder-get-buffer #15 type 0",
+        "event 5 video-decoder-submit-buffers #15 count 1 bytes 1",
+        "event 6 video-decoder-release-buffer #15 type 0",
+        "event 7 video-decoder-end-frame #15",
+        "event 8 video-processor-output-hdr-metadata #11 type 1 bytes 28",
+        "event 9 video-decoder-begin-frame1 #15 view #14 key-bytes 2 histograms 2",
+        "event 10 video-decoder-submit-buffers1 #15 count 1 bytes 1",
+        "event 11 video-decoder-submit-buffers2 #15 count 1 bytes 1",
+        "event 12 video-crypto-encryption-blt #16 #1 -> #2 iv-bytes 2",
     ] {
         assert!(
             events.text.contains(expected),
@@ -3164,7 +3441,7 @@ fn direct3d11_reports_class_linkage_instances_and_command_list_events() {
     let events = run_command(format!("events {quoted_capture}"));
     assert_eq!(events.code, 0, "{}", events.text);
     assert!(
-        events.text.contains("vs 6 classInstances 1"),
+        events.text.contains("vs #6 classInstances 1"),
         "{}",
         events.text
     );
@@ -3178,7 +3455,7 @@ fn direct3d11_reports_class_linkage_instances_and_command_list_events() {
     assert!(
         draws
             .text
-            .contains("event 4 execute-command-list 20 restore false"),
+            .contains("event 4 execute-command-list #20 restore false"),
         "{}",
         draws.text
     );
@@ -3188,7 +3465,7 @@ fn direct3d11_reports_class_linkage_instances_and_command_list_events() {
     assert!(
         calls
             .text
-            .contains("4 q0 0 execute-command-list 20 restore false"),
+            .contains("4 q0 0 execute-command-list #20 restore false"),
         "{}",
         calls.text
     );

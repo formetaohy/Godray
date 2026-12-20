@@ -2332,6 +2332,7 @@ impl<'a> EventBuffers<'a> {
                 readback: replayed.clone(),
                 variant: None,
                 state: Default::default(),
+                image_compare: None,
             },
         )?;
         for (buffer, data) in outcome.readback {

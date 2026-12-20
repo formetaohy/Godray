@@ -363,13 +363,579 @@ fn build_command(
     Ok(())
 }
 
+fn create_scenario_image(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    device: &ash::Device,
+    format: vk::Format,
+    extent: vk::Extent2D,
+    samples: vk::SampleCountFlags,
+    usage: vk::ImageUsageFlags,
+    aspect: vk::ImageAspectFlags,
+) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), String> {
+    let create = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(vk::Extent3D {
+            width: extent.width,
+            height: extent.height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(samples)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let image = unsafe { device.create_image(&create, None) }
+        .map_err(|error| format!("create scenario image: {error}"))?;
+    let requirements = unsafe { device.get_image_memory_requirements(image) };
+    let memory_type = find_memory_type(
+        instance,
+        physical,
+        &requirements,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let memory = unsafe {
+        device.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(requirements.size)
+                .memory_type_index(memory_type),
+            None,
+        )
+    }
+    .map_err(|error| format!("allocate scenario memory: {error}"))?;
+    if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
+        return Err(format!("bind scenario memory: {error}"));
+    }
+    let view_create = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_2D)
+        .format(format)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: aspect,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        });
+    let view = unsafe { device.create_image_view(&view_create, None) }
+        .map_err(|error| format!("create scenario image view: {error}"))?;
+    Ok((image, memory, view))
+}
+
+fn create_shader_module(device: &ash::Device, code: &[u8]) -> Result<vk::ShaderModule, String> {
+    unsafe {
+        device.create_shader_module(
+            &vk::ShaderModuleCreateInfo::default().code(std::slice::from_raw_parts(
+                code.as_ptr().cast::<u32>(),
+                code.len() / 4,
+            )),
+            None,
+        )
+    }
+    .map_err(|error| format!("scenario shader module: {error}"))
+}
+
+fn run_msaa_mrt(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    queue_family: u32,
+    device: &ash::Device,
+    queue: vk::Queue,
+    swapchain_device: &ash::khr::swapchain::Device,
+    swapchain: vk::SwapchainKHR,
+    swapchain_images: &[vk::Image],
+    swapchain_views: &[vk::ImageView],
+    format: vk::Format,
+    extent: vk::Extent2D,
+    vertex_code: &[u8],
+    mrt_fragment_code: &[u8],
+) -> Result<(), String> {
+    let (msaa_color0, msaa_color0_memory, msaa_color0_view) = create_scenario_image(
+        instance,
+        physical,
+        device,
+        format,
+        extent,
+        vk::SampleCountFlags::TYPE_4,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    let (msaa_color1, msaa_color1_memory, msaa_color1_view) = create_scenario_image(
+        instance,
+        physical,
+        device,
+        format,
+        extent,
+        vk::SampleCountFlags::TYPE_4,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    let (resolve1, resolve1_memory, resolve1_view) = create_scenario_image(
+        instance,
+        physical,
+        device,
+        format,
+        extent,
+        vk::SampleCountFlags::TYPE_1,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    let (msaa_depth, msaa_depth_memory, msaa_depth_view) = create_scenario_image(
+        instance,
+        physical,
+        device,
+        vk::Format::D24_UNORM_S8_UINT,
+        extent,
+        vk::SampleCountFlags::TYPE_4,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+    )?;
+    let render_pass = {
+        let color0 = vk::AttachmentDescription::default()
+            .format(format)
+            .samples(vk::SampleCountFlags::TYPE_4)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        let color1 = color0;
+        let swapchain_resolve = vk::AttachmentDescription::default()
+            .format(format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        let resolve1_attachment = vk::AttachmentDescription::default()
+            .format(format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        let depth = vk::AttachmentDescription::default()
+            .format(vk::Format::D24_UNORM_S8_UINT)
+            .samples(vk::SampleCountFlags::TYPE_4)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .stencil_load_op(vk::AttachmentLoadOp::CLEAR)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        let attachments = [
+            color0,
+            color1,
+            swapchain_resolve,
+            resolve1_attachment,
+            depth,
+        ];
+        let color_references = [
+            vk::AttachmentReference::default()
+                .attachment(0)
+                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            vk::AttachmentReference::default()
+                .attachment(1)
+                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+        ];
+        let resolve_references = [
+            vk::AttachmentReference::default()
+                .attachment(2)
+                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            vk::AttachmentReference::default()
+                .attachment(3)
+                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+        ];
+        let depth_reference = vk::AttachmentReference::default()
+            .attachment(4)
+            .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        let subpass = vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&color_references)
+            .resolve_attachments(&resolve_references)
+            .depth_stencil_attachment(&depth_reference);
+        unsafe {
+            device
+                .create_render_pass(
+                    &vk::RenderPassCreateInfo::default()
+                        .attachments(&attachments)
+                        .subpasses(std::slice::from_ref(&subpass)),
+                    None,
+                )
+                .map_err(|error| format!("msaa render pass: {error}"))?
+        }
+    };
+    let mut framebuffers = Vec::with_capacity(swapchain_views.len());
+    for view in swapchain_views {
+        let attachments = [
+            msaa_color0_view,
+            msaa_color1_view,
+            *view,
+            resolve1_view,
+            msaa_depth_view,
+        ];
+        framebuffers.push(
+            unsafe {
+                device.create_framebuffer(
+                    &vk::FramebufferCreateInfo::default()
+                        .render_pass(render_pass)
+                        .attachments(&attachments)
+                        .width(extent.width)
+                        .height(extent.height)
+                        .layers(1),
+                    None,
+                )
+            }
+            .map_err(|error| format!("msaa framebuffer: {error}"))?,
+        );
+    }
+    let vertex_module = create_shader_module(device, vertex_code)?;
+    let fragment_module = create_shader_module(device, mrt_fragment_code)?;
+    let pipeline_layout =
+        unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None) }
+            .map_err(|error| format!("scenario pipeline layout: {error}"))?;
+    let dummy_viewport = vk::Viewport::default()
+        .width(extent.width as f32)
+        .height(extent.height as f32)
+        .min_depth(0.0)
+        .max_depth(1.0);
+    let dummy_scissor = vk::Rect2D::default().extent(extent);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1)
+        .viewports(std::slice::from_ref(&dummy_viewport))
+        .scissors(std::slice::from_ref(&dummy_scissor));
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST)
+        .primitive_restart_enable(false);
+    let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+        .depth_clamp_enable(false)
+        .rasterizer_discard_enable(false)
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::CLOCKWISE)
+        .depth_bias_enable(false)
+        .line_width(1.0);
+    let blend_attachment = vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .alpha_blend_op(vk::BlendOp::ADD)
+        .color_write_mask(
+            vk::ColorComponentFlags::R
+                | vk::ColorComponentFlags::G
+                | vk::ColorComponentFlags::B
+                | vk::ColorComponentFlags::A,
+        );
+    let default_stencil = vk::StencilOpState::default()
+        .fail_op(vk::StencilOp::KEEP)
+        .pass_op(vk::StencilOp::KEEP)
+        .depth_fail_op(vk::StencilOp::KEEP)
+        .compare_op(vk::CompareOp::ALWAYS)
+        .compare_mask(0xff)
+        .write_mask(0xff)
+        .reference(0);
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::LESS)
+        .depth_bounds_test_enable(false)
+        .stencil_test_enable(false)
+        .front(default_stencil)
+        .back(default_stencil);
+    let sample_mask = u32::MAX;
+    let pipeline = {
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vertex_module)
+                .name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fragment_module)
+                .name(c"main"),
+        ];
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_4)
+            .sample_shading_enable(false)
+            .alpha_to_coverage_enable(false)
+            .sample_mask(std::slice::from_ref(&sample_mask));
+        let blend_attachments = [blend_attachment, blend_attachment];
+        let blend = vk::PipelineColorBlendStateCreateInfo::default()
+            .logic_op_enable(false)
+            .attachments(&blend_attachments);
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let create = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterization)
+            .multisample_state(&multisample)
+            .depth_stencil_state(&depth_stencil)
+            .color_blend_state(&blend)
+            .layout(pipeline_layout)
+            .render_pass(render_pass)
+            .subpass(0);
+        unsafe {
+            device
+                .create_graphics_pipelines(
+                    vk::PipelineCache::null(),
+                    std::slice::from_ref(&create),
+                    None,
+                )
+                .map_err(|(_, error)| format!("msaa pipeline: {error}"))?
+                .into_iter()
+                .next()
+                .ok_or_else(|| "msaa pipeline missing".to_owned())?
+        }
+    };
+    unsafe {
+        device.destroy_shader_module(vertex_module, None);
+        device.destroy_shader_module(fragment_module, None);
+    }
+    let pool = unsafe {
+        device.create_command_pool(
+            &vk::CommandPoolCreateInfo::default()
+                .queue_family_index(queue_family)
+                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+            None,
+        )
+    }
+    .map_err(|error| format!("scenario command pool: {error}"))?;
+    let command = unsafe {
+        device.allocate_command_buffers(
+            &vk::CommandBufferAllocateInfo::default()
+                .command_pool(pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1),
+        )
+    }
+    .map_err(|error| format!("scenario command buffer: {error}"))?[0];
+    let acquire = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+        .map_err(|error| format!("scenario acquire semaphore: {error}"))?;
+    let rendered = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+        .map_err(|error| format!("scenario render semaphore: {error}"))?;
+    let color_range = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let limit = std::env::var("LAMPAS_PROBE_FRAMES")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok());
+    let mut frames = 0u32;
+    while KEEP_RUNNING.load(Ordering::SeqCst) {
+        pump_messages();
+        let (image_index, _) = unsafe {
+            swapchain_device.acquire_next_image(swapchain, u64::MAX, acquire, vk::Fence::null())
+        }
+        .map_err(|error| format!("scenario acquire: {error}"))?;
+        unsafe {
+            device
+                .reset_command_pool(pool, vk::CommandPoolResetFlags::empty())
+                .map_err(|error| format!("scenario reset pool: {error}"))?;
+            device
+                .begin_command_buffer(
+                    command,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|error| format!("scenario begin command: {error}"))?;
+            let color_clear = vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [0.1, 0.2, 0.3, 1.0],
+                },
+            };
+            let depth_clear = vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue {
+                    depth: 1.0,
+                    stencil: 0,
+                },
+            };
+            let clears = [
+                color_clear,
+                color_clear,
+                color_clear,
+                color_clear,
+                depth_clear,
+            ];
+            let begin = vk::RenderPassBeginInfo::default()
+                .render_pass(render_pass)
+                .framebuffer(framebuffers[image_index as usize])
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent,
+                })
+                .clear_values(&clears);
+            device.cmd_begin_render_pass(command, &begin, vk::SubpassContents::INLINE);
+            device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            device.cmd_draw(command, 3, 1, 0, 4);
+            device.cmd_end_render_pass(command);
+            let swapchain_barrier = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(swapchain_images[image_index as usize])
+                .subresource_range(color_range);
+            let resolve1_barrier = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(resolve1)
+                .subresource_range(color_range);
+            let barriers = [swapchain_barrier, resolve1_barrier];
+            device.cmd_pipeline_barrier(
+                command,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &barriers,
+            );
+            let copy_region = vk::ImageCopy::default()
+                .src_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .src_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                .dst_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .dst_offset(vk::Offset3D {
+                    x: (WIDTH / 2) as i32,
+                    y: 0,
+                    z: 0,
+                })
+                .extent(vk::Extent3D {
+                    width: WIDTH / 2,
+                    height: HEIGHT,
+                    depth: 1,
+                });
+            device.cmd_copy_image(
+                command,
+                resolve1,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                swapchain_images[image_index as usize],
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[copy_region],
+            );
+            let present_barrier = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::empty())
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(swapchain_images[image_index as usize])
+                .subresource_range(color_range);
+            device.cmd_pipeline_barrier(
+                command,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[present_barrier],
+            );
+            device
+                .end_command_buffer(command)
+                .map_err(|error| format!("scenario end command: {error}"))?;
+            let wait = [acquire];
+            let wait_stages =
+                [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::TRANSFER];
+            let signal = [rendered];
+            let submit = vk::SubmitInfo::default()
+                .wait_semaphores(&wait)
+                .wait_dst_stage_mask(&wait_stages)
+                .command_buffers(std::slice::from_ref(&command))
+                .signal_semaphores(&signal);
+            device
+                .queue_submit(queue, &[submit], vk::Fence::null())
+                .map_err(|error| format!("scenario queue submit: {error}"))?;
+            let present = vk::PresentInfoKHR::default()
+                .wait_semaphores(&signal)
+                .swapchains(std::slice::from_ref(&swapchain))
+                .image_indices(std::slice::from_ref(&image_index));
+            match swapchain_device.queue_present(queue, &present) {
+                Ok(_) | Err(vk::Result::SUBOPTIMAL_KHR) => {}
+                Err(error) => return Err(format!("scenario present: {error}")),
+            }
+            device
+                .queue_wait_idle(queue)
+                .map_err(|error| format!("scenario queue idle: {error}"))?;
+        }
+        frames += 1;
+        if limit.is_some_and(|limit| frames >= limit) {
+            break;
+        }
+    }
+    unsafe {
+        device.device_wait_idle().ok();
+        device.destroy_semaphore(acquire, None);
+        device.destroy_semaphore(rendered, None);
+        device.destroy_command_pool(pool, None);
+        device.destroy_pipeline(pipeline, None);
+        device.destroy_pipeline_layout(pipeline_layout, None);
+        for framebuffer in framebuffers {
+            device.destroy_framebuffer(framebuffer, None);
+        }
+        device.destroy_render_pass(render_pass, None);
+        device.destroy_image_view(msaa_color0_view, None);
+        device.destroy_image(msaa_color0, None);
+        device.free_memory(msaa_color0_memory, None);
+        device.destroy_image_view(msaa_color1_view, None);
+        device.destroy_image(msaa_color1, None);
+        device.free_memory(msaa_color1_memory, None);
+        device.destroy_image_view(resolve1_view, None);
+        device.destroy_image(resolve1, None);
+        device.free_memory(resolve1_memory, None);
+        device.destroy_image_view(msaa_depth_view, None);
+        device.destroy_image(msaa_depth, None);
+        device.free_memory(msaa_depth_memory, None);
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let shader_directory = PathBuf::from(
         std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
             .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?,
     );
+    let scenario = std::env::var("LAMPAS_PROBE_SCENARIO").unwrap_or_default();
     let vertex_code = read_spirv(&shader_directory, "state_vert.spv")?;
     let fragment_code = read_spirv(&shader_directory, "state_frag.spv")?;
+    let mrt_fragment_code = if scenario == "msaa-mrt" {
+        Some(read_spirv(&shader_directory, "state_frag_mrt.spv")?)
+    } else {
+        None
+    };
     let window = Window::create()?;
     let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;
     let application = vk::ApplicationInfo::default()
@@ -436,7 +1002,9 @@ fn run() -> Result<(), String> {
         extended_dynamic_state3_color_write_mask: vk::TRUE,
         ..Default::default()
     };
-    let features = vk::PhysicalDeviceFeatures::default().fill_mode_non_solid(true);
+    let features = vk::PhysicalDeviceFeatures::default()
+        .fill_mode_non_solid(true)
+        .independent_blend(true);
     let device_extensions = [
         ash::khr::swapchain::NAME.as_ptr(),
         ash::ext::extended_dynamic_state3::NAME.as_ptr(),
@@ -459,7 +1027,7 @@ fn run() -> Result<(), String> {
         .image_color_space(format.color_space)
         .image_extent(extent)
         .image_array_layers(1)
-        .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST)
         .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
         .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
         .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
@@ -485,6 +1053,23 @@ fn run() -> Result<(), String> {
         views.push(
             unsafe { device.create_image_view(&create, None) }
                 .map_err(|error| format!("image view: {error}"))?,
+        );
+    }
+    if let Some(mrt_fragment_code) = mrt_fragment_code.as_deref() {
+        return run_msaa_mrt(
+            &instance,
+            found.physical,
+            found.queue_family,
+            &device,
+            queue,
+            &swapchain_device,
+            swapchain,
+            &swapchain_images,
+            &views,
+            format.format,
+            extent,
+            &vertex_code,
+            mrt_fragment_code,
         );
     }
     let (depth_image, depth_memory, depth_view) =

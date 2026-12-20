@@ -24,6 +24,7 @@ pub mod format;
 mod init;
 mod launcher;
 mod metal;
+mod replay_image;
 mod replay_target;
 pub mod report;
 mod search;
@@ -203,6 +204,8 @@ pub enum Error {
         left: &'static str,
         right: &'static str,
     },
+    #[error("image comparison options require --content for diff")]
+    ImageOptionsNeedContent,
     #[error(
         "unknown state-diff category {0:?}; expected state, binding, attachment or root-parameter"
     )]
@@ -325,6 +328,63 @@ pub(crate) fn capture_notes<T>(action: impl FnOnce() -> T) -> (T, String) {
         .unwrap_or_default();
     NOTES.with(|slot| *slot.borrow_mut() = previous);
     (result, notes)
+}
+
+#[derive(Args, Clone, Debug, Default)]
+pub(crate) struct ImageCompareArgs {
+    #[arg(
+        long,
+        default_value_t = 0.0,
+        value_name = "ABS",
+        help = "Absolute per-channel tolerance for image comparisons"
+    )]
+    pub(crate) image_tolerance: f64,
+    #[arg(
+        long,
+        default_value_t = 0.0,
+        value_name = "REL",
+        help = "Relative per-channel tolerance for image comparisons"
+    )]
+    pub(crate) relative_tolerance: f64,
+    #[arg(long, help = "Ignore alpha channel differences when comparing images")]
+    pub(crate) ignore_alpha: bool,
+    #[arg(
+        long,
+        help = "Treat NaN values at the same pixel as equal when comparing images"
+    )]
+    pub(crate) nan_equal: bool,
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Write differing image heatmaps as PNG files into this directory"
+    )]
+    pub(crate) diff_out: Option<PathBuf>,
+}
+
+impl ImageCompareArgs {
+    pub(crate) fn options(&self) -> lampas_image::ImageCompareOptions {
+        lampas_image::ImageCompareOptions {
+            absolute_tolerance: self.image_tolerance,
+            relative_tolerance: self.relative_tolerance,
+            ignore_alpha: self.ignore_alpha,
+            nan_equal: self.nan_equal,
+        }
+    }
+
+    pub(crate) fn requested(&self) -> bool {
+        self.options() != lampas_image::ImageCompareOptions::default() || self.diff_out.is_some()
+    }
+
+    pub(crate) fn resolved(&self) -> Result<Option<lampas_image::ImageCompareOptions>, Error> {
+        for value in [self.image_tolerance, self.relative_tolerance] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(Error::Image(lampas_image::Error::InvalidTolerance {
+                    value,
+                }));
+            }
+        }
+        Ok(self.requested().then(|| self.options()))
+    }
 }
 
 #[derive(Args, Clone, Debug, Default)]
@@ -1414,6 +1474,8 @@ enum Command {
             help = "Override graphics pipeline state during replay: cull=none|front|back, front-face=cw|ccw, fill-mode=solid|wireframe, depth-test=on|off, depth-write=on|off, depth-compare=never|less|equal|less-equal|greater|not-equal|greater-equal|always, depth-bias=constant,slope,clamp, viewport=x,y,width,height[,min-depth,max-depth], scissor=left,top,right,bottom, stencil-test=on|off, stencil-reference=N, stencil-read-mask=M, stencil-write-mask=M, stencil-front=fail,pass,zfail,compare, stencil-back=fail,pass,zfail,compare, blend=on|off or blend[SLOT]=on|off, blend-constants=r,g,b,a, blend-src-color=FACTOR, blend-dst-color=FACTOR, blend-color-op=add|subtract|reverse-subtract|min|max (same for blend-src-alpha, blend-dst-alpha, blend-alpha-op, each accepting [SLOT]), alpha-to-coverage=on|off, sample-mask=M, write-mask=none|rgba|0..15 or write-mask[SLOT]=...; may be repeated"
         )]
         state: Vec<String>,
+        #[command(flatten)]
+        image_compare: ImageCompareArgs,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
         #[command(flatten)]
@@ -1911,41 +1973,8 @@ enum Command {
             help = "Keep at most this many divergences per report category"
         )]
         limit: usize,
-        #[arg(
-            long,
-            default_value_t = 0.0,
-            value_name = "ABS",
-            requires = "content",
-            help = "Absolute per-channel tolerance for image content comparisons"
-        )]
-        image_tolerance: f64,
-        #[arg(
-            long,
-            default_value_t = 0.0,
-            value_name = "REL",
-            requires = "content",
-            help = "Relative per-channel tolerance for image content comparisons"
-        )]
-        relative_tolerance: f64,
-        #[arg(
-            long,
-            requires = "content",
-            help = "Ignore alpha channel differences when comparing image content"
-        )]
-        ignore_alpha: bool,
-        #[arg(
-            long,
-            requires = "content",
-            help = "Treat NaN values at the same pixel as equal when comparing image content"
-        )]
-        nan_equal: bool,
-        #[arg(
-            long,
-            value_name = "DIR",
-            requires = "content",
-            help = "Write differing image content heatmaps as PNG files into this directory"
-        )]
-        diff_out: Option<PathBuf>,
+        #[command(flatten)]
+        image_compare: ImageCompareArgs,
         #[arg(long, requires = "diff_out", help = "Overwrite existing heatmap files")]
         force: bool,
         #[arg(long, help = "Exit with code 3 when the captures differ")]
@@ -2576,9 +2605,11 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             content,
             edit,
             state,
+            image_compare,
             json: emit_json,
             ..
         } => {
+            let image_compare_options = image_compare.resolved()?;
             let mut overrides = parse_overrides(&shader, &content, &edit)?;
             let state_override = parse_state_overrides(&state)
                 .map_err(|message| Error::Replay(lampas_replay::Error::InvalidOverride(message)))?;
@@ -2634,6 +2665,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 variant: None,
                 overrides,
                 state: state_override,
+                image_compare: image_compare_options,
             };
             let federation =
                 std::thread::scope(|scope| -> Result<lampas_replay::Federation, Error> {
@@ -2655,6 +2687,14 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     Ok(federation_result?)
                 })?;
             let report = lampas_replay::replay_with_federation(&data, &options, federation)?;
+            if let Some(directory) = image_compare.diff_out.as_deref() {
+                let images = report
+                    .comparison
+                    .as_ref()
+                    .map_or(&[][..], |comparison| comparison.images.as_slice());
+                let written = replay_image::export_heatmaps(directory, images, force)?;
+                note(format!("heatmaps {} files={written}", directory.display()));
+            }
             if let Some(path) = out.as_ref() {
                 content::write_image(
                     report.width,
@@ -2671,12 +2711,14 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 let state = if report.boundary.is_some() {
                     lampas_query::view::ReplayCompareState::NotApplicable
                 } else if let Some(comparison) = &report.comparison {
-                    if comparison.differing_bytes > 0 {
+                    if comparison.unresolved_differing() > 0 {
                         lampas_query::view::ReplayCompareState::Differs
                     } else if !comparison.proven {
                         lampas_query::view::ReplayCompareState::Unproven
-                    } else {
+                    } else if comparison.identical {
                         lampas_query::view::ReplayCompareState::Identical
+                    } else {
+                        lampas_query::view::ReplayCompareState::Equivalent
                     }
                 } else if no_compare || !report.overrides.is_empty() {
                     lampas_query::view::ReplayCompareState::Skipped
@@ -2704,6 +2746,8 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                                 })
                                 .collect(),
                         )
+                        .with_tolerated(comparison.tolerated_bytes)
+                        .with_images(crate::replay_image::views(&comparison.images))
                         .with_coverage(
                             lampas_query::view::ReplayCoverageView {
                                 uncovered_resources: comparison.uncovered_resources,
@@ -2780,11 +2824,11 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 }
             }
             if let Some(comparison) = &report.comparison
-                && !comparison.proven
+                && !comparison.equivalent()
             {
-                if comparison.differing_bytes > 0 {
+                if comparison.unresolved_differing() > 0 {
                     return Err(Error::ReplayMismatch {
-                        differing: comparison.differing_bytes,
+                        differing: comparison.unresolved_differing(),
                         total: comparison.total_bytes,
                     }
                     .with_output(text));
@@ -2862,6 +2906,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     variant: None,
                     overrides: Default::default(),
                     state: Default::default(),
+                    image_compare: None,
                 },
             )?;
             if json {
@@ -3067,11 +3112,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             right,
             content,
             limit,
-            image_tolerance,
-            relative_tolerance,
-            ignore_alpha,
-            nan_equal,
-            diff_out,
+            image_compare,
             force,
             fail_on_difference,
             left_frame,
@@ -3079,22 +3120,11 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             json,
             ..
         } => {
-            let image_options = lampas_image::ImageCompareOptions {
-                absolute_tolerance: image_tolerance,
-                relative_tolerance,
-                ignore_alpha,
-                nan_equal,
-            };
-            for value in [
-                image_options.absolute_tolerance,
-                image_options.relative_tolerance,
-            ] {
-                if !value.is_finite() || value < 0.0 {
-                    return Err(Error::Image(lampas_image::Error::InvalidTolerance {
-                        value,
-                    }));
-                }
+            if !content && image_compare.requested() {
+                return Err(Error::ImageOptionsNeedContent);
             }
+            let image_options = image_compare.options();
+            image_compare.resolved()?;
             diff::run(
                 &left,
                 &right,
@@ -3104,7 +3134,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 limit,
                 fail_on_difference,
                 image_options,
-                diff_out.as_deref(),
+                image_compare.diff_out.as_deref(),
                 force,
                 json,
             )?

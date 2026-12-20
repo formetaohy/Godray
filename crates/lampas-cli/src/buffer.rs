@@ -239,6 +239,7 @@ fn vulkan(parameters: &Parameters<'_>, session: &mut Session) -> Result<String, 
                 variant: None,
                 overrides: Default::default(),
                 state: Default::default(),
+                image_compare: None,
             };
             let result = lampas_replay::read_content(&data, &options, resource)?;
             (
@@ -317,6 +318,7 @@ fn direct3d(parameters: &Parameters<'_>, session: &mut Session) -> Result<String
                 readback: vec![resource],
                 variant: None,
                 state: Default::default(),
+                image_compare: None,
             },
         )?;
         if let Some(validation) = &outcome.comparison.validation
@@ -392,6 +394,7 @@ fn direct3d11(parameters: &Parameters<'_>, session: &mut Session) -> Result<Stri
                 readback: vec![resource],
                 variant: None,
                 state: Default::default(),
+                image_compare: None,
             },
         )?;
         if let Some(validation) = &outcome.comparison.validation

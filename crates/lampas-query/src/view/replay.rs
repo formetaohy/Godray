@@ -1,11 +1,13 @@
 use serde::Serialize;
 
 use crate::view::ValidationView;
+use crate::view::image::ImageDifferenceView;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReplayCompareState {
     Identical,
+    Equivalent,
     Differs,
     Unproven,
     Skipped,
@@ -26,6 +28,30 @@ pub struct ReplayImageView {
 pub struct ReplayFirstDifferenceView {
     pub resource: u32,
     pub offset: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ReplayImageDifferenceView {
+    pub resource: u32,
+    pub slot: String,
+    #[serde(flatten)]
+    pub image: ImageDifferenceView,
+}
+
+impl ReplayImageDifferenceView {
+    pub fn new(record: &lampas_image::ImageDifferenceRecord) -> Self {
+        Self {
+            resource: record.resource,
+            slot: format!(
+                "{} mip={} layer={} sample={}",
+                record.aspect.name(),
+                record.mip_level,
+                record.array_layer,
+                record.sample
+            ),
+            image: ImageDifferenceView::from(&record.difference),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -54,17 +80,19 @@ pub struct ReplayCoverageView {
     pub unordered_bytes: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ReplayCompareView {
     pub state: ReplayCompareState,
     pub resources: usize,
     pub bytes: u64,
     pub differing_bytes: u64,
+    pub tolerated_bytes: u64,
     pub differing_resources: usize,
     pub max_difference: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_difference: Option<ReplayFirstDifferenceView>,
     pub differences: Vec<ReplayDifferenceView>,
+    pub images: Vec<ReplayImageDifferenceView>,
     pub coverage: ReplayCoverageView,
 }
 
@@ -75,10 +103,12 @@ impl ReplayCompareView {
             resources,
             bytes,
             differing_bytes: 0,
+            tolerated_bytes: 0,
             differing_resources: 0,
             max_difference: 0,
             first_difference: None,
             differences: Vec::new(),
+            images: Vec::new(),
             coverage: ReplayCoverageView::default(),
         }
     }
@@ -117,6 +147,16 @@ impl ReplayCompareView {
         self.coverage = coverage;
         self
     }
+
+    pub fn with_tolerated(mut self, tolerated_bytes: u64) -> Self {
+        self.tolerated_bytes = tolerated_bytes;
+        self
+    }
+
+    pub fn with_images(mut self, images: Vec<ReplayImageDifferenceView>) -> Self {
+        self.images = images;
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -140,7 +180,7 @@ impl ReplayQueryView {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ReplayView {
     pub path: String,
     pub api: &'static str,
@@ -242,6 +282,7 @@ mod tests {
                 unproven_bytes: 4,
                 ..Default::default()
             });
+        let compare = compare.with_tolerated(0);
         let view = ReplayView::new("frame.lcap", "Vulkan", 2, compare)
             .with_image(Some(ReplayImageView {
                 resource: 9,
@@ -261,6 +302,8 @@ mod tests {
         assert_eq!(json["compare"]["state"], "differs");
         assert_eq!(json["compare"]["resources"], 3);
         assert_eq!(json["compare"]["differing_bytes"], 2);
+        assert_eq!(json["compare"]["tolerated_bytes"], 0);
+        assert_eq!(json["compare"]["images"].as_array().unwrap().len(), 0);
         assert_eq!(json["compare"]["differing_resources"], 1);
         assert_eq!(json["compare"]["max_difference"], 5);
         assert_eq!(json["compare"]["first_difference"]["resource"], 7);

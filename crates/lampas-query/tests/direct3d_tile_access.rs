@@ -161,16 +161,22 @@ fn tile_copies_follow_their_direction_flags() {
     assert_eq!(accesses(4), write_linear);
     assert_eq!(accesses(5), unknown);
     let usage = lampas_query::adapter::direct3d::usage_text(&capture, 1, id(1)).unwrap();
-    assert!(usage.contains("1 write copy-tiles-async 1 -> 2"), "{usage}");
-    assert!(usage.contains("2 read copy-tiles-async 1 -> 2"), "{usage}");
     assert!(
-        usage.contains("3 read-write copy-tiles-async 1 -> 2"),
+        usage.contains("1 write copy-tiles-async #1 -> #2"),
         "{usage}"
     );
-    assert!(usage.contains("4 write copy-tiles 1 -> 2@0"), "{usage}");
-    assert!(usage.contains("5 read copy-tiles 1 -> 2@0"), "{usage}");
     assert!(
-        usage.contains("6 read-write copy-tiles 1 -> 2@0"),
+        usage.contains("2 read copy-tiles-async #1 -> #2"),
+        "{usage}"
+    );
+    assert!(
+        usage.contains("3 read-write copy-tiles-async #1 -> #2"),
+        "{usage}"
+    );
+    assert!(usage.contains("4 write copy-tiles #1 -> #2@0"), "{usage}");
+    assert!(usage.contains("5 read copy-tiles #1 -> #2@0"), "{usage}");
+    assert!(
+        usage.contains("6 read-write copy-tiles #1 -> #2@0"),
         "{usage}"
     );
 }

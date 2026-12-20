@@ -783,6 +783,7 @@ fn load_resource_contents(
                 readback: replay,
                 variant: None,
                 state: Default::default(),
+                image_compare: None,
             },
         )?;
         contents.extend(outcome.readback);

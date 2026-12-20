@@ -1,3 +1,4 @@
+pub mod aspect;
 pub mod block;
 pub mod clear;
 pub mod compare;
@@ -10,14 +11,17 @@ pub mod format;
 pub mod pixel;
 pub mod pvrtc;
 pub mod recombine;
+pub mod slice;
 pub mod statistics;
 pub mod view;
 pub mod window;
 
+pub use aspect::{DepthStencilAspects, split_depth_stencil};
 pub use block::{BlockCodec, GridCodec, SurfaceCodec, VolumeCodec};
 pub use clear::ClearValue;
 pub use compare::{
-    ChannelDifference, ImageCompareOptions, ImageDifference, compare as compare_images,
+    ChannelDifference, ImageCompareOptions, ImageDifference, ImageDifferenceRecord,
+    compare as compare_images, compare_image_slices,
 };
 pub use dds::encode_dds;
 pub use encode::{encode_exr, encode_png};
@@ -29,6 +33,7 @@ pub use pixel::{
 };
 pub use pvrtc::decode_pvrtc1;
 pub use recombine::{Ycbcr, recombine};
+pub use slice::{ImageSlice, SliceData};
 pub use statistics::{ChannelStatistics, ImageStatistics};
 pub use view::{FloatImage, ImageView, RgbaImage};
 pub use window::TexelWindow;

@@ -556,6 +556,7 @@ pub fn constants_report_with_dynamic(
                 variant: None,
                 overrides: Default::default(),
                 state: Default::default(),
+                image_compare: None,
             },
             &replay_ranges,
         )?;

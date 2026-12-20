@@ -73,6 +73,7 @@ fn compile_vulkan_shaders(directory: &Path) -> Result<(), String> {
     for (stage, source, output) in [
         ("vert", "state_probe.vert.glsl", "state_vert.spv"),
         ("frag", "state_probe.frag.glsl", "state_frag.spv"),
+        ("frag", "state_probe_mrt.frag.glsl", "state_frag_mrt.spv"),
     ] {
         let result = Command::new(&glslang)
             .arg("-S")
@@ -99,6 +100,7 @@ fn compile_direct3d_shaders(directory: &Path) -> Result<(), String> {
     for (target, entry, output) in [
         ("vs_6_8", "vs_main", "state_vs.cso"),
         ("ps_6_8", "ps_main", "state_ps.cso"),
+        ("ps_6_8", "ps_mrt_main", "state_mrt_ps.cso"),
     ] {
         let result = Command::new(&dxc)
             .arg("-T")
@@ -121,7 +123,11 @@ fn compile_direct3d_shaders(directory: &Path) -> Result<(), String> {
 }
 
 fn copy_direct3d11_shaders(directory: &Path) -> Result<(), String> {
-    for name in ["d3d11_state_probe_vs.dxbc", "d3d11_state_probe_ps.dxbc"] {
+    for name in [
+        "d3d11_state_probe_vs.dxbc",
+        "d3d11_state_probe_ps.dxbc",
+        "d3d11_state_probe_mrt_ps.dxbc",
+    ] {
         let source = fixture(name);
         let output = directory.join(name);
         std::fs::copy(&source, &output)
@@ -180,12 +186,27 @@ fn launch(
     probe: &Path,
     shaders: &Path,
 ) -> Result<Target, String> {
+    launch_scenario(registry, runtime, api, name, probe, shaders, None)
+}
+
+fn launch_scenario(
+    registry: &Path,
+    runtime: Option<&Path>,
+    api: &str,
+    name: &str,
+    probe: &Path,
+    shaders: &Path,
+    scenario: Option<&str>,
+) -> Result<Target, String> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lampas"));
     command
         .args(["launch", "--name", name, "--apis", api, "--"])
         .arg(probe)
         .env("LAMPAS_TARGET_DIR", registry)
         .env("LAMPAS_PROBE_SHADER_DIR", shaders);
+    if let Some(scenario) = scenario {
+        command.env("LAMPAS_PROBE_SCENARIO", scenario);
+    }
     if let Some(runtime) = runtime {
         command
             .env("LAMPAS_D3D12_RUNTIME", runtime)
@@ -299,6 +320,18 @@ where
     assert!(
         baseline_text.contains("compare identical"),
         "baseline replay must compare identical:\n{baseline_text}"
+    );
+    let tolerant_text = replay(&[
+        "--image-tolerance",
+        "0.001",
+        "--relative-tolerance",
+        "0.001",
+        "--ignore-alpha",
+        "--nan-equal",
+    ]);
+    assert!(
+        tolerant_text.contains("compare identical"),
+        "tolerant baseline replay must compare identical:\n{tolerant_text}"
     );
     let baseline = std::fs::read(&baseline_path).expect("baseline raw image written");
     assert_pixel(&baseline, 16, 16, BLUE, "baseline depth");
@@ -562,6 +595,120 @@ where
     );
 }
 
+const A2C_BLENDED: [u8; 4] = [52, 54, 106, 255];
+const ONE_SAMPLE_BLENDED: [u8; 4] = [39, 53, 91, 255];
+const SLOT_RED_MASK: [u8; 4] = [77, 51, 77, 255];
+const SLOT_RED_GREEN_MASK: [u8; 4] = [77, 57, 77, 255];
+const SLOT_UNBLENDED_RED_GREEN_MASK: [u8; 4] = [128, 64, 77, 255];
+const A2C_RED_MASK: [u8; 4] = [52, 51, 77, 255];
+
+fn verify_msaa_mrt_pixels<F>(capture: &Path, directory: &Path, validate: bool, mut run: F)
+where
+    F: FnMut(&[&str]) -> String,
+{
+    let capture_arg = capture.to_string_lossy().into_owned();
+    let mut replay = |args: &[&str]| -> String {
+        let mut all = vec!["replay", capture_arg.as_str()];
+        all.extend_from_slice(args);
+        if validate {
+            all.push("--validate");
+        }
+        run(&all)
+    };
+    let baseline_path = directory.join("msaa-baseline.raw");
+    let baseline_arg = baseline_path.to_string_lossy().into_owned();
+    let baseline_text = replay(&["--out", &baseline_arg, "--force"]);
+    assert!(
+        baseline_text.contains("compare identical"),
+        "baseline replay must compare identical:\n{baseline_text}"
+    );
+    let baseline = std::fs::read(&baseline_path).expect("baseline msaa raw image written");
+    assert_pixel(&baseline, 16, 32, BLENDED, "baseline msaa slot 0");
+    assert_pixel(&baseline, 48, 32, BLENDED, "baseline msaa slot 1");
+    let mut check = |name: &str, states: &[&str], left: [u8; 4], right: [u8; 4]| {
+        let path = directory.join(format!("msaa-{name}.raw"));
+        let path_arg = path.to_string_lossy().into_owned();
+        let specs: Vec<String> = states
+            .iter()
+            .map(|state| format!("--state={state}"))
+            .collect();
+        let mut arguments = vec!["--out", path_arg.as_str(), "--force"];
+        arguments.extend(specs.iter().map(String::as_str));
+        let text = replay(&arguments);
+        for state in states {
+            let key = state.split_once('=').expect("state spec has a key").0;
+            assert!(
+                text.contains(&format!("override state {key}=")),
+                "{name}: replay report omits override state {key}:\n{text}"
+            );
+        }
+        let bytes = std::fs::read(&path).expect("override msaa raw image written");
+        assert_pixel(&bytes, 16, 32, left, &format!("{name} slot 0"));
+        assert_pixel(&bytes, 48, 32, right, &format!("{name} slot 1"));
+    };
+    check(
+        "alpha-to-coverage",
+        &["alpha-to-coverage=on"],
+        A2C_BLENDED,
+        A2C_BLENDED,
+    );
+    check(
+        "sample-mask-one",
+        &["sample-mask=0x1"],
+        ONE_SAMPLE_BLENDED,
+        ONE_SAMPLE_BLENDED,
+    );
+    check(
+        "sample-mask-zero",
+        &["sample-mask=0"],
+        BACKGROUND,
+        BACKGROUND,
+    );
+    check(
+        "a2c-and-mask",
+        &["alpha-to-coverage=on", "sample-mask=0x1"],
+        ONE_SAMPLE_BLENDED,
+        ONE_SAMPLE_BLENDED,
+    );
+    check("slot-blend-off", &["blend[1]=off"], BLENDED, UNBLENDED);
+    check(
+        "slot-write-mask-red",
+        &["write-mask[1]=r"],
+        BLENDED,
+        SLOT_RED_MASK,
+    );
+    check(
+        "slot-write-mask-rg",
+        &["write-mask[1]=rg"],
+        BLENDED,
+        SLOT_RED_GREEN_MASK,
+    );
+    check(
+        "slot-write-mask-none",
+        &["write-mask[1]=none"],
+        BLENDED,
+        BACKGROUND,
+    );
+    check(
+        "slot-blend-off-write-mask-rg",
+        &["blend[1]=off", "write-mask[1]=rg"],
+        BLENDED,
+        SLOT_UNBLENDED_RED_GREEN_MASK,
+    );
+    check(
+        "a2c-write-mask-red",
+        &["alpha-to-coverage=on", "write-mask[1]=r"],
+        A2C_BLENDED,
+        A2C_RED_MASK,
+    );
+    check(
+        "sample-mask-zero-blend-off",
+        &["sample-mask=0", "blend[1]=off"],
+        BACKGROUND,
+        BACKGROUND,
+    );
+}
+
 #[test]
 fn vulkan_dynamic_state_override_pixels_hardware() {
     let directory = TempDir::new("vulkan");
@@ -705,6 +852,62 @@ fn vulkan_dynamic_state_override_pixels_hardware() {
     verify_state_pixels(&capture, directory.path(), true, |arguments| {
         run_ok(&registry, None, arguments, "Vulkan replay")
     });
+    let scenario = match launch_scenario(
+        &registry,
+        None,
+        "vulkan",
+        "state-probe-msaa",
+        &probe,
+        directory.path(),
+        Some("msaa-mrt"),
+    ) {
+        Ok(target) => target,
+        Err(reason) if skip(&reason) => {
+            eprintln!("skipping Vulkan MSAA scenario: {reason}");
+            return;
+        }
+        Err(reason) => panic!("Vulkan MSAA state probe launch failed: {reason}"),
+    };
+    let msaa_capture = directory.path().join("state-msaa.lcap");
+    let msaa_capture_arg = msaa_capture.to_string_lossy().into_owned();
+    let msaa_output = lampas(
+        &registry,
+        None,
+        &[
+            "capture",
+            "--target",
+            &scenario.name,
+            "--frames",
+            "2",
+            "--timeout",
+            "30",
+            "--out",
+            &msaa_capture_arg,
+        ],
+    );
+    let scenario_log = output_log(&registry, &scenario.name).unwrap_or_default();
+    drop(scenario);
+    if !msaa_output.status.success() {
+        let reason = format!(
+            "capture failed:\nstdout:{}\nstderr:{}\nlog:{scenario_log}",
+            text(&msaa_output.stdout),
+            text(&msaa_output.stderr)
+        );
+        if skip(&reason) {
+            eprintln!("skipping Vulkan MSAA scenario: {reason}");
+            return;
+        }
+        panic!("Vulkan MSAA state capture failed: {reason}");
+    }
+    run_ok(
+        &registry,
+        None,
+        &["validate", &msaa_capture_arg],
+        "Vulkan MSAA capture validation",
+    );
+    verify_msaa_mrt_pixels(&msaa_capture, directory.path(), true, |arguments| {
+        run_ok(&registry, None, arguments, "Vulkan MSAA replay")
+    });
 }
 
 #[test]
@@ -787,6 +990,67 @@ fn direct3d_state_object_override_pixels_hardware() {
     verify_state_pixels(&capture, directory.path(), true, |arguments| {
         run_ok(&registry, Some(&runtime), arguments, "Direct3D 12 replay")
     });
+    let scenario = match launch_scenario(
+        &registry,
+        Some(&runtime),
+        "direct3d",
+        "state-probe-msaa",
+        &probe,
+        directory.path(),
+        Some("msaa-mrt"),
+    ) {
+        Ok(target) => target,
+        Err(reason) if skip(&reason) => {
+            eprintln!("skipping Direct3D 12 MSAA scenario: {reason}");
+            return;
+        }
+        Err(reason) => panic!("Direct3D 12 MSAA state probe launch failed: {reason}"),
+    };
+    let msaa_capture = directory.path().join("state-msaa.lcap");
+    let msaa_capture_arg = msaa_capture.to_string_lossy().into_owned();
+    let msaa_output = lampas(
+        &registry,
+        Some(&runtime),
+        &[
+            "capture",
+            "--target",
+            &scenario.name,
+            "--frames",
+            "2",
+            "--timeout",
+            "30",
+            "--out",
+            &msaa_capture_arg,
+        ],
+    );
+    let scenario_log = output_log(&registry, &scenario.name).unwrap_or_default();
+    drop(scenario);
+    if !msaa_output.status.success() {
+        let reason = format!(
+            "capture failed:\nstdout:{}\nstderr:{}\nlog:{scenario_log}",
+            text(&msaa_output.stdout),
+            text(&msaa_output.stderr)
+        );
+        if skip(&reason) {
+            eprintln!("skipping Direct3D 12 MSAA scenario: {reason}");
+            return;
+        }
+        panic!("Direct3D 12 MSAA state capture failed: {reason}");
+    }
+    run_ok(
+        &registry,
+        Some(&runtime),
+        &["validate", &msaa_capture_arg],
+        "Direct3D 12 MSAA capture validation",
+    );
+    verify_msaa_mrt_pixels(&msaa_capture, directory.path(), true, |arguments| {
+        run_ok(
+            &registry,
+            Some(&runtime),
+            arguments,
+            "Direct3D 12 MSAA replay",
+        )
+    });
 }
 
 #[test]
@@ -852,5 +1116,60 @@ fn direct3d11_state_override_pixels_hardware() {
     );
     verify_state_pixels(&capture, directory.path(), true, |arguments| {
         run_ok(&registry, None, arguments, "Direct3D 11 replay")
+    });
+    let scenario = match launch_scenario(
+        &registry,
+        None,
+        "direct3d",
+        "state-probe-11-msaa",
+        &probe,
+        directory.path(),
+        Some("msaa-mrt"),
+    ) {
+        Ok(target) => target,
+        Err(reason) if skip(&reason) => {
+            eprintln!("skipping Direct3D 11 MSAA scenario: {reason}");
+            return;
+        }
+        Err(reason) => panic!("Direct3D 11 MSAA state probe launch failed: {reason}"),
+    };
+    let msaa_capture = directory.path().join("state-msaa.lcap");
+    let msaa_capture_arg = msaa_capture.to_string_lossy().into_owned();
+    let msaa_output = lampas(
+        &registry,
+        None,
+        &[
+            "capture",
+            "--target",
+            &scenario.name,
+            "--frames",
+            "2",
+            "--timeout",
+            "30",
+            "--out",
+            &msaa_capture_arg,
+        ],
+    );
+    drop(scenario);
+    if !msaa_output.status.success() {
+        let reason = format!(
+            "capture failed:\nstdout:{}\nstderr:{}",
+            text(&msaa_output.stdout),
+            text(&msaa_output.stderr)
+        );
+        if skip(&reason) {
+            eprintln!("skipping Direct3D 11 MSAA scenario: {reason}");
+            return;
+        }
+        panic!("Direct3D 11 MSAA state capture failed: {reason}");
+    }
+    run_ok(
+        &registry,
+        None,
+        &["validate", &msaa_capture_arg],
+        "Direct3D 11 MSAA capture validation",
+    );
+    verify_msaa_mrt_pixels(&msaa_capture, directory.path(), true, |arguments| {
+        run_ok(&registry, None, arguments, "Direct3D 11 MSAA replay")
     });
 }

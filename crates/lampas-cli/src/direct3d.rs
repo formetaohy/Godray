@@ -150,6 +150,7 @@ pub(crate) fn dispatch(
                         readback: vec![resource],
                         variant: None,
                         state: Default::default(),
+                        image_compare: None,
                     },
                 )?;
                 if let Some(validation) = &outcome.comparison.validation
@@ -349,6 +350,7 @@ pub(crate) fn dispatch(
                         readback: vec![resource],
                         variant: None,
                         state: Default::default(),
+                        image_compare: None,
                     },
                 )?;
                 if let Some(validation) = &outcome.comparison.validation
@@ -397,12 +399,14 @@ pub(crate) fn dispatch(
             content,
             edit,
             state,
+            image_compare,
             json: emit_json,
             ..
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
+            let image_compare_options = image_compare.resolved()?;
             let state_override = crate::parse_state_overrides(state)
                 .map_err(|message| Error::Direct3D(FileError::InvalidOverride(message)))?;
             let content_overrides = crate::parse_content_files(content)?;
@@ -526,9 +530,17 @@ pub(crate) fn dispatch(
                     readback: target.into_iter().collect(),
                     variant: None,
                     state: state_override,
+                    image_compare: image_compare_options,
                 },
             )?;
             let comparison = &outcome.comparison;
+            if let Some(directory) = image_compare.diff_out.as_deref() {
+                let written =
+                    crate::replay_image::export_heatmaps(directory, &comparison.images, *force)?;
+                crate::note(format!("heatmaps {} files={written}", directory.display()));
+            }
+            let unresolved = comparison.differing.saturating_sub(comparison.tolerated);
+            let equivalent = comparison.identical || (comparison.differing > 0 && unresolved == 0);
             let selection = crate::content::Selection::flat();
             let mut image_line = None;
             let mut image_view = None;
@@ -584,16 +596,25 @@ pub(crate) fn dispatch(
                 );
             } else if comparison.identical {
                 text.push_str("compare identical\n");
+            } else if comparison.differing > 0 && unresolved == 0 {
+                text.push_str(&format!(
+                    "compare equivalent tolerated={} bytes={}\n",
+                    comparison.tolerated, comparison.bytes
+                ));
             } else {
                 text.push_str(&format!(
                     "compare differs bytes={} resources={}\n",
-                    comparison.differing,
+                    unresolved,
                     comparison.differing_resources.len()
                 ));
                 for id in &comparison.differing_resources {
                     text.push_str(&format!("compare resource #{id} differs\n"));
                 }
+                if comparison.tolerated > 0 {
+                    text.push_str(&format!("compare tolerated={}\n", comparison.tolerated));
+                }
             }
+            crate::replay_image::text(&mut text, &comparison.images);
             for line in &override_lines {
                 text.push_str(line);
             }
@@ -616,9 +637,9 @@ pub(crate) fn dispatch(
             for warning in &comparison.warnings {
                 text.push_str(&format!("warning {warning}\n"));
             }
-            if failure.is_none() && compare && !comparison.identical {
+            if failure.is_none() && compare && !equivalent {
                 failure = Some(Error::ReplayMismatch {
-                    differing: comparison.differing,
+                    differing: unresolved,
                     total: comparison.bytes,
                 });
             }
@@ -629,6 +650,8 @@ pub(crate) fn dispatch(
                     lampas_query::view::ReplayCompareState::Skipped
                 } else if comparison.identical {
                     lampas_query::view::ReplayCompareState::Identical
+                } else if comparison.differing > 0 && unresolved == 0 {
+                    lampas_query::view::ReplayCompareState::Equivalent
                 } else {
                     lampas_query::view::ReplayCompareState::Differs
                 };
@@ -650,7 +673,9 @@ pub(crate) fn dispatch(
                             first_difference: difference.first_difference,
                         })
                         .collect(),
-                );
+                )
+                .with_tolerated(comparison.tolerated)
+                .with_images(crate::replay_image::views(&comparison.images));
                 let mut warnings = comparison.warnings.clone();
                 if boundary.is_none() && !*no_compare && !override_lines.is_empty() {
                     let warning =

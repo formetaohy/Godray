@@ -161,7 +161,10 @@ fn direct3d_profile_text_renders_pass_nesting_and_share() {
         ),
         "{text}"
     );
-    assert!(text.contains("5 copy 20ns 15.4% - \"discard 2\""), "{text}");
+    assert!(
+        text.contains("5 copy 20ns 15.4% - \"discard #2\""),
+        "{text}"
+    );
 }
 
 #[test]
@@ -255,7 +258,7 @@ fn direct3d11_profile_text_renders_action_spans() {
         "{text}"
     );
     assert!(
-        text.contains("1 copy 40ns 40% - \"copy-resource 1 -> 2\""),
+        text.contains("1 copy 40ns 40% - \"copy-resource #1 -> #2\""),
         "{text}"
     );
     assert!(

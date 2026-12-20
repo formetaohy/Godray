@@ -42,6 +42,7 @@ pub struct Options {
     pub variant: Option<Variant>,
     pub overrides: crate::overrides::Overrides,
     pub state: lampas_model::StateOverride,
+    pub image_compare: Option<lampas_image::ImageCompareOptions>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -70,6 +71,7 @@ impl Default for Options {
             variant: None,
             overrides: crate::overrides::Overrides::default(),
             state: lampas_model::StateOverride::default(),
+            image_compare: None,
         }
     }
 }
@@ -80,6 +82,8 @@ pub struct Comparison {
     pub proven: bool,
     pub total_bytes: u64,
     pub differing_bytes: u64,
+    pub tolerated_bytes: u64,
+    pub images: Vec<lampas_image::ImageDifferenceRecord>,
     pub unreadable_bytes: u64,
     pub unverified_bytes: u64,
     pub unproven_bytes: u64,
@@ -98,6 +102,16 @@ pub struct Comparison {
     pub first_difference: Option<(ObjectId, u64)>,
     pub unordered: Vec<lampas_frame::UnorderedSpan>,
     pub differences: Vec<crate::verify::Difference>,
+}
+
+impl Comparison {
+    pub fn unresolved_differing(&self) -> u64 {
+        self.differing_bytes.saturating_sub(self.tolerated_bytes)
+    }
+
+    pub fn equivalent(&self) -> bool {
+        self.proven && self.unresolved_differing() == 0
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -295,7 +309,13 @@ fn finish_replay(
     }
     let mut comparison = match options.compare && !overrides_active && replayer.remaining.is_none()
     {
-        true => Some(replayer.verify_resources(capture, frame, &model, &unordered)?),
+        true => Some(replayer.verify_resources(
+            capture,
+            frame,
+            &model,
+            &unordered,
+            options.image_compare,
+        )?),
         false => None,
     };
     if let Some(comparison) = comparison.as_mut()
@@ -11898,6 +11918,7 @@ impl Replayer {
         frame: u32,
         model: &lampas_frame::Frame,
         unordered: &[lampas_frame::UnorderedSpan],
+        image_compare: Option<lampas_image::ImageCompareOptions>,
     ) -> Result<Comparison, Error> {
         let totals = crate::verify::run(
             &self.scene,
@@ -11910,6 +11931,7 @@ impl Replayer {
             self.patcher.relocated(),
             &self.nondeterministic,
             &self.frame_resources,
+            image_compare,
         )?;
         if totals.resources == 0
             && totals.unordered.is_empty()
@@ -11929,7 +11951,6 @@ impl Replayer {
             );
         }
         let proven = compared
-            && totals.differing == 0
             && totals.unreadable == 0
             && totals.unverified == 0
             && totals.unproven == 0
@@ -11941,6 +11962,8 @@ impl Replayer {
             proven,
             total_bytes: totals.compared,
             differing_bytes: totals.differing,
+            tolerated_bytes: totals.tolerated,
+            images: totals.images,
             unreadable_bytes: totals.unreadable,
             unverified_bytes: totals.unverified,
             unproven_bytes: totals.unproven,
