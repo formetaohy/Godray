@@ -763,3 +763,252 @@ fn direct3d11_sync_reports_tiled_barriers_with_filters_and_json() {
     let parsed: serde_json::Value = serde_json::from_str(&other_event.text).unwrap();
     assert!(parsed["operations"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn direct3d11_memory_cli_reports_footprints_and_limits() {
+    let directory = TempDir::new("memory");
+    let capture = directory.path().join("capture.lcap");
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+            feature_level: 0xb000,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    byte_width: 64,
+                    usage: 0,
+                    bind_flags: 0,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                    structure_byte_stride: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Texture2D(md::Texture2DDesc {
+                    width: 4,
+                    height: 4,
+                    mip_levels: 1,
+                    array_size: 1,
+                    format: 28,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    usage: 0,
+                    bind_flags: 0,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                    layout: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: Vec::new(),
+        },
+        md::Record::FrameEnd(1),
+    ];
+    d3d11::write(&capture, &records).unwrap();
+    let path = quoted(&capture);
+
+    let text = run_command(format!("memory {path}"));
+    assert_eq!(text.code, 0, "{}", text.text);
+    assert!(
+        text.text.contains(
+            "memory frame=1 resources=2 bytes=128B unknown=0 backed=0 backed_bytes=0B allocations=0 allocated=0B occupied=0B aliased=0B"
+        ),
+        "{}",
+        text.text
+    );
+    assert!(
+        text.text
+            .contains("resource 1 kind=buffer name=- bytes=64B placement=committed"),
+        "{}",
+        text.text
+    );
+    assert!(
+        text.text.contains(
+            "resource 2 kind=texture name=- bytes=64B format=R8G8B8A8_UNORM extent=4x4x1 placement=committed"
+        ),
+        "{}",
+        text.text
+    );
+
+    let json = run_command(format!("memory {path} --json"));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["totals"]["resources"], 2);
+    assert_eq!(parsed["totals"]["bytes"], 128);
+    assert_eq!(parsed["totals"]["allocations"], 0);
+    assert_eq!(parsed["resources"][0]["id"], 1);
+    assert_eq!(parsed["resources"][0]["placement"], "committed");
+    assert_eq!(parsed["resources"][1]["kind"], "texture");
+    assert_eq!(parsed["resources"][1]["bytes"], 64);
+    assert_eq!(parsed["resources"][1]["format"], "R8G8B8A8_UNORM");
+    assert_eq!(
+        parsed["resources"][1]["extent"],
+        serde_json::json!([4, 4, 1])
+    );
+
+    let limited = run_command(format!("memory {path} --limit 1 --json"));
+    assert_eq!(limited.code, 0, "{}", limited.text);
+    let parsed: serde_json::Value = serde_json::from_str(&limited.text).unwrap();
+    assert_eq!(parsed["totals"]["resources"], 2);
+    assert_eq!(parsed["resources"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["resources"][0]["id"], 1);
+
+    let missing = run_command(format!("memory {path} --frame 9"));
+    assert_eq!(missing.code, 1);
+    assert!(
+        missing.text.contains("frame 9 is missing"),
+        "{}",
+        missing.text
+    );
+}
+
+#[test]
+fn vulkan_memory_cli_reports_allocations_placements_and_json() {
+    use lampas_format::{ChunkSpool, Section, SectionKind, SpoolTarget};
+    use lampas_model::Record as VkRecord;
+    use lampas_model::vulkan::{Buffer, Memory, MemoryBinding, Object as VkObject};
+
+    let directory = TempDir::new("memory-vulkan");
+    let capture = directory.path().join("capture.lcap");
+    let target = SpoolTarget::beside(&capture);
+    let mut objects = ChunkSpool::new(&target);
+    let environment = VkRecord::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
+    for record in [
+        VkRecord::ObjectCreated {
+            id: id(10),
+            device: None,
+            name: "main".to_owned(),
+            object: Box::new(VkObject::Memory(Memory {
+                allocation_size: 4096,
+                memory_type_index: 0,
+                dedicated: None,
+                external: None,
+                device_address_alignment: None,
+                allocation_flags: 0,
+                device_mask: 0,
+            })),
+        },
+        VkRecord::ObjectCreated {
+            id: id(20),
+            device: None,
+            name: "vbo".to_owned(),
+            object: Box::new(VkObject::Buffer(Buffer {
+                size: 256,
+                usage: 0,
+                usage_flags2: false,
+                flags: 0,
+                sharing_mode: 0,
+                queue_families: Vec::new(),
+                external_handle_types: 0,
+                device_address_alignment: None,
+                memory: MemoryBinding {
+                    memory: Some(id(10)),
+                    offset: 64,
+                    size: 512,
+                },
+                memory_group: None,
+                video_profiles: Vec::new(),
+            })),
+        },
+    ] {
+        objects
+            .push(
+                record.chunk_id(),
+                record.category(),
+                &record.encode().unwrap(),
+            )
+            .unwrap();
+    }
+    let contents = ChunkSpool::new(&target);
+    let recordings = ChunkSpool::new(&target);
+    let mut frames = ChunkSpool::new(&target);
+    for record in [VkRecord::FrameBegin(1), VkRecord::FrameEnd(1)] {
+        frames
+            .push(
+                record.chunk_id(),
+                record.category(),
+                &record.encode().unwrap(),
+            )
+            .unwrap();
+    }
+    lampas_format::write(
+        &capture,
+        lampas_core::GraphicsApi::Vulkan,
+        &[
+            Section {
+                kind: SectionKind::Objects,
+                spool: &objects,
+            },
+            Section {
+                kind: SectionKind::Contents,
+                spool: &contents,
+            },
+            Section {
+                kind: SectionKind::Recordings,
+                spool: &recordings,
+            },
+            Section {
+                kind: SectionKind::Frames,
+                spool: &frames,
+            },
+        ],
+    )
+    .unwrap();
+    let path = quoted(&capture);
+
+    let text = run_command(format!("memory {path}"));
+    assert_eq!(text.code, 0, "{}", text.text);
+    assert!(
+        text.text.contains(
+            "memory frame=1 resources=1 bytes=512B unknown=0 backed=0 backed_bytes=0B allocations=1 allocated=4KiB occupied=512B aliased=0B"
+        ),
+        "{}",
+        text.text
+    );
+    assert!(
+        text.text.contains(
+            "allocation 10 kind=memory name=main bytes=4KiB memoryType=0 placed=1 assigned=512B occupied=512B aliased=0B unlocated=0 unlocated_bytes=0B"
+        ),
+        "{}",
+        text.text
+    );
+    assert!(
+        text.text.contains(
+            "resource 20 kind=buffer name=vbo bytes=512B placement=allocated heap=10 offset=64"
+        ),
+        "{}",
+        text.text
+    );
+
+    let json = run_command(format!("memory {path} --json"));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["totals"]["allocated_bytes"], 4096);
+    assert_eq!(parsed["totals"]["occupied_bytes"], 512);
+    assert_eq!(parsed["allocations"][0]["id"], 10);
+    assert_eq!(parsed["allocations"][0]["placed"], 1);
+    assert_eq!(parsed["resources"][0]["id"], 20);
+    assert_eq!(parsed["resources"][0]["heap"], 10);
+    assert_eq!(parsed["resources"][0]["offset"], 64);
+}

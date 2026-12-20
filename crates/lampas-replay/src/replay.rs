@@ -8795,7 +8795,7 @@ impl Replayer {
         );
         let (geometries, counts) = (
             self.scene.build_geometry_infos(&build.geometries)?,
-            build.ranges.counts(),
+            build.max_primitive_counts(),
         );
         let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(kind)
@@ -12689,7 +12689,7 @@ fn record_acceleration_build(
         crate::acceleration::build_acceleration_structure_kind(build) as i32,
     );
     let geometries = scene.build_geometry_infos(&build.geometries)?;
-    let counts = build.ranges.counts();
+    let counts = build.max_primitive_counts();
     let source = match build.source {
         Some(source) => scene.acceleration_structure(source)?.handle,
         None => vk::AccelerationStructureKHR::null(),
@@ -12714,9 +12714,14 @@ fn record_acceleration_build(
     });
     match &build.ranges {
         BuildRanges::Direct(ranges) => {
+            let dense = build
+                .geometries
+                .iter()
+                .any(lampas_model::vulkan::BuildGeometry::is_dense_geometry_format);
             if kind.as_raw()
                 == lampas_model::vulkan::acceleration::ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR
                     as i32
+                || dense
             {
                 let ranges: [*const vk::AccelerationStructureBuildRangeInfoKHR; 1] =
                     [std::ptr::null()];
@@ -12892,7 +12897,7 @@ pub(crate) fn build_scratch_size(
         crate::acceleration::build_acceleration_structure_kind(build) as i32,
     );
     let geometries = scene.build_geometry_infos(&build.geometries)?;
-    let counts = build.ranges.counts();
+    let counts = build.max_primitive_counts();
     let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
         .ty(kind)
         .flags(vk::BuildAccelerationStructureFlagsKHR::from_raw(

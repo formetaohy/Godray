@@ -854,6 +854,9 @@ pub fn acceleration_structure_geometry(value: u32) -> Option<&'static str> {
         0 => Some("TRIANGLES"),
         1 => Some("AABBS"),
         2 => Some("INSTANCES"),
+        1_000_429_004 => Some("SPHERES_NV"),
+        1_000_429_005 => Some("LINEAR_SWEPT_SPHERES_NV"),
+        1_000_478_000 => Some("DENSE_GEOMETRY_FORMAT_TRIANGLES_AMDX"),
         1_000_623_000 => Some("MICROMAP"),
         _ => None,
     }

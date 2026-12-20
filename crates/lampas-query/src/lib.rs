@@ -2,12 +2,14 @@ pub mod acceleration;
 pub mod adapter;
 pub mod buffer;
 pub mod constants;
+pub mod dense_geometry;
 pub mod diagnostics;
 pub mod event;
 pub mod flow;
 pub mod frame;
 pub mod geometry;
 pub mod history;
+pub mod memory;
 pub mod reflection;
 mod serde_support;
 pub mod statistics;
@@ -34,6 +36,7 @@ pub use history::{
     HistorySampleChange, HistorySnapshot, HistoryTests, HistoryVariantResult, HistoryWriter,
     QueryError, history,
 };
+pub use memory::{MemoryAllocation, MemoryPlacement, MemoryReport, MemoryResource, MemoryTotals};
 pub use statistics::{BufferStatistics, Statistics, StatisticsData, buffer_statistics};
 pub use sync::{SyncDiagnostic, SyncFilter, SyncOperation, SyncReport};
 pub use timing::{

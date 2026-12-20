@@ -411,5 +411,13 @@ pub fn note_geometry_resources(
                 }
             }
         }
+        lampas_model::vulkan::BuildGeometry::DenseGeometryFormatTriangles {
+            compressed_data,
+            ..
+        } => {
+            if !compressed_data.buffer.is_none() {
+                state.use_resource(compressed_data.buffer);
+            }
+        }
     }
 }

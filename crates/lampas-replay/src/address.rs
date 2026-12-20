@@ -114,6 +114,19 @@ pub struct AccelerationStructureGeometrySpheresDataNv {
 }
 
 #[repr(C)]
+pub struct AccelerationStructureDenseGeometryFormatTrianglesDataAmdx {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub compressed_data: vk::DeviceAddress,
+    pub data_size: vk::DeviceSize,
+    pub num_triangles: u32,
+    pub num_vertices: u32,
+    pub max_primitive_index: u32,
+    pub max_geometry_index: u32,
+    pub format: i32,
+}
+
+#[repr(C)]
 pub struct AccelerationStructureGeometryLinearSweptSpheresDataNv {
     pub s_type: i32,
     pub p_next: *const c_void,

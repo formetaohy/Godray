@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::acceleration::{
-    AabbGeometryInput, AddressRange, BufferSlice, BufferStride, Contents, GeometryInput,
-    IndexBuffer, IndexFormat, Input, InstanceLayout, InstancesInput,
-    LinearSweptSpheresGeometryInput, OmmLinkage, Scene, SpheresGeometryInput, StructureInput,
-    StructureKey, StructureKind, TransformLayout, TriangleGeometryInput,
+    AabbGeometryInput, AddressRange, BufferSlice, BufferStride, Contents,
+    DenseGeometryFormatTrianglesGeometryInput, GeometryInput, IndexBuffer, IndexFormat, Input,
+    InstanceLayout, InstancesInput, LinearSweptSpheresGeometryInput, OmmLinkage, Scene,
+    SpheresGeometryInput, StructureInput, StructureKey, StructureKind, TransformLayout,
+    TriangleGeometryInput,
 };
 use lampas_core::ObjectId;
 use lampas_frame::{Capture, Frame};
@@ -196,6 +197,32 @@ fn structure_input(
     let mut geometries = Vec::new();
     let mut instances = None;
     for (index, geometry) in build.geometries.iter().enumerate() {
+        if let BuildGeometry::DenseGeometryFormatTriangles {
+            flags,
+            compressed_data,
+            data_size,
+            num_triangles,
+            num_vertices,
+            max_primitive_index,
+            max_geometry_index,
+            format,
+        } = geometry
+            && kind == StructureKind::BottomLevel
+        {
+            geometries.push(GeometryInput::DenseGeometryFormatTriangles(
+                DenseGeometryFormatTrianglesGeometryInput {
+                    flags: *flags,
+                    compressed_data: buffer_slice(*compressed_data),
+                    data_size: *data_size,
+                    num_triangles: *num_triangles,
+                    num_vertices: *num_vertices,
+                    max_primitive_index: *max_primitive_index,
+                    max_geometry_index: *max_geometry_index,
+                    format: *format,
+                },
+            ));
+            continue;
+        }
         let range = build_range(build, index)?;
         match geometry {
             BuildGeometry::Triangles {
@@ -1312,5 +1339,128 @@ mod tests {
         );
         assert!(report.contains("structure 5 offset 0 kind top"), "{report}");
         assert!(report.contains("instance 0 blas 4@0"), "{report}");
+    }
+
+    #[test]
+    fn vulkan_scene_decodes_dense_geometry_format_triangles() {
+        let mut capture = FrameCapture::blank(GraphicsApi::Vulkan);
+        capture
+            .objects
+            .insert(ObjectId::from_raw(1), None, String::new(), buffer(256));
+        capture.objects.insert(
+            ObjectId::from_raw(4),
+            None,
+            String::new(),
+            Object::AccelerationStructure(AccelerationStructure {
+                kind: 1,
+                flags: 0,
+                size: 1024,
+                device_address: 0x9000,
+                backing: None,
+                backing_offset: 0,
+                nv: None,
+            }),
+        );
+        let resource = ObjectId::from_raw(1);
+        let hex = concat!(
+            "0610c20e7ffeffff33ffffff030000006400000000a000a05005820100000000",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "000000000000000000000000000000000000000000000000000000000000007c",
+            "060840068000000073000000a30000000a00002044332211810c10f000100000",
+            "000000000000000000000000000001d007000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        );
+        let data = hex
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        let mut entry = lampas_frame::capture::ResourceContent::default();
+        entry.insert(ContentSnapshot {
+            stage: lampas_model::ContentStage::End,
+            layouts: Vec::new(),
+            content: Content::Buffer {
+                buffer: resource,
+                data,
+            },
+            completeness: Completeness::complete(),
+        });
+        capture.contents.insert((0, resource), entry);
+        let recording = 2u32;
+        capture.seed_commands(
+            recording,
+            ObjectId::from_raw(100),
+            vec![Command::BuildAccelerationStructures {
+                builds: vec![mv::AccelerationStructureBuild {
+                    destination: ObjectId::from_raw(4),
+                    source: None,
+                    ty: 1,
+                    flags: 0,
+                    mode: 0,
+                    geometries: vec![BuildGeometry::DenseGeometryFormatTriangles {
+                        flags: 1,
+                        compressed_data: VulkanSlice {
+                            buffer: resource,
+                            offset: 0,
+                        },
+                        data_size: 256,
+                        num_triangles: 4,
+                        num_vertices: 8,
+                        max_primitive_index: 102,
+                        max_geometry_index: 1000,
+                        format: 0,
+                    }],
+                    ranges: BuildRanges::Direct(vec![BuildRange::default()]),
+                    scratch: VulkanSlice {
+                        buffer: ObjectId::NONE,
+                        offset: 0,
+                    },
+                }],
+            }],
+        );
+        capture.frame_ops.push(FrameOp::Submit(Submission {
+            sequence: 1,
+            queue: 0,
+            frame_index: 0,
+            descriptor_sequence: 0,
+            kind: SubmissionKind::Submit,
+            command_buffer_device_masks: Vec::new(),
+            command_buffers: vec![Recording {
+                buffer: ObjectId::from_raw(100),
+                recording,
+            }],
+            waits: Vec::new(),
+            signals: Vec::new(),
+            fence: ObjectId::NONE,
+        }));
+        let frame = Frame::build(&capture, 0).unwrap();
+        let scene = scene(&capture, &frame).unwrap();
+        assert_eq!(scene.structures.len(), 1);
+        let structure = &scene.structures[0];
+        assert_eq!(structure.geometries[0].primitive_count(), 4);
+        assert_eq!(structure.geometries[0].triangles().len(), 4);
+        assert_eq!(
+            structure.geometries[0].triangles()[2].vertices[2],
+            [0.0, 7.0, 1.0]
+        );
+        let report = crate::adapter::acceleration::report(&scene, Selection::default());
+        assert!(
+            report.contains(
+                "geometry 0 dense-geometry-format-triangles flags 1 primitives 4 data 1@0 data-size 256 vertices 8 max-primitive-index 102 max-geometry-index 1000 format DGF1 decoded 4"
+            ),
+            "{report}"
+        );
+        let view = crate::view::AccelerationView::new(&scene, Selection::default());
+        let json = serde_json::to_value(&view).unwrap();
+        let geometry = &json["structures"][0]["geometry"][0];
+        assert_eq!(geometry["kind"], "dense-geometry-format-triangles");
+        assert_eq!(geometry["primitives"], 4);
+        assert_eq!(geometry["data_size"], 256);
+        assert_eq!(geometry["format"], "DGF1");
+        assert_eq!(geometry["decoded"], 4);
     }
 }

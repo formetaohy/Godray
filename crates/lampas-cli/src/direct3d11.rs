@@ -1193,7 +1193,8 @@ pub(crate) fn dispatch(
         | Command::Flow { .. }
         | Command::Buffer(_)
         | Command::Diagnostics { .. }
-        | Command::Sync { .. } => Ok(None),
+        | Command::Sync { .. }
+        | Command::Memory { .. } => Ok(None),
     }
 }
 

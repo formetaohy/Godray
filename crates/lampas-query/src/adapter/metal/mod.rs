@@ -2,6 +2,7 @@ pub mod acceleration;
 pub mod access;
 pub mod constants;
 pub mod diagnostics;
+pub mod memory;
 pub mod meshgeom;
 pub mod model;
 pub mod reflection;
@@ -14,6 +15,7 @@ pub use constants::{
     constants_report, constants_report_with_dynamic, constants_text, constants_text_with_dynamic,
 };
 pub use diagnostics::diagnostics_report;
+pub use memory::memory_report;
 pub use model::command_description;
 pub use reflection::reflection_text;
 pub use report::*;

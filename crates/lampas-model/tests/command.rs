@@ -2211,6 +2211,80 @@ fn linear_swept_sphere_geometries_round_trip() {
 }
 
 #[test]
+fn dense_geometry_format_triangles_geometries_round_trip() {
+    let max_geometry_index = 1000;
+    let build = AccelerationStructureBuild {
+        destination: ObjectId::from_raw(61),
+        source: None,
+        ty: 1,
+        flags: 1,
+        mode: 0,
+        geometries: vec![BuildGeometry::DenseGeometryFormatTriangles {
+            flags: 2,
+            compressed_data: BufferSlice {
+                buffer: ObjectId::from_raw(64),
+                offset: 128,
+            },
+            data_size: 256,
+            num_triangles: 4,
+            num_vertices: 8,
+            max_primitive_index: 102,
+            max_geometry_index,
+            format: 0,
+        }],
+        ranges: BuildRanges::Direct(vec![BuildRange::default()]),
+        scratch: BufferSlice {
+            buffer: ObjectId::from_raw(67),
+            offset: 0,
+        },
+    };
+    let mut writer = Writer::new();
+    writer.u8(tag::BUILD_ACCELERATION_STRUCTURES);
+    writer.count(1).unwrap();
+    writer.u32(build.destination.raw());
+    writer.bool(false);
+    writer.u32(build.ty);
+    writer.u32(build.flags);
+    writer.u32(build.mode);
+    writer.count(build.geometries.len()).unwrap();
+    for geometry in &build.geometries {
+        lampas_model::vulkan::command::put_geometry(&mut writer, geometry).unwrap();
+    }
+    lampas_model::vulkan::command::put_buffer_slice(&mut writer, &build.scratch);
+    lampas_model::vulkan::command::put_build_ranges(&mut writer, &build.ranges).unwrap();
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    let command = Command::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    let Command::BuildAccelerationStructures { builds } = command else {
+        panic!("unexpected command {command:?}");
+    };
+    let BuildGeometry::DenseGeometryFormatTriangles {
+        flags,
+        compressed_data,
+        data_size,
+        num_triangles,
+        num_vertices,
+        max_primitive_index,
+        max_geometry_index: decoded_max_geometry_index,
+        format,
+    } = &builds[0].geometries[0]
+    else {
+        panic!("expected dense geometry format triangles geometry");
+    };
+    assert_eq!(*flags, 2);
+    assert_eq!(compressed_data.buffer, ObjectId::from_raw(64));
+    assert_eq!(compressed_data.offset, 128);
+    assert_eq!(*data_size, 256);
+    assert_eq!(*num_triangles, 4);
+    assert_eq!(*num_vertices, 8);
+    assert_eq!(*max_primitive_index, 102);
+    assert_eq!(*decoded_max_geometry_index, 1000);
+    assert_eq!(*format, 0);
+    assert_eq!(builds[0].max_primitive_counts(), vec![4]);
+}
+
+#[test]
 fn host_acceleration_events_round_trip() {
     use lampas_model::vulkan::HostSerializedStructure;
 

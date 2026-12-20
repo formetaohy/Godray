@@ -988,6 +988,19 @@ enum Command {
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
     },
+    #[command(about = "Summarize captured resource memory footprints, heaps and aliasing")]
+    Memory {
+        #[command(flatten)]
+        frame: FrameArg,
+        capture: PathBuf,
+        #[arg(
+            long,
+            help = "Keep only the largest N resources and allocations; totals still cover the whole capture"
+        )]
+        limit: Option<usize>,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
     #[command(about = "Show which events read or write a resource")]
     Usage {
         #[command(flatten)]
@@ -1774,6 +1787,7 @@ impl Command {
             | Self::Draw { frame, .. }
             | Self::Stack { frame, .. }
             | Self::Resources { frame, .. }
+            | Self::Memory { frame, .. }
             | Self::Usage { frame, .. }
             | Self::Flow { frame, .. }
             | Self::Sync { frame, .. }
@@ -2724,6 +2738,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         )?,
         Command::Annotations { .. } | Command::Annotate { .. } => {
             unreachable!("annotations dispatch before backend adapters")
+        }
+        Command::Memory { .. } => {
+            unreachable!("memory dispatch before backend adapters")
         }
         Command::Databases { capture, .. } => {
             let api = lampas_format::RawFile::open(&capture)?.api;

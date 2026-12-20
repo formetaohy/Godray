@@ -333,6 +333,39 @@ fn lss_build_geometry(
     })
 }
 
+fn dense_geometry_format_triangles_build_geometry(
+    geometry: &vk::AccelerationStructureGeometryKHR<'_>,
+) -> Option<BuildGeometry> {
+    let data_type = lampas_model::vulkan::acceleration::STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DENSE_GEOMETRY_FORMAT_TRIANGLES_DATA_AMDX;
+    let pointer = chain_single::<
+        crate::address::AccelerationStructureDenseGeometryFormatTrianglesDataAmdx,
+    >(geometry, data_type, "dense geometry format triangles")?;
+    let data = unsafe { &*pointer };
+    if !data.p_next.is_null() {
+        state::blocker_now(
+            "an acceleration structure dense geometry format triangles data structure carried pNext structures, which lampas does not model"
+                .to_owned(),
+        );
+    }
+    Some(BuildGeometry::DenseGeometryFormatTriangles {
+        flags: geometry.flags.as_raw(),
+        compressed_data: buffer_slice(
+            data.compressed_data,
+            "acceleration structure dense geometry format triangles data",
+        )
+        .unwrap_or(BufferSlice {
+            buffer: ObjectId::NONE,
+            offset: 0,
+        }),
+        data_size: data.data_size,
+        num_triangles: data.num_triangles,
+        num_vertices: data.num_vertices,
+        max_primitive_index: data.max_primitive_index,
+        max_geometry_index: data.max_geometry_index,
+        format: data.format as u32,
+    })
+}
+
 fn build_geometry(geometry: &vk::AccelerationStructureGeometryKHR<'_>) -> Option<BuildGeometry> {
     let flags = geometry.flags.as_raw();
     let geometry_type = geometry.geometry_type.as_raw() as u32;
@@ -344,6 +377,11 @@ fn build_geometry(geometry: &vk::AccelerationStructureGeometryKHR<'_>) -> Option
     }
     if geometry_type == lampas_model::vulkan::acceleration::GEOMETRY_TYPE_LINEAR_SWEPT_SPHERES_NV {
         return lss_build_geometry(geometry);
+    }
+    if geometry_type
+        == lampas_model::vulkan::acceleration::GEOMETRY_TYPE_DENSE_GEOMETRY_FORMAT_TRIANGLES_AMDX
+    {
+        return dense_geometry_format_triangles_build_geometry(geometry);
     }
     if !geometry.p_next.is_null() {
         state::blocker_now(
@@ -602,9 +640,14 @@ pub fn build_acceleration_structures(
                 .copied()
                 .unwrap_or(std::ptr::null());
             let mut build = acceleration_structure_build(info);
+            let dense = build
+                .geometries
+                .iter()
+                .any(BuildGeometry::is_dense_geometry_format);
             let ranges = if info.ty.as_raw()
                 == lampas_model::vulkan::acceleration::ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR
                     as i32
+                || dense
             {
                 vec![BuildRange::default(); info.geometry_count as usize]
             } else if range.is_null() {

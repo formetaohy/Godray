@@ -166,6 +166,25 @@ pub fn layout(desc: &ResourceDesc, subresource: u32) -> Result<SubresourceWriteL
     })
 }
 
+pub fn content_size(desc: &ResourceDesc) -> Result<u64, String> {
+    if desc.sample_count() > 1 {
+        return Ok(crate::layout::msaa_layout(desc)?.total_bytes);
+    }
+    let count = desc.subresource_count();
+    let mut total = 0u64;
+    for subresource in 0..count {
+        let layout = layout(desc, subresource)?;
+        let len = u64::from(layout.row_bytes)
+            .checked_mul(u64::from(layout.rows))
+            .and_then(|value| value.checked_mul(u64::from(layout.depth)))
+            .ok_or_else(|| "Direct3D 12 subresource size overflow".to_owned())?;
+        total = total
+            .checked_add(len)
+            .ok_or_else(|| "Direct3D 12 texture size overflow".to_owned())?;
+    }
+    Ok(total)
+}
+
 pub fn content_ranges(desc: &ResourceDesc) -> Option<Vec<ContentRange>> {
     if !matches!(desc.kind, ResourceKind::Texture(_)) {
         return None;

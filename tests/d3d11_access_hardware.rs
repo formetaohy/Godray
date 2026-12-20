@@ -169,6 +169,13 @@ fn dynamic_shader_access_traces_direct3d11_resources_hardware() {
     }
     drop(target);
     run_ok(&registry, &["validate", &capture_arg], "capture validation");
+    let memory = run_ok(&registry, &["memory", &capture_arg, "--json"], "memory");
+    let memory: serde_json::Value = serde_json::from_str(&memory).unwrap();
+    assert!(
+        memory["totals"]["resources"].as_u64().unwrap() > 0
+            && memory["totals"]["bytes"].as_u64().unwrap() > 0,
+        "memory misses captured resources:\n{memory}"
+    );
     let capture =
         lampas_direct3d::d3d11::Capture::load(&capture_path, lampas_format::Verification::Complete)
             .unwrap_or_else(|error| panic!("access capture load failed: {error}"));

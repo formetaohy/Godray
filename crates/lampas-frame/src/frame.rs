@@ -8472,6 +8472,12 @@ fn geometry_buffers(geometry: &BuildGeometry) -> Vec<BufferSlice> {
             .flatten()
             .filter(|slice| !slice.buffer.is_none())
             .collect(),
+        BuildGeometry::DenseGeometryFormatTriangles {
+            compressed_data, ..
+        } => (!compressed_data.buffer.is_none())
+            .then_some(*compressed_data)
+            .into_iter()
+            .collect(),
     }
 }
 

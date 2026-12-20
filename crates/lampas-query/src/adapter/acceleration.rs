@@ -201,6 +201,22 @@ pub fn report(scene: &Scene, selection: Selection) -> String {
                         spheres.keyframes.len(),
                     );
                 }
+                Geometry::DenseGeometryFormatTriangles(triangles) => {
+                    let _ = writeln!(
+                        out,
+                        "geometry {index} dense-geometry-format-triangles flags {} primitives {} data {}@{} data-size {} vertices {} max-primitive-index {} max-geometry-index {} format {} decoded {}",
+                        triangles.flags,
+                        triangles.num_triangles,
+                        triangles.compressed_data.buffer.raw(),
+                        triangles.compressed_data.offset,
+                        triangles.data_size,
+                        triangles.num_vertices,
+                        triangles.max_primitive_index,
+                        triangles.max_geometry_index,
+                        crate::acceleration::dense_geometry_format_name(triangles.format),
+                        triangles.triangles().len(),
+                    );
+                }
                 Geometry::Unsupported {
                     kind,
                     primitive_count,

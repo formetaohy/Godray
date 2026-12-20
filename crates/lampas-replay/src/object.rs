@@ -569,6 +569,9 @@ pub struct Scene {
     pub geometry_lss: std::cell::RefCell<
         Vec<Box<crate::address::AccelerationStructureGeometryLinearSweptSpheresDataNv>>,
     >,
+    pub geometry_dense: std::cell::RefCell<
+        Vec<Box<crate::address::AccelerationStructureDenseGeometryFormatTrianglesDataAmdx>>,
+    >,
     pub ray_tracing_pipelines: HashMap<ObjectId, vk::Pipeline>,
     pub ray_tracing_handles: HashMap<ObjectId, RayTracingHandles>,
     pub image_view_handles: BTreeMap<ImageViewHandleKey, u64>,
@@ -824,6 +827,7 @@ impl Scene {
             micromap_usage_counts: std::cell::RefCell::new(Vec::new()),
             geometry_spheres: std::cell::RefCell::new(Vec::new()),
             geometry_lss: std::cell::RefCell::new(Vec::new()),
+            geometry_dense: std::cell::RefCell::new(Vec::new()),
             ray_tracing_pipelines: HashMap::new(),
             ray_tracing_handles: HashMap::new(),
             image_view_handles: BTreeMap::new(),
@@ -2479,7 +2483,8 @@ impl Scene {
                 lampas_model::vulkan::BuildGeometry::Instances { .. } => {}
                 lampas_model::vulkan::BuildGeometry::Micromap { .. }
                 | lampas_model::vulkan::BuildGeometry::Spheres { .. }
-                | lampas_model::vulkan::BuildGeometry::LinearSweptSpheres { .. } => {}
+                | lampas_model::vulkan::BuildGeometry::LinearSweptSpheres { .. }
+                | lampas_model::vulkan::BuildGeometry::DenseGeometryFormatTriangles { .. } => {}
             }
         }
         Ok(result)
@@ -2765,7 +2770,7 @@ impl Scene {
                     crate::acceleration::build_acceleration_structure_kind(build) as i32,
                 );
                 let geometries = self.build_geometry_infos(&build.geometries)?;
-                let counts = build.ranges.counts();
+                let counts = build.max_primitive_counts();
                 let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
                     .ty(kind)
                     .flags(vk::BuildAccelerationStructureFlagsKHR::from_raw(
@@ -3034,6 +3039,49 @@ impl Scene {
                     .flags(vk::GeometryFlagsKHR::from_raw(*flags))
                     .geometry_type(vk::GeometryTypeKHR::from_raw(
                         lampas_model::vulkan::acceleration::GEOMETRY_TYPE_LINEAR_SWEPT_SPHERES_NV
+                            as i32,
+                    ));
+                info.p_next = pointer.cast_const().cast();
+            }
+            BuildGeometry::DenseGeometryFormatTriangles {
+                flags,
+                compressed_data,
+                data_size,
+                num_triangles,
+                num_vertices,
+                max_primitive_index,
+                max_geometry_index,
+                format,
+            } => {
+                let compressed_address = if compressed_data.buffer.is_none() {
+                    0
+                } else {
+                    self.slice_address(compressed_data)?
+                };
+                let data =
+                    crate::address::AccelerationStructureDenseGeometryFormatTrianglesDataAmdx {
+                        s_type: lampas_model::vulkan::acceleration::STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DENSE_GEOMETRY_FORMAT_TRIANGLES_DATA_AMDX,
+                        p_next: std::ptr::null(),
+                        compressed_data: compressed_address,
+                        data_size: *data_size,
+                        num_triangles: *num_triangles,
+                        num_vertices: *num_vertices,
+                        max_primitive_index: *max_primitive_index,
+                        max_geometry_index: *max_geometry_index,
+                        format: *format as i32,
+                    };
+                let mut storage = self.geometry_dense.borrow_mut();
+                storage.push(Box::new(data));
+                let pointer = storage
+                    .last_mut()
+                    .expect("dense geometry format triangles data was just pushed")
+                    .as_mut()
+                    as *mut crate::address::AccelerationStructureDenseGeometryFormatTrianglesDataAmdx;
+                drop(storage);
+                info = info
+                    .flags(vk::GeometryFlagsKHR::from_raw(*flags))
+                    .geometry_type(vk::GeometryTypeKHR::from_raw(
+                        lampas_model::vulkan::acceleration::GEOMETRY_TYPE_DENSE_GEOMETRY_FORMAT_TRIANGLES_AMDX
                             as i32,
                     ));
                 info.p_next = pointer.cast_const().cast();

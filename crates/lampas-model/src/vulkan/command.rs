@@ -484,6 +484,22 @@ pub enum BuildGeometry {
         indexing_mode: u32,
         end_caps_mode: u32,
     },
+    DenseGeometryFormatTriangles {
+        flags: u32,
+        compressed_data: BufferSlice,
+        data_size: u64,
+        num_triangles: u32,
+        num_vertices: u32,
+        max_primitive_index: u32,
+        max_geometry_index: u32,
+        format: u32,
+    },
+}
+
+impl BuildGeometry {
+    pub const fn is_dense_geometry_format(&self) -> bool {
+        matches!(self, Self::DenseGeometryFormatTriangles { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -548,6 +564,27 @@ pub struct AccelerationStructureBuild {
     pub geometries: Vec<BuildGeometry>,
     pub ranges: BuildRanges,
     pub scratch: BufferSlice,
+}
+
+impl AccelerationStructureBuild {
+    pub fn max_primitive_counts(&self) -> Vec<u32> {
+        self.geometries
+            .iter()
+            .enumerate()
+            .map(|(index, geometry)| match geometry {
+                BuildGeometry::DenseGeometryFormatTriangles { num_triangles, .. } => *num_triangles,
+                _ => match &self.ranges {
+                    BuildRanges::Direct(ranges) => {
+                        ranges.get(index).map_or(0, |range| range.primitive_count)
+                    }
+                    BuildRanges::Indirect {
+                        max_primitive_counts,
+                        ..
+                    } => max_primitive_counts.get(index).copied().unwrap_or(0),
+                },
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2314,6 +2351,26 @@ pub fn put_geometry(writer: &mut Writer, geometry: &BuildGeometry) -> Result<()>
             writer.u32(*indexing_mode);
             writer.u32(*end_caps_mode);
         }
+        BuildGeometry::DenseGeometryFormatTriangles {
+            flags,
+            compressed_data,
+            data_size,
+            num_triangles,
+            num_vertices,
+            max_primitive_index,
+            max_geometry_index,
+            format,
+        } => {
+            writer.u8(6);
+            writer.u32(*flags);
+            put_buffer_slice(writer, compressed_data);
+            writer.u64(*data_size);
+            writer.u32(*num_triangles);
+            writer.u32(*num_vertices);
+            writer.u32(*max_primitive_index);
+            writer.u32(*max_geometry_index);
+            writer.u32(*format);
+        }
     }
     Ok(())
 }
@@ -2376,6 +2433,16 @@ pub(crate) fn get_geometry(reader: &mut Reader<'_>) -> Result<BuildGeometry> {
             index_stride: reader.u64()?,
             indexing_mode: reader.u32()?,
             end_caps_mode: reader.u32()?,
+        },
+        6 => BuildGeometry::DenseGeometryFormatTriangles {
+            flags: reader.u32()?,
+            compressed_data: get_buffer_slice(reader)?,
+            data_size: reader.u64()?,
+            num_triangles: reader.u32()?,
+            num_vertices: reader.u32()?,
+            max_primitive_index: reader.u32()?,
+            max_geometry_index: reader.u32()?,
+            format: reader.u32()?,
         },
         value => {
             return Err(Error::UnknownTag {

@@ -184,6 +184,38 @@ fn sync(
     Ok(report.filtered(filter))
 }
 
+fn memory(
+    capture: &Path,
+    frame: Option<u32>,
+    session: &mut crate::session::Session,
+) -> Result<lampas_query::MemoryReport, Error> {
+    match capture_api(capture)? {
+        GraphicsApi::Vulkan => {
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, frame)?;
+            let data = entry.borrow();
+            Ok(lampas_query::adapter::vulkan::memory_report(&data, index))
+        }
+        GraphicsApi::Direct3D12 => {
+            let data = session.direct3d(capture)?;
+            let index = data.select_frame(frame)?;
+            Ok(lampas_query::adapter::direct3d::memory_report(&data, index))
+        }
+        GraphicsApi::Direct3D11 => {
+            let data = session.direct3d11(capture)?;
+            let index = data.select_frame(frame)?;
+            Ok(lampas_query::adapter::direct3d11::memory_report(
+                &data, index,
+            ))
+        }
+        GraphicsApi::Metal => {
+            let data = session.metal(capture)?;
+            let index = data.select_frame(frame)?;
+            Ok(lampas_query::adapter::metal::memory_report(&data, index))
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct ContentCaptureView {
     captured: u32,
@@ -1362,6 +1394,22 @@ pub(crate) fn dispatch(
         } if *emit_json => {
             let view = resources_view(capture, frame, kind.as_deref(), *event, session)?;
             Ok(Some(json(&view)?))
+        }
+        Command::Memory {
+            capture,
+            limit,
+            json: emit_json,
+            ..
+        } => {
+            let mut report = memory(capture, frame, session)?;
+            if let Some(limit) = *limit {
+                report = report.limited(limit);
+            }
+            if *emit_json {
+                Ok(Some(json(&report)?))
+            } else {
+                Ok(Some(report.text()))
+            }
         }
         Command::Usage {
             capture,

@@ -2403,6 +2403,13 @@ pub(crate) fn collect_geometry_resources(
                 }
             }
         }
+        BuildGeometry::DenseGeometryFormatTriangles {
+            compressed_data, ..
+        } => {
+            if !compressed_data.buffer.is_none() {
+                used.push(compressed_data.buffer);
+            }
+        }
     }
 }
 

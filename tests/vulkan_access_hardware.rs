@@ -254,6 +254,18 @@ fn dynamic_shader_access_traces_descriptor_arrays_and_device_addresses_hardware(
     }
     drop(target);
     run_ok(&registry, &["validate", &capture_arg], "capture validation");
+    let memory = run_ok(&registry, &["memory", &capture_arg, "--json"], "memory");
+    let memory: serde_json::Value = serde_json::from_str(&memory).unwrap();
+    assert!(
+        memory["totals"]["resources"].as_u64().unwrap() > 0
+            && memory["totals"]["bytes"].as_u64().unwrap() > 0,
+        "memory misses captured resources:\n{memory}"
+    );
+    assert!(
+        memory["totals"]["allocations"].as_u64().unwrap() > 0
+            && memory["totals"]["occupied_bytes"].as_u64().unwrap() > 0,
+        "memory misses captured allocations:\n{memory}"
+    );
     let sync = run_ok(&registry, &["sync", &capture_arg, "--json"], "sync");
     let parsed: serde_json::Value = serde_json::from_str(&sync).unwrap();
     assert!(

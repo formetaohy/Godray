@@ -1,8 +1,9 @@
 use serde::Serialize;
 
 use crate::acceleration::{
-    Aabbs, BufferSlice, BufferStride, Geometry, IndexBuffer, Instance, InstanceMotion,
-    LinearSweptSpheres, OmmLinkage, Scene, Spheres, Structure, StructureKey, Triangles,
+    Aabbs, BufferSlice, BufferStride, DenseGeometryFormatTriangles, Geometry, IndexBuffer,
+    Instance, InstanceMotion, LinearSweptSpheres, OmmLinkage, Scene, Spheres, Structure,
+    StructureKey, Triangles,
 };
 use crate::adapter::acceleration::Selection;
 
@@ -131,6 +132,18 @@ pub struct AccelerationGeometryView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_caps_mode: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<AccelerationSliceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_vertices: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_primitive_index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_geometry_index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub decoded: Option<u64>,
 }
 
@@ -168,6 +181,12 @@ impl AccelerationGeometryView {
             index_stride: None,
             indexing_mode: None,
             end_caps_mode: None,
+            data: None,
+            data_size: None,
+            num_vertices: None,
+            max_primitive_index: None,
+            max_geometry_index: None,
+            format: None,
             decoded: None,
         }
     }
@@ -195,6 +214,12 @@ impl AccelerationGeometryView {
             index_stride: None,
             indexing_mode: None,
             end_caps_mode: None,
+            data: None,
+            data_size: None,
+            num_vertices: None,
+            max_primitive_index: None,
+            max_geometry_index: None,
+            format: None,
             decoded: None,
         }
     }
@@ -221,6 +246,12 @@ impl AccelerationGeometryView {
             index_stride: Some(spheres.index_stride),
             indexing_mode: None,
             end_caps_mode: None,
+            data: None,
+            data_size: None,
+            num_vertices: None,
+            max_primitive_index: None,
+            max_geometry_index: None,
+            format: None,
             decoded: None,
         }
     }
@@ -251,7 +282,50 @@ impl AccelerationGeometryView {
             end_caps_mode: Some(crate::acceleration::lss_end_caps_mode_name(
                 spheres.end_caps_mode,
             )),
+            data: None,
+            data_size: None,
+            num_vertices: None,
+            max_primitive_index: None,
+            max_geometry_index: None,
+            format: None,
             decoded: None,
+        }
+    }
+
+    fn dense_geometry_format_triangles(
+        index: usize,
+        triangles: &DenseGeometryFormatTriangles,
+    ) -> Self {
+        Self {
+            index,
+            kind: "dense-geometry-format-triangles".to_owned(),
+            flags: triangles.flags,
+            primitives: u64::from(triangles.num_triangles),
+            vertices: None,
+            vertex_format: None,
+            stride: None,
+            indices: None,
+            primitive_offset: None,
+            first_vertex: None,
+            transform: None,
+            indirect: None,
+            keyframes: Some(triangles.keyframes.len()),
+            omm: None,
+            bounds: None,
+            radius: None,
+            radius_format: None,
+            index_stride: None,
+            indexing_mode: None,
+            end_caps_mode: None,
+            data: Some(triangles.compressed_data.into()),
+            data_size: Some(triangles.data_size),
+            num_vertices: Some(triangles.num_vertices),
+            max_primitive_index: Some(triangles.max_primitive_index),
+            max_geometry_index: Some(triangles.max_geometry_index),
+            format: Some(crate::acceleration::dense_geometry_format_name(
+                triangles.format,
+            )),
+            decoded: Some(triangles.triangles().len() as u64),
         }
     }
 }
@@ -263,6 +337,9 @@ impl From<(usize, &Geometry)> for AccelerationGeometryView {
             Geometry::Aabbs(aabbs) => Self::aabbs(index, aabbs),
             Geometry::Spheres(spheres) => Self::spheres(index, spheres),
             Geometry::LinearSweptSpheres(spheres) => Self::linear_swept_spheres(index, spheres),
+            Geometry::DenseGeometryFormatTriangles(triangles) => {
+                Self::dense_geometry_format_triangles(index, triangles)
+            }
             Geometry::Unsupported {
                 kind,
                 primitive_count,
@@ -287,6 +364,12 @@ impl From<(usize, &Geometry)> for AccelerationGeometryView {
                 index_stride: None,
                 indexing_mode: None,
                 end_caps_mode: None,
+                data: None,
+                data_size: None,
+                num_vertices: None,
+                max_primitive_index: None,
+                max_geometry_index: None,
+                format: None,
                 decoded: Some(0),
             },
         }

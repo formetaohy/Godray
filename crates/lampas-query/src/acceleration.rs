@@ -4,6 +4,13 @@ use lampas_core::ObjectId;
 use lampas_image::{Channel, ImageAspect, PixelFormat, Role};
 use thiserror::Error;
 
+pub fn dense_geometry_format_name(value: u32) -> &'static str {
+    match value {
+        lampas_model::vulkan::acceleration::COMPRESSED_TRIANGLE_FORMAT_DGF1_AMDX => "DGF1",
+        _ => "UNKNOWN",
+    }
+}
+
 pub fn lss_indexing_mode_name(value: u32) -> &'static str {
     match value {
         lampas_model::vulkan::acceleration::RAY_TRACING_LSS_INDEXING_MODE_LIST_NV => "LIST",
@@ -174,6 +181,18 @@ pub struct LinearSweptSpheresGeometryInput {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DenseGeometryFormatTrianglesGeometryInput {
+    pub flags: u32,
+    pub compressed_data: BufferSlice,
+    pub data_size: u64,
+    pub num_triangles: u32,
+    pub num_vertices: u32,
+    pub max_primitive_index: u32,
+    pub max_geometry_index: u32,
+    pub format: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GeometryInput {
     Triangles(TriangleGeometryInput),
     OmmTriangles {
@@ -183,6 +202,7 @@ pub enum GeometryInput {
     Aabbs(AabbGeometryInput),
     Spheres(SpheresGeometryInput),
     LinearSweptSpheres(LinearSweptSpheresGeometryInput),
+    DenseGeometryFormatTriangles(DenseGeometryFormatTrianglesGeometryInput),
     Unsupported {
         kind: &'static str,
         primitive_count: u64,
@@ -365,11 +385,31 @@ pub struct LinearSweptSpheres {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct DenseGeometryFormatTriangles {
+    pub flags: u32,
+    pub compressed_data: BufferSlice,
+    pub data_size: u64,
+    pub num_triangles: u32,
+    pub num_vertices: u32,
+    pub max_primitive_index: u32,
+    pub max_geometry_index: u32,
+    pub format: u32,
+    pub keyframes: Vec<Vec<Triangle>>,
+}
+
+impl DenseGeometryFormatTriangles {
+    pub fn triangles(&self) -> &[Triangle] {
+        self.keyframes.first().map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Geometry {
     Triangles(Triangles),
     Aabbs(Aabbs),
     Spheres(Spheres),
     LinearSweptSpheres(LinearSweptSpheres),
+    DenseGeometryFormatTriangles(DenseGeometryFormatTriangles),
     Unsupported {
         kind: &'static str,
         primitive_count: u64,
@@ -383,6 +423,7 @@ impl Geometry {
             Self::Aabbs(aabbs) => aabbs.primitive_count,
             Self::Spheres(spheres) => spheres.primitive_count as u64,
             Self::LinearSweptSpheres(spheres) => spheres.primitive_count as u64,
+            Self::DenseGeometryFormatTriangles(triangles) => triangles.num_triangles as u64,
             Self::Unsupported {
                 primitive_count, ..
             } => *primitive_count,
@@ -392,6 +433,7 @@ impl Geometry {
     pub fn triangles(&self) -> &[Triangle] {
         match self {
             Self::Triangles(triangles) => triangles.triangles(),
+            Self::DenseGeometryFormatTriangles(triangles) => triangles.triangles(),
             Self::Aabbs(_)
             | Self::Spheres(_)
             | Self::LinearSweptSpheres(_)
@@ -402,6 +444,7 @@ impl Geometry {
     pub fn triangle_keyframes(&self) -> &[Vec<Triangle>] {
         match self {
             Self::Triangles(triangles) => &triangles.keyframes,
+            Self::DenseGeometryFormatTriangles(triangles) => &triangles.keyframes,
             Self::Aabbs(_)
             | Self::Spheres(_)
             | Self::LinearSweptSpheres(_)
@@ -489,6 +532,16 @@ pub enum Error {
     UnsupportedRadiusFormat { format: &'static str },
     #[error("radius format code 0x{format:x} cannot decode primitive radii")]
     UnknownRadiusFormat { format: u32 },
+    #[error("dense geometry format triangles decoding failed: {0}")]
+    DenseGeometryFormat(#[from] crate::dense_geometry::Error),
+    #[error(
+        "acceleration structure {id}@{offset} geometry {geometry} has no compressed dense geometry data buffer"
+    )]
+    MissingDenseGeometryData {
+        id: ObjectId,
+        offset: u64,
+        geometry: usize,
+    },
     #[error("linear swept sphere indexing mode {mode} is not supported")]
     UnsupportedIndexingMode { mode: u32 },
     #[error("acceleration structure {id}@{offset} geometry {geometry} has no radius buffer")]
@@ -800,6 +853,11 @@ impl<C: Contents> Decoder<'_, C> {
             GeometryInput::LinearSweptSpheres(input) => Ok(Geometry::LinearSweptSpheres(
                 self.linear_swept_spheres(key, index, input)?,
             )),
+            GeometryInput::DenseGeometryFormatTriangles(input) => {
+                Ok(Geometry::DenseGeometryFormatTriangles(
+                    self.dense_geometry_format_triangles(key, index, input)?,
+                ))
+            }
             GeometryInput::Unsupported {
                 kind,
                 primitive_count,
@@ -1373,6 +1431,72 @@ impl<C: Contents> Decoder<'_, C> {
             primitive_offset: input.primitive_offset,
             first_vertex: input.first_vertex,
             indirect: input.indirect,
+            keyframes,
+        })
+    }
+
+    fn dense_geometry_format_triangles(
+        &self,
+        key: StructureKey,
+        index: usize,
+        input: &DenseGeometryFormatTrianglesGeometryInput,
+    ) -> Result<DenseGeometryFormatTriangles, Error> {
+        if input.format != lampas_model::vulkan::acceleration::COMPRESSED_TRIANGLE_FORMAT_DGF1_AMDX
+        {
+            return Err(crate::dense_geometry::Error::UnsupportedFormat {
+                format: input.format,
+            }
+            .into());
+        }
+        if !input.data_size.is_multiple_of(
+            lampas_model::vulkan::acceleration::COMPRESSED_TRIANGLE_FORMAT_DGF1_BYTE_STRIDE_AMDX,
+        ) {
+            return Err(crate::dense_geometry::Error::DataSize {
+                size: input.data_size,
+            }
+            .into());
+        }
+        let keyframes = if input.data_size == 0 {
+            if input.num_triangles != 0 || input.num_vertices != 0 {
+                return Err(crate::dense_geometry::Error::DataSize { size: 0 }.into());
+            }
+            vec![Vec::new()]
+        } else {
+            if input.compressed_data.buffer.is_none() {
+                return Err(Error::MissingDenseGeometryData {
+                    id: key.id,
+                    offset: key.offset,
+                    geometry: index,
+                });
+            }
+            let bytes = self.region(
+                input.compressed_data.buffer,
+                input.compressed_data.offset,
+                input.data_size,
+            )?;
+            let decoded = crate::dense_geometry::decode(
+                bytes,
+                input.format,
+                input.num_triangles,
+                input.num_vertices,
+            )?;
+            vec![
+                decoded
+                    .triangles
+                    .into_iter()
+                    .map(|vertices| Triangle { vertices })
+                    .collect(),
+            ]
+        };
+        Ok(DenseGeometryFormatTriangles {
+            flags: input.flags,
+            compressed_data: input.compressed_data,
+            data_size: input.data_size,
+            num_triangles: input.num_triangles,
+            num_vertices: input.num_vertices,
+            max_primitive_index: input.max_primitive_index,
+            max_geometry_index: input.max_geometry_index,
+            format: input.format,
             keyframes,
         })
     }

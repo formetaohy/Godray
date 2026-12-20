@@ -2,6 +2,7 @@ pub mod access;
 pub mod constants;
 pub mod diagnostics;
 pub mod history;
+pub mod memory;
 pub mod mesh;
 pub mod model;
 pub mod reflection;
@@ -18,6 +19,7 @@ pub use constants::{
 };
 pub use diagnostics::diagnostics_report;
 pub use history::{history_json, history_json_dynamic, history_text, history_text_dynamic};
+pub use memory::memory_report;
 pub use model::{command_contains_draw, command_description, is_draw_command, visit_expanded};
 pub use reflection::reflection_text;
 pub use report::*;

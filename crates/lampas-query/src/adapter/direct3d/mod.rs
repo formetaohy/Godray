@@ -7,6 +7,7 @@ pub mod fault;
 pub mod history;
 pub mod input;
 pub mod marker;
+pub mod memory;
 pub mod model;
 pub mod reflection;
 pub mod report;
@@ -26,6 +27,7 @@ pub use fault::{debug_messages_text, fault_report_text, fault_view};
 pub use history::{history_json, history_json_dynamic, history_text, history_text_dynamic};
 pub(crate) use input::vertex_input_lines;
 pub use marker::{decode_marker, marker_description, marker_detail};
+pub use memory::memory_report;
 pub use model::{
     command_description, command_resources, descriptor_resource, descriptor_resource_id,
 };
