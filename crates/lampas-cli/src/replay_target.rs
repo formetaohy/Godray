@@ -31,6 +31,16 @@ pub(crate) fn capture_path(command: &Command) -> Option<&Path> {
             event: Some(_),
             ..
         } => Some(capture),
+        Command::Usage {
+            capture,
+            dynamic: true,
+            ..
+        }
+        | Command::Flow {
+            capture,
+            dynamic: true,
+            ..
+        } => Some(capture),
         _ => None,
     }
 }
@@ -48,7 +58,9 @@ fn target_args(command: &Command) -> Option<&ReplayTargetArgs> {
         | Command::Minimize { target, .. }
         | Command::Content { target, .. }
         | Command::Stats { target, .. }
-        | Command::Instrumentation { target, .. } => Some(target),
+        | Command::Instrumentation { target, .. }
+        | Command::Usage { target, .. }
+        | Command::Flow { target, .. } => Some(target),
         Command::Buffer(arguments) => Some(&arguments.target),
         _ => None,
     }
@@ -294,6 +306,8 @@ mod tests {
         for arguments in [
             vec!["lampas", "content", &capture_text, "--out", "out.raw"],
             vec!["lampas", "stats", &capture_text],
+            vec!["lampas", "usage", &capture_text, "1"],
+            vec!["lampas", "flow", &capture_text, "--resource", "1"],
             vec![
                 "lampas",
                 "buffer",
@@ -347,6 +361,25 @@ mod tests {
                 "4",
                 "--stage",
                 "fragment",
+                "--device",
+                "serial",
+            ],
+            vec![
+                "lampas",
+                "usage",
+                &capture_text,
+                "1",
+                "--dynamic",
+                "--device",
+                "serial",
+            ],
+            vec![
+                "lampas",
+                "flow",
+                &capture_text,
+                "--resource",
+                "1",
+                "--dynamic",
                 "--device",
                 "serial",
             ],

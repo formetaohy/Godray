@@ -62,9 +62,9 @@ pub use mesh::{
 pub use reflection::reflect_shader as reflect_d3d12_shader;
 #[cfg(windows)]
 pub use replay::{
-    Comparison, Profile, ProfilePhase, ShaderInstrumentationReport, ValidationReport,
-    dynamic_access, dynamic_access_frame, instrumentation, mesh_capture, mesh_shader_capture,
-    messages, profile, replay, shader_instrumentation, shader_trace,
+    Comparison, ComparisonDifference, Profile, ProfilePhase, ShaderInstrumentationReport,
+    ValidationReport, dynamic_access, dynamic_access_frame, instrumentation, mesh_capture,
+    mesh_shader_capture, messages, profile, replay, shader_instrumentation, shader_trace,
 };
 #[cfg(windows)]
 pub use shader::disassemble_dxil;
@@ -200,11 +200,22 @@ pub struct ValidationReport {
 
 #[cfg(not(windows))]
 #[derive(Clone, Debug, Default)]
+pub struct ComparisonDifference {
+    pub resource: u32,
+    pub differing: u64,
+    pub compared: u64,
+    pub max_difference: u8,
+    pub first_difference: u64,
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Debug, Default)]
 pub struct Comparison {
     pub resources: usize,
     pub bytes: u64,
     pub differing: u64,
     pub differing_resources: Vec<u32>,
+    pub differences: Vec<ComparisonDifference>,
     pub identical: bool,
     pub validation: Option<ValidationReport>,
     pub warnings: Vec<String>,

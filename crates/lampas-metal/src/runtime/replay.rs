@@ -11335,6 +11335,7 @@ pub fn replay(
                 bytes: 0,
                 differing: 0,
                 differing_resources: Vec::new(),
+                differences: Vec::new(),
                 identical: false,
                 validation: Some(report.clone()),
                 warnings: capture.warnings.clone(),
@@ -11352,6 +11353,7 @@ pub fn replay(
         bytes: 0,
         differing: 0,
         differing_resources: Vec::new(),
+        differences: Vec::new(),
         identical: true,
         validation: None,
         warnings: capture.warnings.clone(),
@@ -11363,18 +11365,37 @@ pub fn replay(
             };
             let actual = replay.read_resource(capture, resource).map_err(metal)?;
             let mut differing = 0u64;
+            let mut max_difference = 0u8;
+            let mut first_difference = None;
             let common = actual.len().min(expected.len());
             for index in 0..common {
-                if actual[index] != expected[index] {
+                let left = actual[index];
+                let right = expected[index];
+                if left != right {
                     differing += 1;
+                    max_difference = max_difference.max(left.abs_diff(right));
+                    if first_difference.is_none() {
+                        first_difference = Some(index as u64);
+                    }
                 }
             }
-            differing += actual.len().abs_diff(expected.len()) as u64;
+            let extra = actual.len().abs_diff(expected.len()) as u64;
+            if extra > 0 && first_difference.is_none() {
+                first_difference = Some(common as u64);
+            }
+            differing += extra;
             comparison.resources += 1;
             comparison.bytes += expected.len() as u64;
             comparison.differing += differing;
             if differing > 0 {
                 comparison.differing_resources.push(resource.raw());
+                comparison.differences.push(crate::ComparisonDifference {
+                    resource: resource.raw(),
+                    differing,
+                    compared: common as u64,
+                    max_difference,
+                    first_difference: first_difference.unwrap_or(0),
+                });
             }
         }
         comparison.identical = comparison.differing == 0 && comparison.resources > 0;

@@ -83,8 +83,14 @@ pub(crate) fn dispatch(
                 return Ok(None);
             }
             let data = session.metal(capture)?;
-            data.select_frame(frame)?;
-            Ok(Some(file::summary(&data)))
+            let index = data.select_frame(frame)?;
+            Ok(Some(format!(
+                "{}{}",
+                file::summary(&data),
+                lampas_query::adapter::metal::memory_report(&data, index)
+                    .totals
+                    .summary_line()
+            )))
         }
         Command::Events {
             capture,
@@ -311,6 +317,7 @@ pub(crate) fn dispatch(
             content,
             edit,
             state,
+            json: emit_json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -501,6 +508,9 @@ pub(crate) fn dispatch(
                     comparison.differing,
                     comparison.differing_resources.len()
                 ));
+                for id in &comparison.differing_resources {
+                    text.push_str(&format!("compare resource #{id} differs\n"));
+                }
             }
             for line in &override_lines {
                 text.push_str(line);
@@ -511,34 +521,118 @@ pub(crate) fn dispatch(
             for warning in &comparison.warnings {
                 text.push_str(&format!("warning {warning}\n"));
             }
+            let mut failure = None;
             if let Some(validation) = &comparison.validation {
                 text.push_str(&format!("validation errors {}\n", validation.errors));
                 for message in &validation.messages {
                     text.push_str(&format!("validation {message}\n"));
                 }
                 if validation.errors > 0 {
-                    return Err(Error::MetalValidation {
+                    failure = Some(Error::MetalValidation {
                         count: validation.errors,
                         messages: validation.messages.join("\n"),
-                    }
-                    .with_output(text));
+                    });
                 }
             }
-            if compare && !comparison.identical {
-                return Err(Error::ReplayMismatch {
+            if failure.is_none() && compare && !comparison.identical {
+                failure = Some(Error::ReplayMismatch {
                     differing: comparison.differing,
                     total: comparison.bytes,
-                }
-                .with_output(text));
+                });
             }
-            Ok(Some(text))
+            let text = if *emit_json {
+                let state = if boundary.is_some() {
+                    lampas_query::view::ReplayCompareState::NotApplicable
+                } else if *no_compare || !override_lines.is_empty() {
+                    lampas_query::view::ReplayCompareState::Skipped
+                } else if comparison.identical {
+                    lampas_query::view::ReplayCompareState::Identical
+                } else {
+                    lampas_query::view::ReplayCompareState::Differs
+                };
+                let compare_view = lampas_query::view::ReplayCompareView::new(
+                    state,
+                    comparison.resources,
+                    comparison.bytes,
+                )
+                .with_differing(
+                    comparison.differing,
+                    comparison
+                        .differences
+                        .iter()
+                        .map(|difference| lampas_query::view::ReplayDifferenceView {
+                            resource: difference.resource,
+                            differing: difference.differing,
+                            compared: difference.compared,
+                            max_difference: difference.max_difference,
+                            first_difference: difference.first_difference,
+                        })
+                        .collect(),
+                );
+                let mut warnings = comparison.warnings.clone();
+                if boundary.is_none() && !*no_compare && !override_lines.is_empty() {
+                    let warning =
+                        "content comparison skipped because replay overrides replace captured data"
+                            .to_owned();
+                    if !warnings.contains(&warning) {
+                        warnings.push(warning);
+                    }
+                }
+                let validation = comparison.validation.as_ref().map(|validation| {
+                    lampas_query::view::ValidationView {
+                        errors: validation.errors,
+                        messages: validation.messages.clone(),
+                    }
+                });
+                let image = match (&output.image, output.target) {
+                    (Some(image), Some(target)) => Some(lampas_query::view::ReplayImageView {
+                        resource: target.raw(),
+                        width: image.width,
+                        height: image.height,
+                        format: image.format.name().to_owned(),
+                        aspect: image.aspect.name().to_owned(),
+                    }),
+                    _ => None,
+                };
+                let view = lampas_query::view::ReplayView::new(
+                    capture.display().to_string(),
+                    "Metal",
+                    index,
+                    compare_view,
+                )
+                .with_boundary(boundary)
+                .with_image(image)
+                .with_validation(validation)
+                .with_warnings(warnings)
+                .with_overrides(
+                    override_lines
+                        .iter()
+                        .map(|line| line.trim_end_matches('\n').to_owned())
+                        .collect(),
+                )
+                .with_output(out.as_ref().map(|path| path.display().to_string()));
+                crate::views::json(&view)?
+            } else {
+                text
+            };
+            match failure {
+                Some(error) => Err(error.with_output(text)),
+                None => Ok(Some(text)),
+            }
         }
         Command::Validate { capture, .. } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
-            Ok(Some(file::validate_text(&data)))
+            let index = data.frames.keys().next_back().copied().unwrap_or(0);
+            Ok(Some(format!(
+                "{}{}",
+                file::validate_text(&data),
+                lampas_query::adapter::metal::memory_report(&data, index)
+                    .totals
+                    .summary_line()
+            )))
         }
         Command::Shaders {
             capture,
@@ -1192,7 +1286,8 @@ pub(crate) fn dispatch(
         | Command::Buffer(_)
         | Command::Diagnostics { .. }
         | Command::Sync { .. }
-        | Command::Memory { .. } => Ok(None),
+        | Command::Memory { .. }
+        | Command::Unused { .. } => Ok(None),
     }
 }
 

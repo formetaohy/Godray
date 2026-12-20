@@ -121,6 +121,7 @@ fn launch(registry: &Path, runtime: &Path, name: &str, probe: &Path) -> Result<T
 
 fn skip(reason: &str) -> bool {
     reason.contains("async commands unsupported")
+        || reason.contains("tiled resources unsupported")
         || reason.contains("D3D12 runtime 1.621 not configured")
         || reason.contains("CreateDeviceFactory")
         || reason.contains("device:")
@@ -216,9 +217,12 @@ fn async_command_capture_replay_and_query_hardware() {
         .commands()
         .collect();
     type CommandCheck = (&'static str, fn(&md::Command) -> bool);
-    let checks: [CommandCheck; 9] = [
+    let checks: [CommandCheck; 10] = [
         ("copy-buffer-regions", |command| {
             matches!(command, md::Command::CopyBufferRegions { .. })
+        }),
+        ("copy-tiles-async", |command| {
+            matches!(command, md::Command::CopyTilesAsync { .. })
         }),
         ("copy-texture-regions", |command| {
             matches!(command, md::Command::CopyTextureRegions { .. })
@@ -272,6 +276,50 @@ fn async_command_capture_replay_and_query_hardware() {
     assert_eq!(fill_content.len(), 256);
     for chunk in fill_content[..64].as_chunks::<4>().0 {
         assert_eq!(chunk, &[0xde, 0xad, 0xbe, 0xef]);
+    }
+    let tiled_buffer = resource_named(&capture, "async-tiled-buffer");
+    assert_eq!(
+        capture.resources[&tiled_buffer].resource.placement,
+        md::ResourcePlacement::Reserved,
+        "copy-tiles-async target must stay a reserved tiled buffer"
+    );
+    let mapped = capture.tile_mappings.iter().any(|(_, operation)| {
+        matches!(
+            operation,
+            md::TileMappingOperation::Update(update) if update.resource == tiled_buffer
+        )
+    }) || capture.frames.values().any(|entry| {
+        entry.submissions.iter().any(|submission| {
+            matches!(
+                submission,
+                md::Submission::UpdateTileMappings { update, .. }
+                    if update.resource == tiled_buffer
+            )
+        })
+    });
+    assert!(mapped, "capture omits the tiled buffer tile mapping update");
+    let tile_flags: Vec<u32> = commands
+        .iter()
+        .filter_map(|command| match command {
+            md::Command::CopyTilesAsync { flags, .. } => Some(*flags),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        tile_flags.contains(&2) && tile_flags.contains(&4),
+        "copy-tiles-async must record both directions: {tile_flags:?}"
+    );
+    let tile_readback = resource_named(&capture, "async-tile-readback");
+    let tile_bytes = capture
+        .content(frame, tile_readback, ContentStage::End)
+        .expect("tiled copy readback end content");
+    assert_eq!(tile_bytes.len(), 2 * 65536);
+    for (index, byte) in tile_bytes.iter().enumerate() {
+        let expected = ((index * 13 + 7) % 251) as u8;
+        assert_eq!(
+            *byte, expected,
+            "copy-tiles-async readback mismatch at byte {index}"
+        );
     }
     let resources_dest = resource_named(&capture, "async-copy-resources-dest");
     let resources_content = capture
@@ -361,6 +409,7 @@ fn async_command_capture_replay_and_query_hardware() {
     );
     for name in [
         "copy-buffer-regions",
+        "copy-tiles-async",
         "fill-buffers",
         "copy-resources",
         "clear-texture-subresources",

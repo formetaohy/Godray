@@ -14396,31 +14396,46 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         .filter(|resource| !resource.mapped.is_empty())
         .map(|resource| resource.id)
         .collect();
-    ensure_start_resources(guard, &mapped)?;
+    let mut mapped_changed: BTreeSet<u32> = BTreeSet::new();
     for resource in guard.resources.values_mut() {
         if resource.mapped.is_empty() {
             continue;
         }
+        let id = resource.id.raw();
         let is_buffer = resource.desc.is_buffer();
         let size = resource.desc.buffer_size().unwrap_or(0) as usize;
         for mapped in resource.mapped.values_mut() {
-            mapped.shadow = if mapped.pointer == 0 {
-                None
-            } else if is_buffer {
-                Some(
-                    unsafe { std::slice::from_raw_parts(mapped.pointer as *const u8, size) }
-                        .to_vec(),
-                )
-            } else if let Some(layout) = mapped.standard_swizzle {
-                match standard_swizzle_canonical(layout, mapped.pointer) {
-                    Ok(canonical) => Some(canonical),
-                    Err(message) => abort_capture(&message),
+            let pointer = mapped.pointer;
+            if pointer == 0 {
+                if mapped.shadow.take().is_some() {
+                    mapped_changed.insert(id);
                 }
-            } else {
-                None
-            };
+                continue;
+            }
+            if is_buffer {
+                let current = unsafe { std::slice::from_raw_parts(pointer as *const u8, size) };
+                if mapped.shadow.as_deref() != Some(current) {
+                    mapped.shadow = Some(current.to_vec());
+                    mapped_changed.insert(id);
+                }
+            } else if let Some(layout) = mapped.standard_swizzle {
+                let canonical = match standard_swizzle_canonical(layout, pointer) {
+                    Ok(canonical) => canonical,
+                    Err(message) => abort_capture(&message),
+                };
+                if mapped.shadow.as_deref() != Some(canonical.as_slice()) {
+                    mapped.shadow = Some(canonical);
+                    mapped_changed.insert(id);
+                }
+            } else if mapped.shadow.take().is_some() {
+                mapped_changed.insert(id);
+            }
         }
     }
+    for id in mapped_changed {
+        bump_content_generation(guard, id);
+    }
+    ensure_start_resources(guard, &mapped)?;
     Ok(())
 }
 

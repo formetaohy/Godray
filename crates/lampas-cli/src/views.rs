@@ -119,6 +119,67 @@ fn passes(
     }
 }
 
+fn passes_and_query(
+    capture: &Path,
+    frame: Option<u32>,
+    session: &mut crate::session::Session,
+) -> Result<(PassesView, QueryFrame), Error> {
+    match capture_api(capture)? {
+        GraphicsApi::Vulkan => {
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, frame)?;
+            let model = session.frame(capture, index)?;
+            let data = entry.borrow();
+            Ok((
+                lampas_query::adapter::vulkan::passes_view(&data, &model),
+                lampas_query::adapter::vulkan::query_frame(&data, &model),
+            ))
+        }
+        GraphicsApi::Direct3D12 => {
+            let data = session.direct3d(capture)?;
+            let index = data.select_frame(frame)?;
+            Ok((
+                lampas_query::adapter::direct3d::view::passes_view(&data, index),
+                lampas_query::adapter::direct3d::query_frame(&data, index),
+            ))
+        }
+        GraphicsApi::Direct3D11 => {
+            let data = session.direct3d11(capture)?;
+            let index = data.select_frame(frame)?;
+            Ok((
+                lampas_query::adapter::direct3d11::passes_view(&data, index),
+                lampas_query::adapter::direct3d11::query_frame(&data, index),
+            ))
+        }
+        GraphicsApi::Metal => {
+            let data = session.metal(capture)?;
+            let index = data.select_frame(frame)?;
+            Ok((
+                lampas_query::adapter::metal::passes_view(&data, index),
+                lampas_query::adapter::metal::query_frame(&data, index),
+            ))
+        }
+    }
+}
+
+fn pass_graph_view(
+    capture: &Path,
+    frame: Option<u32>,
+    session: &mut crate::session::Session,
+) -> Result<lampas_query::PassGraph, Error> {
+    let (passes, query) = passes_and_query(capture, frame, session)?;
+    Ok(lampas_query::pass_graph(&query, &passes))
+}
+
+fn unused_view(
+    capture: &Path,
+    frame: Option<u32>,
+    session: &mut crate::session::Session,
+) -> Result<lampas_query::UnusedTargets, Error> {
+    let (passes, query) = passes_and_query(capture, frame, session)?;
+    Ok(lampas_query::unused_targets(&query, &passes))
+}
+
 fn diagnostics(
     capture: &Path,
     frame: Option<u32>,
@@ -320,6 +381,7 @@ struct SummaryView {
     content_capture: ContentCaptureView,
     content_dedup: ContentDedupView,
     content_reuse: Vec<ContentReuseView>,
+    memory: lampas_query::MemoryTotals,
     #[serde(skip_serializing_if = "Option::is_none")]
     debug_break: Option<DebugBreakView>,
 }
@@ -357,6 +419,7 @@ struct ValidateView {
     content_capture: ContentCaptureView,
     content_dedup: ContentDedupView,
     content_reuse: Vec<ContentReuseView>,
+    memory: lampas_query::MemoryTotals,
     warnings: usize,
     blockers: usize,
 }
@@ -397,6 +460,7 @@ fn summary_view(
                 content_capture: stats.into(),
                 content_dedup: ContentDedupView::new(data.stats.stream, content_bytes),
                 content_reuse: reuse,
+                memory: lampas_query::adapter::vulkan::memory_report(&data, index).totals,
                 debug_break: None,
             }
         }
@@ -425,6 +489,7 @@ fn summary_view(
                 content_capture: lampas_direct3d::file::content_capture_stats(&data).into(),
                 content_dedup: ContentDedupView::new(data.stats.stream, content_bytes),
                 content_reuse: embedded_content_reuse(&data.content_reuses),
+                memory: lampas_query::adapter::direct3d::memory_report(&data, index).totals,
                 debug_break: data.debug_break.map(Into::into),
             }
         }
@@ -453,6 +518,7 @@ fn summary_view(
                 content_capture: lampas_direct3d::d3d11::content_capture_stats(&data).into(),
                 content_dedup: ContentDedupView::new(data.stats.stream, content_bytes),
                 content_reuse: embedded_content_reuse(&data.content_reuses),
+                memory: lampas_query::adapter::direct3d11::memory_report(&data, index).totals,
                 debug_break: None,
             }
         }
@@ -481,6 +547,7 @@ fn summary_view(
                 content_capture: lampas_metal::file::content_capture_stats(&data).into(),
                 content_dedup: ContentDedupView::new(data.stats.stream, content_bytes),
                 content_reuse: embedded_content_reuse(&data.content_reuses),
+                memory: lampas_query::adapter::metal::memory_report(&data, index).totals,
                 debug_break: None,
             }
         }
@@ -516,12 +583,14 @@ fn validate_view(
                 content_capture: validation.content_capture.into(),
                 content_dedup: ContentDedupView::new(data.stats.stream, validation.content_bytes),
                 content_reuse: reuse,
+                memory: lampas_query::adapter::vulkan::memory_report(&data, index).totals,
                 warnings: validation.warnings,
                 blockers: validation.blockers.len(),
             }
         }
         GraphicsApi::Direct3D12 => {
             let data = session.direct3d(capture)?;
+            let index = data.frames.keys().next_back().copied().unwrap_or(0);
             let content_bytes = data.contents.values().map(|data| data.len() as u64).sum();
             ValidateView {
                 valid: true,
@@ -543,12 +612,14 @@ fn validate_view(
                 content_capture: lampas_direct3d::file::content_capture_stats(&data).into(),
                 content_dedup: ContentDedupView::new(data.stats.stream, content_bytes),
                 content_reuse: embedded_content_reuse(&data.content_reuses),
+                memory: lampas_query::adapter::direct3d::memory_report(&data, index).totals,
                 warnings: data.warnings.len(),
                 blockers: data.blockers.len(),
             }
         }
         GraphicsApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
+            let index = data.frames.keys().next_back().copied().unwrap_or(0);
             let content_bytes = data.contents.values().map(|data| data.len() as u64).sum();
             ValidateView {
                 valid: true,
@@ -570,12 +641,14 @@ fn validate_view(
                 content_capture: lampas_direct3d::d3d11::content_capture_stats(&data).into(),
                 content_dedup: ContentDedupView::new(data.stats.stream, content_bytes),
                 content_reuse: embedded_content_reuse(&data.content_reuses),
+                memory: lampas_query::adapter::direct3d11::memory_report(&data, index).totals,
                 warnings: data.warnings.len(),
                 blockers: data.blockers.len(),
             }
         }
         GraphicsApi::Metal => {
             let data = session.metal(capture)?;
+            let index = data.frames.keys().next_back().copied().unwrap_or(0);
             let content_bytes = data.contents.values().map(|data| data.len() as u64).sum();
             ValidateView {
                 valid: true,
@@ -597,6 +670,7 @@ fn validate_view(
                 content_capture: lampas_metal::file::content_capture_stats(&data).into(),
                 content_dedup: ContentDedupView::new(data.stats.stream, content_bytes),
                 content_reuse: embedded_content_reuse(&data.content_reuses),
+                memory: lampas_query::adapter::metal::memory_report(&data, index).totals,
                 warnings: data.warnings.len(),
                 blockers: data.blockers.len(),
             }
@@ -1360,14 +1434,40 @@ pub(crate) fn dispatch(
         }
         Command::Passes {
             capture,
+            deps,
+            dot,
             json: emit_json,
             ..
         } => {
-            let view = passes(capture, frame, session)?;
+            if *dot {
+                let graph = pass_graph_view(capture, frame, session)?;
+                Ok(Some(lampas_query::pass_graph_dot(&graph)))
+            } else if *deps {
+                let graph = pass_graph_view(capture, frame, session)?;
+                if *emit_json {
+                    Ok(Some(json(&graph)?))
+                } else {
+                    Ok(Some(lampas_query::pass_graph_text(&graph)))
+                }
+            } else {
+                let view = passes(capture, frame, session)?;
+                if *emit_json {
+                    Ok(Some(json(&view)?))
+                } else {
+                    Ok(Some(lampas_query::view::passes_text(&view)))
+                }
+            }
+        }
+        Command::Unused {
+            capture,
+            json: emit_json,
+            ..
+        } => {
+            let view = unused_view(capture, frame, session)?;
             if *emit_json {
                 Ok(Some(json(&view)?))
             } else {
-                Ok(Some(lampas_query::view::passes_text(&view)))
+                Ok(Some(lampas_query::unused_text(&view)))
             }
         }
         Command::Summary {

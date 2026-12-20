@@ -31,6 +31,33 @@ fn push_options(
     }
 }
 
+fn push_tile_copy_access(
+    out: &mut Vec<(ObjectId, ResourceAccess)>,
+    tiled_resource: ObjectId,
+    buffer: ObjectId,
+    flags: u32,
+) {
+    const LINEAR_BUFFER_TO_TILED: u32 = 2;
+    const TILED_TO_LINEAR_BUFFER: u32 = 4;
+    match (
+        flags & LINEAR_BUFFER_TO_TILED != 0,
+        flags & TILED_TO_LINEAR_BUFFER != 0,
+    ) {
+        (true, false) => {
+            push(out, buffer, ResourceAccess::Read);
+            push(out, tiled_resource, ResourceAccess::Write);
+        }
+        (false, true) => {
+            push(out, tiled_resource, ResourceAccess::Read);
+            push(out, buffer, ResourceAccess::Write);
+        }
+        _ => {
+            push(out, tiled_resource, ResourceAccess::ReadWrite);
+            push(out, buffer, ResourceAccess::ReadWrite);
+        }
+    }
+}
+
 pub(super) fn command_accesses(command: &md::Command, out: &mut Vec<(ObjectId, ResourceAccess)>) {
     match command {
         md::Command::SetVertexBuffers { slots, .. } => {
@@ -148,11 +175,9 @@ pub(super) fn command_accesses(command: &md::Command, out: &mut Vec<(ObjectId, R
         md::Command::CopyTiles {
             tiled_resource,
             buffer,
+            flags,
             ..
-        } => {
-            push(out, *tiled_resource, ResourceAccess::Read);
-            push(out, *buffer, ResourceAccess::Write);
-        }
+        } => push_tile_copy_access(out, *tiled_resource, *buffer, *flags),
         md::Command::UpdateTiles { destination, .. } => {
             push(out, *destination, ResourceAccess::Write);
         }
@@ -538,6 +563,57 @@ mod tests {
             vec![
                 (id(20), ResourceAccess::Write),
                 (id(21), ResourceAccess::Read)
+            ]
+        );
+    }
+
+    #[test]
+    fn copy_tiles_direction_follows_flags() {
+        let id = |value: u32| ObjectId::from_raw(value);
+        let command = |flags| md::Command::CopyTiles {
+            tiled_resource: id(1),
+            tile_region_start: md::TileCoordinate {
+                x: 0,
+                y: 0,
+                z: 0,
+                subresource: 0,
+            },
+            tile_region_size: md::TileRegionSize {
+                num_tiles: 1,
+                use_box: false,
+                width: 0,
+                height: 0,
+                depth: 0,
+            },
+            buffer: id(2),
+            buffer_start_offset: 0,
+            flags,
+        };
+        let mut out = Vec::new();
+        command_accesses(&command(2), &mut out);
+        assert_eq!(
+            out,
+            vec![
+                (id(2), ResourceAccess::Read),
+                (id(1), ResourceAccess::Write)
+            ]
+        );
+        out.clear();
+        command_accesses(&command(4), &mut out);
+        assert_eq!(
+            out,
+            vec![
+                (id(1), ResourceAccess::Read),
+                (id(2), ResourceAccess::Write)
+            ]
+        );
+        out.clear();
+        command_accesses(&command(0), &mut out);
+        assert_eq!(
+            out,
+            vec![
+                (id(1), ResourceAccess::ReadWrite),
+                (id(2), ResourceAccess::ReadWrite)
             ]
         );
     }

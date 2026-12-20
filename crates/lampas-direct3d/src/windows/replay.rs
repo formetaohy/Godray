@@ -38,11 +38,21 @@ pub struct ValidationReport {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct ComparisonDifference {
+    pub resource: u32,
+    pub differing: u64,
+    pub compared: u64,
+    pub max_difference: u8,
+    pub first_difference: u64,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Comparison {
     pub resources: usize,
     pub bytes: u64,
     pub differing: u64,
     pub differing_resources: Vec<u32>,
+    pub differences: Vec<ComparisonDifference>,
     pub identical: bool,
     pub validation: Option<ValidationReport>,
     pub warnings: Vec<String>,
@@ -9183,44 +9193,90 @@ fn timestamp_query_ranges(frame_entry: &Frame) -> BTreeMap<ObjectId, Vec<(usize,
     ranges
 }
 
-fn compare_excluding(
+#[derive(Default)]
+struct Compared {
+    differing: u64,
+    compared: u64,
+    max_difference: u8,
+    first_difference: Option<u64>,
+    excluded_bytes: u64,
+    excluded_spans: usize,
+}
+
+fn compare_segment(
+    expected: &[u8],
+    actual: &[u8],
+    start: usize,
+    end: usize,
+    result: &mut Compared,
+) {
+    result.compared += (end - start) as u64;
+    for index in start..end {
+        let left = expected[index];
+        let right = actual[index];
+        if left != right {
+            result.differing += 1;
+            result.max_difference = result.max_difference.max(left.abs_diff(right));
+            if result.first_difference.is_none() {
+                result.first_difference = Some(index as u64);
+            }
+        }
+    }
+}
+
+fn compare_excluding_details(
     actual: &[u8],
     expected: &[u8],
     excluded: &[(usize, usize)],
-) -> (u64, u64, usize) {
+) -> Compared {
     let common = actual.len().min(expected.len());
-    let mut differing = actual.len().abs_diff(expected.len()) as u64;
-    let mut excluded_bytes = 0u64;
-    let mut excluded_spans = 0usize;
+    let mut result = Compared::default();
     let mut cursor = 0usize;
     for &(start, end) in excluded {
         let start = start.min(common);
         let end = end.min(common);
         if start > cursor {
-            differing += actual[cursor..start]
-                .iter()
-                .zip(&expected[cursor..start])
-                .filter(|(left, right)| left != right)
-                .count() as u64;
+            compare_segment(expected, actual, cursor, start, &mut result);
         }
         let segment = start.max(cursor);
         if end > segment {
-            let intersection_end = end.min(common);
-            if intersection_end > segment {
-                excluded_bytes += (intersection_end - segment) as u64;
-                excluded_spans += 1;
-            }
+            result.excluded_bytes += (end - segment) as u64;
+            result.excluded_spans += 1;
         }
         cursor = cursor.max(end);
     }
     if cursor < common {
-        differing += actual[cursor..common]
-            .iter()
-            .zip(&expected[cursor..common])
-            .filter(|(left, right)| left != right)
-            .count() as u64;
+        compare_segment(expected, actual, cursor, common, &mut result);
     }
-    (differing, excluded_bytes, excluded_spans)
+    if actual.len() < expected.len() {
+        let missing = (expected.len() - actual.len()) as u64;
+        result.compared += missing;
+        result.differing += missing;
+        if result.first_difference.is_none() {
+            result.first_difference = Some(actual.len() as u64);
+        }
+    } else if actual.len() > expected.len() {
+        let extra = (actual.len() - expected.len()) as u64;
+        result.differing += extra;
+        if result.first_difference.is_none() {
+            result.first_difference = Some(expected.len() as u64);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+fn compare_excluding(
+    actual: &[u8],
+    expected: &[u8],
+    excluded: &[(usize, usize)],
+) -> (u64, u64, usize) {
+    let result = compare_excluding_details(actual, expected, excluded);
+    (
+        result.differing,
+        result.excluded_bytes,
+        result.excluded_spans,
+    )
 }
 
 fn run_commands(
@@ -10433,14 +10489,20 @@ pub fn replay(
                     state.relocation.forward(&mut expected, 0);
                 }
                 let ranges = timestamp_ranges.get(&id).map(Vec::as_slice).unwrap_or(&[]);
-                let (differing, excluded, spans) =
-                    compare_excluding(actual_data, &expected, ranges);
-                excluded_bytes += excluded;
-                excluded_spans += spans;
-                if differing > 0 {
+                let compared = compare_excluding_details(actual_data, &expected, ranges);
+                excluded_bytes += compared.excluded_bytes;
+                excluded_spans += compared.excluded_spans;
+                if compared.differing > 0 {
                     comparison.identical = false;
-                    comparison.differing += differing;
+                    comparison.differing += compared.differing;
                     comparison.differing_resources.push(id.raw());
+                    comparison.differences.push(ComparisonDifference {
+                        resource: id.raw(),
+                        differing: compared.differing,
+                        compared: compared.compared,
+                        max_difference: compared.max_difference,
+                        first_difference: compared.first_difference.unwrap_or(0),
+                    });
                 }
             }
             if excluded_spans > 0 {

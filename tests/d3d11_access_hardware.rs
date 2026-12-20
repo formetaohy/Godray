@@ -63,15 +63,23 @@ fn output_log(registry: &Path, name: &str) -> Option<String> {
     std::fs::read_to_string(registry.join(name).join("output.log")).ok()
 }
 
-fn launch(registry: &Path, name: &str, shaders: &Path) -> Result<Target, String> {
+fn launch(
+    registry: &Path,
+    name: &str,
+    shaders: &Path,
+    view_each_frame: bool,
+) -> Result<Target, String> {
     let probe = PathBuf::from(env!("CARGO_BIN_EXE_lampas_d3d11_access_probe"));
-    let output = Command::new(env!("CARGO_BIN_EXE_lampas"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lampas"));
+    command
         .args(["launch", "--name", name, "--apis", "direct3d", "--"])
         .arg(probe)
         .env("LAMPAS_TARGET_DIR", registry)
-        .env("LAMPAS_PROBE_SHADER_DIR", shaders)
-        .output()
-        .unwrap();
+        .env("LAMPAS_PROBE_SHADER_DIR", shaders);
+    if view_each_frame {
+        command.env("LAMPAS_PROBE_VIEW_EACH_FRAME", "1");
+    }
+    let output = command.output().unwrap();
     if !output.status.success() {
         return Err(format!(
             "launch failed:\nstdout:{}\nstderr:{}",
@@ -124,6 +132,60 @@ fn run_ok(registry: &Path, arguments: &[&str], label: &str) -> String {
 }
 
 #[test]
+fn direct3d11_capture_survives_views_created_after_finish_hardware() {
+    let shaders = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures");
+    let directory = TempDir::new("post-finish");
+    let registry = directory.path().join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    let target = match launch(&registry, "d3d11-post-finish", &shaders, true) {
+        Ok(target) => target,
+        Err(reason) if skip(&reason) => {
+            eprintln!("skipping Direct3D 11 post finish view hardware test: {reason}");
+            return;
+        }
+        Err(reason) => panic!("access probe launch failed: {reason}"),
+    };
+    let capture_path = directory.path().join("post.lcap");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    let output = lampas(
+        &registry,
+        &[
+            "capture",
+            "--target",
+            &target.name,
+            "--frames",
+            "2",
+            "--timeout",
+            "30",
+            "--out",
+            &capture_arg,
+        ],
+    );
+    if !output.status.success() {
+        let reason = format!(
+            "capture failed:\nstdout:{}\nstderr:{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        );
+        if skip(&reason) {
+            eprintln!("skipping Direct3D 11 post finish view hardware test: {reason}");
+            return;
+        }
+        panic!("{reason}");
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let log = output_log(&registry, &target.name).unwrap_or_default();
+    assert!(
+        !log.contains("is not tracked by the capture") && !log.contains("w Direct3D 11"),
+        "capture hooks failed after the capture finished:\n{log}"
+    );
+    run_ok(&registry, &["validate", &capture_arg], "capture validation");
+    drop(target);
+}
+
+#[test]
 fn dynamic_shader_access_traces_direct3d11_resources_hardware() {
     let shaders = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -131,7 +193,7 @@ fn dynamic_shader_access_traces_direct3d11_resources_hardware() {
     let directory = TempDir::new("direct");
     let registry = directory.path().join("registry");
     std::fs::create_dir_all(&registry).unwrap();
-    let target = match launch(&registry, "d3d11-access", &shaders) {
+    let target = match launch(&registry, "d3d11-access", &shaders, false) {
         Ok(target) => target,
         Err(reason) if skip(&reason) => {
             eprintln!("skipping Direct3D 11 access hardware test: {reason}");

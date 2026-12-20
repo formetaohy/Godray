@@ -262,6 +262,53 @@ fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
         "{}",
         passes_text.text
     );
+    let deps = run_command(format!("passes {path} --deps"));
+    assert_eq!(deps.code, 0, "{}", deps.text);
+    assert!(
+        deps.text
+            .contains("pass-graph frame=1 passes=1 edges=0 unused=1"),
+        "{}",
+        deps.text
+    );
+    assert!(
+        deps.text
+            .contains("unused resource=1 kind=buffer name=- event=2 access=write pass=2"),
+        "{}",
+        deps.text
+    );
+    assert!(!deps.text.contains("node event=0"), "{}", deps.text);
+    let deps_json = run_command(format!("passes {path} --deps --json"));
+    assert_eq!(deps_json.code, 0, "{}", deps_json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&deps_json.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["nodes"][0]["event"], 2);
+    assert_eq!(parsed["edges"].as_array().unwrap().len(), 0);
+    assert_eq!(parsed["unused"][0]["resource"], 1);
+    assert_eq!(parsed["unused"][0]["pass_event"], 2);
+    let dot = run_command(format!("passes {path} --dot"));
+    assert_eq!(dot.code, 0, "{}", dot.text);
+    assert!(dot.text.starts_with("digraph frame_1 {\n"), "{}", dot.text);
+    assert!(dot.text.contains("n2 [label="), "{}", dot.text);
+    let unused = run_command(format!("unused {path}"));
+    assert_eq!(unused.code, 0, "{}", unused.text);
+    assert!(
+        unused.text.contains("unused frame=1 targets=1"),
+        "{}",
+        unused.text
+    );
+    assert!(
+        unused
+            .text
+            .contains("unused resource=1 kind=buffer name=- event=2 access=write pass=2"),
+        "{}",
+        unused.text
+    );
+    let unused_json = run_command(format!("unused {path} --json"));
+    assert_eq!(unused_json.code, 0, "{}", unused_json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&unused_json.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["targets"][0]["resource"], 1);
+    assert_eq!(parsed["targets"][0]["pass_event"], 2);
 
     let summary = run_command(format!("summary {path} --json"));
     assert_eq!(summary.code, 0, "{}", summary.text);
@@ -280,6 +327,20 @@ fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
     assert_eq!(parsed["content_reuse"][0]["resource"], 1);
     assert_eq!(parsed["content_reuse"][0]["source"], "start");
     assert_eq!(parsed["content_reuse"][0]["source_frame"], 1);
+    assert_eq!(parsed["memory"]["resources"], 1);
+    assert_eq!(parsed["memory"]["bytes"], 64);
+    assert_eq!(parsed["memory"]["allocations"], 0);
+    assert_eq!(parsed["memory"]["aliased_bytes"], 0);
+
+    let summary_text = run_command(format!("summary {path}"));
+    assert_eq!(summary_text.code, 0, "{}", summary_text.text);
+    assert!(
+        summary_text.text.contains(
+            "memory resources=1 bytes=64B unknown=0 backed=0 backed_bytes=0B allocations=0 allocated=0B occupied=0B aliased=0B"
+        ),
+        "{}",
+        summary_text.text
+    );
 
     let validate = run_command(format!("validate {path} --json"));
     assert_eq!(validate.code, 0, "{}", validate.text);
@@ -289,11 +350,20 @@ fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
     assert_eq!(parsed["content_capture"]["reused"], 1);
     assert_eq!(parsed["content_dedup"]["blocks"], 1);
     assert_eq!(parsed["content_reuse"][0]["resource"], 1);
+    assert_eq!(parsed["memory"]["resources"], 1);
+    assert_eq!(parsed["memory"]["bytes"], 64);
     let validate_text = run_command(format!("validate {path}"));
     assert_eq!(validate_text.code, 0, "{}", validate_text.text);
     assert!(
         validate_text.text.contains(
             "contentCapture captured=1 capturedBytes=64 skipped=1 skippedBytes=8 reused=1 reusedBytes=64"
+        ),
+        "{}",
+        validate_text.text
+    );
+    assert!(
+        validate_text.text.contains(
+            "memory resources=1 bytes=64B unknown=0 backed=0 backed_bytes=0B allocations=0 allocated=0B occupied=0B aliased=0B"
         ),
         "{}",
         validate_text.text

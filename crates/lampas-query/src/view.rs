@@ -9,6 +9,7 @@ pub mod calls;
 pub mod database;
 pub mod geometry;
 pub mod profile;
+pub mod replay;
 pub mod shader;
 pub mod stack;
 pub mod trace;
@@ -29,6 +30,10 @@ pub use geometry::{
     MeshGeometryView, MeshPrimitiveView, MeshVertexView, MeshletView, TessellationGeometryView,
 };
 pub use profile::{GpuProfileView, ProfilePhaseView, ProfileSpanView, ProfileView};
+pub use replay::{
+    ReplayCompareState, ReplayCompareView, ReplayCoverageView, ReplayDifferenceView,
+    ReplayFirstDifferenceView, ReplayImageView, ReplayQueryView, ReplayView,
+};
 pub use shader::{
     BindingReflectionView, EntryReflectionView, HeapBindingReflectionView, LayoutEntryView,
     PushConstantReflectionView, ReflectionView, ShaderBindingView, ShaderEntryPointView,

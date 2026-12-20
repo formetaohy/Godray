@@ -2302,6 +2302,9 @@ fn resolve_object(pointer: *mut c_void, what: &str) -> Result<(usize, u32), Stri
     if let Some(id) = guard.objects.get(&(pointer as usize)) {
         return Ok((pointer as usize, *id));
     }
+    if guard.finished {
+        return Ok((pointer as usize, 0));
+    }
     Err(format!(
         "Direct3D 11 {what} pointer 0x{:x} is not tracked by the capture",
         pointer as usize
@@ -10847,6 +10850,9 @@ unsafe extern "system" fn context_unmap(
         },
         None => None,
     };
+    if data.is_some() {
+        bump_content_generation(&mut guard, mapped.resource);
+    }
     unsafe { (vtable.Unmap)(wrapper.inner, inner, subresource) };
     drop(guard);
     if let Some(data) = data {

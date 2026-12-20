@@ -901,6 +901,25 @@ enum Command {
         #[command(flatten)]
         frame: FrameArg,
         capture: PathBuf,
+        #[arg(
+            long,
+            help = "Include pass resource dependency edges and unused targets"
+        )]
+        deps: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["json", "deps"],
+            help = "Emit the pass dependency graph in Graphviz DOT format"
+        )]
+        dot: bool,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
+    #[command(about = "List resources written in the frame that no later event reads")]
+    Unused {
+        #[command(flatten)]
+        frame: FrameArg,
+        capture: PathBuf,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
     },
@@ -1015,6 +1034,8 @@ enum Command {
         dynamic: bool,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
+        #[command(flatten)]
+        target: ReplayTargetArgs,
     },
     #[command(about = "Trace resource dependencies into and out of one event")]
     Flow {
@@ -1047,6 +1068,8 @@ enum Command {
         dynamic: bool,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
+        #[command(flatten)]
+        target: ReplayTargetArgs,
     },
     #[command(about = "List resource barriers, layout transitions and ownership transfers")]
     Sync {
@@ -1232,6 +1255,8 @@ enum Command {
             help = "Override graphics pipeline state during replay: cull=none|front|back, depth-test=on|off, depth-write=on|off, depth-compare=never|less|equal|less-equal|greater|not-equal|greater-equal|always, stencil-test=on|off, blend=on|off or blend[SLOT]=on|off, write-mask=none|rgba|0..15 or write-mask[SLOT]=...; may be repeated"
         )]
         state: Vec<String>,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
         #[command(flatten)]
         target: ReplayTargetArgs,
     },
@@ -1784,6 +1809,7 @@ impl Command {
             Self::Summary { frame, .. }
             | Self::Events { frame, .. }
             | Self::Passes { frame, .. }
+            | Self::Unused { frame, .. }
             | Self::Draw { frame, .. }
             | Self::Stack { frame, .. }
             | Self::Resources { frame, .. }
@@ -2164,7 +2190,13 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             let frame = session.frame(&capture, index)?;
             let data = entry.borrow();
             report::issues(&frame);
-            report::summary(&data, &capture, &frame)
+            format!(
+                "{}{}",
+                report::summary(&data, &capture, &frame),
+                lampas_query::adapter::vulkan::memory_report(&data, index)
+                    .totals
+                    .summary_line()
+            )
         }
         Command::Events {
             capture,
@@ -2342,6 +2374,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             content,
             edit,
             state,
+            json: emit_json,
             ..
         } => {
             let mut overrides = parse_overrides(&shader, &content, &edit)?;
@@ -2432,7 +2465,108 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     force,
                 )?;
             }
-            let text = report::replay(&report, &data, out.as_deref());
+            let text = if emit_json {
+                let state = if report.boundary.is_some() {
+                    lampas_query::view::ReplayCompareState::NotApplicable
+                } else if let Some(comparison) = &report.comparison {
+                    if comparison.differing_bytes > 0 {
+                        lampas_query::view::ReplayCompareState::Differs
+                    } else if !comparison.proven {
+                        lampas_query::view::ReplayCompareState::Unproven
+                    } else {
+                        lampas_query::view::ReplayCompareState::Identical
+                    }
+                } else if no_compare || !report.overrides.is_empty() {
+                    lampas_query::view::ReplayCompareState::Skipped
+                } else {
+                    lampas_query::view::ReplayCompareState::Unavailable
+                };
+                let compare = match &report.comparison {
+                    Some(comparison) => {
+                        let view = lampas_query::view::ReplayCompareView::new(
+                            state,
+                            comparison.compared_resources,
+                            comparison.total_bytes,
+                        )
+                        .with_differing(
+                            comparison.differing_bytes,
+                            comparison
+                                .differences
+                                .iter()
+                                .map(|difference| lampas_query::view::ReplayDifferenceView {
+                                    resource: difference.resource.raw(),
+                                    differing: difference.differing,
+                                    compared: difference.compared,
+                                    max_difference: difference.max_difference,
+                                    first_difference: difference.first_difference,
+                                })
+                                .collect(),
+                        )
+                        .with_coverage(
+                            lampas_query::view::ReplayCoverageView {
+                                uncovered_resources: comparison.uncovered_resources,
+                                uncovered_bytes: comparison.uncovered_bytes,
+                                uncaptured_resources: comparison.uncaptured_resources,
+                                uncaptured_bytes: comparison.uncaptured_bytes,
+                                end_only_resources: comparison.end_only_resources,
+                                end_only_bytes: comparison.end_only_bytes,
+                                unreadable_bytes: comparison.unreadable_bytes,
+                                unverified_bytes: comparison.unverified_bytes,
+                                unproven_bytes: comparison.unproven_bytes,
+                                discarded_bytes: comparison.discarded_bytes,
+                                relocated_bytes: comparison.relocated_bytes,
+                                nondeterministic_bytes: comparison.nondeterministic_bytes,
+                                unordered_bytes: comparison.unordered_bytes,
+                            },
+                        );
+                        match comparison.first_difference {
+                            Some((resource, offset)) => view.with_first_difference(Some(
+                                lampas_query::view::ReplayFirstDifferenceView {
+                                    resource: resource.raw(),
+                                    offset,
+                                },
+                            )),
+                            None => view,
+                        }
+                    }
+                    None => lampas_query::view::ReplayCompareView::new(state, 0, 0),
+                };
+                let queries = lampas_query::view::ReplayQueryView {
+                    verified: report.queries.verified,
+                    mismatched: report.queries.mismatched,
+                    unavailable: report.queries.unavailable,
+                    superseded: report.queries.superseded,
+                    not_reproducible: report.queries.not_reproducible,
+                    skipped_commands: report.queries.skipped_commands,
+                };
+                let view = lampas_query::view::ReplayView::new(
+                    capture.display().to_string(),
+                    data.api.name(),
+                    index,
+                    compare,
+                )
+                .with_boundary(report.boundary)
+                .with_image(Some(lampas_query::view::ReplayImageView {
+                    resource: report.image.raw(),
+                    width: report.width,
+                    height: report.height,
+                    format: report.format.name().to_owned(),
+                    aspect: report.aspect.name().to_owned(),
+                }))
+                .with_queries((!queries.is_empty()).then_some(queries))
+                .with_validation(report.validation.as_ref().map(|validation| {
+                    lampas_query::view::ValidationView {
+                        errors: validation.errors(),
+                        messages: validation.messages.clone(),
+                    }
+                }))
+                .with_warnings(report.warnings.clone())
+                .with_overrides(report.overrides.clone())
+                .with_output(out.as_ref().map(|path| path.display().to_string()));
+                crate::views::json(&view)?
+            } else {
+                report::replay(&report, &data, out.as_deref())
+            };
             if let Some(validation) = &report.validation {
                 let count = validation
                     .messages
@@ -2559,7 +2693,8 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         | Command::Submissions { .. }
         | Command::Timing { .. }
         | Command::Frames { .. }
-        | Command::Passes { .. } => {
+        | Command::Passes { .. }
+        | Command::Unused { .. } => {
             unreachable!("query commands dispatch through their API adapter")
         }
         Command::Trace {
@@ -2686,7 +2821,13 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             let frame = Frame::build(&data, index)?;
             report::issues(&frame);
             let validation = report::Validation::of(&data, &frame);
-            report::validate(&validation, &capture)
+            format!(
+                "{}{}",
+                report::validate(&validation, &capture),
+                lampas_query::adapter::vulkan::memory_report(&data, index)
+                    .totals
+                    .summary_line()
+            )
         }
         Command::Minimize {
             capture,

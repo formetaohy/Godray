@@ -173,6 +173,39 @@ pub struct MemoryTotals {
     pub unlocated_bytes: u64,
 }
 
+impl MemoryTotals {
+    fn write_fields(&self, out: &mut String) {
+        let _ = write!(
+            out,
+            "resources={} bytes={} unknown={} backed={} backed_bytes={} allocations={} allocated={} occupied={} aliased={}",
+            self.resources,
+            bytes(self.bytes),
+            self.unknown,
+            self.backed,
+            bytes(self.backed_bytes),
+            self.allocations,
+            bytes(self.allocated_bytes),
+            bytes(self.occupied_bytes),
+            bytes(self.aliased_bytes),
+        );
+        if self.unlocated > 0 {
+            let _ = write!(
+                out,
+                " unlocated={} unlocated_bytes={}",
+                self.unlocated,
+                bytes(self.unlocated_bytes)
+            );
+        }
+    }
+
+    pub fn summary_line(&self) -> String {
+        let mut out = String::from("memory ");
+        self.write_fields(&mut out);
+        out.push('\n');
+        out
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MemoryReport {
     pub frame: u32,
@@ -315,28 +348,8 @@ impl MemoryReport {
     }
 
     pub fn text(&self) -> String {
-        let totals = &self.totals;
-        let mut out = format!(
-            "memory frame={} resources={} bytes={} unknown={} backed={} backed_bytes={} allocations={} allocated={} occupied={} aliased={}",
-            self.frame,
-            totals.resources,
-            bytes(totals.bytes),
-            totals.unknown,
-            totals.backed,
-            bytes(totals.backed_bytes),
-            totals.allocations,
-            bytes(totals.allocated_bytes),
-            bytes(totals.occupied_bytes),
-            bytes(totals.aliased_bytes),
-        );
-        if totals.unlocated > 0 {
-            let _ = write!(
-                out,
-                " unlocated={} unlocated_bytes={}",
-                totals.unlocated,
-                bytes(totals.unlocated_bytes)
-            );
-        }
+        let mut out = format!("memory frame={} ", self.frame);
+        self.totals.write_fields(&mut out);
         out.push('\n');
         for allocation in &self.allocations {
             let _ = write!(

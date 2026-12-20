@@ -10,6 +10,7 @@ pub mod frame;
 pub mod geometry;
 pub mod history;
 pub mod memory;
+pub mod pass_graph;
 pub mod reflection;
 mod serde_support;
 pub mod statistics;
@@ -37,6 +38,10 @@ pub use history::{
     QueryError, history,
 };
 pub use memory::{MemoryAllocation, MemoryPlacement, MemoryReport, MemoryResource, MemoryTotals};
+pub use pass_graph::{
+    PassGraph, PassGraphEdge, PassGraphNode, UnusedTarget, UnusedTargets, pass_graph,
+    pass_graph_dot, pass_graph_text, unused_targets, unused_text,
+};
 pub use statistics::{BufferStatistics, Statistics, StatisticsData, buffer_statistics};
 pub use sync::{SyncDiagnostic, SyncFilter, SyncOperation, SyncReport};
 pub use timing::{

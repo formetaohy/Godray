@@ -485,6 +485,33 @@ fn push_program_accesses(
     push_binding_accesses(&report, out);
 }
 
+fn push_tile_copy_access(
+    resource: ObjectId,
+    buffer: ObjectId,
+    flags: u32,
+    out: &mut Vec<(ObjectId, Access)>,
+) {
+    const LINEAR_BUFFER_TO_TILED: u32 = 2;
+    const TILED_TO_LINEAR_BUFFER: u32 = 4;
+    match (
+        flags & LINEAR_BUFFER_TO_TILED != 0,
+        flags & TILED_TO_LINEAR_BUFFER != 0,
+    ) {
+        (true, false) => {
+            out.push((buffer, Access::Read));
+            out.push((resource, Access::Write));
+        }
+        (false, true) => {
+            out.push((resource, Access::Read));
+            out.push((buffer, Access::Write));
+        }
+        _ => {
+            out.push((resource, Access::ReadWrite));
+            out.push((buffer, Access::ReadWrite));
+        }
+    }
+}
+
 fn command_accesses(
     capture: &Capture,
     frame: u32,
@@ -623,11 +650,11 @@ fn command_accesses(
             ..
         } => out.push((*buffer, Access::Read)),
         md::Command::CopyTiles {
-            resource, buffer, ..
-        } => {
-            out.push((*resource, Access::ReadWrite));
-            out.push((*buffer, Access::ReadWrite));
-        }
+            resource,
+            buffer,
+            flags,
+            ..
+        } => push_tile_copy_access(*resource, *buffer, *flags, &mut out),
         md::Command::EnhancedBarriers { barriers } => {
             for barrier in barriers {
                 match barrier {
@@ -867,11 +894,11 @@ fn command_accesses(
             }
         }
         md::Command::CopyTilesAsync {
-            resource, buffer, ..
-        } => {
-            out.push((*resource, Access::ReadWrite));
-            out.push((*buffer, Access::ReadWrite));
-        }
+            resource,
+            buffer,
+            flags,
+            ..
+        } => push_tile_copy_access(*resource, *buffer, *flags, &mut out),
         md::Command::ResolveSubresourceRegionAsync {
             destination,
             source,

@@ -36,6 +36,9 @@ const COMMAND_LIST12_BASE: usize = size_of::<ID3D12GraphicsCommandList10_Vtbl>()
 const COPY_BUFFER_REGIONS: usize = 0;
 const COPY_TEXTURE_REGIONS: usize = 1;
 const COPY_RESOURCES: usize = 2;
+const COPY_TILES_ASYNC: usize = 3;
+const TILE_BYTES: u64 = 65536;
+const TILED_BUFFER_TILES: u32 = 2;
 const RESOLVE_SUBRESOURCE_REGION_ASYNC: usize = 4;
 const RESOLVE_QUERY_DATA_ASYNC: usize = 5;
 const CLEAR_BOUND_DEPTH_STENCIL_VIEW: usize = 6;
@@ -558,12 +561,116 @@ fn dsv_desc(format: DXGI_FORMAT) -> D3D12_DEPTH_STENCIL_VIEW_DESC {
     }
 }
 
+fn check_tiled_support(device: &ID3D12Device) -> Result<(), String> {
+    let mut options = unsafe { std::mem::zeroed::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() };
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS,
+            (&mut options as *mut D3D12_FEATURE_DATA_D3D12_OPTIONS).cast(),
+            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
+        )
+    }
+    .map_err(|error| format!("tiled resources feature query: {error}"))?;
+    if options.TiledResourcesTier == D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED {
+        return Err("tiled resources unsupported: device reports tier 0".to_owned());
+    }
+    Ok(())
+}
+
+fn create_tile_heap(device: &ID3D12Device, tiles: u32, name: &str) -> Result<ID3D12Heap, String> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: TILE_BYTES * u64::from(tiles),
+        Properties: D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        },
+        Alignment: u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT),
+        Flags: D3D12_HEAP_FLAG_NONE,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    unsafe { device.CreateHeap(&desc, &mut heap) }
+        .map_err(|error| format!("{name} heap: {error}"))?;
+    heap.ok_or_else(|| format!("{name} heap missing"))
+}
+
+fn create_reserved_buffer(
+    device: &ID3D12Device,
+    tiles: u32,
+    name: &str,
+) -> Result<ID3D12Resource, String> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT),
+        Width: TILE_BYTES * u64::from(tiles),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let mut resource: Option<ID3D12Resource> = None;
+    unsafe {
+        device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource)
+    }
+    .map_err(|error| format!("{name} reserved buffer: {error}"))?;
+    let resource = resource.ok_or_else(|| format!("{name} reserved buffer missing"))?;
+    set_name(&resource, name);
+    Ok(resource)
+}
+
+fn create_readback_buffer(
+    device: &ID3D12Device,
+    size: u64,
+    name: &str,
+) -> Result<ID3D12Resource, String> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_READBACK,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let mut resource: Option<ID3D12Resource> = None;
+    unsafe {
+        device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut resource,
+        )
+    }
+    .map_err(|error| format!("{name} readback buffer: {error}"))?;
+    let resource = resource.ok_or_else(|| format!("{name} readback buffer missing"))?;
+    set_name(&resource, name);
+    Ok(resource)
+}
+
 fn run() -> Result<(), String> {
     let window = Window::create()?;
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
         .map_err(|error| format!("dxgi factory: {error}"))?;
     let device = create_runtime_device()?;
     query_async_commands_support(&device)?;
+    check_tiled_support(&device)?;
     let queue: ID3D12CommandQueue =
         unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }
             .map_err(|error| format!("queue: {error}"))?;
@@ -707,6 +814,50 @@ fn run() -> Result<(), String> {
     .map_err(|error| format!("query heap: {error}"))?;
     let query_heap = query_heap.ok_or_else(|| "query heap missing".to_owned())?;
 
+    let tile_pool = create_tile_heap(&device, TILED_BUFFER_TILES, "async-tile-pool")?;
+    let tiled_buffer = create_reserved_buffer(&device, TILED_BUFFER_TILES, "async-tiled-buffer")?;
+    let tile_upload = upload_buffer(
+        &device,
+        TILE_BYTES * u64::from(TILED_BUFFER_TILES),
+        |index| ((index * 13 + 7) % 251) as u8,
+        "async-tile-upload",
+    )?;
+    let tile_readback = create_readback_buffer(
+        &device,
+        TILE_BYTES * u64::from(TILED_BUFFER_TILES),
+        "async-tile-readback",
+    )?;
+    let tile_start = D3D12_TILED_RESOURCE_COORDINATE {
+        X: 0,
+        Y: 0,
+        Z: 0,
+        Subresource: 0,
+    };
+    let tile_region = D3D12_TILE_REGION_SIZE {
+        NumTiles: TILED_BUFFER_TILES,
+        UseBox: windows::core::BOOL(0),
+        Width: 0,
+        Height: 0,
+        Depth: 0,
+    };
+    let tile_range_flags = [D3D12_TILE_RANGE_FLAG_NONE];
+    let tile_range_offsets = [0u32];
+    let tile_range_counts = [TILED_BUFFER_TILES];
+    unsafe {
+        queue.UpdateTileMappings(
+            &tiled_buffer,
+            1,
+            Some(&tile_start),
+            Some(&tile_region),
+            &tile_pool,
+            1,
+            Some(tile_range_flags.as_ptr()),
+            Some(tile_range_offsets.as_ptr()),
+            Some(tile_range_counts.as_ptr()),
+            D3D12_TILE_MAPPING_FLAG_NONE,
+        );
+    }
+
     let extra_rtv_heap: ID3D12DescriptorHeap = unsafe {
         device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
@@ -839,7 +990,30 @@ fn run() -> Result<(), String> {
                         D3D12_RESOURCE_STATE_COMMON,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     ),
+                    barrier(
+                        &tiled_buffer,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    ),
                 ]);
+                let copy_tiles_async: unsafe extern "system" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *const D3D12_TILED_RESOURCE_COORDINATE,
+                    *const D3D12_TILE_REGION_SIZE,
+                    *mut c_void,
+                    u64,
+                    D3D12_TILE_COPY_FLAGS,
+                ) = std::mem::transmute(list12_slot(list12, COPY_TILES_ASYNC));
+                copy_tiles_async(
+                    list12,
+                    Interface::as_raw(&tiled_buffer),
+                    &tile_start,
+                    &tile_region,
+                    Interface::as_raw(&tile_upload),
+                    0,
+                    D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE,
+                );
 
                 let dest = Interface::as_raw(&dest_copy);
                 let source = Interface::as_raw(&upload_source);
@@ -1092,6 +1266,25 @@ fn run() -> Result<(), String> {
                     0,
                 );
 
+                list.ResourceBarrier(&[barrier(
+                    &tiled_buffer,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                copy_tiles_async(
+                    list12,
+                    Interface::as_raw(&tiled_buffer),
+                    &tile_start,
+                    &tile_region,
+                    Interface::as_raw(&tile_readback),
+                    0,
+                    D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER,
+                );
+                list.ResourceBarrier(&[barrier(
+                    &tiled_buffer,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
                 list.ResourceBarrier(&[
                     barrier(
                         &dest_copy,

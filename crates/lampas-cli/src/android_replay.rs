@@ -250,6 +250,8 @@ impl Plan {
                 shader_source,
                 content,
                 edit,
+                state,
+                json,
                 ..
             } => {
                 builder.arg("replay");
@@ -257,8 +259,13 @@ impl Plan {
                 builder.frame(frame);
                 builder.flag(*no_compare, "--no-compare");
                 builder.flag(*validate, "--validate");
+                builder.flag(*json, "--json");
                 builder.value("--event", *event);
                 builder.value("--image", *image);
+                for value in state {
+                    builder.arg("--state");
+                    builder.arg(value.clone());
+                }
                 if let Some(out) = out {
                     let remote = builder.output(out, *force);
                     builder.arg("--out");
@@ -413,6 +420,7 @@ impl Plan {
                 tess_coord,
                 export,
                 records,
+                source,
                 validate,
                 json,
                 ..
@@ -447,6 +455,10 @@ impl Plan {
                 }
                 builder.arg("--records");
                 builder.arg(records.to_string());
+                for value in source {
+                    builder.arg("--source");
+                    builder.arg(value.clone());
+                }
                 builder.flag(*validate, "--validate");
                 builder.flag(*json, "--json");
             }
@@ -479,6 +491,38 @@ impl Plan {
                 builder.arg("--limit");
                 builder.arg(limit.to_string());
                 builder.flag(*validate, "--validate");
+                builder.flag(*json, "--json");
+            }
+            crate::Command::Usage {
+                resource,
+                dynamic,
+                json,
+                ..
+            } => {
+                builder.arg("usage");
+                builder.arg(capture_remote);
+                builder.frame(frame);
+                builder.arg("--resource");
+                builder.arg(resource.to_string());
+                builder.flag(*dynamic, "--dynamic");
+                builder.flag(*json, "--json");
+            }
+            crate::Command::Flow {
+                event,
+                resource,
+                depth,
+                dynamic,
+                json,
+                ..
+            } => {
+                builder.arg("flow");
+                builder.arg(capture_remote);
+                builder.frame(frame);
+                builder.value("--event", *event);
+                builder.value("--resource", *resource);
+                builder.arg("--depth");
+                builder.arg(depth.to_string());
+                builder.flag(*dynamic, "--dynamic");
                 builder.flag(*json, "--json");
             }
             crate::Command::Constants {
@@ -2188,6 +2232,33 @@ mod tests {
             (
                 vec![
                     "lampas",
+                    "usage",
+                    &capture_text,
+                    "4",
+                    "--dynamic",
+                    "--device",
+                    "serial",
+                    "--json",
+                ],
+                "usage",
+            ),
+            (
+                vec![
+                    "lampas",
+                    "flow",
+                    &capture_text,
+                    "--resource",
+                    "4",
+                    "--depth",
+                    "3",
+                    "--dynamic",
+                    "--json",
+                ],
+                "flow",
+            ),
+            (
+                vec![
+                    "lampas",
                     "trace",
                     &capture_text,
                     "8",
@@ -2196,6 +2267,8 @@ mod tests {
                     "--pixel",
                     "3",
                     "4",
+                    "--source",
+                    "probe.glsl:12",
                     "--records",
                     "16",
                     "--validate",
@@ -2372,7 +2445,9 @@ mod tests {
                 | crate::Command::Stats { frame, .. }
                 | crate::Command::Instrumentation { frame, .. }
                 | crate::Command::Acceleration { frame, .. }
-                | crate::Command::Minimize { frame, .. } => frame.frame,
+                | crate::Command::Minimize { frame, .. }
+                | crate::Command::Usage { frame, .. }
+                | crate::Command::Flow { frame, .. } => frame.frame,
                 crate::Command::Buffer(arguments) => arguments.frame.frame,
                 _ => None,
             };
@@ -2392,6 +2467,44 @@ mod tests {
                 plan.arguments
             );
         }
+        let parsed = command(&[
+            "lampas",
+            "replay",
+            &capture_text,
+            "--state",
+            "cull=back",
+            "--json",
+        ]);
+        let plan = Plan::of(&parsed, None, "r123-1").expect("replay plan builds");
+        assert!(
+            plan.arguments
+                .windows(2)
+                .any(|pair| pair == ["--state", "cull=back"]),
+            "{:?}",
+            plan.arguments
+        );
+        assert!(plan.arguments.iter().any(|argument| argument == "--json"));
+        let parsed = command(&[
+            "lampas",
+            "trace",
+            &capture_text,
+            "8",
+            "--stage",
+            "fragment",
+            "--pixel",
+            "3",
+            "4",
+            "--source",
+            "probe.glsl:12",
+        ]);
+        let plan = Plan::of(&parsed, None, "r123-1").expect("trace plan builds");
+        assert!(
+            plan.arguments
+                .windows(2)
+                .any(|pair| pair == ["--source", "probe.glsl:12"]),
+            "{:?}",
+            plan.arguments
+        );
         let parsed = command(&[
             "lampas",
             "minimize",

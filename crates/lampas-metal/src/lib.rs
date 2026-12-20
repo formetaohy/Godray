@@ -116,11 +116,21 @@ pub struct ValidationReport {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct ComparisonDifference {
+    pub resource: u32,
+    pub differing: u64,
+    pub compared: u64,
+    pub max_difference: u8,
+    pub first_difference: u64,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Comparison {
     pub resources: usize,
     pub bytes: u64,
     pub differing: u64,
     pub differing_resources: Vec<u32>,
+    pub differences: Vec<ComparisonDifference>,
     pub identical: bool,
     pub validation: Option<ValidationReport>,
     pub warnings: Vec<String>,

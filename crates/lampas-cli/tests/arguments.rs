@@ -77,6 +77,12 @@ fn accepts_view_commands_and_json_output() {
     accepted(&["lampas", "frames", "capture.lcap", "--json"]);
     accepted(&["lampas", "passes", "capture.lcap", "--frame", "2"]);
     accepted(&["lampas", "passes", "capture.lcap", "--json"]);
+    accepted(&["lampas", "passes", "capture.lcap", "--deps"]);
+    accepted(&["lampas", "passes", "capture.lcap", "--deps", "--json"]);
+    accepted(&["lampas", "passes", "capture.lcap", "--dot"]);
+    accepted(&["lampas", "unused", "capture.lcap", "--frame", "2"]);
+    accepted(&["lampas", "unused", "capture.lcap", "--json"]);
+    rejected(&["lampas", "passes", "capture.lcap", "--dot", "--json"]);
     accepted(&[
         "lampas",
         "buffer",
@@ -341,6 +347,7 @@ fn accepts_each_command_with_key_option_combinations() {
             "4",
             "--frame",
             "2",
+            "--json",
         ],
         &[
             "lampas",

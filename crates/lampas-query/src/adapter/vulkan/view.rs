@@ -26,12 +26,17 @@ pub fn events_view(
 
 pub fn passes_view(_capture: &Capture, frame: &Frame) -> PassesView {
     let mut passes = Vec::new();
-    for event in &frame.events {
+    for (index, event) in frame.events.iter().enumerate() {
         let kind = match event.kind {
             EventKind::Pass => "render-pass",
             EventKind::Subpass => "subpass",
             _ => continue,
         };
+        let end_event = frame.events[index + 1..]
+            .iter()
+            .take_while(|next| next.depth > event.depth)
+            .last()
+            .map(|last| last.id.raw());
         let attachments = event
             .attachments
             .iter()
@@ -67,11 +72,11 @@ pub fn passes_view(_capture: &Capture, frame: &Frame) -> PassesView {
                 view
             })
             .collect();
-        passes.push(
-            PassView::new(event.id.raw(), kind, event.label.clone())
-                .with_depth(Some(event.depth))
-                .with_attachments(attachments),
-        );
+        let mut pass = PassView::new(event.id.raw(), kind, event.label.clone())
+            .with_depth(Some(event.depth))
+            .with_attachments(attachments);
+        pass.end_event = end_event;
+        passes.push(pass);
     }
     PassesView {
         frame: frame.frame,

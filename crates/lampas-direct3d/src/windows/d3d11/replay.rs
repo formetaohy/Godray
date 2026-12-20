@@ -23,8 +23,8 @@ use super::{content, msaa, translate};
 use crate::d3d11::{Capture, planar_layout};
 use crate::file::Error;
 use crate::windows::{
-    Comparison, Profile, ProfilePhase, ReplayOptions, ReplayOutcome, ReplayVariant,
-    ReplayVariantKind, ValidationReport,
+    Comparison, ComparisonDifference, Profile, ProfilePhase, ReplayOptions, ReplayOutcome,
+    ReplayVariant, ReplayVariantKind, ValidationReport,
 };
 
 pub(super) fn windows_error(message: impl Into<String>) -> Error {
@@ -5961,14 +5961,35 @@ pub fn replay(
                 comparison.bytes += actual_data.len() as u64;
                 if actual_data.as_slice() != captured {
                     comparison.identical = false;
-                    let differing = actual_data
-                        .iter()
-                        .zip(captured.iter())
-                        .filter(|(left, right)| left != right)
-                        .count() as u64
-                        + actual_data.len().abs_diff(captured.len()) as u64;
+                    let common = actual_data.len().min(captured.len());
+                    let mut differing = 0u64;
+                    let mut max_difference = 0u8;
+                    let mut first_difference = None;
+                    for index in 0..common {
+                        let left = actual_data[index];
+                        let right = captured[index];
+                        if left != right {
+                            differing += 1;
+                            max_difference = max_difference.max(left.abs_diff(right));
+                            if first_difference.is_none() {
+                                first_difference = Some(index as u64);
+                            }
+                        }
+                    }
+                    let extra = actual_data.len().abs_diff(captured.len()) as u64;
+                    if extra > 0 && first_difference.is_none() {
+                        first_difference = Some(common as u64);
+                    }
+                    differing += extra;
                     comparison.differing += differing;
                     comparison.differing_resources.push(id.raw());
+                    comparison.differences.push(ComparisonDifference {
+                        resource: id.raw(),
+                        differing,
+                        compared: common as u64,
+                        max_difference,
+                        first_difference: first_difference.unwrap_or(0),
+                    });
                 }
             }
         }

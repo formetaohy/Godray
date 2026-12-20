@@ -48,8 +48,14 @@ pub(crate) fn dispatch(
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
-            data.select_frame(frame)?;
-            Ok(Some(d3d11::summary(&data)))
+            let index = data.select_frame(frame)?;
+            Ok(Some(format!(
+                "{}{}",
+                d3d11::summary(&data),
+                lampas_query::adapter::direct3d11::memory_report(&data, index)
+                    .totals
+                    .summary_line()
+            )))
         }
         Command::Events {
             capture,
@@ -374,6 +380,7 @@ pub(crate) fn dispatch(
             content,
             edit,
             state,
+            json: emit_json,
             ..
         } => {
             if !is_direct3d11(capture)? {
@@ -503,6 +510,7 @@ pub(crate) fn dispatch(
             let comparison = &outcome.comparison;
             let selection = Selection::flat();
             let mut image_line = None;
+            let mut image_view = None;
             if let Some(target) = target
                 && let Some(bytes) = outcome.readback.get(&target)
             {
@@ -516,6 +524,13 @@ pub(crate) fn dispatch(
                         summary.format.name(),
                         summary.aspect.name()
                     ));
+                    image_view = Some(lampas_query::view::ReplayImageView {
+                        resource: target.raw(),
+                        width: summary.width,
+                        height: summary.height,
+                        format: summary.format.name().to_owned(),
+                        aspect: summary.aspect.name().to_owned(),
+                    });
                 }
                 if let Some(path) = out.as_ref() {
                     export_data(entry, target.raw(), bytes, selection, path, *force)?;
@@ -553,6 +568,9 @@ pub(crate) fn dispatch(
                     comparison.differing,
                     comparison.differing_resources.len()
                 ));
+                for id in &comparison.differing_resources {
+                    text.push_str(&format!("compare resource #{id} differs\n"));
+                }
             }
             for line in &override_lines {
                 text.push_str(line);
@@ -582,6 +600,71 @@ pub(crate) fn dispatch(
                     total: comparison.bytes,
                 });
             }
+            let text = if *emit_json {
+                let state = if boundary.is_some() {
+                    lampas_query::view::ReplayCompareState::NotApplicable
+                } else if *no_compare || !override_lines.is_empty() {
+                    lampas_query::view::ReplayCompareState::Skipped
+                } else if comparison.identical {
+                    lampas_query::view::ReplayCompareState::Identical
+                } else {
+                    lampas_query::view::ReplayCompareState::Differs
+                };
+                let compare_view = lampas_query::view::ReplayCompareView::new(
+                    state,
+                    comparison.resources,
+                    comparison.bytes,
+                )
+                .with_differing(
+                    comparison.differing,
+                    comparison
+                        .differences
+                        .iter()
+                        .map(|difference| lampas_query::view::ReplayDifferenceView {
+                            resource: difference.resource,
+                            differing: difference.differing,
+                            compared: difference.compared,
+                            max_difference: difference.max_difference,
+                            first_difference: difference.first_difference,
+                        })
+                        .collect(),
+                );
+                let mut warnings = comparison.warnings.clone();
+                if boundary.is_none() && !*no_compare && !override_lines.is_empty() {
+                    let warning =
+                        "content comparison skipped because replay overrides replace captured data"
+                            .to_owned();
+                    if !warnings.contains(&warning) {
+                        warnings.push(warning);
+                    }
+                }
+                let validation = comparison.validation.as_ref().map(|validation| {
+                    lampas_query::view::ValidationView {
+                        errors: validation.errors,
+                        messages: validation.messages.clone(),
+                    }
+                });
+                let view = lampas_query::view::ReplayView::new(
+                    capture.display().to_string(),
+                    "Direct3D 11",
+                    index,
+                    compare_view,
+                )
+                .with_boundary(boundary)
+                .with_image(image_view)
+                .with_validation(validation)
+                .with_warnings(warnings)
+                .with_overrides(
+                    override_lines
+                        .iter()
+                        .map(|line| line.trim_end_matches('\n').to_owned())
+                        .collect(),
+                )
+                .with_output(out.as_ref().map(|path| path.display().to_string()));
+                crate::views::json(&view)?
+            } else {
+                text
+            };
             match failure {
                 Some(error) => Err(error.with_output(text)),
                 None => Ok(Some(text)),
@@ -592,7 +675,14 @@ pub(crate) fn dispatch(
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
-            Ok(Some(d3d11::validate_text(&data)))
+            let index = data.frames.keys().next_back().copied().unwrap_or(0);
+            Ok(Some(format!(
+                "{}{}",
+                d3d11::validate_text(&data),
+                lampas_query::adapter::direct3d11::memory_report(&data, index)
+                    .totals
+                    .summary_line()
+            )))
         }
         Command::Profile {
             capture,
@@ -1194,7 +1284,8 @@ pub(crate) fn dispatch(
         | Command::Buffer(_)
         | Command::Diagnostics { .. }
         | Command::Sync { .. }
-        | Command::Memory { .. } => Ok(None),
+        | Command::Memory { .. }
+        | Command::Unused { .. } => Ok(None),
     }
 }
 

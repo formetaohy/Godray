@@ -676,10 +676,28 @@ fn command_accesses(
         md::Command::CopyTiles {
             tiled_resource,
             buffer,
+            flags,
             ..
         } => {
-            push_access(&mut out, *tiled_resource, Access::ReadWrite);
-            push_access(&mut out, *buffer, Access::ReadWrite);
+            const LINEAR_BUFFER_TO_TILED: u32 = 2;
+            const TILED_TO_LINEAR_BUFFER: u32 = 4;
+            match (
+                flags & LINEAR_BUFFER_TO_TILED != 0,
+                flags & TILED_TO_LINEAR_BUFFER != 0,
+            ) {
+                (true, false) => {
+                    push_access(&mut out, *buffer, Access::Read);
+                    push_access(&mut out, *tiled_resource, Access::Write);
+                }
+                (false, true) => {
+                    push_access(&mut out, *tiled_resource, Access::Read);
+                    push_access(&mut out, *buffer, Access::Write);
+                }
+                _ => {
+                    push_access(&mut out, *tiled_resource, Access::ReadWrite);
+                    push_access(&mut out, *buffer, Access::ReadWrite);
+                }
+            }
         }
         md::Command::UpdateTiles { destination, .. } => {
             push_access(&mut out, *destination, Access::Write);
