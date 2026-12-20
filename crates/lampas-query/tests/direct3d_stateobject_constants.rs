@@ -1041,7 +1041,7 @@ fn draws_mlir_program_bindings() {
     );
     assert!(
         draw.contains(
-            "binding stage=compute kind=cbuffer set=0 binding=1 resource=5 offset=16 size=64 name=bindPoint1 mlir=gpuDescriptor descriptor=9:0 flags=0x1"
+            "binding stage=compute kind=cbuffer set=0 binding=1 resource=5 offset=16 size=64 name=bindPoint1 mlir=gpuDescriptor descriptor=#9:0 flags=0x1"
         ),
         "{draw}"
     );

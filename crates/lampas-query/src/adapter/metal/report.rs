@@ -31,6 +31,10 @@ fn function_label(capture: &Capture, id: ObjectId) -> String {
     )
 }
 
+fn function_reference(_capture: &Capture, id: ObjectId) -> String {
+    crate::adapter::format::reference(id)
+}
+
 fn pixel_info(texture: &md::TextureDesc) -> (Option<PixelInfo>, Option<String>) {
     let format = layout::pixel_format(texture.pixel_format);
     let info = format.map(|format| {
@@ -1683,7 +1687,7 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
         report.pipeline_kind = Some("pipeline-machine-learning".to_owned());
         report.pipeline_detail = Some(format!(
             "function={} heap={} bindings={}",
-            function_label(capture, pipeline.function),
+            function_reference(capture, pipeline.function),
             pipeline.intermediates_heap_size,
             pipeline.bindings.len()
         ));
@@ -1696,10 +1700,10 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
         report.pipeline_kind = Some("pipeline-render".to_owned());
         match pipeline {
             md::RenderPipelineDesc::Vertex(pipeline) => {
-                let vertex = function_label(capture, pipeline.vertex_function);
+                let vertex = function_reference(capture, pipeline.vertex_function);
                 let fragment = pipeline
                     .fragment_function
-                    .map_or_else(|| "none".to_owned(), |id| function_label(capture, id));
+                    .map_or_else(|| "none".to_owned(), |id| function_reference(capture, id));
                 let attributes = pipeline.vertex_descriptor.as_ref().map_or(0, |descriptor| {
                     descriptor.attributes.iter().filter(|a| a.is_some()).count()
                 });
@@ -1725,13 +1729,13 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
             md::RenderPipelineDesc::Mesh(pipeline) => {
                 let object = pipeline
                     .object_function
-                    .map_or_else(|| "none".to_owned(), |id| function_label(capture, id));
+                    .map_or_else(|| "none".to_owned(), |id| function_reference(capture, id));
                 let mesh = pipeline
                     .mesh_function
-                    .map_or_else(|| "none".to_owned(), |id| function_label(capture, id));
+                    .map_or_else(|| "none".to_owned(), |id| function_reference(capture, id));
                 let fragment = pipeline
                     .fragment_function
-                    .map_or_else(|| "none".to_owned(), |id| function_label(capture, id));
+                    .map_or_else(|| "none".to_owned(), |id| function_reference(capture, id));
                 report.pipeline_detail = Some(format!(
                     "object={object} mesh={mesh} fragment={fragment} samples={} colors={} payload={} alphaToCoverage={} raster={}",
                     pipeline.sample_count,
@@ -1742,7 +1746,7 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
                 ));
             }
             md::RenderPipelineDesc::Tile(pipeline) => {
-                let tile = function_label(capture, pipeline.tile_function);
+                let tile = function_reference(capture, pipeline.tile_function);
                 report.pipeline_detail = Some(format!(
                     "tile={tile} samples={} colors={} matchesTile={} maxThreads={}",
                     pipeline.sample_count,
@@ -1759,20 +1763,46 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
         report.pipeline_kind = Some("pipeline-compute".to_owned());
         report.pipeline_detail = Some(format!(
             "function={}",
-            function_label(capture, desc.function)
+            function_reference(capture, desc.function)
         ));
     }
-    for target in state.render_targets.iter().flatten() {
+    for (slot, target) in state.render_targets.iter().enumerate() {
+        let Some(target) = target else {
+            continue;
+        };
         report.render_targets.push(AttachmentReport {
-            label: target.raw().to_string(),
+            label: format!("color[{slot}]"),
             resource: Some(*target),
         });
     }
     if let Some(depth) = state.depth_target.or(state.stencil_target) {
         report.depth = Some(AttachmentReport {
-            label: depth.raw().to_string(),
+            label: "depth".to_owned(),
             resource: Some(depth),
         });
+    }
+    for (stage, buffers) in [
+        ("vertex", &state.vertex_buffers),
+        ("fragment", &state.fragment_buffers),
+        ("compute", &state.compute_buffers),
+    ] {
+        for (slot, (resource, offset)) in buffers {
+            let Some(resource) = resource else {
+                continue;
+            };
+            report.bindings.push(crate::BindingReport {
+                stage,
+                kind: "buffer",
+                set: 0,
+                binding: *slot,
+                name: String::new(),
+                resource: Some(*resource),
+                offset: *offset,
+                size: None,
+                detail: None,
+                access: None,
+            });
+        }
     }
     report.stencil_ref = state.stencil_front_reference;
     if state.stencil_back_reference != state.stencil_front_reference {
@@ -1996,7 +2026,7 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
         "depth-stencil-state {}",
         state
             .depth_stencil_state
-            .map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+            .map_or_else(|| "none".to_owned(), crate::adapter::format::reference)
     ));
     if let Some(cull) = state.cull_mode {
         report.extra.push(format!("cull-mode {cull}"));
@@ -2037,7 +2067,7 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
     for (stage, slot, resource) in &indirect_bindings {
         report.extra.push(format!(
             "indirect-command-buffer {stage} {slot} resource {}",
-            resource.raw()
+            crate::adapter::format::reference(*resource)
         ));
     }
     let mut accesses = command_accesses(capture, frame, command);

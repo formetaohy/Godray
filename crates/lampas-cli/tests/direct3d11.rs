@@ -1523,8 +1523,8 @@ fn direct3d11_reports_neutral_draw_usage_history_geometry_pipelines_and_submissi
         "frame 1 event 9",
         "command draw-indexed indices 3 first-index 0 base-vertex 0",
         "pipeline 6",
-        "pipeline-graphics vs=6 ps=7 gs=none hs=none ds=none cs=none input=8 topology=4",
-        "render-targets view:5(resource 4) depth none",
+        "pipeline-graphics vs=#6 ps=#7 gs=none hs=none ds=none cs=none input=#8 topology=4",
+        "render-targets view:#5(resource #4) depth none",
         "topology 4 vertex-buffers 1 index-buffer 2@0 format 57 viewports 1 scissors 0 stencil-ref 0",
         "vertex-buffer 0 resource 1 offset 0 stride 12",
         "raster polygon=SOLID cull=BACK front=CLOCKWISE bias=0 biasClamp=0 slopeBias=0 depthClip=1 scissor=0 multisample=1 antialiasedLine=0 forcedSamples=0 conservative=0",
@@ -1799,6 +1799,190 @@ fn direct3d11_timing_decodes_captured_query_results() {
     }
 }
 
+fn write_texture_capture(path: &Path, data: [u8; 16]) {
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 1,
+            feature_level: 0xb000,
+        }),
+        md::Record::Resource {
+            id: id(4),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Texture2D(md::Texture2DDesc {
+                    width: 2,
+                    height: 2,
+                    mip_levels: 1,
+                    array_size: 1,
+                    format: 28,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    usage: 0,
+                    bind_flags: 0,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                    layout: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: Vec::new(),
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(4),
+            data: data.to_vec(),
+        },
+    ];
+    d3d11::write(path, &records).unwrap();
+}
+
+#[test]
+fn direct3d11_diff_compares_image_content_with_tolerance_and_heatmaps() {
+    let dir = TempDir::new("diff-image");
+    let left = dir.path().join("left.lcap");
+    let right = dir.path().join("right.lcap");
+    let alpha = dir.path().join("alpha.lcap");
+    let heatmaps = dir.path().join("heatmaps");
+    let left_data = [
+        10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+    ];
+    let mut right_data = left_data;
+    right_data[12] = 101;
+    let mut alpha_data = left_data;
+    alpha_data[3] = 128;
+    write_texture_capture(&left, left_data);
+    write_texture_capture(&right, right_data);
+    write_texture_capture(&alpha, alpha_data);
+    let left = quoted(&left);
+    let right = quoted(&right);
+    let alpha = quoted(&alpha);
+
+    let strict = run_command(format!(
+        "diff {left} {right} --content --diff-out {}",
+        quoted(&heatmaps)
+    ));
+    assert_eq!(strict.code, 0, "{}", strict.text);
+    assert!(strict.text.contains("identical 0"), "{}", strict.text);
+    assert!(
+        strict.text.contains("contentDivergences 1"),
+        "{}",
+        strict.text
+    );
+    assert!(
+        strict
+            .text
+            .contains("image texture2d#0 end \"color mip=0 layer=0 sample=0\""),
+        "{}",
+        strict.text
+    );
+    assert!(
+        strict
+            .text
+            .contains("pixels=4 differingPixels=1 differingRatio=0.25"),
+        "{}",
+        strict.text
+    );
+    assert!(
+        strict.text.contains("bounds=1,1,0..1,1,0") && strict.text.contains("firstMismatch=1,1,0"),
+        "{}",
+        strict.text
+    );
+    assert!(
+        strict.text.contains(
+            "imageChannel texture2d#0 end \"color mip=0 layer=0 sample=0\" name=r differing=1"
+        ),
+        "{}",
+        strict.text
+    );
+    let files: Vec<_> = std::fs::read_dir(&heatmaps)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        &std::fs::read(files.first().unwrap()).unwrap()[..8],
+        &[137, 80, 78, 71, 13, 10, 26, 10]
+    );
+    let existing = run_command(format!(
+        "diff {left} {right} --content --diff-out {}",
+        quoted(&heatmaps)
+    ));
+    assert_eq!(existing.code, 1, "{}", existing.text);
+    assert!(existing.text.contains("exists"), "{}", existing.text);
+    let overwrite = run_command(format!(
+        "diff {left} {right} --content --diff-out {} --force",
+        quoted(&heatmaps)
+    ));
+    assert_eq!(overwrite.code, 0, "{}", overwrite.text);
+
+    let json = run_command(format!("diff {left} {right} --content --json"));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["content_count"], 1);
+    let divergence = &parsed["content_divergences"][0];
+    assert_eq!(divergence["slot"], "color mip=0 layer=0 sample=0");
+    assert_eq!(divergence["image"]["differing_pixels"], 1);
+    assert_eq!(divergence["image"]["pixels"], 4);
+    assert_eq!(divergence["image"]["channels"], 4);
+    assert_eq!(
+        divergence["image"]["first_mismatch"],
+        serde_json::json!([1, 1, 0])
+    );
+    assert_eq!(divergence["image"]["within_tolerance"], false);
+    assert_eq!(divergence["image"]["channel_differences"][0]["name"], "r");
+    assert_eq!(
+        divergence["image"]["channel_differences"][0]["differing"],
+        1
+    );
+    assert!(divergence["differing_bytes"].as_u64().unwrap() > 0);
+
+    let tolerant = run_command(format!(
+        "diff {left} {right} --content --image-tolerance 0.004"
+    ));
+    assert_eq!(tolerant.code, 0, "{}", tolerant.text);
+    assert!(tolerant.text.contains("identical 1"), "{}", tolerant.text);
+    assert!(
+        tolerant.text.contains("contentDivergences 0"),
+        "{}",
+        tolerant.text
+    );
+    let tolerant_ok = run_command(format!(
+        "diff {left} {right} --content --image-tolerance 0.004 --fail-on-difference"
+    ));
+    assert_eq!(tolerant_ok.code, 0, "{}", tolerant_ok.text);
+    let strict_failed = run_command(format!(
+        "diff {left} {right} --content --fail-on-difference"
+    ));
+    assert_eq!(strict_failed.code, 3, "{}", strict_failed.text);
+
+    let alpha_diff = run_command(format!("diff {left} {alpha} --content --json"));
+    let invalid = run_command(format!(
+        "diff {left} {right} --content --image-tolerance nan"
+    ));
+    assert_eq!(invalid.code, 1, "{}", invalid.text);
+    assert!(
+        invalid.text.contains("must be finite and nonnegative"),
+        "{}",
+        invalid.text
+    );
+    assert_eq!(alpha_diff.code, 0, "{}", alpha_diff.text);
+    let parsed: serde_json::Value = serde_json::from_str(&alpha_diff.text).unwrap();
+    assert_eq!(
+        parsed["content_divergences"][0]["image"]["differing_pixels"],
+        1
+    );
+    let ignored = run_command(format!("diff {left} {alpha} --content --ignore-alpha"));
+    assert_eq!(ignored.code, 0, "{}", ignored.text);
+    assert!(ignored.text.contains("identical 1"), "{}", ignored.text);
+}
+
 #[test]
 fn direct3d11_diff_compares_captures_and_content() {
     let dir = TempDir::new("diff");
@@ -1831,7 +2015,7 @@ fn direct3d11_diff_compares_captures_and_content() {
     assert!(
         different
             .text
-            .contains("content buffer#0 end resource firstByte=0 left=0x01 right=0x02"),
+            .contains("content buffer#0 end buffer firstByte=0 left=0x01 right=0x02"),
         "{}",
         different.text
     );
@@ -2578,7 +2762,7 @@ fn direct3d11_tracks_swapped_context_state_in_draw_reports() {
     let quoted_capture = quoted(&capture);
     let first = run_command(format!("draw {quoted_capture} 4"));
     assert_eq!(first.code, 0, "{}", first.text);
-    assert!(first.text.contains("context-state 5"), "{}", first.text);
+    assert!(first.text.contains("context-state #5"), "{}", first.text);
     assert!(
         first
             .text
@@ -2595,7 +2779,7 @@ fn direct3d11_tracks_swapped_context_state_in_draw_reports() {
     );
     let second = run_command(format!("draw {quoted_capture} 6"));
     assert_eq!(second.code, 0, "{}", second.text);
-    assert!(second.text.contains("context-state 4"), "{}", second.text);
+    assert!(second.text.contains("context-state #4"), "{}", second.text);
     assert!(
         second
             .text
@@ -2827,7 +3011,7 @@ fn direct3d11_draw_reports_states_and_reflected_bindings() {
         "viewport 0 1,2,640,360 depth=0.25,0.75",
         "scissor 0 1,2,100x50",
         "binding stage=ps kind=cbuffer set=0 binding=0 resource=1 offset=32 size=48 name=Frame range firstConstant=2 numConstants=3",
-        "binding stage=ps kind=srv set=0 binding=1 resource=2 offset=0 name=albedoTexture view=20 format=R8G8B8A8_UNORM dimension=4",
+        "binding stage=ps kind=srv set=0 binding=1 resource=2 offset=0 name=albedoTexture view=#20 format=R8G8B8A8_UNORM dimension=4",
         "binding stage=ps kind=sampler set=0 binding=2 resource=- offset=0 name=linearSampler",
         "filter=0x15 address=CLAMP/CLAMP/CLAMP cmp=NEVER lod=0..16 aniso=16 bias=0",
     ] {
@@ -2972,7 +3156,7 @@ fn direct3d11_reports_class_linkage_instances_and_command_list_events() {
     assert_eq!(draw.code, 0, "{}", draw.text);
     assert!(
         draw.text.contains(
-            "binding stage=vs kind=class-instance set=0 binding=0 resource=- offset=0 name=Material instance=11 linkage=10 named-index=0"
+            "binding stage=vs kind=class-instance set=0 binding=0 resource=- offset=0 name=Material instance=#11 linkage=#10 named-index=0"
         ),
         "{}",
         draw.text
@@ -3079,6 +3263,195 @@ fn direct3d11_texel_decodes_slices_arrays_and_multisample_points() {
         missing_sample.text.contains("has no captured sample 1"),
         "{}",
         missing_sample.text
+    );
+}
+
+fn write_d3d11_identity_capture(path: &Path, base: u32, viewport_width: f32) {
+    let object = |offset: u32| id(base + offset);
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 1,
+            feature_level: 0xb000,
+        }),
+        md::Record::Resource {
+            id: object(1),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    byte_width: 36,
+                    usage: 0,
+                    bind_flags: 1,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                    structure_byte_stride: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::Resource {
+            id: object(2),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    byte_width: 6,
+                    usage: 0,
+                    bind_flags: 2,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                    structure_byte_stride: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::Resource {
+            id: object(4),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Texture2D(md::Texture2DDesc {
+                    width: 4,
+                    height: 4,
+                    mip_levels: 1,
+                    array_size: 1,
+                    format: 28,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    usage: 0,
+                    bind_flags: 32,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                    layout: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::View {
+            id: object(5),
+            view: md::View {
+                resource: object(4),
+                kind: md::ViewKind::RenderTarget,
+                desc: md::ViewDesc::default(),
+            },
+        },
+        md::Record::Shader {
+            id: object(6),
+            shader: md::Shader {
+                stage: md::ShaderStage::Vertex,
+                bytecode: vec![1, 2],
+                stream_output: None,
+                class_linkage: None,
+            },
+        },
+        md::Record::Shader {
+            id: object(7),
+            shader: md::Shader {
+                stage: md::ShaderStage::Pixel,
+                bytecode: vec![3],
+                stream_output: None,
+                class_linkage: None,
+            },
+        },
+        md::Record::InputLayout {
+            id: object(8),
+            layout: md::InputLayout {
+                elements: vec![md::InputElement {
+                    semantic_name: "POSITION".to_owned(),
+                    semantic_index: 0,
+                    format: 6,
+                    input_slot: 0,
+                    aligned_byte_offset: 0,
+                    input_slot_class: 0,
+                    instance_data_step_rate: 0,
+                }],
+                shader_bytecode: vec![1, 2],
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::SetInputLayout(Some(object(8))),
+                md::Command::SetVertexBuffers {
+                    start_slot: 0,
+                    slots: vec![Some(md::VertexBufferSlot {
+                        resource: object(1),
+                        offset: 0,
+                        stride: 12,
+                    })],
+                },
+                md::Command::SetIndexBuffer {
+                    resource: Some(object(2)),
+                    format: 57,
+                    offset: 0,
+                },
+                md::Command::SetPrimitiveTopology(4),
+                md::Command::SetShader {
+                    stage: md::ShaderStage::Vertex,
+                    shader: Some(object(6)),
+                    class_instances: Vec::new(),
+                },
+                md::Command::SetShader {
+                    stage: md::ShaderStage::Pixel,
+                    shader: Some(object(7)),
+                    class_instances: Vec::new(),
+                },
+                md::Command::SetRenderTargets {
+                    render_targets: vec![Some(object(5))],
+                    depth_stencil: None,
+                },
+                md::Command::SetViewports(vec![lampas_model::direct3d::Viewport {
+                    top_left_x: 0.0,
+                    top_left_y: 0.0,
+                    width: viewport_width,
+                    height: 4.0,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }]),
+                md::Command::DrawIndexed {
+                    index_count: 3,
+                    start_index: 0,
+                    base_vertex: 0,
+                },
+            ],
+        },
+        md::Record::FrameEnd(1),
+    ];
+    d3d11::write(path, &records).unwrap();
+}
+
+#[test]
+fn direct3d11_state_diff_normalizes_independent_capture_identity() {
+    let dir = TempDir::new("state-diff-identity");
+    let left = dir.path().join("left.lcap");
+    let right = dir.path().join("right.lcap");
+    let different = dir.path().join("different.lcap");
+    write_d3d11_identity_capture(&left, 0, 4.0);
+    write_d3d11_identity_capture(&right, 100, 4.0);
+    write_d3d11_identity_capture(&different, 0, 8.0);
+    let left_path = quoted(&left);
+    let right_path = quoted(&right);
+    let different_path = quoted(&different);
+
+    let identical = run_command(format!(
+        "state-diff {left_path} 9 9 --right-capture {right_path} --json"
+    ));
+    assert_eq!(identical.code, 0, "{}", identical.text);
+    let parsed: serde_json::Value = serde_json::from_str(&identical.text).unwrap();
+    assert_eq!(parsed["identical"], true, "{}", identical.text);
+
+    let changed = run_command(format!(
+        "state-diff {left_path} 9 9 --right-capture {different_path}"
+    ));
+    assert_eq!(changed.code, 0, "{}", changed.text);
+    assert!(
+        changed.text.starts_with("state-diff identical=0"),
+        "{}",
+        changed.text
+    );
+    assert!(
+        changed
+            .text
+            .contains("difference category=state field=viewport_rects[0].width left=4 right=8"),
+        "{}",
+        changed.text
     );
 }
 

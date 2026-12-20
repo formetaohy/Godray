@@ -3,10 +3,11 @@ use std::path::Path;
 use lampas_core::{GraphicsApi, ObjectId};
 use lampas_format::Verification;
 use lampas_frame::diff::{
-    Catalog, ContentDigest, ContentDivergence, ContentSlot, Difference, EventDigest,
-    EventDivergence, FieldDifference, FrameDigest, Limits, ResourceDigest, ResourceDivergence,
-    ResourceKey, content_digest,
+    Catalog, ContentDigest, ContentDivergence, ContentSegment, ContentSlot, Difference,
+    EventDigest, EventDivergence, FieldDifference, FrameDigest, ImageShape, Limits, ResourceDigest,
+    ResourceDivergence, ResourceKey, hash,
 };
+use lampas_image::{ImageAspect, ImageCompareOptions, ImageDifference, PixelFormat};
 use lampas_model::ContentStage;
 use lampas_model::direct3d as d3d12;
 use serde::Serialize;
@@ -72,6 +73,78 @@ struct FirstDifferenceView {
 }
 
 #[derive(Serialize)]
+struct ChannelDifferenceView {
+    name: &'static str,
+    differing: u64,
+    nonfinite_mismatches: u64,
+    max_absolute_error: f64,
+    max_relative_error: Option<f64>,
+    mean_absolute_error: f64,
+    rmse: f64,
+    psnr: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct ImageDifferenceView {
+    left_format: String,
+    right_format: String,
+    aspect: &'static str,
+    extent: [u32; 3],
+    pixels: u64,
+    channels: u8,
+    differing_pixels: u64,
+    nonfinite_mismatches: u64,
+    differing_ratio: f64,
+    max_absolute_error: f64,
+    max_relative_error: Option<f64>,
+    mean_absolute_error: f64,
+    rmse: f64,
+    psnr: Option<f64>,
+    first_mismatch: Option<[u32; 3]>,
+    bounds: Option<([u32; 3], [u32; 3])>,
+    channel_differences: Vec<ChannelDifferenceView>,
+    within_tolerance: bool,
+}
+
+impl From<&ImageDifference> for ImageDifferenceView {
+    fn from(value: &ImageDifference) -> Self {
+        Self {
+            left_format: value.left_format.name().to_owned(),
+            right_format: value.right_format.name().to_owned(),
+            aspect: value.aspect.name(),
+            extent: value.extent,
+            pixels: value.pixels,
+            channels: value.channels,
+            differing_pixels: value.differing_pixels,
+            nonfinite_mismatches: value.nonfinite_mismatches,
+            differing_ratio: value.differing_ratio,
+            max_absolute_error: value.max_absolute_error,
+            max_relative_error: value.max_relative_error,
+            mean_absolute_error: value.mean_absolute_error,
+            rmse: value.rmse,
+            psnr: value.psnr,
+            first_mismatch: value.first_mismatch,
+            bounds: value.bounds,
+            channel_differences: value
+                .channel_differences
+                .iter()
+                .map(|channel| ChannelDifferenceView {
+                    name: channel.name,
+                    differing: channel.differing,
+                    nonfinite_mismatches: channel.nonfinite_mismatches,
+                    max_absolute_error: channel.max_absolute_error,
+                    max_relative_error: channel.max_relative_error,
+                    mean_absolute_error: channel.mean_absolute_error,
+                    rmse: channel.rmse,
+                    psnr: channel.psnr,
+                })
+                .collect(),
+            within_tolerance: value.within_tolerance,
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct ContentDivergenceView {
     key: String,
     stage: &'static str,
@@ -79,6 +152,9 @@ struct ContentDivergenceView {
     left: String,
     right: String,
     first_difference: Option<FirstDifferenceView>,
+    differing_bytes: Option<u64>,
+    image: Option<ImageDifferenceView>,
+    image_error: Option<String>,
 }
 
 impl From<&ContentDivergence> for ContentDivergenceView {
@@ -96,6 +172,9 @@ impl From<&ContentDivergence> for ContentDivergenceView {
                     right,
                 }
             }),
+            differing_bytes: value.differing_bytes,
+            image: value.image.as_ref().map(Into::into),
+            image_error: value.image_error.clone(),
         }
     }
 }
@@ -161,6 +240,269 @@ enum Source<'a> {
     Vulkan(&'a lampas_frame::Capture),
 }
 
+struct ContentSlice<'a> {
+    slot: ContentSlot,
+    shape: Option<ImageShape>,
+    data: &'a [u8],
+}
+
+fn simple_aspect(format: PixelFormat) -> Option<ImageAspect> {
+    if format.combines_depth_stencil() || format.is_multiplanar() {
+        return None;
+    }
+    if format.aspect_layout(ImageAspect::Color).is_some() {
+        Some(ImageAspect::Color)
+    } else if format.aspect_layout(ImageAspect::Depth).is_some() {
+        Some(ImageAspect::Depth)
+    } else if format.aspect_layout(ImageAspect::Stencil).is_some() {
+        Some(ImageAspect::Stencil)
+    } else {
+        None
+    }
+}
+
+fn resource_slice<'a>(data: &'a [u8]) -> ContentSlice<'a> {
+    ContentSlice {
+        slot: ContentSlot::Resource,
+        shape: None,
+        data,
+    }
+}
+
+fn d3d12_slices<'a>(
+    capture: &'a lampas_direct3d::file::Capture,
+    resource: ObjectId,
+    frame: u32,
+    stage: ContentStage,
+) -> Vec<ContentSlice<'a>> {
+    let Some(data) = capture.content(frame, resource, stage) else {
+        return Vec::new();
+    };
+    let Some(entry) = capture.resources.get(&resource) else {
+        return Vec::new();
+    };
+    if entry.resource.is_buffer() {
+        return vec![ContentSlice {
+            slot: ContentSlot::Buffer,
+            shape: None,
+            data,
+        }];
+    }
+    match lampas_query::adapter::direct3d::sampling::texture_slices(&entry.resource, data) {
+        Ok(slices) => slices
+            .into_iter()
+            .map(|slice| ContentSlice {
+                slot: ContentSlot::Image {
+                    aspect: slice.aspect,
+                    mip_level: slice.mip,
+                    array_layer: slice.layer,
+                    sample: slice.sample,
+                },
+                shape: Some(ImageShape {
+                    format: slice.format,
+                    aspect: slice.aspect,
+                    extent: slice.extent,
+                    row_pitch: slice.row_pitch,
+                }),
+                data: slice.data,
+            })
+            .collect(),
+        Err(_) => vec![resource_slice(data)],
+    }
+}
+
+fn d3d11_slices<'a>(
+    capture: &'a lampas_direct3d::d3d11::Capture,
+    resource: ObjectId,
+    frame: u32,
+    stage: ContentStage,
+) -> Vec<ContentSlice<'a>> {
+    use lampas_model::direct3d11 as md;
+    let Some(data) = capture.content(frame, resource, stage) else {
+        return Vec::new();
+    };
+    let Some(entry) = capture.resources.get(&resource) else {
+        return Vec::new();
+    };
+    if matches!(entry.resource.kind, md::ResourceKind::Buffer(_)) {
+        return vec![ContentSlice {
+            slot: ContentSlot::Buffer,
+            shape: None,
+            data,
+        }];
+    }
+    let sample_count = match &entry.resource.kind {
+        md::ResourceKind::Texture2D(texture) => texture.sample_count.max(1),
+        _ => 1,
+    };
+    let format = entry.resource.kind.pixel_format();
+    let aspect = format.and_then(simple_aspect);
+    let (Some(format), Some(aspect)) = (format, aspect) else {
+        return vec![resource_slice(data)];
+    };
+    if sample_count > 1 {
+        return vec![resource_slice(data)];
+    }
+    match lampas_direct3d::d3d11::resource_slices(&entry.resource.kind, data) {
+        Ok(slices) => slices
+            .into_iter()
+            .map(|(layout, bytes)| ContentSlice {
+                slot: ContentSlot::Image {
+                    aspect,
+                    mip_level: layout.mip,
+                    array_layer: layout.layer,
+                    sample: 0,
+                },
+                shape: Some(ImageShape {
+                    format,
+                    aspect,
+                    extent: [layout.width, layout.height, layout.depth],
+                    row_pitch: layout.row_bytes,
+                }),
+                data: bytes,
+            })
+            .collect(),
+        Err(_) => vec![resource_slice(data)],
+    }
+}
+
+fn metal_slices<'a>(
+    capture: &'a lampas_metal::file::Capture,
+    resource: ObjectId,
+    frame: u32,
+    stage: ContentStage,
+) -> Vec<ContentSlice<'a>> {
+    use lampas_model::metal as md;
+    let Some(data) = capture.content(frame, resource, stage) else {
+        return Vec::new();
+    };
+    let Some(entry) = capture.resources.get(&resource) else {
+        return Vec::new();
+    };
+    match &entry.resource.kind {
+        md::ResourceKind::Buffer(_) => vec![ContentSlice {
+            slot: ContentSlot::Buffer,
+            shape: None,
+            data,
+        }],
+        md::ResourceKind::Texture(texture) => {
+            let Some(format) = lampas_metal::layout::pixel_format(texture.pixel_format) else {
+                return vec![resource_slice(data)];
+            };
+            let Some(aspect) = lampas_metal::layout::primary_aspect(format) else {
+                return vec![resource_slice(data)];
+            };
+            let Ok(slices) = lampas_metal::layout::texture_layout(texture) else {
+                return vec![resource_slice(data)];
+            };
+            let mut output = Vec::with_capacity(slices.len());
+            for layout in slices {
+                let Ok(start) = usize::try_from(layout.offset) else {
+                    return vec![resource_slice(data)];
+                };
+                let Ok(len) = usize::try_from(layout.len) else {
+                    return vec![resource_slice(data)];
+                };
+                let Some(end) = start.checked_add(len) else {
+                    return vec![resource_slice(data)];
+                };
+                let Some(bytes) = data.get(start..end) else {
+                    return vec![resource_slice(data)];
+                };
+                output.push(ContentSlice {
+                    slot: ContentSlot::Image {
+                        aspect,
+                        mip_level: layout.mip,
+                        array_layer: layout.layer,
+                        sample: layout.sample,
+                    },
+                    shape: Some(ImageShape {
+                        format,
+                        aspect,
+                        extent: [layout.width, layout.height, layout.depth],
+                        row_pitch: layout.row_bytes,
+                    }),
+                    data: bytes,
+                });
+            }
+            output
+        }
+        _ => vec![resource_slice(data)],
+    }
+}
+
+fn vulkan_slices<'a>(
+    capture: &'a lampas_frame::Capture,
+    resource: ObjectId,
+    frame: u32,
+    stage: ContentStage,
+) -> Vec<ContentSlice<'a>> {
+    use lampas_model::vulkan::Content;
+    let Some(snapshot) = capture
+        .resource_content(frame, resource)
+        .and_then(|content| content.at(stage))
+    else {
+        return Vec::new();
+    };
+    match &snapshot.content {
+        Content::Buffer { data, .. } => vec![ContentSlice {
+            slot: ContentSlot::Buffer,
+            shape: None,
+            data,
+        }],
+        Content::Image {
+            format,
+            extent,
+            layers,
+            ..
+        } => layers
+            .iter()
+            .map(|layer| ContentSlice {
+                slot: ContentSlot::Image {
+                    aspect: layer.aspect,
+                    mip_level: layer.mip_level,
+                    array_layer: layer.array_layer,
+                    sample: layer.sample,
+                },
+                shape: Some(ImageShape {
+                    format: *format,
+                    aspect: layer.aspect,
+                    extent: format.level_extent(*extent, layer.mip_level),
+                    row_pitch: layer.row_pitch,
+                }),
+                data: &layer.data,
+            })
+            .collect(),
+        Content::Memory { ranges, .. } => ranges
+            .iter()
+            .map(|range| ContentSlice {
+                slot: ContentSlot::Memory {
+                    offset: range.offset,
+                },
+                shape: None,
+                data: &range.data,
+            })
+            .collect(),
+        Content::Alias { .. } | Content::Sparse { .. } => Vec::new(),
+    }
+}
+
+impl Source<'_> {
+    fn slices<'a>(
+        &'a self,
+        resource: ObjectId,
+        frame: u32,
+        stage: ContentStage,
+    ) -> Vec<ContentSlice<'a>> {
+        match self {
+            Self::D3D12(capture) => d3d12_slices(capture, resource, frame, stage),
+            Self::D3D11(capture) => d3d11_slices(capture, resource, frame, stage),
+            Self::Metal(capture) => metal_slices(capture, resource, frame, stage),
+            Self::Vulkan(capture) => vulkan_slices(capture, resource, frame, stage),
+        }
+    }
+}
+
 impl lampas_frame::diff::ContentSource for Source<'_> {
     fn segment_bytes(
         &self,
@@ -169,18 +511,46 @@ impl lampas_frame::diff::ContentSource for Source<'_> {
         stage: ContentStage,
         slot: ContentSlot,
     ) -> Option<&[u8]> {
-        if !matches!(slot, ContentSlot::Resource) && !matches!(self, Self::Vulkan(_)) {
-            return None;
-        }
-        match self {
-            Self::D3D12(capture) => capture.content(frame, resource, stage),
-            Self::D3D11(capture) => capture.content(frame, resource, stage),
-            Self::Metal(capture) => capture.content(frame, resource, stage),
-            Self::Vulkan(capture) => lampas_frame::diff::ContentSource::segment_bytes(
-                *capture, resource, frame, stage, slot,
-            ),
-        }
+        self.slices(resource, frame, stage)
+            .into_iter()
+            .find(|slice| slice.slot == slot)
+            .map(|slice| slice.data)
     }
+
+    fn segment_image(
+        &self,
+        resource: ObjectId,
+        frame: u32,
+        stage: ContentStage,
+        slot: ContentSlot,
+    ) -> Option<ImageShape> {
+        self.slices(resource, frame, stage)
+            .into_iter()
+            .find(|slice| slice.slot == slot)
+            .and_then(|slice| slice.shape)
+    }
+}
+
+fn content_digests(source: &Source<'_>, frame: u32, resource: ObjectId) -> Vec<ContentDigest> {
+    let mut digests = Vec::new();
+    for stage in [ContentStage::Start, ContentStage::End] {
+        let slices = source.slices(resource, frame, stage);
+        if slices.is_empty() {
+            continue;
+        }
+        digests.push(ContentDigest {
+            stage,
+            segments: slices
+                .iter()
+                .map(|slice| ContentSegment {
+                    slot: slice.slot,
+                    bytes: slice.data.len() as u64,
+                    hash: hash(slice.data),
+                })
+                .collect(),
+        });
+    }
+    digests
 }
 
 impl Side {
@@ -253,6 +623,9 @@ pub(crate) fn run(
     content: bool,
     limit: usize,
     fail_on_difference: bool,
+    image_options: ImageCompareOptions,
+    diff_out: Option<&Path>,
+    force: bool,
     json: bool,
 ) -> Result<String, Error> {
     let left_side = Side::load(left, left_frame, content)?;
@@ -272,8 +645,12 @@ pub(crate) fn run(
         &right_source,
         Limits {
             divergences: limit.max(1),
+            image: image_options,
         },
     );
+    if let Some(directory) = diff_out {
+        export_heatmaps(directory, &difference, force)?;
+    }
     let text = if json {
         crate::views::json(&DiffView::from(&difference))?
     } else {
@@ -289,6 +666,48 @@ pub(crate) fn run(
         return Err(Error::CapturesDiffer.with_output(text));
     }
     Ok(text)
+}
+
+fn export_heatmaps(
+    directory: &Path,
+    difference: &lampas_frame::diff::Difference,
+    force: bool,
+) -> Result<(), Error> {
+    let mut written = 0usize;
+    for divergence in &difference.content_divergences {
+        let Some(image) = &divergence.image else {
+            continue;
+        };
+        if image.within_tolerance {
+            continue;
+        }
+        if written == 0 {
+            std::fs::create_dir_all(directory)?;
+        }
+        let mut name = format!(
+            "{written:03}-{}-{}-{}",
+            divergence.key,
+            divergence.stage,
+            divergence.slot.as_deref().unwrap_or("absent")
+        );
+        name = name
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') {
+                    character
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let path = directory.join(format!("{name}.png"));
+        if path.exists() && !force {
+            return Err(Error::DestinationExists { path });
+        }
+        std::fs::write(&path, image.heatmap_png()?)?;
+        written += 1;
+    }
+    Ok(())
 }
 
 fn variant_label(debug: &str) -> String {
@@ -326,16 +745,6 @@ fn resource(
         fields,
         content,
     }
-}
-
-fn content_for<'a>(content: impl Fn(ContentStage) -> Option<&'a [u8]>) -> Vec<ContentDigest> {
-    let mut digests = Vec::new();
-    for stage in [ContentStage::Start, ContentStage::End] {
-        if let Some(bytes) = content(stage) {
-            digests.push(content_digest(stage, ContentSlot::Resource, bytes));
-        }
-    }
-    digests
 }
 
 fn d3d12_digest(
@@ -449,7 +858,7 @@ fn d3d12_digest(
             ),
         ];
         let content = if content {
-            content_for(|stage| capture.content(frame, id, stage))
+            content_digests(&Source::D3D12(capture), frame, id)
         } else {
             Vec::new()
         };
@@ -750,7 +1159,7 @@ fn d3d11_digest(
             ("initial".to_owned(), initial),
         ];
         let content = if content {
-            content_for(|stage| capture.content(frame, id, stage))
+            content_digests(&Source::D3D11(capture), frame, id)
         } else {
             Vec::new()
         };
@@ -921,7 +1330,7 @@ fn metal_digest(capture: &lampas_metal::file::Capture, frame: u32, content: bool
             ),
         ];
         let content = if content {
-            content_for(|stage| capture.content(frame, id, stage))
+            content_digests(&Source::Metal(capture), frame, id)
         } else {
             Vec::new()
         };

@@ -374,6 +374,7 @@ impl StateObjectDesc {
                     .push(StateSubobject::Graphics(Box::new(default_subobject(
                         kind, state,
                     ))));
+                self.roots.push(index);
                 for subobject in &mut self.subobjects {
                     match subobject {
                         StateSubobject::GenericProgram { subobjects, .. }

@@ -1414,24 +1414,64 @@ fn timing_view(
     Ok(TimingView::new(index, timing))
 }
 
-fn resource_catalog(
+fn object_catalog(capture: &Path, session: &mut crate::session::Session) -> Result<Catalog, Error> {
+    match capture_api(capture)? {
+        GraphicsApi::Vulkan => {
+            let entry = session.load(capture)?;
+            let data = entry.borrow();
+            Ok(lampas_query::adapter::identity::vulkan(&data))
+        }
+        GraphicsApi::Direct3D12 => {
+            let data = session.direct3d(capture)?;
+            Ok(lampas_query::adapter::identity::direct3d(&data))
+        }
+        GraphicsApi::Direct3D11 => {
+            let data = session.direct3d11(capture)?;
+            Ok(lampas_query::adapter::identity::direct3d11(&data))
+        }
+        GraphicsApi::Metal => {
+            let data = session.metal(capture)?;
+            Ok(lampas_query::adapter::identity::metal(&data))
+        }
+    }
+}
+
+fn frame_list(capture: &Path, session: &mut crate::session::Session) -> Result<Vec<u32>, Error> {
+    match capture_api(capture)? {
+        GraphicsApi::Vulkan => {
+            let entry = session.load(capture)?;
+            Ok(entry.borrow().frames.clone())
+        }
+        GraphicsApi::Direct3D12 => {
+            let data = session.direct3d(capture)?;
+            Ok(data.frames.keys().copied().collect())
+        }
+        GraphicsApi::Direct3D11 => {
+            let data = session.direct3d11(capture)?;
+            Ok(data.frames.keys().copied().collect())
+        }
+        GraphicsApi::Metal => {
+            let data = session.metal(capture)?;
+            Ok(data.frames.keys().copied().collect())
+        }
+    }
+}
+
+fn select_frame_from_list(
     capture: &Path,
+    frames: &[u32],
     frame: Option<u32>,
-    session: &mut crate::session::Session,
-) -> Result<Catalog, Error> {
-    let (_, _, query) = query_frame(capture, frame, session)?;
-    let entries = query
-        .resources
-        .values()
-        .map(|resource| {
-            (
-                resource.id,
-                normalize_resource_kind(&resource.kind),
-                resource.name.clone(),
-            )
-        })
-        .collect();
-    Ok(Catalog::build(entries, query.presented))
+) -> Result<u32, Error> {
+    match frame {
+        Some(frame) if frames.contains(&frame) => Ok(frame),
+        Some(frame) => Err(Error::MissingFrame {
+            path: capture.to_path_buf(),
+            frame,
+        }),
+        None => frames.last().copied().ok_or_else(|| Error::NoFrames {
+            path: capture.to_path_buf(),
+        }),
+    }
 }
 
 fn draw_view(
@@ -1740,9 +1780,26 @@ pub(crate) fn dispatch(
                     }
                     Some(parsed)
                 };
-            let left_report = draw_view(capture, frame, *left, session)?;
-            let left_catalog = resource_catalog(capture, Some(left_report.frame), session)?;
+            let left_frames = frame_list(capture, session)?;
+            let left_index = select_frame_from_list(capture, &left_frames, frame)?;
+            let left_report = draw_view(capture, Some(left_index), *left, session)?;
+            let left_catalog = object_catalog(capture, session)?;
             let right_path = right_capture.as_deref().unwrap_or(capture);
+            let right_frame = match right_frame {
+                Some(frame) => Some(*frame),
+                None if right_path == capture => Some(left_report.frame),
+                None => {
+                    let right_frames = frame_list(right_path, session)?;
+                    let position = left_frames
+                        .iter()
+                        .position(|candidate| *candidate == left_report.frame)
+                        .unwrap_or(0);
+                    right_frames
+                        .get(position)
+                        .copied()
+                        .or_else(|| right_frames.last().copied())
+                }
+            };
             if right_path != capture {
                 let left_api = lampas_format::RawFile::open(capture)?.api;
                 let right_api = lampas_format::RawFile::open(right_path)?.api;
@@ -1753,13 +1810,8 @@ pub(crate) fn dispatch(
                     });
                 }
             }
-            let right_report = draw_view(
-                right_path,
-                right_frame.or(Some(left_report.frame)),
-                *right,
-                session,
-            )?;
-            let right_catalog = resource_catalog(right_path, Some(right_report.frame), session)?;
+            let right_report = draw_view(right_path, right_frame, *right, session)?;
+            let right_catalog = object_catalog(right_path, session)?;
             let options = lampas_query::StateDiffOptions {
                 left_catalog: Some(left_catalog),
                 right_catalog: Some(right_catalog),

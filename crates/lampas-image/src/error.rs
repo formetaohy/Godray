@@ -56,6 +56,15 @@ pub enum Error {
         aspect: &'static str,
         reason: &'static str,
     },
+    #[error("image comparison requires identical extents, got {left:?} and {right:?}")]
+    CompareExtent { left: [u32; 3], right: [u32; 3] },
+    #[error("image comparison requires identical aspects, got {left} and {right}")]
+    CompareAspect {
+        left: &'static str,
+        right: &'static str,
+    },
+    #[error("image comparison tolerance {value} must be finite and nonnegative")]
+    InvalidTolerance { value: f64 },
     #[error("png: {0}")]
     Png(String),
     #[error("exr: {0}")]

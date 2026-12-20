@@ -158,6 +158,10 @@ fn find_physical(
         let mut dynamic3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
         let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut dynamic3);
         unsafe { instance.get_physical_device_features2(physical, &mut features) };
+        let base_features = unsafe { instance.get_physical_device_features(physical) };
+        if base_features.fill_mode_non_solid != vk::TRUE {
+            continue;
+        }
         if dynamic3.extended_dynamic_state3_color_blend_enable != vk::TRUE
             || dynamic3.extended_dynamic_state3_color_blend_equation != vk::TRUE
             || dynamic3.extended_dynamic_state3_color_write_mask != vk::TRUE
@@ -187,7 +191,7 @@ fn find_physical(
         }
     }
     Err(
-        "state probe unsupported: no physical device exposes VK_EXT_extended_dynamic_state3 blend and write mask dynamic state with presentation"
+        "state probe unsupported: no physical device exposes VK_EXT_extended_dynamic_state3 blend and write mask dynamic state, fillModeNonSolid and presentation"
             .to_owned(),
     )
 }
@@ -217,7 +221,7 @@ fn create_depth_image(
 ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), String> {
     let create = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
-        .format(vk::Format::D32_SFLOAT)
+        .format(vk::Format::D24_UNORM_S8_UINT)
         .extent(vk::Extent3D {
             width: extent.width,
             height: extent.height,
@@ -254,9 +258,9 @@ fn create_depth_image(
     let view_create = vk::ImageViewCreateInfo::default()
         .image(image)
         .view_type(vk::ImageViewType::TYPE_2D)
-        .format(vk::Format::D32_SFLOAT)
+        .format(vk::Format::D24_UNORM_S8_UINT)
         .subresource_range(vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::DEPTH,
+            aspect_mask: vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
             base_mip_level: 0,
             level_count: 1,
             base_array_layer: 0,
@@ -432,7 +436,7 @@ fn run() -> Result<(), String> {
         extended_dynamic_state3_color_write_mask: vk::TRUE,
         ..Default::default()
     };
-    let features = vk::PhysicalDeviceFeatures::default();
+    let features = vk::PhysicalDeviceFeatures::default().fill_mode_non_solid(true);
     let device_extensions = [
         ash::khr::swapchain::NAME.as_ptr(),
         ash::ext::extended_dynamic_state3::NAME.as_ptr(),
@@ -496,11 +500,11 @@ fn run() -> Result<(), String> {
         .initial_layout(vk::ImageLayout::UNDEFINED)
         .final_layout(vk::ImageLayout::PRESENT_SRC_KHR);
     let depth_attachment = vk::AttachmentDescription::default()
-        .format(vk::Format::D32_SFLOAT)
+        .format(vk::Format::D24_UNORM_S8_UINT)
         .samples(vk::SampleCountFlags::TYPE_1)
         .load_op(vk::AttachmentLoadOp::CLEAR)
         .store_op(vk::AttachmentStoreOp::STORE)
-        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .stencil_load_op(vk::AttachmentLoadOp::CLEAR)
         .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
         .initial_layout(vk::ImageLayout::UNDEFINED)
         .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
@@ -594,12 +598,22 @@ fn run() -> Result<(), String> {
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1)
         .sample_shading_enable(false);
+    let default_stencil = vk::StencilOpState::default()
+        .fail_op(vk::StencilOp::KEEP)
+        .pass_op(vk::StencilOp::KEEP)
+        .depth_fail_op(vk::StencilOp::KEEP)
+        .compare_op(vk::CompareOp::ALWAYS)
+        .compare_mask(0xff)
+        .write_mask(0xff)
+        .reference(0);
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(true)
         .depth_compare_op(vk::CompareOp::LESS)
         .depth_bounds_test_enable(false)
-        .stencil_test_enable(false);
+        .stencil_test_enable(false)
+        .front(default_stencil)
+        .back(default_stencil);
     let blend_attachment = vk::PipelineColorBlendAttachmentState::default()
         .blend_enable(true)
         .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)

@@ -2377,7 +2377,7 @@ fn d3d12_root_parameter_reports(
                 let detail = match argument {
                     Some(RootArgumentValue::Table(base)) => format!(
                         "base={}:{} ranges={ranges_text}",
-                        base.heap.raw(),
+                        crate::adapter::format::reference(base.heap),
                         base.index
                     ),
                     _ => format!("unbound ranges={ranges_text}"),
@@ -2434,7 +2434,7 @@ fn d3d12_root_parameter_reports(
                             md::RootBufferViewKind::ShaderResource => "srv",
                             md::RootBufferViewKind::UnorderedAccess => "uav",
                         },
-                        resource.raw()
+                        crate::adapter::format::reference(resource)
                     ),
                     _ => format!("register=b{} space={} unbound", register, space),
                 };
@@ -2487,7 +2487,7 @@ fn d3d12_descriptor_binding(
         size: None,
         detail: Some(format!(
             "{label}={parameter} descriptor={}:{}",
-            reference.heap.raw(),
+            crate::adapter::format::reference(reference.heap),
             reference.index
         )),
         access: None,
@@ -2553,7 +2553,10 @@ fn d3d12_descriptor_binding(
                     base.detail.unwrap_or_default(),
                     desc.as_ref()
                         .map_or_else(|| "-".to_owned(), |desc| names::dxgi_format(desc.format)),
-                    counter_resource.map_or_else(|| "-".to_owned(), |id| id.raw().to_string()),
+                    counter_resource.map_or_else(
+                        || "-".to_owned(),
+                        crate::adapter::format::reference
+                    ),
                     byte_offset.map_or_else(String::new, |(_, size, stride, counter, flags)| {
                         format!(
                             " byteOffset size={size} stride={stride} counterOffset={counter} flags={flags:#x}"
@@ -2754,7 +2757,7 @@ pub(crate) fn d3d12_binding_slot(
                             detail: Some(format!(
                                 "{}={parameter_index} descriptor={}:{} empty",
                                 scope.label,
-                                base.heap.raw(),
+                                crate::adapter::format::reference(base.heap),
                                 index
                             )),
                             access: None,
@@ -2971,7 +2974,7 @@ fn mlir_program_bindings(
             md::MlirProgramBindingValue::GpuDescriptor(reference) => {
                 detail.push_str(&format!(
                     "mlir=gpuDescriptor descriptor={}:{}",
-                    reference.heap.raw(),
+                    crate::adapter::format::reference(reference.heap),
                     reference.index
                 ));
                 match state.descriptor(*reference) {
@@ -3020,10 +3023,8 @@ fn mlir_program_bindings(
                                 || "-".to_owned(),
                                 |desc| names::dxgi_format(desc.format)
                             ),
-                            counter_resource.map_or_else(
-                                || "-".to_owned(),
-                                |resource| resource.raw().to_string()
-                            )
+                            counter_resource
+                                .map_or_else(|| "-".to_owned(), crate::adapter::format::reference)
                         ));
                         let byte_offset = desc.as_ref().and_then(|desc| match desc.dimension {
                             md::UavDimension::BufferByteOffset {
@@ -3709,7 +3710,7 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
             md::PipelineDesc::Graphics(graphics) => {
                 let root = graphics
                     .root_signature
-                    .map_or_else(|| "none".to_owned(), |root| root.raw().to_string());
+                    .map_or_else(|| "none".to_owned(), crate::adapter::format::reference);
                 report.pipeline_kind = Some("pipeline-graphics".to_owned());
                 report.pipeline_detail = Some(format!(
                     "vs={} ps={} ds={} hs={} gs={} root={root} topology={} fill={} cull={} depth={}/{}/{} blend={} samples={}x{} rtvs={} dsv={:#x} inputs={} flags={:#x} nodeMask={}{}",
@@ -3758,7 +3759,7 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
             md::PipelineDesc::Compute(compute) => {
                 let root = compute
                     .root_signature
-                    .map_or_else(|| "none".to_owned(), |root| root.raw().to_string());
+                    .map_or_else(|| "none".to_owned(), crate::adapter::format::reference);
                 report.pipeline_kind = Some("pipeline-compute".to_owned());
                 report.pipeline_detail = Some(format!(
                     "cs={} root={root} flags={:#x} nodeMask={}{}",
@@ -3905,15 +3906,15 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
         "graphics-root {} compute-root {}",
         state
             .graphics_root
-            .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+            .map_or_else(|| "none".to_owned(), crate::adapter::format::reference),
         state
             .compute_root
-            .map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+            .map_or_else(|| "none".to_owned(), crate::adapter::format::reference)
     ));
     let heap_list: Vec<String> = state
         .heaps
         .iter()
-        .map(|heap| heap.raw().to_string())
+        .map(|heap| crate::adapter::format::reference(*heap))
         .collect();
     report
         .facts
@@ -3924,11 +3925,15 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
     {
         Some(resource) => format!(
             "{}:{}(resource {})",
-            reference.heap.raw(),
+            crate::adapter::format::reference(reference.heap),
             reference.index,
-            resource.raw()
+            crate::adapter::format::reference(resource)
         ),
-        None => format!("{}:{}", reference.heap.raw(), reference.index),
+        None => format!(
+            "{}:{}",
+            crate::adapter::format::reference(reference.heap),
+            reference.index
+        ),
     };
     report.render_targets = state
         .render_targets

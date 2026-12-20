@@ -91,6 +91,10 @@ pub fn list(items: &[String]) -> String {
     }
 }
 
+pub fn reference(id: lampas_core::ObjectId) -> String {
+    format!("#{}", id.raw())
+}
+
 pub fn flag(value: bool) -> u8 {
     u8::from(value)
 }

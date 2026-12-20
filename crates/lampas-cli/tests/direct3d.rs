@@ -1240,8 +1240,8 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
         "command draw vertices 3 instances 1 first 0 first-instance 0",
     );
     assert_success(&draw, "pipeline 10");
-    assert_success(&draw, "pipeline-compute cs=3 root=20 flags=0x0 nodeMask=0");
-    assert_success(&draw, "render-targets 30:0(resource 3) depth none");
+    assert_success(&draw, "pipeline-compute cs=3 root=#20 flags=0x0 nodeMask=0");
+    assert_success(&draw, "render-targets #30:0(resource #3) depth none");
     assert_success(&draw, "state-object none");
     let usage = run_command(format!("usage {quoted_capture} 3"));
     assert_success(&usage, "resource 3 texture2d target");
@@ -3980,8 +3980,8 @@ fn direct3d_draw_reports_graphics_state_root_parameters_and_descriptor_timeline(
         "topology none vertex-buffers 0 index-buffer none viewports 1 scissors 1 stencil-ref 9",
         "viewport 0 1,2,160,120 depth=0.25,0.75",
         "scissor 0 1,2,100x50",
-        "root-parameter 0 visibility=pixel kind=table base=30:0 ranges=cbv:b0[1]@0",
-        "binding stage=ps kind=cbuffer set=0 binding=0 resource=1 offset=64 size=128 name=Frame root=0 descriptor=30:0",
+        "root-parameter 0 visibility=pixel kind=table base=#30:0 ranges=cbv:b0[1]@0",
+        "binding stage=ps kind=cbuffer set=0 binding=0 resource=1 offset=64 size=128 name=Frame root=0 descriptor=#30:0",
         "vertexInput 0 binding=0 format=R32G32B32_SFLOAT offset=0 step=0 rate=0 semantic=POSITION0",
     ] {
         assert!(
@@ -3995,7 +3995,7 @@ fn direct3d_draw_reports_graphics_state_root_parameters_and_descriptor_timeline(
     assert!(
         second
             .text
-            .contains("binding stage=ps kind=cbuffer set=0 binding=0 resource=2 offset=32 size=64 name=Frame root=0 descriptor=30:0"),
+            .contains("binding stage=ps kind=cbuffer set=0 binding=0 resource=2 offset=32 size=64 name=Frame root=0 descriptor=#30:0"),
         "{}",
         second.text
     );
@@ -4039,15 +4039,15 @@ fn direct3d_draw_reports_graphics_state_root_parameters_and_descriptor_timeline(
     );
     assert!(
         state_diff.text.contains(
-            "difference category=binding field=bindings[0].resource left=\"buffer:\\\"cbuffer\\\"#0\" right=\"buffer:\\\"cbuffer\\\"#1\""
+            "difference category=binding field=bindings[ps:cbuffer:0:0].resource left=\"buffer:\\\"cbuffer\\\"#0\" right=\"buffer:\\\"cbuffer\\\"#1\""
         ),
         "{}",
         state_diff.text
     );
     assert!(
-        state_diff
-            .text
-            .contains("difference category=binding field=bindings[0].offset left=64 right=32"),
+        state_diff.text.contains(
+            "difference category=binding field=bindings[ps:cbuffer:0:0].offset left=64 right=32"
+        ),
         "{}",
         state_diff.text
     );
@@ -4065,7 +4065,8 @@ fn direct3d_draw_reports_graphics_state_root_parameters_and_descriptor_timeline(
             .unwrap()
             .iter()
             .any(|difference| {
-                difference["category"] == "binding" && difference["field"] == "bindings[0].resource"
+                difference["category"] == "binding"
+                    && difference["field"] == "bindings[ps:cbuffer:0:0].resource"
             })
     );
     let same = run_command(format!(

@@ -1481,10 +1481,17 @@ fn guid_text(bytes: [u8; 16]) -> String {
 fn view_label(capture: &Capture, view: ObjectId) -> (String, Option<ObjectId>) {
     match capture.views.get(&view) {
         Some(entry) => (
-            format!("view:{}(resource {})", view.raw(), entry.resource.raw()),
+            format!(
+                "view:{}(resource {})",
+                crate::adapter::format::reference(view),
+                crate::adapter::format::reference(entry.resource)
+            ),
             Some(entry.resource),
         ),
-        None => (format!("view:{view}"), None),
+        None => (
+            format!("view:{} missing", crate::adapter::format::reference(view)),
+            None,
+        ),
     }
 }
 
@@ -1651,12 +1658,18 @@ fn d3d11_view_binding(
                 Some(entry.resource),
                 Some(format!(
                     "view={} format={} dimension={}",
-                    view.raw(),
+                    crate::adapter::format::reference(view),
                     names::dxgi_format(entry.desc.format),
                     entry.desc.dimension
                 )),
             ),
-            None => (None, Some(format!("view={} missing", view.raw()))),
+            None => (
+                None,
+                Some(format!(
+                    "view={} missing",
+                    crate::adapter::format::reference(view)
+                )),
+            ),
         },
         None => (None, Some("unbound".to_owned())),
     };
@@ -1705,7 +1718,7 @@ fn d3d11_sampler_binding(
                     crate::adapter::format::short(f64::from(desc.mip_lod_bias))
                 ))
             }
-            _ => Some(format!("state={}", id.raw())),
+            _ => Some(format!("state={}", crate::adapter::format::reference(id))),
         },
         Some(None) => Some("default sampler".to_owned()),
         None => Some("unbound".to_owned()),
@@ -1886,7 +1899,7 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
         });
         let shader = |stage: md::ShaderStage| {
             state.shaders[stage_index(stage)]
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string())
+                .map_or_else(|| "none".to_owned(), crate::adapter::format::reference)
         };
         report.pipeline_detail = Some(format!(
             "vs={} ps={} gs={} hs={} ds={} cs={} input={} topology={}",
@@ -1898,7 +1911,7 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
             shader(md::ShaderStage::Compute),
             state
                 .input_layout
-                .map_or_else(|| "none".to_owned(), |id| id.raw().to_string()),
+                .map_or_else(|| "none".to_owned(), crate::adapter::format::reference),
             state
                 .topology
                 .map_or_else(|| "none".to_owned(), |value| value.to_string())
@@ -1929,7 +1942,7 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
             .join(",");
         report.facts.push(format!(
             "context-state {} chosen-feature-level {:#x} flags {:#x} sdk {} emulated {emulated} feature-levels {levels}",
-            context_state.raw(),
+            crate::adapter::format::reference(context_state),
             desc.chosen_feature_level,
             desc.flags,
             desc.sdk_version
@@ -2018,8 +2031,8 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
                         md::ClassInstanceDesc::Named { index, .. } => {
                             format!(
                                 "instance={} linkage={} named-index={index}",
-                                id.raw(),
-                                linkage.raw()
+                                crate::adapter::format::reference(id),
+                                crate::adapter::format::reference(linkage)
                             )
                         }
                         md::ClassInstanceDesc::Created {
@@ -2030,8 +2043,8 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
                             ..
                         } => format!(
                             "instance={} linkage={} cb={constant_buffer_offset} cv={constant_vector_offset} texture={texture_offset} sampler={sampler_offset}",
-                            id.raw(),
-                            linkage.raw()
+                            crate::adapter::format::reference(id),
+                            crate::adapter::format::reference(linkage)
                         ),
                     };
                     (desc_name(desc).to_owned(), Some(detail))

@@ -555,6 +555,46 @@ impl crate::diff::ContentSource for Capture {
     ) -> Option<&[u8]> {
         segment_bytes(self, resource, frame, stage, slot)
     }
+
+    fn segment_image(
+        &self,
+        resource: ObjectId,
+        frame: u32,
+        stage: ContentStage,
+        slot: ContentSlot,
+    ) -> Option<crate::diff::ImageShape> {
+        let snapshot = self.resource_content(frame, resource)?.at(stage)?;
+        let Content::Image {
+            format,
+            extent,
+            layers,
+            ..
+        } = &snapshot.content
+        else {
+            return None;
+        };
+        let ContentSlot::Image {
+            aspect,
+            mip_level,
+            array_layer,
+            sample,
+        } = slot
+        else {
+            return None;
+        };
+        let layer = layers.iter().find(|layer| {
+            layer.aspect == aspect
+                && layer.mip_level == mip_level
+                && layer.array_layer == array_layer
+                && layer.sample == sample
+        })?;
+        Some(crate::diff::ImageShape {
+            format: *format,
+            aspect,
+            extent: format.level_extent(*extent, mip_level),
+            row_pitch: layer.row_pitch,
+        })
+    }
 }
 
 fn segment_bytes(

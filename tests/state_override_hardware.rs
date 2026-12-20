@@ -120,6 +120,16 @@ fn compile_direct3d_shaders(directory: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn copy_direct3d11_shaders(directory: &Path) -> Result<(), String> {
+    for name in ["d3d11_state_probe_vs.dxbc", "d3d11_state_probe_ps.dxbc"] {
+        let source = fixture(name);
+        let output = directory.join(name);
+        std::fs::copy(&source, &output)
+            .map_err(|error| format!("copying {}: {error}", source.display()))?;
+    }
+    Ok(())
+}
+
 fn runtime_path() -> Option<PathBuf> {
     if let Some(value) = std::env::var_os("LAMPAS_D3D12_RUNTIME")
         && !value.is_empty()
@@ -296,15 +306,23 @@ where
     assert_pixel(&baseline, 16, 48, BLENDED, "baseline blend");
     assert_pixel(&baseline, 48, 48, WRITE_COLOR, "baseline write mask");
 
-    let mut check = |name: &str, state: &str, samples: &[(u32, u32, [u8; 4], &str)]| {
+    let mut check = |name: &str, states: &[&str], samples: &[(u32, u32, [u8; 4], &str)]| {
         let path = directory.join(format!("{name}.raw"));
         let path_arg = path.to_string_lossy().into_owned();
-        let spec = format!("--state={state}");
-        let text = replay(&["--out", &path_arg, "--force", &spec]);
-        assert!(
-            text.contains(&format!("override state {state}")),
-            "{name}: replay report omits the override state:\n{text}"
-        );
+        let specs: Vec<String> = states
+            .iter()
+            .map(|state| format!("--state={state}"))
+            .collect();
+        let mut arguments = vec!["--out", path_arg.as_str(), "--force"];
+        arguments.extend(specs.iter().map(String::as_str));
+        let text = replay(&arguments);
+        for state in states {
+            let key = state.split_once('=').expect("state spec has a key").0;
+            assert!(
+                text.contains(&format!("override state {key}=")),
+                "{name}: replay report omits override state {key}:\n{text}"
+            );
+        }
         let bytes = std::fs::read(&path).expect("override raw image written");
         for (x, y, expected, label) in samples {
             assert_pixel(&bytes, *x, *y, *expected, &format!("{name} {label}"));
@@ -312,58 +330,235 @@ where
     };
     check(
         "depth-write-off",
-        "depth-write=off",
+        &["depth-write=off"],
         &[(16, 16, GREEN, "depth quadrant")],
     );
     check(
         "depth-test-off",
-        "depth-test=off",
+        &["depth-test=off"],
         &[(16, 16, GREEN, "depth quadrant")],
     );
     check(
         "depth-compare-greater",
-        "depth-compare=greater",
+        &["depth-compare=greater"],
         &[(16, 16, BACKGROUND, "depth quadrant")],
     );
     check(
         "cull-front",
-        "cull=front",
+        &["cull=front"],
         &[(48, 16, RED, "cull quadrant")],
     );
     check(
         "cull-none",
-        "cull=none",
+        &["cull=none"],
         &[(48, 16, GREEN, "cull quadrant")],
     );
     check(
         "cull-back",
-        "cull=back",
+        &["cull=back"],
         &[(48, 16, GREEN, "cull quadrant")],
     );
     check(
         "blend-off",
-        "blend=off",
+        &["blend=off"],
         &[(16, 48, UNBLENDED, "blend quadrant")],
     );
     check(
         "blend-on",
-        "blend=on",
+        &["blend=on"],
         &[(16, 48, BLENDED, "blend quadrant")],
     );
     check(
         "write-mask-red",
-        "write-mask=r",
+        &["write-mask=r"],
         &[(48, 48, WRITE_RED, "write mask quadrant")],
     );
     check(
         "write-mask-rg",
-        "write-mask=rg",
+        &["write-mask=rg"],
         &[(48, 48, WRITE_RED_GREEN, "write mask quadrant")],
     );
     check(
         "write-mask-all",
-        "write-mask=rgba",
+        &["write-mask=rgba"],
         &[(48, 48, WRITE_COLOR, "write mask quadrant")],
+    );
+    check(
+        "viewport-small",
+        &["viewport=0,0,16,16"],
+        &[
+            (8, 8, BLUE, "inside viewport"),
+            (24, 24, BACKGROUND, "outside viewport"),
+            (48, 16, BACKGROUND, "cull quadrant"),
+            (16, 48, BACKGROUND, "blend quadrant"),
+            (48, 48, BACKGROUND, "write mask quadrant"),
+        ],
+    );
+    check(
+        "scissor-small",
+        &["scissor=0,0,16,16"],
+        &[
+            (8, 8, BLUE, "inside scissor"),
+            (24, 24, BACKGROUND, "outside scissor"),
+            (48, 16, BACKGROUND, "cull quadrant"),
+            (16, 48, BACKGROUND, "blend quadrant"),
+            (48, 48, BACKGROUND, "write mask quadrant"),
+        ],
+    );
+    check(
+        "front-face-ccw",
+        &["front-face=ccw"],
+        &[
+            (48, 16, RED, "cull quadrant"),
+            (16, 16, BLUE, "depth quadrant"),
+            (16, 48, BLENDED, "blend quadrant"),
+            (48, 48, WRITE_COLOR, "write mask quadrant"),
+        ],
+    );
+    check(
+        "fill-mode-wireframe",
+        &["fill-mode=wireframe"],
+        &[
+            (16, 16, BACKGROUND, "depth quadrant"),
+            (48, 16, BACKGROUND, "cull quadrant"),
+            (16, 48, BACKGROUND, "blend quadrant"),
+            (48, 48, BACKGROUND, "write mask quadrant"),
+        ],
+    );
+    check(
+        "depth-bias-positive",
+        &["depth-bias=1000000000,0,0"],
+        &[
+            (16, 16, BACKGROUND, "depth quadrant"),
+            (48, 16, BACKGROUND, "cull quadrant"),
+            (16, 48, BACKGROUND, "blend quadrant"),
+            (48, 48, BACKGROUND, "write mask quadrant"),
+        ],
+    );
+    check(
+        "blend-one-zero",
+        &["blend-src-color=one", "blend-dst-color=zero"],
+        &[(16, 48, [128, 64, 191, 255], "blend quadrant")],
+    );
+    check(
+        "blend-op-subtract",
+        &["blend-color-op=subtract"],
+        &[(16, 48, [51, 6, 57, 255], "blend quadrant")],
+    );
+    check(
+        "blend-constants",
+        &[
+            "blend-constants=0.5,0.25,0.5,1",
+            "blend-src-color=constant-color",
+            "blend-dst-color=one-minus-constant-color",
+        ],
+        &[(16, 48, [77, 54, 134, 255], "blend quadrant")],
+    );
+    check(
+        "blend-alpha-zero",
+        &["blend-src-alpha=zero", "blend-dst-alpha=zero"],
+        &[(16, 48, [77, 57, 134, 0], "blend quadrant")],
+    );
+    check(
+        "blend-alpha-subtract",
+        &["blend-alpha-op=subtract"],
+        &[(16, 48, [77, 57, 134, 0], "blend quadrant")],
+    );
+    check(
+        "stencil-equal-fails",
+        &[
+            "stencil-test=on",
+            "stencil-reference=1",
+            "stencil-front=keep,replace,keep,equal",
+            "stencil-read-mask=0xff",
+            "stencil-write-mask=0xff",
+        ],
+        &[
+            (16, 16, BACKGROUND, "depth quadrant"),
+            (48, 16, BACKGROUND, "cull quadrant"),
+            (16, 48, BACKGROUND, "blend quadrant"),
+            (48, 48, BACKGROUND, "write mask quadrant"),
+        ],
+    );
+    check(
+        "stencil-read-mask-zero",
+        &[
+            "stencil-test=on",
+            "stencil-reference=1",
+            "stencil-front=keep,replace,keep,equal",
+            "stencil-read-mask=0",
+            "stencil-write-mask=0xff",
+        ],
+        &[
+            (16, 16, BLUE, "depth quadrant"),
+            (48, 16, GREEN, "cull quadrant"),
+            (16, 48, BLENDED, "blend quadrant"),
+            (48, 48, WRITE_COLOR, "write mask quadrant"),
+        ],
+    );
+    check(
+        "stencil-back-replace",
+        &[
+            "cull=none",
+            "stencil-test=on",
+            "stencil-reference=1",
+            "stencil-back=keep,replace,keep,always",
+            "stencil-front=keep,keep,keep,not-equal",
+            "stencil-write-mask=0xff",
+        ],
+        &[
+            (48, 16, RED, "cull quadrant"),
+            (16, 16, BLUE, "depth quadrant"),
+            (16, 48, BLENDED, "blend quadrant"),
+            (48, 48, WRITE_COLOR, "write mask quadrant"),
+        ],
+    );
+    check(
+        "stencil-write-mask-zero",
+        &[
+            "cull=none",
+            "stencil-test=on",
+            "stencil-reference=1",
+            "stencil-back=keep,replace,keep,always",
+            "stencil-front=keep,keep,keep,not-equal",
+            "stencil-write-mask=0",
+        ],
+        &[(48, 16, GREEN, "cull quadrant")],
+    );
+    check(
+        "stencil-write-mask-partial",
+        &[
+            "cull=none",
+            "stencil-test=on",
+            "stencil-reference=3",
+            "stencil-back=keep,replace,keep,always",
+            "stencil-front=keep,keep,keep,equal",
+            "stencil-write-mask=0x01",
+        ],
+        &[(48, 16, RED, "cull quadrant")],
+    );
+    check(
+        "stencil-read-mask-bit",
+        &[
+            "cull=none",
+            "stencil-test=on",
+            "stencil-reference=3",
+            "stencil-back=keep,replace,keep,always",
+            "stencil-front=keep,keep,keep,equal",
+            "stencil-write-mask=0x01",
+            "stencil-read-mask=0x01",
+        ],
+        &[(48, 16, GREEN, "cull quadrant")],
+    );
+    check(
+        "sample-mask-zero",
+        &["sample-mask=0xfffffffe"],
+        &[
+            (16, 16, BACKGROUND, "depth quadrant"),
+            (48, 16, BACKGROUND, "cull quadrant"),
+            (16, 48, BACKGROUND, "blend quadrant"),
+            (48, 48, BACKGROUND, "write mask quadrant"),
+        ],
     );
 }
 
@@ -427,6 +622,68 @@ fn vulkan_dynamic_state_override_pixels_hardware() {
         None,
         &["validate", &capture_arg],
         "capture validation",
+    );
+    let second = match launch(
+        &registry,
+        None,
+        "vulkan",
+        "state-probe-2",
+        &probe,
+        directory.path(),
+    ) {
+        Ok(target) => target,
+        Err(reason) if skip(&reason) => {
+            eprintln!("skipping Vulkan cross-capture state diff: {reason}");
+            return;
+        }
+        Err(reason) => panic!("Vulkan state probe launch failed: {reason}"),
+    };
+    let second_capture = directory.path().join("state2.lcap");
+    let second_capture_arg = second_capture.to_string_lossy().into_owned();
+    let second_output = lampas(
+        &registry,
+        None,
+        &[
+            "capture",
+            "--target",
+            &second.name,
+            "--frames",
+            "2",
+            "--timeout",
+            "30",
+            "--out",
+            &second_capture_arg,
+        ],
+    );
+    drop(second);
+    if !second_output.status.success() {
+        let reason = format!(
+            "capture failed:\nstdout:{}\nstderr:{}",
+            text(&second_output.stdout),
+            text(&second_output.stderr)
+        );
+        if skip(&reason) {
+            eprintln!("skipping Vulkan cross-capture state diff: {reason}");
+            return;
+        }
+        panic!("Vulkan state capture failed: {reason}");
+    }
+    let diff = run_ok(
+        &registry,
+        None,
+        &[
+            "state-diff",
+            &capture_arg,
+            "6",
+            "6",
+            "--right-capture",
+            &second_capture_arg,
+        ],
+        "Vulkan cross-capture state diff",
+    );
+    assert!(
+        diff.starts_with("state-diff identical=1"),
+        "cross-capture state diff must normalize capture identity:\n{diff}"
     );
     verify_state_pixels(&capture, directory.path(), true, |arguments| {
         run_ok(&registry, None, arguments, "Vulkan replay")
@@ -512,5 +769,71 @@ fn direct3d_state_object_override_pixels_hardware() {
     );
     verify_state_pixels(&capture, directory.path(), true, |arguments| {
         run_ok(&registry, Some(&runtime), arguments, "Direct3D 12 replay")
+    });
+}
+
+#[test]
+fn direct3d11_state_override_pixels_hardware() {
+    let directory = TempDir::new("direct3d11");
+    let registry = directory.path().join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    if let Err(reason) = copy_direct3d11_shaders(directory.path()) {
+        eprintln!("skipping Direct3D 11 state override hardware test: {reason}");
+        return;
+    }
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_lampas_d3d11_state_probe"));
+    let target = match launch(
+        &registry,
+        None,
+        "direct3d",
+        "state-probe-11",
+        &probe,
+        directory.path(),
+    ) {
+        Ok(target) => target,
+        Err(reason) if skip(&reason) => {
+            eprintln!("skipping Direct3D 11 state override hardware test: {reason}");
+            return;
+        }
+        Err(reason) => panic!("Direct3D 11 state probe launch failed: {reason}"),
+    };
+    let capture = directory.path().join("state.lcap");
+    let capture_arg = capture.to_string_lossy().into_owned();
+    let output = lampas(
+        &registry,
+        None,
+        &[
+            "capture",
+            "--target",
+            &target.name,
+            "--frames",
+            "2",
+            "--timeout",
+            "30",
+            "--out",
+            &capture_arg,
+        ],
+    );
+    if !output.status.success() {
+        let reason = format!(
+            "capture failed:\nstdout:{}\nstderr:{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        );
+        if skip(&reason) {
+            eprintln!("skipping Direct3D 11 state override hardware test: {reason}");
+            return;
+        }
+        panic!("Direct3D 11 state capture failed: {reason}");
+    }
+    drop(target);
+    run_ok(
+        &registry,
+        None,
+        &["validate", &capture_arg],
+        "capture validation",
+    );
+    verify_state_pixels(&capture, directory.path(), true, |arguments| {
+        run_ok(&registry, None, arguments, "Direct3D 11 replay")
     });
 }

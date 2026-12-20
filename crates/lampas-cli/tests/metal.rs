@@ -1682,8 +1682,8 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
         "frame 1 event 4",
         "command draw primitives 3 vertex 0..3 instances 1 base 0",
         "pipeline 6",
-        "pipeline-render vertex=5:main fragment=none samples=1 topology=0 colors=1 blendTargets=0 attributes=1 layouts=1 alphaToCoverage=false raster=true",
-        "render-targets 3 depth none",
+        "pipeline-render vertex=#5 fragment=none samples=1 topology=0 colors=1 blendTargets=0 attributes=1 layouts=1 alphaToCoverage=false raster=true",
+        "render-targets color[0] depth none",
         "topology 3 vertex-buffers 1 index-buffer none viewports 0 scissors 0 stencil-ref 0",
         "vertex-buffer 0 resource 1 offset 0 stride 8",
         "depth-stencil-state none",
@@ -2973,7 +2973,7 @@ fn metal4_argument_table_binds_indirect_command_buffer() {
     assert!(draw.text.contains("pipeline-compute"), "{}", draw.text);
     assert!(
         draw.text
-            .contains("indirect-command-buffer compute 0 resource 1"),
+            .contains("indirect-command-buffer compute 0 resource #1"),
         "{}",
         draw.text
     );

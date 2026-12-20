@@ -5,6 +5,7 @@ pub mod direct3d11;
 pub mod error;
 pub mod format;
 mod history;
+pub mod identity;
 pub mod io;
 pub mod metal;
 mod names;

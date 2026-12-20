@@ -983,7 +983,10 @@ enum Command {
             help = "Capture containing the right event; defaults to the left capture"
         )]
         right_capture: Option<PathBuf>,
-        #[arg(long, help = "Frame of the right event; defaults to the left frame")]
+        #[arg(
+            long,
+            help = "Frame of the right event; defaults to the left frame in the same capture, or the frame at the same position in a different right capture"
+        )]
         right_frame: Option<u32>,
         #[arg(
             long,
@@ -1908,6 +1911,43 @@ enum Command {
             help = "Keep at most this many divergences per report category"
         )]
         limit: usize,
+        #[arg(
+            long,
+            default_value_t = 0.0,
+            value_name = "ABS",
+            requires = "content",
+            help = "Absolute per-channel tolerance for image content comparisons"
+        )]
+        image_tolerance: f64,
+        #[arg(
+            long,
+            default_value_t = 0.0,
+            value_name = "REL",
+            requires = "content",
+            help = "Relative per-channel tolerance for image content comparisons"
+        )]
+        relative_tolerance: f64,
+        #[arg(
+            long,
+            requires = "content",
+            help = "Ignore alpha channel differences when comparing image content"
+        )]
+        ignore_alpha: bool,
+        #[arg(
+            long,
+            requires = "content",
+            help = "Treat NaN values at the same pixel as equal when comparing image content"
+        )]
+        nan_equal: bool,
+        #[arg(
+            long,
+            value_name = "DIR",
+            requires = "content",
+            help = "Write differing image content heatmaps as PNG files into this directory"
+        )]
+        diff_out: Option<PathBuf>,
+        #[arg(long, requires = "diff_out", help = "Overwrite existing heatmap files")]
+        force: bool,
         #[arg(long, help = "Exit with code 3 when the captures differ")]
         fail_on_difference: bool,
         #[arg(
@@ -3027,21 +3067,48 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             right,
             content,
             limit,
+            image_tolerance,
+            relative_tolerance,
+            ignore_alpha,
+            nan_equal,
+            diff_out,
+            force,
             fail_on_difference,
             left_frame,
             right_frame,
             json,
             ..
-        } => diff::run(
-            &left,
-            &right,
-            left_frame.or(frame),
-            right_frame.or(frame),
-            content,
-            limit,
-            fail_on_difference,
-            json,
-        )?,
+        } => {
+            let image_options = lampas_image::ImageCompareOptions {
+                absolute_tolerance: image_tolerance,
+                relative_tolerance,
+                ignore_alpha,
+                nan_equal,
+            };
+            for value in [
+                image_options.absolute_tolerance,
+                image_options.relative_tolerance,
+            ] {
+                if !value.is_finite() || value < 0.0 {
+                    return Err(Error::Image(lampas_image::Error::InvalidTolerance {
+                        value,
+                    }));
+                }
+            }
+            diff::run(
+                &left,
+                &right,
+                left_frame.or(frame),
+                right_frame.or(frame),
+                content,
+                limit,
+                fail_on_difference,
+                image_options,
+                diff_out.as_deref(),
+                force,
+                json,
+            )?
+        }
         Command::Annotations { .. } | Command::Annotate { .. } => {
             unreachable!("annotations dispatch before backend adapters")
         }

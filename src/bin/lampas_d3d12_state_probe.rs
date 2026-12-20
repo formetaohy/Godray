@@ -345,6 +345,12 @@ fn create_generic_program(
     blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
     blend.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
     blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    let default_stencil_op = D3D12_DEPTH_STENCILOP_DESC {
+        StencilFailOp: D3D12_STENCIL_OP_KEEP,
+        StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+        StencilPassOp: D3D12_STENCIL_OP_KEEP,
+        StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+    };
     let depth_stencil = D3D12_DEPTH_STENCIL_DESC {
         DepthEnable: windows::core::BOOL(1),
         DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
@@ -352,10 +358,10 @@ fn create_generic_program(
         StencilEnable: windows::core::BOOL(0),
         StencilReadMask: 0xff,
         StencilWriteMask: 0xff,
-        FrontFace: D3D12_DEPTH_STENCILOP_DESC::default(),
-        BackFace: D3D12_DEPTH_STENCILOP_DESC::default(),
+        FrontFace: default_stencil_op,
+        BackFace: default_stencil_op,
     };
-    let depth_format = DXGI_FORMAT_D32_FLOAT;
+    let depth_format = DXGI_FORMAT_D24_UNORM_S8_UINT;
     let sample_desc = DXGI_SAMPLE_DESC {
         Count: 1,
         Quality: 0,
@@ -531,7 +537,7 @@ fn run() -> Result<(), String> {
     .map_err(|error| format!("dsv heap: {error}"))?;
     let dsv = unsafe { dsv_heap.GetCPUDescriptorHandleForHeapStart() };
     let depth_clear = D3D12_CLEAR_VALUE {
-        Format: DXGI_FORMAT_D32_FLOAT,
+        Format: DXGI_FORMAT_D24_UNORM_S8_UINT,
         Anonymous: D3D12_CLEAR_VALUE_0 {
             DepthStencil: D3D12_DEPTH_STENCIL_VALUE {
                 Depth: 1.0,
@@ -551,7 +557,7 @@ fn run() -> Result<(), String> {
             Height: HEIGHT,
             DepthOrArraySize: 1,
             MipLevels: 1,
-            Format: DXGI_FORMAT_D32_FLOAT,
+            Format: DXGI_FORMAT_D24_UNORM_S8_UINT,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -574,7 +580,7 @@ fn run() -> Result<(), String> {
         resource.ok_or_else(|| "depth texture missing".to_owned())?
     };
     let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
-        Format: DXGI_FORMAT_D32_FLOAT,
+        Format: DXGI_FORMAT_D24_UNORM_S8_UINT,
         ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
         Flags: D3D12_DSV_FLAG_NONE,
         ..Default::default()
@@ -647,7 +653,13 @@ fn run() -> Result<(), String> {
                 )]);
                 list.OMSetRenderTargets(1, Some(&rtvs[index]), false, Some(&dsv));
                 list.ClearRenderTargetView(rtvs[index], &clear, None);
-                list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
+                list.ClearDepthStencilView(
+                    dsv,
+                    D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+                    1.0,
+                    0,
+                    None,
+                );
                 list.SetGraphicsRootSignature(&root);
                 list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             }

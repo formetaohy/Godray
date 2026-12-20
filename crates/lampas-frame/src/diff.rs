@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use lampas_core::ObjectId;
-use lampas_image::ImageAspect;
+use lampas_image::{ImageAspect, ImageCompareOptions, ImageDifference, ImageView, PixelFormat};
 use lampas_model::ContentStage;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -90,11 +90,84 @@ impl Catalog {
     }
 
     pub fn canonical(&self, text: &str) -> String {
-        let text = rewrite_hashes(text, |raw| {
-            let id = ObjectId::from_raw(raw);
-            self.keys.get(&id).map(|_| self.label(id))
-        });
-        rewrite_ids(&text, |raw| self.label(ObjectId::from_raw(raw)))
+        let bytes = text.as_bytes();
+        let mut out = String::with_capacity(text.len());
+        let mut index = 0usize;
+        let mut quoted = false;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if quoted {
+                if byte == b'\\' && index + 1 < bytes.len() {
+                    let next = text[index + 1..]
+                        .chars()
+                        .next()
+                        .expect("lampas text keeps a character at every boundary");
+                    out.push('\\');
+                    out.push(next);
+                    index += 1 + next.len_utf8();
+                    continue;
+                }
+                if byte == b'"' {
+                    quoted = false;
+                }
+                let character = text[index..]
+                    .chars()
+                    .next()
+                    .expect("lampas text keeps a character at every boundary");
+                out.push(character);
+                index += character.len_utf8();
+                continue;
+            }
+            if byte == b'"' {
+                quoted = true;
+                out.push('"');
+                index += 1;
+                continue;
+            }
+            if byte == b'O' && bytes[index..].starts_with(b"ObjectId(") {
+                let start = index + b"ObjectId(".len();
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end > start
+                    && end < bytes.len()
+                    && bytes[end] == b')'
+                    && let Ok(raw) = text[start..end].parse::<u32>()
+                {
+                    out.push_str(&self.label(ObjectId::from_raw(raw)));
+                    index = end + 1;
+                    continue;
+                }
+            }
+            if byte == b'#'
+                && index + 1 < bytes.len()
+                && bytes[index + 1].is_ascii_digit()
+                && reference_boundary(index, bytes)
+            {
+                let mut end = index + 1;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if (end == bytes.len() || !is_identifier_byte(bytes[end]))
+                    && let Ok(raw) = text[index + 1..end].parse::<u32>()
+                {
+                    let id = ObjectId::from_raw(raw);
+                    if self.keys.contains_key(&id) {
+                        out.push_str(&self.label(id));
+                        index = end;
+                        continue;
+                    }
+                }
+            }
+            let character = text[index..]
+                .chars()
+                .next()
+                .expect("lampas text keeps a character at every boundary");
+            out.push(character);
+            index += character.len_utf8();
+        }
+        out
     }
 
     pub fn bounded(&self, text: &str) -> String {
@@ -111,65 +184,22 @@ impl Catalog {
     }
 }
 
-fn rewrite_hashes(text: &str, replace: impl Fn(u32) -> Option<String>) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'#' && index + 1 < bytes.len() && bytes[index + 1].is_ascii_digit() {
-            let start = index + 1;
-            let mut end = start;
-            while end < bytes.len() && bytes[end].is_ascii_digit() {
-                end += 1;
-            }
-            if let Ok(raw) = text[start..end].parse::<u32>()
-                && let Some(replacement) = replace(raw)
-            {
-                out.push_str(&replacement);
-                index = end;
-                continue;
-            }
-        }
-        let character = text[index..]
-            .chars()
-            .next()
-            .expect("lampas text keeps a character at every boundary");
-        out.push(character);
-        index += character.len_utf8();
-    }
-    out
+fn is_identifier_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-fn rewrite_ids(text: &str, mut replace: impl FnMut(u32) -> String) -> String {
-    const PREFIX: &str = "ObjectId(";
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index..].starts_with(PREFIX.as_bytes()) {
-            let start = index + PREFIX.len();
-            let mut end = start;
-            while end < bytes.len() && bytes[end].is_ascii_digit() {
-                end += 1;
-            }
-            if end > start
-                && end < bytes.len()
-                && bytes[end] == b')'
-                && let Ok(raw) = text[start..end].parse::<u32>()
-            {
-                out.push_str(&replace(raw));
-                index = end + 1;
-                continue;
-            }
-        }
-        let character = text[index..]
-            .chars()
-            .next()
-            .expect("lampas text keeps a character at every boundary");
-        out.push(character);
-        index += character.len_utf8();
-    }
-    out
+fn reference_boundary(index: usize, bytes: &[u8]) -> bool {
+    index == 0
+        || (!is_identifier_byte(bytes[index - 1])
+            && !matches!(bytes[index - 1], b'"' | b'.' | b'#'))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageShape {
+    pub format: PixelFormat,
+    pub aspect: ImageAspect,
+    pub extent: [u32; 3],
+    pub row_pitch: u32,
 }
 
 pub trait ContentSource {
@@ -180,6 +210,16 @@ pub trait ContentSource {
         stage: ContentStage,
         slot: ContentSlot,
     ) -> Option<&[u8]>;
+
+    fn segment_image(
+        &self,
+        _resource: ObjectId,
+        _frame: u32,
+        _stage: ContentStage,
+        _slot: ContentSlot,
+    ) -> Option<ImageShape> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -255,11 +295,15 @@ pub struct FrameDigest {
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub divergences: usize,
+    pub image: ImageCompareOptions,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { divergences: 16 }
+        Self {
+            divergences: 16,
+            image: ImageCompareOptions::default(),
+        }
     }
 }
 
@@ -292,6 +336,9 @@ pub struct ContentDivergence {
     pub left: String,
     pub right: String,
     pub first_difference: Option<(u64, u8, u8)>,
+    pub differing_bytes: Option<u64>,
+    pub image: Option<ImageDifference>,
+    pub image_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -406,6 +453,9 @@ pub fn compare(
                             .map(|content| content.segments.len().to_string())
                             .unwrap_or_else(|| "absent".to_owned()),
                         first_difference: None,
+                        differing_bytes: None,
+                        image: None,
+                        image_error: None,
                     });
                 }
                 continue;
@@ -424,14 +474,16 @@ pub fn compare(
                         left: format!("{:016x}", left_segment.hash),
                         right: "missing".to_owned(),
                         first_difference: None,
+                        differing_bytes: None,
+                        image: None,
+                        image_error: None,
                     });
                     continue;
                 };
                 if left_segment.hash == right_segment.hash {
                     continue;
                 }
-                difference.content_count += 1;
-                let first = first_byte_difference(
+                let comparison = compare_segment(
                     left_source,
                     left_resource.id,
                     left.frame,
@@ -440,14 +492,26 @@ pub fn compare(
                     right.frame,
                     stage,
                     left_segment.slot,
+                    limits.image,
                 );
+                if comparison
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.within_tolerance)
+                {
+                    continue;
+                }
+                difference.content_count += 1;
                 difference.content_divergences.push(ContentDivergence {
                     key: label.clone(),
                     stage: stage.name(),
                     slot: Some(left_segment.slot.label()),
                     left: format!("{:016x}", left_segment.hash),
                     right: format!("{:016x}", right_segment.hash),
-                    first_difference: first,
+                    first_difference: comparison.first,
+                    differing_bytes: comparison.differing_bytes,
+                    image: comparison.image,
+                    image_error: comparison.image_error,
                 });
             }
             for right_segment in &right_stage.segments {
@@ -466,6 +530,9 @@ pub fn compare(
                     left: "missing".to_owned(),
                     right: format!("{:016x}", right_segment.hash),
                     first_difference: None,
+                    differing_bytes: None,
+                    image: None,
+                    image_error: None,
                 });
             }
         }
@@ -541,8 +608,15 @@ fn first_line<'a>(left: &'a str, right: &'a str) -> (String, String) {
     (left.to_owned(), right.to_owned())
 }
 
+struct SegmentComparison {
+    first: Option<(u64, u8, u8)>,
+    differing_bytes: Option<u64>,
+    image: Option<ImageDifference>,
+    image_error: Option<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn first_byte_difference(
+fn compare_segment(
     left_source: &dyn ContentSource,
     left_id: ObjectId,
     left_frame: u32,
@@ -551,18 +625,69 @@ fn first_byte_difference(
     right_frame: u32,
     stage: ContentStage,
     slot: ContentSlot,
-) -> Option<(u64, u8, u8)> {
-    let left_bytes = left_source.segment_bytes(left_id, left_frame, stage, slot)?;
-    let right_bytes = right_source.segment_bytes(right_id, right_frame, stage, slot)?;
-    let index = left_bytes
-        .iter()
-        .zip(right_bytes.iter())
-        .position(|(left, right)| left != right)?;
-    Some((
-        index as u64,
-        *left_bytes.get(index)?,
-        *right_bytes.get(index)?,
-    ))
+    options: ImageCompareOptions,
+) -> SegmentComparison {
+    let (Some(left_bytes), Some(right_bytes)) = (
+        left_source.segment_bytes(left_id, left_frame, stage, slot),
+        right_source.segment_bytes(right_id, right_frame, stage, slot),
+    ) else {
+        return SegmentComparison {
+            first: None,
+            differing_bytes: None,
+            image: None,
+            image_error: None,
+        };
+    };
+    let mut first = None;
+    let mut differing = 0u64;
+    let shared = left_bytes.len().min(right_bytes.len());
+    for index in 0..shared {
+        if left_bytes[index] != right_bytes[index] {
+            differing += 1;
+            if first.is_none() {
+                first = Some((index as u64, left_bytes[index], right_bytes[index]));
+            }
+        }
+    }
+    differing += left_bytes.len().abs_diff(right_bytes.len()) as u64;
+    let mut image = None;
+    let mut image_error = None;
+    if matches!(slot, ContentSlot::Image { .. })
+        && let (Some(left_shape), Some(right_shape)) = (
+            left_source.segment_image(left_id, left_frame, stage, slot),
+            right_source.segment_image(right_id, right_frame, stage, slot),
+        )
+    {
+        let left_view = ImageView::new(
+            left_shape.format,
+            left_shape.aspect,
+            left_shape.extent,
+            left_shape.row_pitch,
+            left_bytes,
+        );
+        let right_view = ImageView::new(
+            right_shape.format,
+            right_shape.aspect,
+            right_shape.extent,
+            right_shape.row_pitch,
+            right_bytes,
+        );
+        match (left_view, right_view) {
+            (Ok(left_view), Ok(right_view)) => {
+                match lampas_image::compare_images(&left_view, &right_view, options) {
+                    Ok(difference) => image = Some(difference),
+                    Err(error) => image_error = Some(error.to_string()),
+                }
+            }
+            (Err(error), _) | (_, Err(error)) => image_error = Some(error.to_string()),
+        }
+    }
+    SegmentComparison {
+        first,
+        differing_bytes: Some(differing),
+        image,
+        image_error,
+    }
 }
 
 pub fn content_digest(stage: ContentStage, slot: ContentSlot, bytes: &[u8]) -> ContentDigest {
@@ -764,6 +889,18 @@ mod tests {
         assert_eq!(
             catalog.canonical("resource ObjectId(2) target #3"),
             "resource buffer:\"vertex\"#1 target image (presented this frame)"
+        );
+        assert_eq!(
+            catalog.canonical("buffer:\"vertex\"#0 buffer#1 target image (presented this frame)"),
+            "buffer:\"vertex\"#0 buffer#1 target image (presented this frame)"
+        );
+        assert_eq!(
+            catalog.canonical("name \"mesh#1\" mask 0x#1 #1 sampleMask=0xffffffff"),
+            "name \"mesh#1\" mask 0x#1 buffer:\"vertex\"#0 sampleMask=0xffffffff"
+        );
+        assert_eq!(
+            catalog.canonical("resource#2 masked#9 template #1x #1_2"),
+            "resource#2 masked#9 template #1x #1_2"
         );
     }
 }

@@ -1161,3 +1161,225 @@ fn audit_command_reports_faults_diagnostics_and_unused_targets() {
         narrowed.text
     );
 }
+
+fn write_vulkan_state_capture(path: &Path, base: u32, dispatch_x: u32) {
+    use lampas_format::{ChunkSpool, Section, SectionKind, SpoolTarget, ids};
+    use lampas_model::Record as VkRecord;
+    use lampas_model::vulkan::command::tag;
+    use lampas_model::vulkan::{
+        ComputePipeline, Object as VkObject, PipelineStage, Recording, RecordingBegin, Shader,
+        Specialization, Submission, SubmissionKind,
+    };
+    use lampas_model::{CommandBlockEncoder, CommandRun};
+
+    let target = SpoolTarget::beside(path);
+    let mut objects = ChunkSpool::new(&target);
+    let environment = VkRecord::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
+    let pipeline = id(base + 10);
+    let module = id(base + 11);
+    for record in [
+        VkRecord::Queue(lampas_model::vulkan::QueueInfo {
+            id: 0,
+            device: 0,
+            family: 0,
+            index: 0,
+        }),
+        VkRecord::ObjectCreated {
+            id: module,
+            device: None,
+            name: "shadow".to_owned(),
+            object: Box::new(VkObject::Shader(Shader { code: vec![0; 4] })),
+        },
+        VkRecord::ObjectCreated {
+            id: pipeline,
+            device: None,
+            name: "shadow-pipeline".to_owned(),
+            object: Box::new(VkObject::ComputePipeline(ComputePipeline {
+                layout: lampas_core::ObjectId::NONE,
+                stage: PipelineStage {
+                    stage: 20,
+                    module,
+                    entry_point: "main".to_owned(),
+                    specialization: Specialization::default(),
+                    mappings: Vec::new(),
+                    node: None,
+                },
+                flags: 0,
+                flags2: 0,
+                indirect: None,
+                subpass_shading: None,
+                binaries: Vec::new(),
+            })),
+        },
+    ] {
+        objects
+            .push(
+                record.chunk_id(),
+                record.category(),
+                &record.encode().unwrap(),
+            )
+            .unwrap();
+    }
+    let contents = ChunkSpool::new(&target);
+    let recording = base + 2;
+    let mut recordings = ChunkSpool::new(&target);
+    recordings
+        .push(
+            ids::COMMAND_BUFFER,
+            lampas_format::Category::Command,
+            &VkRecord::CommandBuffer {
+                id: id(2),
+                recording,
+                level: 0,
+                begin: RecordingBegin::default(),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    let mut encoder = CommandBlockEncoder::new(recording);
+    encoder.emit(|writer| {
+        writer.u8(tag::BIND_PIPELINE);
+        writer.u32(1);
+        writer.u32(pipeline.raw());
+    });
+    encoder.emit(|writer| {
+        writer.u8(tag::DISPATCH);
+        writer.u32(dispatch_x);
+        writer.u32(1);
+        writer.u32(1);
+    });
+    recordings
+        .push(
+            ids::COMMAND,
+            lampas_format::Category::Command,
+            &encoder.finish(),
+        )
+        .unwrap();
+    recordings
+        .push(
+            ids::COMMAND_INDEX,
+            lampas_format::Category::Command,
+            &VkRecord::CommandIndex {
+                runs: vec![CommandRun {
+                    recording,
+                    offset: 0,
+                    commands: 2,
+                }],
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    let mut frames = ChunkSpool::new(&target);
+    for record in [
+        VkRecord::FrameBegin(1),
+        VkRecord::Submit(Submission {
+            sequence: 1,
+            queue: 0,
+            frame_index: 1,
+            descriptor_sequence: 0,
+            kind: SubmissionKind::Submit,
+            command_buffer_device_masks: Vec::new(),
+            command_buffers: vec![Recording {
+                buffer: id(2),
+                recording,
+            }],
+            waits: Vec::new(),
+            signals: Vec::new(),
+            fence: lampas_core::ObjectId::NONE,
+        }),
+        VkRecord::FrameEnd(1),
+    ] {
+        frames
+            .push(
+                record.chunk_id(),
+                record.category(),
+                &record.encode().unwrap(),
+            )
+            .unwrap();
+    }
+    lampas_format::write(
+        path,
+        lampas_core::GraphicsApi::Vulkan,
+        &[
+            Section {
+                kind: SectionKind::Objects,
+                spool: &objects,
+            },
+            Section {
+                kind: SectionKind::Contents,
+                spool: &contents,
+            },
+            Section {
+                kind: SectionKind::Recordings,
+                spool: &recordings,
+            },
+            Section {
+                kind: SectionKind::Frames,
+                spool: &frames,
+            },
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn vulkan_state_diff_normalizes_independent_capture_identity() {
+    let directory = TempDir::new("state-diff-vulkan");
+    let left = directory.path().join("left.lcap");
+    let right = directory.path().join("right.lcap");
+    let other = directory.path().join("other.lcap");
+    write_vulkan_state_capture(&left, 0, 1);
+    write_vulkan_state_capture(&right, 100, 1);
+    write_vulkan_state_capture(&other, 0, 2);
+    let left = quoted(&left);
+    let right = quoted(&right);
+    let other = quoted(&other);
+
+    let events = run_command(format!("events {left}"));
+    assert_eq!(events.code, 0, "{}", events.text);
+    let event = events
+        .text
+        .lines()
+        .filter(|line| line.contains(" dispatch "))
+        .filter_map(|line| line.split_whitespace().next()?.parse::<u32>().ok())
+        .next()
+        .unwrap_or_else(|| panic!("dispatch event in {}", events.text));
+
+    let identical = run_command(format!(
+        "state-diff {left} {event} {event} --right-capture {right} --json"
+    ));
+    assert_eq!(identical.code, 0, "{}", identical.text);
+    let parsed: serde_json::Value = serde_json::from_str(&identical.text).unwrap();
+    assert_eq!(parsed["identical"], true, "{}", identical.text);
+
+    let different = run_command(format!(
+        "state-diff {left} {event} {event} --right-capture {other}"
+    ));
+    assert_eq!(different.code, 0, "{}", different.text);
+    assert!(
+        different.text.starts_with("state-diff identical=0"),
+        "{}",
+        different.text
+    );
+    assert!(
+        different
+            .text
+            .contains("difference category=state field=command"),
+        "{}",
+        different.text
+    );
+
+    let failed = run_command(format!(
+        "state-diff {left} {event} {event} --right-capture {other} --fail-on-difference"
+    ));
+    assert_eq!(failed.code, 3, "{}", failed.text);
+}

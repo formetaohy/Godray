@@ -1884,6 +1884,10 @@ pub fn validate(validation: &Validation, path: &Path) -> String {
     out
 }
 
+fn metric(value: f64) -> String {
+    crate::format::decimal(value, 4)
+}
+
 pub fn diff(
     left_path: &Path,
     right_path: &Path,
@@ -1973,11 +1977,84 @@ pub fn diff(
             None => ("-".to_owned(), content.left.clone(), content.right.clone()),
         };
         out.push_str(&format!(
-            "content {} {} {} firstByte={first} left={left} right={right}\n",
+            "content {} {} {} firstByte={first} left={left} right={right}",
             quote(&content.key),
             content.stage,
             quote(slot),
         ));
+        if let Some(differing) = content.differing_bytes {
+            out.push_str(&format!(" diffBytes={differing}"));
+        }
+        out.push('\n');
+        if let Some(image) = &content.image {
+            out.push_str(&format!(
+                "image {} {} {} leftFormat={} rightFormat={} aspect={} extent={}x{}x{} pixels={} differingPixels={} differingRatio={} maxAbs={} maxRel={} meanAbs={} rmse={} psnr={} withinTolerance={}",
+                quote(&content.key),
+                content.stage,
+                quote(slot),
+                image.left_format.name(),
+                image.right_format.name(),
+                image.aspect.name(),
+                image.extent[0],
+                image.extent[1],
+                image.extent[2],
+                image.pixels,
+                image.differing_pixels,
+                metric(image.differing_ratio),
+                metric(image.max_absolute_error),
+                image
+                    .max_relative_error
+                    .map_or_else(|| "-".to_owned(), metric),
+                metric(image.mean_absolute_error),
+                metric(image.rmse),
+                image
+                    .psnr
+                    .map_or_else(|| "-".to_owned(), metric),
+                crate::format::flag(image.within_tolerance)
+            ));
+            if let Some(first) = image.first_mismatch {
+                out.push_str(&format!(
+                    " firstMismatch={},{},{}",
+                    first[0], first[1], first[2]
+                ));
+            }
+            if let Some((minimum, maximum)) = image.bounds {
+                out.push_str(&format!(
+                    " bounds={},{},{}..{},{},{}",
+                    minimum[0], minimum[1], minimum[2], maximum[0], maximum[1], maximum[2]
+                ));
+            }
+            out.push('\n');
+            for channel in &image.channel_differences {
+                out.push_str(&format!(
+                    "imageChannel {} {} {} name={} differing={} nonfinite={} maxAbs={} maxRel={} meanAbs={} rmse={} psnr={}\n",
+                    quote(&content.key),
+                    content.stage,
+                    quote(slot),
+                    channel.name,
+                    channel.differing,
+                    channel.nonfinite_mismatches,
+                    metric(channel.max_absolute_error),
+                    channel
+                        .max_relative_error
+                        .map_or_else(|| "-".to_owned(), metric),
+                    metric(channel.mean_absolute_error),
+                    metric(channel.rmse),
+                    channel
+                        .psnr
+                        .map_or_else(|| "-".to_owned(), metric)
+                ));
+            }
+        }
+        if let Some(error) = &content.image_error {
+            out.push_str(&format!(
+                "imageError {} {} {} {}\n",
+                quote(&content.key),
+                content.stage,
+                quote(slot),
+                quote(error)
+            ));
+        }
     }
     out
 }

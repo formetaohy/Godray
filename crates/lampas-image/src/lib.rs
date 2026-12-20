@@ -1,5 +1,6 @@
 pub mod block;
 pub mod clear;
+pub mod compare;
 pub mod dds;
 pub mod dxgi;
 pub mod eac;
@@ -15,6 +16,9 @@ pub mod window;
 
 pub use block::{BlockCodec, GridCodec, SurfaceCodec, VolumeCodec};
 pub use clear::ClearValue;
+pub use compare::{
+    ChannelDifference, ImageCompareOptions, ImageDifference, compare as compare_images,
+};
 pub use dds::encode_dds;
 pub use encode::{encode_exr, encode_png};
 pub use error::{Error, Result};
