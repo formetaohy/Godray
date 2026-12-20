@@ -220,6 +220,7 @@ pub struct Comparison {
     pub differences: Vec<ComparisonDifference>,
     pub images: Vec<lampas_image::ImageDifferenceRecord>,
     pub identical: bool,
+    pub proven: bool,
     pub validation: Option<ValidationReport>,
     pub warnings: Vec<String>,
 }

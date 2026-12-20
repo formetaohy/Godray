@@ -13,6 +13,7 @@ pub mod pvrtc;
 pub mod recombine;
 pub mod slice;
 pub mod statistics;
+pub mod tolerance;
 pub mod view;
 pub mod window;
 
@@ -33,7 +34,11 @@ pub use pixel::{
 };
 pub use pvrtc::decode_pvrtc1;
 pub use recombine::{Ycbcr, recombine};
-pub use slice::{ImageSlice, SliceData};
+pub use slice::{ImageSlice, SliceData, SliceRange};
 pub use statistics::{ChannelStatistics, ImageStatistics};
 pub use view::{FloatImage, ImageView, RgbaImage};
 pub use window::TexelWindow;
+
+pub use tolerance::{
+    ByteDifference, ImageTolerance, ToleranceApply, compare_resource_slices, difference_excluding,
+};

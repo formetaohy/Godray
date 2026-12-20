@@ -1,4 +1,4 @@
-use lampas_image::{ImageAspect, ImageSlice, SliceData};
+use lampas_image::{ImageAspect, ImageSlice, SliceData, SliceRange};
 use lampas_model::metal as md;
 
 pub fn image_slices<'a>(
@@ -53,6 +53,7 @@ pub fn image_slices<'a>(
                     format,
                     extent,
                     row_pitch,
+                    source: None,
                     data: SliceData::Owned(aspect_data),
                 });
             }
@@ -79,6 +80,7 @@ pub fn image_slices<'a>(
             format,
             extent: [layout.width, layout.height, layout.depth],
             row_pitch: layout.row_bytes,
+            source: Some(SliceRange::new(layout.offset, layout.len)),
             data: SliceData::Borrowed(bytes),
         });
     }
@@ -129,6 +131,25 @@ mod tests {
             assert_eq!(slice.extent, [4, 2, 1]);
             assert_eq!(slice.row_pitch, 8);
             assert_eq!(slice.data.bytes(), &data);
+        }
+    }
+
+    #[test]
+    fn pixel_format_maps_packed_and_pvrtc_formats() {
+        for (code, format) in [
+            (41, lampas_image::PixelFormat::A1B5G5R5UnormPack16Khr),
+            (42, lampas_image::PixelFormat::A4B4G4R4UnormPack16),
+            (43, lampas_image::PixelFormat::B5G5R5A1UnormPack16),
+            (160, lampas_image::PixelFormat::PVRTC12BppUnormBlockImg),
+            (161, lampas_image::PixelFormat::PVRTC12BppSrgbBlockImg),
+            (162, lampas_image::PixelFormat::PVRTC14BppUnormBlockImg),
+            (163, lampas_image::PixelFormat::PVRTC14BppSrgbBlockImg),
+            (164, lampas_image::PixelFormat::PVRTC12BppUnormBlockImg),
+            (165, lampas_image::PixelFormat::PVRTC12BppSrgbBlockImg),
+            (166, lampas_image::PixelFormat::PVRTC14BppUnormBlockImg),
+            (167, lampas_image::PixelFormat::PVRTC14BppSrgbBlockImg),
+        ] {
+            assert_eq!(crate::layout::pixel_format(code), Some(format));
         }
     }
 }

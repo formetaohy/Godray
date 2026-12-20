@@ -2391,23 +2391,24 @@ pub fn run(
         &planner.items,
         &mut planner.reads,
     )?;
-    let apply_tolerance =
-        image_compare.is_some_and(|options| options != ImageCompareOptions::default());
     for work in works {
         let mut resource = work.totals;
+        let mut image_tolerance = lampas_image::ImageTolerance::new();
+        let mut unresolved_max = 0u8;
+        let mut unresolved_first: Option<u64> = None;
         for index in &work.reads {
             let item = &planner.items[*index];
             let read = &planner.reads[item.read];
-            let before = resource.differing;
-            resource.excluded_bytes(
+            let mut item_totals = Totals::default();
+            item_totals.excluded_bytes(
                 item.compare.base,
                 item.compare.expected.bytes(),
                 &read.result,
                 &item.compare.skips,
             );
-            let item_differing = resource.differing.saturating_sub(before);
-            if item_differing > 0
-                && let Some(options) = image_compare
+            let item_differing = item_totals.differing;
+            let mut item_tolerated = 0u64;
+            if let Some(options) = image_compare
                 && let Some(meta) = &item.compare.image
                 && let Some(record) = compare_image_layer(
                     work.id,
@@ -2417,24 +2418,41 @@ pub fn run(
                     options,
                 )
             {
-                if apply_tolerance && record.difference.within_tolerance {
-                    resource.tolerated = resource.tolerated.saturating_add(item_differing);
-                }
-                resource.images.push(record);
+                let before = image_tolerance.tolerated;
+                image_tolerance.record(record, item_differing, options);
+                item_tolerated = image_tolerance.tolerated.saturating_sub(before);
             }
+            item_totals.tolerated = item_tolerated;
+            if item_differing > item_tolerated {
+                unresolved_max = unresolved_max.max(item_totals.max_difference);
+                if let Some(first) = item_totals.first_difference {
+                    unresolved_first =
+                        Some(unresolved_first.map_or(first, |current| current.min(first)));
+                }
+            }
+            resource.add(&item_totals);
         }
+        resource.images = image_tolerance.images;
+        resource.tolerated = image_tolerance.tolerated;
         let id = work.id;
-        if resource.differing != 0 {
+        let unresolved = resource.differing.saturating_sub(resource.tolerated);
+        if unresolved != 0 {
             resource.differences.push(Difference {
                 resource: id,
-                differing: resource.differing,
+                differing: unresolved,
                 compared: resource.compared,
-                max_difference: resource.max_difference,
-                first_difference: resource.first_difference.unwrap_or(0),
+                max_difference: unresolved_max,
+                first_difference: unresolved_first.unwrap_or(0),
             });
             crate::replay::trace(&format!(
-                "resource #{id} differs in {} of {} compared bytes, max {}",
-                resource.differing, resource.compared, resource.max_difference
+                "resource #{id} differs in {unresolved} of {} compared bytes, max {unresolved_max}",
+                resource.compared
+            ));
+        }
+        if resource.tolerated != 0 {
+            crate::replay::trace(&format!(
+                "resource #{id} tolerated {} differing byte(s) within image tolerance",
+                resource.tolerated
             ));
         }
         crate::replay::trace(&format!(

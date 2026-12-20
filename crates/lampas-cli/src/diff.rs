@@ -219,7 +219,7 @@ impl Source<'_> {
         resource: ObjectId,
         frame: u32,
         stage: ContentStage,
-    ) -> Vec<lampas_query::adapter::content::ContentSlice<'_>> {
+    ) -> lampas_query::adapter::content::ContentSlices<'_> {
         use lampas_query::adapter::content::CaptureRef;
         let capture = match self {
             Self::D3D12(capture) => CaptureRef::Direct3D12(capture),
@@ -240,6 +240,7 @@ impl lampas_frame::diff::ContentSource for Source<'_> {
         slot: ContentSlot,
     ) -> Option<ContentData<'_>> {
         self.slices(resource, frame, stage)
+            .slices
             .into_iter()
             .find(|slice| slice.slot == slot)
             .map(|slice| slice.data)
@@ -253,22 +254,36 @@ impl lampas_frame::diff::ContentSource for Source<'_> {
         slot: ContentSlot,
     ) -> Option<ImageShape> {
         self.slices(resource, frame, stage)
+            .slices
             .into_iter()
             .find(|slice| slice.slot == slot)
             .and_then(|slice| slice.shape)
+    }
+
+    fn segment_diagnostic(
+        &self,
+        resource: ObjectId,
+        frame: u32,
+        stage: ContentStage,
+        slot: ContentSlot,
+    ) -> Option<String> {
+        (slot == ContentSlot::Resource)
+            .then(|| self.slices(resource, frame, stage))
+            .and_then(|sliced| sliced.error)
     }
 }
 
 fn content_digests(source: &Source<'_>, frame: u32, resource: ObjectId) -> Vec<ContentDigest> {
     let mut digests = Vec::new();
     for stage in [ContentStage::Start, ContentStage::End] {
-        let slices = source.slices(resource, frame, stage);
-        if slices.is_empty() {
+        let sliced = source.slices(resource, frame, stage);
+        if sliced.slices.is_empty() {
             continue;
         }
         digests.push(ContentDigest {
             stage,
-            segments: slices
+            segments: sliced
+                .slices
                 .iter()
                 .map(|slice| ContentSegment {
                     slot: slice.slot,

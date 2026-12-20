@@ -4702,3 +4702,139 @@ fn direct3d_texel_decodes_points_regions_and_depth_slices() {
         bad_slice.text
     );
 }
+
+fn write_direct3d_texture_capture(path: &Path, format: u32, data: &[u8]) {
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+        }),
+        md::Record::Queue {
+            id: ObjectId::from_raw(10),
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::Resource {
+            id: ObjectId::from_raw(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "texture".to_owned(),
+                heap: md::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
+                clear: None,
+                kind: md::ResourceKind::Texture(md::TextureDesc {
+                    dimension: md::TextureDimension::Texture2D,
+                    width: 2,
+                    height: 2,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    layout: 0,
+                    layout_guid: None,
+                    sampler_feedback_mip_region: [0, 0, 0],
+                }),
+                placement: md::ResourcePlacement::Committed,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue: ObjectId::from_raw(10),
+                commands: Vec::new(),
+            },
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: ObjectId::from_raw(1),
+            data: data.to_vec(),
+        },
+    ];
+    direct3d_file::write(path, &records).unwrap();
+}
+
+#[test]
+fn direct3d_diff_reports_image_metrics_and_slicing_diagnostics() {
+    let directory = TempDir::new("diff-image");
+    let left = directory.path().join("left.lcap");
+    let right = directory.path().join("right.lcap");
+    let format = lampas_image::PixelFormat::R8G8B8A8Unorm
+        .dxgi_code()
+        .unwrap();
+    let left_data = [
+        10u8, 20, 30, 255, 40, 50, 60, 255, 0, 0, 0, 255, 0, 0, 0, 255,
+    ];
+    let right_data = [
+        11u8, 20, 30, 255, 40, 50, 60, 255, 0, 0, 0, 255, 0, 0, 0, 255,
+    ];
+    write_direct3d_texture_capture(&left, format, &left_data);
+    write_direct3d_texture_capture(&right, format, &right_data);
+    let quoted_left = quoted(&left);
+    let quoted_right = quoted(&right);
+    let json = run_command(format!(
+        "diff {quoted_left} {quoted_right} --content --json"
+    ));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["content_count"], 1, "{}", json.text);
+    let divergence = &parsed["content_divergences"][0];
+    assert_eq!(divergence["slot"], "color mip=0 layer=0 sample=0");
+    assert_eq!(divergence["image"]["aspect"], "color");
+    assert_eq!(divergence["image"]["extent"], serde_json::json!([2, 2, 1]));
+    assert_eq!(divergence["image"]["pixels"], 4);
+    assert_eq!(divergence["image"]["differing_pixels"], 1);
+    assert_eq!(
+        divergence["image"]["channel_differences"][0]["differing"],
+        1
+    );
+    let tolerant = run_command(format!(
+        "diff {quoted_left} {quoted_right} --content --image-tolerance 0.005 --json"
+    ));
+    assert_eq!(tolerant.code, 0, "{}", tolerant.text);
+    let parsed: serde_json::Value = serde_json::from_str(&tolerant.text).unwrap();
+    assert_eq!(parsed["identical"], true, "{}", tolerant.text);
+    assert_eq!(parsed["content_count"], 0, "{}", tolerant.text);
+
+    let unsliced_left = directory.path().join("unsliced-left.lcap");
+    let unsliced_right = directory.path().join("unsliced-right.lcap");
+    write_direct3d_texture_capture(&unsliced_left, 999, &[1, 2, 3, 4]);
+    write_direct3d_texture_capture(&unsliced_right, 999, &[1, 2, 3, 5]);
+    let unsliced = run_command(format!(
+        "diff {} {} --content --json",
+        quoted(&unsliced_left),
+        quoted(&unsliced_right)
+    ));
+    assert_eq!(unsliced.code, 0, "{}", unsliced.text);
+    let parsed: serde_json::Value = serde_json::from_str(&unsliced.text).unwrap();
+    let divergence = &parsed["content_divergences"][0];
+    assert_eq!(divergence["slot"], "resource", "{}", unsliced.text);
+    assert!(
+        divergence["image_error"].as_str().unwrap().contains(
+            "content slicing failed: Direct3D 12 texture format 0x3e7 has no pixel decoder"
+        ),
+        "{}",
+        unsliced.text
+    );
+}

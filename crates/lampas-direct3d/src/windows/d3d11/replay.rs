@@ -6010,57 +6010,89 @@ pub fn replay(
                 };
                 comparison.resources += 1;
                 comparison.bytes += actual_data.len() as u64;
-                if actual_data.as_slice() != captured {
-                    comparison.identical = false;
-                    let common = actual_data.len().min(captured.len());
-                    let mut differing = 0u64;
-                    let mut max_difference = 0u8;
-                    let mut first_difference = None;
-                    for index in 0..common {
-                        let left = actual_data[index];
-                        let right = captured[index];
-                        if left != right {
-                            differing += 1;
-                            max_difference = max_difference.max(left.abs_diff(right));
-                            if first_difference.is_none() {
-                                first_difference = Some(index as u64);
+                let common = actual_data.len().min(captured.len());
+                let mut differing = 0u64;
+                let mut max_difference = 0u8;
+                let mut first_difference = None;
+                for index in 0..common {
+                    let left = actual_data[index];
+                    let right = captured[index];
+                    if left != right {
+                        differing += 1;
+                        max_difference = max_difference.max(left.abs_diff(right));
+                        if first_difference.is_none() {
+                            first_difference = Some(index as u64);
+                        }
+                    }
+                }
+                let extra = actual_data.len().abs_diff(captured.len()) as u64;
+                if extra > 0 && first_difference.is_none() {
+                    first_difference = Some(common as u64);
+                }
+                differing += extra;
+                let mut tolerance: Option<lampas_image::ImageTolerance> = None;
+                if let Some(image_options) = options.image_compare
+                    && let Some(desc) = capture.resources.get(&id).map(|entry| &entry.resource)
+                    && !matches!(desc.kind, md::ResourceKind::Buffer(_))
+                {
+                    match (
+                        crate::slices::direct3d11(desc, captured),
+                        crate::slices::direct3d11(desc, actual_data.as_slice()),
+                    ) {
+                        (Ok(left), Ok(right)) => {
+                            match lampas_image::compare_resource_slices(
+                                id.raw(),
+                                captured,
+                                actual_data.as_slice(),
+                                &left,
+                                &right,
+                                image_options,
+                            ) {
+                                Ok(result) => tolerance = Some(result),
+                                Err(error) => scene.warnings.push(format!(
+                                    "resource #{} image comparison skipped: {error}",
+                                    id.raw()
+                                )),
                             }
                         }
+                        (Err(error), _) | (_, Err(error)) => scene.warnings.push(format!(
+                            "resource #{} image comparison skipped: {error}",
+                            id.raw()
+                        )),
                     }
-                    let extra = actual_data.len().abs_diff(captured.len()) as u64;
-                    if extra > 0 && first_difference.is_none() {
-                        first_difference = Some(common as u64);
-                    }
-                    differing += extra;
+                }
+                let raw = lampas_image::ByteDifference {
+                    differing,
+                    max_difference,
+                    first_difference,
+                };
+                let settled = tolerance.as_ref().map_or(
+                    lampas_image::ToleranceApply {
+                        unresolved: raw,
+                        tolerated: 0,
+                    },
+                    |image| image.settle(captured, actual_data.as_slice(), raw),
+                );
+                if let Some(result) = &tolerance {
+                    comparison.images.extend(result.images.iter().cloned());
+                }
+                comparison.tolerated += settled.tolerated;
+                if differing > 0 {
                     comparison.differing += differing;
-                    comparison.differing_resources.push(id.raw());
-                    comparison.differences.push(ComparisonDifference {
-                        resource: id.raw(),
-                        differing,
-                        compared: common as u64,
-                        max_difference,
-                        first_difference: first_difference.unwrap_or(0),
-                    });
-                    if let Some(options) = options.image_compare
-                        && let Some(desc) = capture.resources.get(&id).map(|entry| &entry.resource)
-                        && let (Ok(left), Ok(right)) = (
-                            crate::slices::direct3d11(desc, captured),
-                            crate::slices::direct3d11(desc, actual_data.as_slice()),
-                        )
-                        && let Some(records) =
-                            lampas_image::compare_image_slices(id.raw(), &left, &right, options)
-                    {
-                        if options != lampas_image::ImageCompareOptions::default()
-                            && records
-                                .iter()
-                                .all(|record| record.difference.within_tolerance)
-                        {
-                            comparison.tolerated += differing;
-                        }
-                        comparison.images.extend(records);
+                    if settled.unresolved.differing > 0 {
+                        comparison.differing_resources.push(id.raw());
+                        comparison.differences.push(ComparisonDifference {
+                            resource: id.raw(),
+                            differing: settled.unresolved.differing,
+                            compared: common as u64,
+                            max_difference: settled.unresolved.max_difference,
+                            first_difference: settled.unresolved.first_difference.unwrap_or(0),
+                        });
                     }
                 }
             }
+            comparison.proven = comparison.resources > 0 && comparison.bytes > 0;
+            comparison.identical = comparison.proven && comparison.differing == 0;
         }
         let readback = requested
             .iter()

@@ -9,6 +9,34 @@ pub struct ContentSlice<'a> {
     pub data: ContentData<'a>,
 }
 
+pub struct ContentSlices<'a> {
+    pub slices: Vec<ContentSlice<'a>>,
+    pub error: Option<String>,
+}
+
+impl<'a> ContentSlices<'a> {
+    fn sliced(slices: Vec<ContentSlice<'a>>) -> Self {
+        Self {
+            slices,
+            error: None,
+        }
+    }
+
+    fn fallback(data: &'a [u8], error: String) -> Self {
+        Self {
+            slices: vec![data_slice(data)],
+            error: Some(error),
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            slices: Vec::new(),
+            error: None,
+        }
+    }
+}
+
 pub enum CaptureRef<'a> {
     Direct3D12(&'a lampas_direct3d::file::Capture),
     Direct3D11(&'a lampas_direct3d::d3d11::Capture),
@@ -21,7 +49,7 @@ pub fn slices<'a>(
     resource: ObjectId,
     frame: u32,
     stage: ContentStage,
-) -> Vec<ContentSlice<'a>> {
+) -> ContentSlices<'a> {
     match capture {
         CaptureRef::Direct3D12(capture) => direct3d12(capture, resource, frame, stage),
         CaptureRef::Direct3D11(capture) => direct3d11(capture, resource, frame, stage),
@@ -82,19 +110,19 @@ fn direct3d12<'a>(
     resource: ObjectId,
     frame: u32,
     stage: ContentStage,
-) -> Vec<ContentSlice<'a>> {
+) -> ContentSlices<'a> {
     let Some(data) = capture.content(frame, resource, stage) else {
-        return Vec::new();
+        return ContentSlices::empty();
     };
     let Some(entry) = capture.resources.get(&resource) else {
-        return Vec::new();
+        return ContentSlices::empty();
     };
     if entry.resource.is_buffer() {
-        return vec![buffer_slice(data)];
+        return ContentSlices::sliced(vec![buffer_slice(data)]);
     }
     match lampas_direct3d::slices::direct3d12(&entry.resource, data) {
-        Ok(slices) => into_content(resource, slices),
-        Err(_) => vec![data_slice(data)],
+        Ok(slices) => ContentSlices::sliced(into_content(resource, slices)),
+        Err(error) => ContentSlices::fallback(data, error),
     }
 }
 
@@ -103,20 +131,20 @@ fn direct3d11<'a>(
     resource: ObjectId,
     frame: u32,
     stage: ContentStage,
-) -> Vec<ContentSlice<'a>> {
+) -> ContentSlices<'a> {
     use lampas_model::direct3d11 as md11;
     let Some(data) = capture.content(frame, resource, stage) else {
-        return Vec::new();
+        return ContentSlices::empty();
     };
     let Some(entry) = capture.resources.get(&resource) else {
-        return Vec::new();
+        return ContentSlices::empty();
     };
     if matches!(entry.resource.kind, md11::ResourceKind::Buffer(_)) {
-        return vec![buffer_slice(data)];
+        return ContentSlices::sliced(vec![buffer_slice(data)]);
     }
     match lampas_direct3d::slices::direct3d11(&entry.resource, data) {
-        Ok(slices) => into_content(resource, slices),
-        Err(_) => vec![data_slice(data)],
+        Ok(slices) => ContentSlices::sliced(into_content(resource, slices)),
+        Err(error) => ContentSlices::fallback(data, error),
     }
 }
 
@@ -125,23 +153,29 @@ fn metal<'a>(
     resource: ObjectId,
     frame: u32,
     stage: ContentStage,
-) -> Vec<ContentSlice<'a>> {
+) -> ContentSlices<'a> {
     use lampas_model::metal as mdmetal;
     let Some(data) = capture.content(frame, resource, stage) else {
-        return Vec::new();
+        return ContentSlices::empty();
     };
     let Some(entry) = capture.resources.get(&resource) else {
-        return Vec::new();
+        return ContentSlices::empty();
     };
     match &entry.resource.kind {
-        mdmetal::ResourceKind::Buffer(_) => vec![buffer_slice(data)],
+        mdmetal::ResourceKind::Buffer(_) => ContentSlices::sliced(vec![buffer_slice(data)]),
         mdmetal::ResourceKind::Texture(_) => {
             match lampas_metal::slices::image_slices(&entry.resource, data) {
-                Ok(slices) => into_content(resource, slices),
-                Err(_) => vec![data_slice(data)],
+                Ok(slices) => ContentSlices::sliced(into_content(resource, slices)),
+                Err(error) => ContentSlices::fallback(data, error),
             }
         }
-        _ => vec![data_slice(data)],
+        kind => ContentSlices::fallback(
+            data,
+            format!(
+                "Metal {} content has no image subresources",
+                kind.kind_name()
+            ),
+        ),
     }
 }
 
@@ -150,15 +184,15 @@ fn vulkan<'a>(
     resource: ObjectId,
     frame: u32,
     stage: ContentStage,
-) -> Vec<ContentSlice<'a>> {
+) -> ContentSlices<'a> {
     use lampas_model::vulkan::Content;
     let Some(snapshot) = capture
         .resource_content(frame, resource)
         .and_then(|content| content.at(stage))
     else {
-        return Vec::new();
+        return ContentSlices::empty();
     };
-    match &snapshot.content {
+    let slices = match &snapshot.content {
         Content::Buffer { data, .. } => vec![buffer_slice(data)],
         Content::Image {
             format,
@@ -194,5 +228,6 @@ fn vulkan<'a>(
             })
             .collect(),
         Content::Alias { .. } | Content::Sparse { .. } => Vec::new(),
-    }
+    };
+    ContentSlices::sliced(slices)
 }

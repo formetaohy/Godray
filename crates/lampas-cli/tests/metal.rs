@@ -4285,3 +4285,125 @@ fn metal_draw_reports_viewport_raster_blend_depth_stencil_and_diff() {
         assert!(fields.contains(&field), "missing {field} in {fields:?}");
     }
 }
+
+#[test]
+fn metal_diff_maps_packed_formats_and_diagnoses_unsliceable_textures() {
+    let dir = TempDir::new("diff-formats");
+    let write = |path: &Path, pixel_format: u32, data: Vec<u8>| {
+        let records = vec![
+            md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+            md::Record::Device(md::DeviceInfo {
+                name: "Apple GPU".to_owned(),
+                registry_id: 3,
+            }),
+            md::Record::Resource {
+                id: ObjectId::from_raw(1),
+                created: 1,
+                resource: md::ResourceDesc {
+                    name: "texture".to_owned(),
+                    kind: md::ResourceKind::Texture(md::TextureDesc {
+                        texture_type: layout::TEXTURE_TYPE_2D,
+                        pixel_format,
+                        width: 2,
+                        height: 1,
+                        depth: 1,
+                        mipmap_level_count: 1,
+                        sample_count: 1,
+                        array_length: 1,
+                        usage: 5,
+                        options: 0,
+                    }),
+                },
+            },
+            md::Record::FrameBegin(1),
+            md::Record::Commands {
+                frame: 1,
+                commands: Vec::new(),
+            },
+            md::Record::FrameEnd(1),
+            md::Record::Content {
+                frame: 1,
+                stage: ContentStage::End,
+                resource: ObjectId::from_raw(1),
+                data,
+            },
+        ];
+        metal_file::write(path, &records).unwrap();
+    };
+    for code in [41, 42, 43] {
+        let left = dir.path().join(format!("left-{code}.lcap"));
+        let right = dir.path().join(format!("right-{code}.lcap"));
+        write(&left, code, vec![10, 20, 30, 40]);
+        write(&right, code, vec![11, 20, 30, 40]);
+        let json = run_command(format!(
+            "diff {} {} --content --json",
+            quoted(&left),
+            quoted(&right)
+        ));
+        assert_eq!(json.code, 0, "{}", json.text);
+        let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+        assert_eq!(parsed["content_count"], 1, "{}", json.text);
+        let divergence = &parsed["content_divergences"][0];
+        assert_eq!(divergence["slot"], "color mip=0 layer=0 sample=0");
+        assert_eq!(divergence["image"]["extent"], serde_json::json!([2, 1, 1]));
+        assert!(divergence["image_error"].is_null(), "{}", json.text);
+    }
+    let write_tensor = |path: &Path, data: Vec<u8>| {
+        let records = vec![
+            md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+            md::Record::Device(md::DeviceInfo {
+                name: "Apple GPU".to_owned(),
+                registry_id: 3,
+            }),
+            md::Record::Resource {
+                id: ObjectId::from_raw(1),
+                created: 1,
+                resource: md::ResourceDesc {
+                    name: "tensor".to_owned(),
+                    kind: md::ResourceKind::Tensor(md::TensorDesc {
+                        dimensions: vec![2],
+                        strides: None,
+                        data_type: md::TENSOR_DATA_TYPE_FLOAT32,
+                        usage: md::TENSOR_USAGE_COMPUTE,
+                        resource_options: 0,
+                        buffer: None,
+                    }),
+                },
+            },
+            md::Record::FrameBegin(1),
+            md::Record::Commands {
+                frame: 1,
+                commands: Vec::new(),
+            },
+            md::Record::FrameEnd(1),
+            md::Record::Content {
+                frame: 1,
+                stage: ContentStage::End,
+                resource: ObjectId::from_raw(1),
+                data,
+            },
+        ];
+        metal_file::write(path, &records).unwrap();
+    };
+    let left = dir.path().join("left-tensor.lcap");
+    let right = dir.path().join("right-tensor.lcap");
+    write_tensor(&left, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    write_tensor(&right, vec![1, 2, 3, 4, 5, 6, 7, 9]);
+    let json = run_command(format!(
+        "diff {} {} --content --json",
+        quoted(&left),
+        quoted(&right)
+    ));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    let divergence = &parsed["content_divergences"][0];
+    assert_eq!(divergence["slot"], "resource", "{}", json.text);
+    assert!(
+        divergence["image_error"]
+            .as_str()
+            .unwrap()
+            .contains("content slicing failed: Metal tensor content has no image subresources"),
+        "{}",
+        json.text
+    );
+}

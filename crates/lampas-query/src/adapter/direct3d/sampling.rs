@@ -1,7 +1,7 @@
 use crate::HistoryReading;
 use lampas_core::ObjectId;
 use lampas_direct3d::file::Capture;
-use lampas_image::{ImageAspect, ImageView, PixelFormat, mip_extent};
+use lampas_image::{ImageAspect, ImageView, PixelFormat, SliceData};
 use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
 
@@ -39,137 +39,40 @@ pub fn texture_slices<'a>(
     desc: &md::ResourceDesc,
     data: &'a [u8],
 ) -> Result<Vec<TextureSlice<'a>>, Error> {
-    let md::ResourceKind::Texture(texture) = &desc.kind else {
-        return Err(d3d_error("resource is not a texture"));
-    };
-    let format = desc.pixel_format().ok_or_else(|| {
-        d3d_error(format!(
-            "Direct3D 12 texture format 0x{:x} has no pixel decoder",
-            texture.format
-        ))
-    })?;
-    if texture.sample_count > 1 {
-        let layout = lampas_direct3d::layout::msaa_layout(desc).map_err(d3d_error)?;
-        if data.len() as u64 != layout.total_bytes {
-            return Err(d3d_error(format!(
-                "Direct3D 12 multisampled texture content has {} bytes, expected {}",
-                data.len(),
-                layout.total_bytes
-            )));
-        }
-        let mut slices = Vec::with_capacity(layout.slices.len());
-        for slice in &layout.slices {
-            let start = usize::try_from(slice.offset)
-                .map_err(|_| d3d_error("Direct3D 12 multisample slice offset overflow"))?;
-            let len = usize::try_from(slice.len)
-                .map_err(|_| d3d_error("Direct3D 12 multisample slice size overflow"))?;
-            let bytes = data.get(start..start + len).ok_or_else(|| {
-                d3d_error(format!(
-                    "Direct3D 12 multisampled texture content is truncated at sample {}",
-                    slice.sample
-                ))
-            })?;
-            slices.push(TextureSlice {
-                mip: 0,
-                layer: slice.layer,
-                sample: slice.sample,
-                plane: slice.plane,
-                format,
-                aspect: slice.aspect,
-                extent: [layout.width, layout.height, 1],
-                row_pitch: slice.row_bytes,
-                data: bytes,
-            });
-        }
-        return Ok(slices);
-    }
-    let planes = desc.plane_count();
-    let mips = u32::from(texture.mip_levels.max(1));
-    let layers = match texture.dimension {
-        md::TextureDimension::Texture3D => 1,
-        md::TextureDimension::Texture1D | md::TextureDimension::Texture2D => {
-            u32::from(texture.depth_or_array_size.max(1))
-        }
-    };
-    let base_extent = match texture.dimension {
-        md::TextureDimension::Texture3D => [
-            texture.width as u32,
-            texture.height,
-            texture.depth_or_array_size as u32,
-        ],
-        md::TextureDimension::Texture1D | md::TextureDimension::Texture2D => {
-            [texture.width as u32, texture.height, 1]
-        }
-    };
-    let mut slices = Vec::with_capacity((planes * layers * mips) as usize);
-    let mut offset = 0usize;
-    for plane in 0..planes {
-        let aspect = if format.is_multiplanar() {
-            match plane {
-                0 => ImageAspect::Plane0,
-                1 => ImageAspect::Plane1,
-                2 => ImageAspect::Plane2,
-                _ => return Err(d3d_error("unsupported plane index")),
+    let slices = lampas_direct3d::slices::direct3d12(desc, data).map_err(d3d_error)?;
+    let mut output = Vec::with_capacity(slices.len());
+    for slice in slices {
+        let bytes = match slice.data {
+            SliceData::Borrowed(bytes) => bytes,
+            SliceData::Owned(_) => {
+                return Err(d3d_error(
+                    "Direct3D 12 texture content slicing produced an owned slice",
+                ));
             }
-        } else if format.combines_depth_stencil() {
-            match plane {
-                0 => ImageAspect::Depth,
-                1 => ImageAspect::Stencil,
-                _ => return Err(d3d_error("unsupported depth-stencil plane index")),
-            }
-        } else if format.aspect_layout(ImageAspect::Color).is_some() {
-            ImageAspect::Color
-        } else if format.aspect_layout(ImageAspect::Depth).is_some() {
-            ImageAspect::Depth
-        } else if format.aspect_layout(ImageAspect::Stencil).is_some() {
-            ImageAspect::Stencil
-        } else {
-            return Err(d3d_error(format!(
-                "Direct3D 12 texture format {format} has no exportable aspect"
-            )));
         };
-        let layout = format.aspect_layout(aspect).ok_or_else(|| {
-            d3d_error(format!(
-                "Direct3D 12 texture format {format} has no {} aspect",
-                aspect.name()
-            ))
-        })?;
-        for layer in 0..layers {
-            for mip in 0..mips {
-                let extent = mip_extent(base_extent, mip);
-                let geometry = layout.geometry(base_extent, mip);
-                let size = geometry.bytes() as usize;
-                let end = offset
-                    .checked_add(size)
-                    .ok_or_else(|| d3d_error("Direct3D 12 texture content offset overflow"))?;
-                let slice = data.get(offset..end).ok_or_else(|| {
-                    d3d_error(format!(
-                        "Direct3D 12 texture content has {} bytes, needs at least {end}",
-                        data.len()
-                    ))
-                })?;
-                slices.push(TextureSlice {
-                    mip,
-                    layer,
-                    sample: 0,
-                    plane,
-                    format,
-                    aspect,
-                    extent,
-                    row_pitch: geometry.row_bytes,
-                    data: slice,
-                });
-                offset = end;
-            }
-        }
+        output.push(TextureSlice {
+            mip: slice.mip_level,
+            layer: slice.array_layer,
+            sample: slice.sample,
+            plane: plane_index(slice.format, slice.aspect),
+            format: slice.format,
+            aspect: slice.aspect,
+            extent: slice.extent,
+            row_pitch: slice.row_pitch,
+            data: bytes,
+        });
     }
-    if offset != data.len() {
-        return Err(d3d_error(format!(
-            "Direct3D 12 texture content has {} bytes, expected {offset}",
-            data.len()
-        )));
+    Ok(output)
+}
+
+fn plane_index(format: PixelFormat, aspect: ImageAspect) -> u32 {
+    match aspect {
+        ImageAspect::Plane0 => 0,
+        ImageAspect::Plane1 => 1,
+        ImageAspect::Plane2 => 2,
+        ImageAspect::Stencil if format.combines_depth_stencil() => 1,
+        _ => 0,
     }
-    Ok(slices)
 }
 
 pub fn sample_pixel(

@@ -237,6 +237,16 @@ pub trait ContentSource {
     ) -> Option<ImageShape> {
         None
     }
+
+    fn segment_diagnostic(
+        &self,
+        _resource: ObjectId,
+        _frame: u32,
+        _stage: ContentStage,
+        _slot: ContentSlot,
+    ) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -873,6 +883,12 @@ fn compare_segment(
             }
             (Err(error), _) | (_, Err(error)) => image_error = Some(error.to_string()),
         }
+    }
+    if image_error.is_none() {
+        image_error = left_source
+            .segment_diagnostic(left_id, left_frame, stage, slot)
+            .or_else(|| right_source.segment_diagnostic(right_id, right_frame, stage, slot))
+            .map(|reason| format!("content slicing failed: {reason}"));
     }
     SegmentComparison {
         first,

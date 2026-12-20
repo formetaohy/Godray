@@ -11780,6 +11780,7 @@ pub fn replay(
                 differences: Vec::new(),
                 images: Vec::new(),
                 identical: false,
+                proven: false,
                 validation: Some(report.clone()),
                 warnings: capture.warnings.clone(),
             },
@@ -11800,6 +11801,7 @@ pub fn replay(
         differences: Vec::new(),
         images: Vec::new(),
         identical: true,
+        proven: false,
         validation: None,
         warnings: capture.warnings.clone(),
     };
@@ -11831,37 +11833,69 @@ pub fn replay(
             differing += extra;
             comparison.resources += 1;
             comparison.bytes += expected.len() as u64;
-            comparison.differing += differing;
-            if differing > 0 {
-                comparison.differing_resources.push(resource.raw());
-                comparison.differences.push(crate::ComparisonDifference {
-                    resource: resource.raw(),
-                    differing,
-                    compared: common as u64,
-                    max_difference,
-                    first_difference: first_difference.unwrap_or(0),
-                });
-                if let Some(options) = options.image_compare
-                    && let Some(entry) = capture.resources.get(&resource)
-                    && let (Ok(left), Ok(right)) = (
-                        crate::slices::image_slices(&entry.resource, expected),
-                        crate::slices::image_slices(&entry.resource, &actual),
-                    )
-                    && let Some(records) =
-                        lampas_image::compare_image_slices(resource.raw(), &left, &right, options)
-                {
-                    if options != lampas_image::ImageCompareOptions::default()
-                        && records
-                            .iter()
-                            .all(|record| record.difference.within_tolerance)
-                    {
-                        comparison.tolerated += differing;
+            let mut tolerance: Option<lampas_image::ImageTolerance> = None;
+            if let Some(image_options) = options.image_compare
+                && let Some(entry) = capture.resources.get(&resource)
+                && matches!(entry.resource.kind, md::ResourceKind::Texture(_))
+            {
+                match (
+                    crate::slices::image_slices(&entry.resource, expected),
+                    crate::slices::image_slices(&entry.resource, &actual),
+                ) {
+                    (Ok(left), Ok(right)) => {
+                        match lampas_image::compare_resource_slices(
+                            resource.raw(),
+                            expected,
+                            &actual,
+                            &left,
+                            &right,
+                            image_options,
+                        ) {
+                            Ok(result) => tolerance = Some(result),
+                            Err(error) => comparison.warnings.push(format!(
+                                "resource #{} image comparison skipped: {error}",
+                                resource.raw()
+                            )),
+                        }
                     }
-                    comparison.images.extend(records);
+                    (Err(error), _) | (_, Err(error)) => comparison.warnings.push(format!(
+                        "resource #{} image comparison skipped: {error}",
+                        resource.raw()
+                    )),
+                }
+            }
+            let raw = lampas_image::ByteDifference {
+                differing,
+                max_difference,
+                first_difference,
+            };
+            let settled = tolerance.as_ref().map_or(
+                lampas_image::ToleranceApply {
+                    unresolved: raw,
+                    tolerated: 0,
+                },
+                |image| image.settle(expected, &actual, raw),
+            );
+            if let Some(result) = &tolerance {
+                comparison.images.extend(result.images.iter().cloned());
+            }
+            comparison.tolerated += settled.tolerated;
+            if differing > 0 {
+                comparison.differing += differing;
+                if settled.unresolved.differing > 0 {
+                    comparison.differing_resources.push(resource.raw());
+                    comparison.differences.push(crate::ComparisonDifference {
+                        resource: resource.raw(),
+                        differing: settled.unresolved.differing,
+                        compared: common as u64,
+                        max_difference: settled.unresolved.max_difference,
+                        first_difference: settled.unresolved.first_difference.unwrap_or(0),
+                    });
                 }
             }
         }
-        comparison.identical = comparison.differing == 0 && comparison.resources > 0;
+        comparison.proven = comparison.resources > 0 && comparison.bytes > 0;
+        comparison.identical = comparison.proven && comparison.differing == 0;
     }
     comparison.validation = validation;
     let image_target = options.target.or_else(|| capture.presented_image(frame));

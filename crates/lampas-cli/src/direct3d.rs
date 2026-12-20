@@ -540,7 +540,6 @@ pub(crate) fn dispatch(
                 crate::note(format!("heatmaps {} files={written}", directory.display()));
             }
             let unresolved = comparison.differing.saturating_sub(comparison.tolerated);
-            let equivalent = comparison.identical || (comparison.differing > 0 && unresolved == 0);
             let selection = crate::content::Selection::flat();
             let mut image_line = None;
             let mut image_view = None;
@@ -594,14 +593,7 @@ pub(crate) fn dispatch(
                 text.push_str(
                     "warning content comparison skipped because replay overrides replace captured data\n",
                 );
-            } else if comparison.identical {
-                text.push_str("compare identical\n");
-            } else if comparison.differing > 0 && unresolved == 0 {
-                text.push_str(&format!(
-                    "compare equivalent tolerated={} bytes={}\n",
-                    comparison.tolerated, comparison.bytes
-                ));
-            } else {
+            } else if unresolved > 0 {
                 text.push_str(&format!(
                     "compare differs bytes={} resources={}\n",
                     unresolved,
@@ -613,6 +605,15 @@ pub(crate) fn dispatch(
                 if comparison.tolerated > 0 {
                     text.push_str(&format!("compare tolerated={}\n", comparison.tolerated));
                 }
+            } else if !comparison.proven {
+                text.push_str("compare unproven\n");
+            } else if comparison.identical {
+                text.push_str("compare identical\n");
+            } else {
+                text.push_str(&format!(
+                    "compare equivalent tolerated={} bytes={}\n",
+                    comparison.tolerated, comparison.bytes
+                ));
             }
             crate::replay_image::text(&mut text, &comparison.images);
             for line in &override_lines {
@@ -637,24 +638,18 @@ pub(crate) fn dispatch(
             for warning in &comparison.warnings {
                 text.push_str(&format!("warning {warning}\n"));
             }
-            if failure.is_none() && compare && !equivalent {
-                failure = Some(Error::ReplayMismatch {
-                    differing: unresolved,
-                    total: comparison.bytes,
-                });
+            if failure.is_none() && compare && !(comparison.proven && unresolved == 0) {
+                failure =
+                    crate::replay_compare::failure(unresolved, comparison.bytes, comparison.proven);
             }
             let text = if *emit_json {
-                let state = if boundary.is_some() {
-                    lampas_query::view::ReplayCompareState::NotApplicable
-                } else if *no_compare || !override_lines.is_empty() {
-                    lampas_query::view::ReplayCompareState::Skipped
-                } else if comparison.identical {
-                    lampas_query::view::ReplayCompareState::Identical
-                } else if comparison.differing > 0 && unresolved == 0 {
-                    lampas_query::view::ReplayCompareState::Equivalent
-                } else {
-                    lampas_query::view::ReplayCompareState::Differs
-                };
+                let state = crate::replay_compare::state(
+                    boundary.is_some(),
+                    *no_compare || !override_lines.is_empty(),
+                    unresolved,
+                    comparison.proven,
+                    comparison.identical,
+                );
                 let compare_view = lampas_query::view::ReplayCompareView::new(
                     state,
                     comparison.resources,

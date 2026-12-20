@@ -1202,3 +1202,192 @@ fn vulkan_stats_reports_buffer_and_image_channels() {
         replies[6].text
     );
 }
+
+fn write_vulkan_texture_capture(path: &Path, format: u32, data: &[u8]) {
+    use lampas_core::ObjectId;
+    use lampas_core::binary::Writer;
+    use lampas_format::DedupBlock;
+    use lampas_model::vulkan::{
+        ContentLayer, ContentSamples, ContentStage, Image, MemoryBinding, Object,
+    };
+    let target = SpoolTarget::beside(path);
+    let mut objects = ChunkSpool::new(&target);
+    let environment = Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
+    let image_id = ObjectId::from_raw(1);
+    let record = Record::ObjectCreated {
+        id: image_id,
+        device: None,
+        name: "texture".to_owned(),
+        object: Box::new(Object::Image(Image {
+            extent: [2, 2, 1],
+            format,
+            external_format: None,
+            external_properties: None,
+            migration_format: None,
+            migration_sampled: false,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            usage: 0,
+            flags: 0,
+            tiling: 0,
+            image_type: 0,
+            sharing_mode: 0,
+            queue_families: Vec::new(),
+            view_formats: Vec::new(),
+            stencil_usage: None,
+            external_handle_types: 0,
+            downsample_factors: None,
+            optical_flow_usage: None,
+            tiling_control: None,
+            compression: None,
+            initial_layout: 0,
+            memory: MemoryBinding::default(),
+            memory_group: None,
+            video_profiles: Vec::new(),
+        })),
+    };
+    objects
+        .push(
+            ids::OBJECT_CREATED,
+            Category::Metadata,
+            &record.encode().unwrap(),
+        )
+        .unwrap();
+    let mut contents = ChunkSpool::new(&target);
+    let block = DedupBlock::new(data);
+    let key = block.key();
+    contents.push_dedup_block(Category::Texture, block).unwrap();
+    let mut manifest = Writer::new();
+    ContentStage::End.encode(&mut manifest);
+    manifest.u32(0);
+    manifest.u32(0);
+    manifest.u8(1);
+    manifest.u32(image_id.raw());
+    manifest.u32(format);
+    for value in [2_u32, 2, 1] {
+        manifest.u32(value);
+    }
+    manifest.u32(1);
+    ContentSamples::Single.encode(&mut manifest);
+    manifest.u32(1);
+    let layer = ContentLayer {
+        mip_level: 0,
+        array_layer: 0,
+        sample: 0,
+        aspect: lampas_image::ImageAspect::Color,
+        row_pitch: 8,
+        data: data.to_vec(),
+    };
+    layer.encode_header(&mut manifest, data.len() as u32);
+    manifest.u32(1);
+    manifest.bytes(&key);
+    let header = Record::ContentHeader {
+        resource: image_id,
+        stage: ContentStage::End,
+        frame: 1,
+    }
+    .encode()
+    .unwrap();
+    contents
+        .push(ids::CONTENT_HEADER, Category::Metadata, &header)
+        .unwrap();
+    contents
+        .push(ids::CONTENT, Category::Texture, &manifest.finish())
+        .unwrap();
+    let recordings = ChunkSpool::new(&target);
+    let mut frames = ChunkSpool::new(&target);
+    for record in [Record::FrameBegin(1), Record::FrameEnd(1)] {
+        frames
+            .push(
+                record.chunk_id(),
+                Category::Metadata,
+                &record.encode().unwrap(),
+            )
+            .unwrap();
+    }
+    lampas_format::write(
+        path,
+        GraphicsApi::Vulkan,
+        &[
+            Section {
+                kind: SectionKind::Objects,
+                spool: &objects,
+            },
+            Section {
+                kind: SectionKind::Contents,
+                spool: &contents,
+            },
+            Section {
+                kind: SectionKind::Recordings,
+                spool: &recordings,
+            },
+            Section {
+                kind: SectionKind::Frames,
+                spool: &frames,
+            },
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn vulkan_content_diff_reports_image_metrics_and_tolerance() {
+    let directory = TempDir::new("content-image");
+    let left = directory.path().join("left.lcap");
+    let right = directory.path().join("right.lcap");
+    let format = lampas_image::PixelFormat::R8G8B8A8Unorm.vulkan_code();
+    let left_data = [
+        10u8, 20, 30, 255, 40, 50, 60, 255, 0, 0, 0, 255, 0, 0, 0, 255,
+    ];
+    let right_data = [
+        11u8, 20, 30, 255, 40, 50, 60, 255, 0, 0, 0, 255, 0, 0, 0, 255,
+    ];
+    write_vulkan_texture_capture(&left, format, &left_data);
+    write_vulkan_texture_capture(&right, format, &right_data);
+    let quoted_left = format!("\"{}\"", left.display());
+    let quoted_right = format!("\"{}\"", right.display());
+    let json = run_lines(&[format!(
+        "diff {quoted_left} {quoted_right} --content --json"
+    )]);
+    assert_eq!(json[0].code, 0, "{}", json[0].text);
+    let parsed: serde_json::Value = serde_json::from_str(&json[0].text).unwrap();
+    assert_eq!(parsed["content_count"], 1, "{}", json[0].text);
+    let divergence = &parsed["content_divergences"][0];
+    assert_eq!(divergence["slot"], "color mip=0 layer=0 sample=0");
+    assert_eq!(divergence["image"]["aspect"], "color");
+    assert_eq!(divergence["image"]["extent"], serde_json::json!([2, 2, 1]));
+    assert_eq!(divergence["image"]["pixels"], 4);
+    assert_eq!(divergence["image"]["differing_pixels"], 1);
+    assert_eq!(divergence["image"]["within_tolerance"], false);
+    assert_eq!(
+        divergence["image"]["channel_differences"][0]["differing"],
+        1
+    );
+    let text = run_lines(&[format!("diff {quoted_left} {quoted_right} --content")]);
+    assert_eq!(text[0].code, 0, "{}", text[0].text);
+    assert!(text[0].text.contains("image "), "{}", text[0].text);
+    assert!(
+        text[0].text.contains("differingPixels=1"),
+        "{}",
+        text[0].text
+    );
+    let tolerant = run_lines(&[format!(
+        "diff {quoted_left} {quoted_right} --content --image-tolerance 0.005 --json"
+    )]);
+    assert_eq!(tolerant[0].code, 0, "{}", tolerant[0].text);
+    let parsed: serde_json::Value = serde_json::from_str(&tolerant[0].text).unwrap();
+    assert_eq!(parsed["identical"], true, "{}", tolerant[0].text);
+    assert_eq!(parsed["content_count"], 0, "{}", tolerant[0].text);
+    let failed = run_lines(&[format!(
+        "diff {quoted_left} {quoted_right} --content --image-tolerance 0.005 --fail-on-difference"
+    )]);
+    assert_eq!(failed[0].code, 0, "{}", failed[0].text);
+}

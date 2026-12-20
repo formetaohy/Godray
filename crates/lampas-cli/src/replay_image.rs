@@ -82,6 +82,7 @@ mod tests {
             format: PixelFormat::R8G8B8A8Unorm,
             extent: [2, 1, 1],
             row_pitch: 8,
+            source: None,
             data: SliceData::Borrowed(data),
         }]
     }

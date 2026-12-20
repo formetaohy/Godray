@@ -56,6 +56,7 @@ pub struct Comparison {
     pub differences: Vec<ComparisonDifference>,
     pub images: Vec<lampas_image::ImageDifferenceRecord>,
     pub identical: bool,
+    pub proven: bool,
     pub validation: Option<ValidationReport>,
     pub warnings: Vec<String>,
 }
@@ -10705,38 +10706,70 @@ pub fn replay(
                 let compared = compare_excluding_details(actual_data, &expected, ranges);
                 excluded_bytes += compared.excluded_bytes;
                 excluded_spans += compared.excluded_spans;
-                if compared.differing > 0 {
-                    comparison.identical = false;
-                    comparison.differing += compared.differing;
-                    comparison.differing_resources.push(id.raw());
-                    comparison.differences.push(ComparisonDifference {
-                        resource: id.raw(),
-                        differing: compared.differing,
-                        compared: compared.compared,
-                        max_difference: compared.max_difference,
-                        first_difference: compared.first_difference.unwrap_or(0),
-                    });
-                    if let Some(options) = options.image_compare
-                        && ranges.is_empty()
-                        && let Some(desc) = capture.resources.get(&id).map(|entry| &entry.resource)
-                        && let (Ok(left), Ok(right)) = (
-                            crate::slices::direct3d12(desc, &expected),
-                            crate::slices::direct3d12(desc, actual_data.as_slice()),
-                        )
-                        && let Some(records) =
-                            lampas_image::compare_image_slices(id.raw(), &left, &right, options)
-                    {
-                        if options != lampas_image::ImageCompareOptions::default()
-                            && records
-                                .iter()
-                                .all(|record| record.difference.within_tolerance)
-                        {
-                            comparison.tolerated += compared.differing;
+                let mut tolerance: Option<lampas_image::ImageTolerance> = None;
+                if let Some(image_options) = options.image_compare
+                    && let Some(desc) = capture.resources.get(&id).map(|entry| &entry.resource)
+                    && matches!(desc.kind, md::ResourceKind::Texture(_))
+                    && ranges.is_empty()
+                {
+                    match (
+                        crate::slices::direct3d12(desc, &expected),
+                        crate::slices::direct3d12(desc, actual_data.as_slice()),
+                    ) {
+                        (Ok(left), Ok(right)) => {
+                            match lampas_image::compare_resource_slices(
+                                id.raw(),
+                                &expected,
+                                actual_data.as_slice(),
+                                &left,
+                                &right,
+                                image_options,
+                            ) {
+                                Ok(result) => tolerance = Some(result),
+                                Err(error) => state.warnings.push(format!(
+                                    "resource #{} image comparison skipped: {error}",
+                                    id.raw()
+                                )),
+                            }
                         }
-                        comparison.images.extend(records);
+                        (Err(error), _) | (_, Err(error)) => state.warnings.push(format!(
+                            "resource #{} image comparison skipped: {error}",
+                            id.raw()
+                        )),
+                    }
+                }
+                let raw = lampas_image::ByteDifference {
+                    differing: compared.differing,
+                    max_difference: compared.max_difference,
+                    first_difference: compared.first_difference,
+                };
+                let settled = tolerance.as_ref().map_or(
+                    lampas_image::ToleranceApply {
+                        unresolved: raw,
+                        tolerated: 0,
+                    },
+                    |image| image.settle(&expected, actual_data.as_slice(), raw),
+                );
+                if let Some(result) = &tolerance {
+                    comparison.images.extend(result.images.iter().cloned());
+                }
+                comparison.tolerated += settled.tolerated;
+                if compared.differing > 0 {
+                    comparison.differing += compared.differing;
+                    if settled.unresolved.differing > 0 {
+                        comparison.differing_resources.push(id.raw());
+                        comparison.differences.push(ComparisonDifference {
+                            resource: id.raw(),
+                            differing: settled.unresolved.differing,
+                            compared: compared.compared,
+                            max_difference: settled.unresolved.max_difference,
+                            first_difference: settled.unresolved.first_difference.unwrap_or(0),
+                        });
                     }
                 }
             }
+            comparison.proven = comparison.resources > 0 && comparison.bytes > 0;
+            comparison.identical = comparison.proven && comparison.differing == 0;
             if excluded_spans > 0 {
                 state.warnings.push(format!(
                     "ignored {excluded_spans} timestamp query result span(s) covering {excluded_bytes} byte(s) during content comparison"

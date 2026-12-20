@@ -1,4 +1,4 @@
-use lampas_image::{ImageAspect, ImageSlice, PixelFormat, SliceData, mip_extent};
+use lampas_image::{ImageAspect, ImageSlice, PixelFormat, SliceData, SliceRange, mip_extent};
 use lampas_model::direct3d as md12;
 use lampas_model::direct3d11 as md11;
 
@@ -44,6 +44,7 @@ pub fn direct3d12<'a>(
                 format,
                 extent: [layout.width, layout.height, 1],
                 row_pitch: slice.row_bytes,
+                source: Some(SliceRange::new(slice.offset, slice.padded_len)),
                 data: SliceData::Borrowed(bytes),
             });
         }
@@ -99,6 +100,7 @@ pub fn direct3d12<'a>(
                     format,
                     extent,
                     row_pitch: geometry.row_bytes,
+                    source: Some(SliceRange::new(offset as u64, size as u64)),
                     data: SliceData::Borrowed(slice),
                 });
                 offset = end;
@@ -173,6 +175,7 @@ pub fn direct3d11<'a>(
                 format,
                 extent: slice.extent,
                 row_pitch: slice.row_bytes,
+                source: Some(SliceRange::new(slice.offset, slice.len)),
                 data: SliceData::Borrowed(bytes),
             });
         }
@@ -203,6 +206,7 @@ pub fn direct3d11<'a>(
                 format,
                 extent: [layout.width, layout.height, 1],
                 row_pitch: slice.row_bytes,
+                source: Some(SliceRange::new(slice.offset, slice.padded_len)),
                 data: SliceData::Borrowed(bytes),
             });
         }
@@ -227,6 +231,7 @@ pub fn direct3d11<'a>(
                     format,
                     extent,
                     row_pitch,
+                    source: None,
                     data: SliceData::Owned(aspect_data),
                 });
             }
@@ -255,8 +260,80 @@ pub fn direct3d11<'a>(
             format,
             extent: [layout.width, layout.height, layout.depth],
             row_pitch: layout.row_bytes,
+            source: Some(SliceRange::new(layout.offset, layout.len)),
             data: SliceData::Borrowed(bytes),
         });
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d3d12_desc(format: u32, width: u32, height: u32, sample_count: u32) -> md12::ResourceDesc {
+        md12::ResourceDesc {
+            name: String::new(),
+            heap: md12::HeapType::Default,
+            heap_flags: 0,
+            alignment: 0,
+            flags: 0,
+            initial_state: 0,
+            initial_layout: None,
+            castable_formats: Vec::new(),
+            clear: None,
+            kind: md12::ResourceKind::Texture(md12::TextureDesc {
+                dimension: md12::TextureDimension::Texture2D,
+                width: width as u64,
+                height,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format,
+                sample_count,
+                sample_quality: 0,
+                layout: 0,
+                layout_guid: None,
+                sampler_feedback_mip_region: [0, 0, 0],
+            }),
+            placement: md12::ResourcePlacement::Committed,
+        }
+    }
+
+    #[test]
+    fn direct3d12_slices_record_source_ranges() {
+        let format = PixelFormat::R8G8B8A8Unorm.dxgi_code().unwrap();
+        let data = [1u8; 16];
+        let slices = direct3d12(&d3d12_desc(format, 2, 2, 1), &data).unwrap();
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].source, Some(lampas_image::SliceRange::new(0, 16)));
+        assert_eq!(slices[0].data.bytes(), &data);
+    }
+
+    #[test]
+    fn direct3d11_combined_depth_stencil_slices_are_owned() {
+        let format = PixelFormat::D24UnormS8Uint.dxgi_code().unwrap();
+        let desc = md11::ResourceDesc {
+            kind: md11::ResourceKind::Texture2D(md11::Texture2DDesc {
+                width: 2,
+                height: 1,
+                mip_levels: 1,
+                array_size: 1,
+                format,
+                sample_count: 1,
+                sample_quality: 0,
+                usage: 0,
+                bind_flags: 0,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+                layout: 0,
+            }),
+            initial: None,
+        };
+        let data = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let slices = direct3d11(&desc, &data).unwrap();
+        assert_eq!(slices.len(), 2);
+        assert!(slices.iter().all(|slice| slice.source.is_none()));
+        assert_eq!(slices[0].aspect, ImageAspect::Depth);
+        assert_eq!(slices[1].aspect, ImageAspect::Stencil);
+    }
 }

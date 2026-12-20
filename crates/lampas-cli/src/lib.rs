@@ -24,6 +24,7 @@ pub mod format;
 mod init;
 mod launcher;
 mod metal;
+mod replay_compare;
 mod replay_image;
 mod replay_target;
 pub mod report;
@@ -191,7 +192,7 @@ pub enum Error {
     ReplayUncaptured { resources: usize },
     #[error("replay never compared {bytes} captured byte(s), so equality is unproven")]
     ReplayUnverified { bytes: u64 },
-    #[error("the capture holds no byte whose value Vulkan defines, so replay compared nothing")]
+    #[error("the capture holds no byte the replay can compare, so equality is unproven")]
     ReplayNoBytes,
     #[error("replay reproduced {count} captured query value(s) differently")]
     QueryMismatch { count: usize },
@@ -2711,15 +2712,13 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 let state = if report.boundary.is_some() {
                     lampas_query::view::ReplayCompareState::NotApplicable
                 } else if let Some(comparison) = &report.comparison {
-                    if comparison.unresolved_differing() > 0 {
-                        lampas_query::view::ReplayCompareState::Differs
-                    } else if !comparison.proven {
-                        lampas_query::view::ReplayCompareState::Unproven
-                    } else if comparison.identical {
-                        lampas_query::view::ReplayCompareState::Identical
-                    } else {
-                        lampas_query::view::ReplayCompareState::Equivalent
-                    }
+                    replay_compare::state(
+                        false,
+                        false,
+                        comparison.unresolved_differing(),
+                        comparison.proven,
+                        comparison.identical,
+                    )
                 } else if no_compare || !report.overrides.is_empty() {
                     lampas_query::view::ReplayCompareState::Skipped
                 } else {

@@ -2147,9 +2147,15 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
         Some(comparison) => {
             let unresolved = comparison.unresolved_differing();
             if unresolved > 0 {
+                let max_difference = comparison
+                    .differences
+                    .iter()
+                    .map(|difference| difference.max_difference)
+                    .max()
+                    .unwrap_or(comparison.max_difference);
                 out.push_str(&format!(
                     "compare differ={}/{} max={}\n",
-                    unresolved, comparison.total_bytes, comparison.max_difference
+                    unresolved, comparison.total_bytes, max_difference
                 ));
                 if comparison.tolerated_bytes > 0 {
                     out.push_str(&format!(
