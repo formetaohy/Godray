@@ -62,6 +62,10 @@ const DXC_ENTRIES: &[Selection] = &[
         source: "build/native/bin/x64/dxil.dll",
         target: "dxil.dll",
     },
+    Selection {
+        source: "build/native/bin/x64/dxc.exe",
+        target: "dxc.exe",
+    },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -3894,6 +3894,30 @@ fn dred_fault_record_round_trips_breadcrumbs_and_page_fault_allocations() {
 }
 
 #[test]
+fn direct3d_debug_break_capability_and_flag_names_round_trip() {
+    let support = md::DebugBreakSupport {
+        halt_supported: true,
+        live_debugging_supported: false,
+        cpu_supported: true,
+    };
+    let record = md::Record::DebugBreakSupport(support);
+    assert_eq!(record.chunk_id(), lampas_format::ids::D3D_DEBUG_BREAK);
+    let bytes = record.encode().unwrap();
+    assert_eq!(
+        md::Record::decode(lampas_format::ids::D3D_DEBUG_BREAK, &bytes).unwrap(),
+        record
+    );
+    assert_eq!(
+        md::names::pipeline_state_flags(md::names::PIPELINE_STATE_FLAG_DEBUG_BREAK_FORCE_NOP),
+        "DEBUG_BREAK_FORCE_NOP"
+    );
+    assert_eq!(
+        md::names::state_object_flags(md::names::STATE_OBJECT_FLAG_DEBUG_BREAK_ALWAYS_BREAK),
+        "DEBUG_BREAK_ALWAYS_BREAK"
+    );
+}
+
+#[test]
 fn direct3d_depth_uav_capability_and_resource_rules_round_trip() {
     let capabilities = md::DepthUavSupport {
         supported: true,

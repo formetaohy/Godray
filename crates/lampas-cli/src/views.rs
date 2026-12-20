@@ -288,6 +288,25 @@ struct SummaryView {
     content_capture: ContentCaptureView,
     content_dedup: ContentDedupView,
     content_reuse: Vec<ContentReuseView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    debug_break: Option<DebugBreakView>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+struct DebugBreakView {
+    halt: bool,
+    live_debugging: bool,
+    cpu: bool,
+}
+
+impl From<lampas_model::direct3d::DebugBreakSupport> for DebugBreakView {
+    fn from(support: lampas_model::direct3d::DebugBreakSupport) -> Self {
+        Self {
+            halt: support.halt_supported,
+            live_debugging: support.live_debugging_supported,
+            cpu: support.cpu_supported,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -346,6 +365,7 @@ fn summary_view(
                 content_capture: stats.into(),
                 content_dedup: ContentDedupView::new(data.stats.stream, content_bytes),
                 content_reuse: reuse,
+                debug_break: None,
             }
         }
         GraphicsApi::Direct3D12 => {
@@ -373,6 +393,7 @@ fn summary_view(
                 content_capture: lampas_direct3d::file::content_capture_stats(&data).into(),
                 content_dedup: ContentDedupView::new(data.stats.stream, content_bytes),
                 content_reuse: embedded_content_reuse(&data.content_reuses),
+                debug_break: data.debug_break.map(Into::into),
             }
         }
         GraphicsApi::Direct3D11 => {
@@ -400,6 +421,7 @@ fn summary_view(
                 content_capture: lampas_direct3d::d3d11::content_capture_stats(&data).into(),
                 content_dedup: ContentDedupView::new(data.stats.stream, content_bytes),
                 content_reuse: embedded_content_reuse(&data.content_reuses),
+                debug_break: None,
             }
         }
         GraphicsApi::Metal => {
@@ -427,6 +449,7 @@ fn summary_view(
                 content_capture: lampas_metal::file::content_capture_stats(&data).into(),
                 content_dedup: ContentDedupView::new(data.stats.stream, content_bytes),
                 content_reuse: embedded_content_reuse(&data.content_reuses),
+                debug_break: None,
             }
         }
     })

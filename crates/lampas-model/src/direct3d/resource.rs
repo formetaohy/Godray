@@ -408,26 +408,6 @@ pub const RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: u32 = 0x2;
 pub const RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS: u32 = 0x4;
 pub const RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE: u32 = 0x100;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DepthUavSupport {
-    pub supported: bool,
-    pub d32s8_interleaved: bool,
-}
-
-impl DepthUavSupport {
-    pub fn encode(self, writer: &mut Writer) {
-        writer.bool(self.supported);
-        writer.bool(self.d32s8_interleaved);
-    }
-
-    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
-        Ok(Self {
-            supported: reader.bool()?,
-            d32s8_interleaved: reader.bool()?,
-        })
-    }
-}
-
 impl ResourceDesc {
     pub fn allows_unordered_access(&self) -> bool {
         self.flags & RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS != 0

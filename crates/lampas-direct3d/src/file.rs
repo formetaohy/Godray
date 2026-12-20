@@ -400,6 +400,7 @@ pub struct Capture {
     pub device: Option<md::DeviceInfo>,
     pub runtime: Option<md::RuntimeInfo>,
     pub depth_uav: Option<md::DepthUavSupport>,
+    pub debug_break: Option<md::DebugBreakSupport>,
     pub application_identity: Option<md::ApplicationIdentity>,
     pub state_object_databases: BTreeMap<ObjectId, StateObjectDatabase>,
     pub state_object_database_capture: Option<md::StateObjectDatabaseCapture>,
@@ -464,6 +465,7 @@ impl Capture {
             device: None,
             runtime: None,
             depth_uav: None,
+            debug_break: None,
             application_identity: None,
             state_object_databases: BTreeMap::new(),
             state_object_database_capture: None,
@@ -564,6 +566,7 @@ impl Capture {
                 md::Record::Device(info) => capture.device = Some(info),
                 md::Record::Runtime(runtime) => capture.runtime = Some(runtime),
                 md::Record::DepthUavSupport(support) => capture.depth_uav = Some(support),
+                md::Record::DebugBreakSupport(support) => capture.debug_break = Some(support),
                 md::Record::ApplicationIdentity(identity) => {
                     capture.application_identity = Some(identity);
                 }
@@ -3561,6 +3564,15 @@ pub fn summary(capture: &Capture) -> String {
             }
         );
     }
+    if let Some(debug_break) = capture.debug_break {
+        let _ = writeln!(
+            out,
+            "debugBreak halt={} liveDebugging={} cpu={}\n",
+            debug_break.halt_supported,
+            debug_break.live_debugging_supported,
+            debug_break.cpu_supported
+        );
+    }
     let database_operations: usize = capture
         .state_object_databases
         .values()
@@ -3665,6 +3677,15 @@ pub fn validate_text(capture: &Capture) -> String {
             } else {
                 "separate"
             }
+        );
+    }
+    if let Some(debug_break) = capture.debug_break {
+        let _ = writeln!(
+            out,
+            "debugBreak halt={} liveDebugging={} cpu={}\n",
+            debug_break.halt_supported,
+            debug_break.live_debugging_supported,
+            debug_break.cpu_supported
         );
     }
     let _ = writeln!(out, "resources {}\n", capture.resources.len());

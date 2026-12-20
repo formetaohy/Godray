@@ -3483,7 +3483,7 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
                     .map_or_else(|| "none".to_owned(), |root| root.raw().to_string());
                 report.pipeline_kind = Some("pipeline-graphics".to_owned());
                 report.pipeline_detail = Some(format!(
-                    "vs={} ps={} ds={} hs={} gs={} root={root} topology={} fill={} cull={} depth={}/{}/{} blend={} samples={}x{} rtvs={} dsv={:#x} inputs={} flags={:#x} nodeMask={}",
+                    "vs={} ps={} ds={} hs={} gs={} root={root} topology={} fill={} cull={} depth={}/{}/{} blend={} samples={}x{} rtvs={} dsv={:#x} inputs={} flags={:#x} nodeMask={}{}",
                     graphics.vs.len(),
                     graphics.ps.len(),
                     graphics.ds.len(),
@@ -3507,7 +3507,15 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
                     graphics.dsv_format,
                     graphics.input_layout.len(),
                     graphics.flags,
-                    graphics.node_mask
+                    graphics.node_mask,
+                    if graphics.flags == 0 {
+                        String::new()
+                    } else {
+                        format!(
+                            " flagNames={}",
+                            md::names::pipeline_state_flags(graphics.flags)
+                        )
+                    }
                 ));
                 report.rasterizer = Some(d3d12_rasterizer_state(&graphics.rasterizer_state));
                 report.blend = Some(d3d12_blend_state(
@@ -3524,16 +3532,26 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
                     .map_or_else(|| "none".to_owned(), |root| root.raw().to_string());
                 report.pipeline_kind = Some("pipeline-compute".to_owned());
                 report.pipeline_detail = Some(format!(
-                    "cs={} root={root} flags={:#x} nodeMask={}",
+                    "cs={} root={root} flags={:#x} nodeMask={}{}",
                     compute.cs.len(),
                     compute.flags,
-                    compute.node_mask
+                    compute.node_mask,
+                    if compute.flags == 0 {
+                        String::new()
+                    } else {
+                        format!(
+                            " flagNames={}",
+                            md::names::pipeline_state_flags(compute.flags)
+                        )
+                    }
                 ));
             }
             md::PipelineDesc::Stream(stream) => {
                 let mut stages = Vec::new();
+                let mut flags = 0u32;
                 for subobject in &stream.subobjects {
                     match subobject {
+                        md::PipelineSubobject::Flags(value) => flags |= *value,
                         md::PipelineSubobject::VertexShader(bytes) => {
                             stages.push(format!("vs={}", bytes.len()));
                         }
@@ -3562,7 +3580,18 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
                     }
                 }
                 report.pipeline_kind = Some("pipeline-stream".to_owned());
-                report.pipeline_detail = Some(stages.join(" "));
+                report.pipeline_detail = Some(format!(
+                    "{}{}",
+                    stages.join(" "),
+                    if flags == 0 {
+                        String::new()
+                    } else {
+                        format!(
+                            " flags={flags:#x} flagNames={}",
+                            md::names::pipeline_state_flags(flags)
+                        )
+                    }
+                ));
                 if let Some(graphics) = desc.graphics() {
                     report.rasterizer = Some(d3d12_rasterizer_state(&graphics.rasterizer_state));
                     report.blend = Some(d3d12_blend_state(
@@ -4113,71 +4142,85 @@ pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
                     .iter()
                     .filter(|target| target.blend_enable)
                     .count();
+                let mut fields = vec![
+                    ("vs".to_owned(), graphics.vs.len().to_string()),
+                    ("ps".to_owned(), graphics.ps.len().to_string()),
+                    ("ds".to_owned(), graphics.ds.len().to_string()),
+                    ("hs".to_owned(), graphics.hs.len().to_string()),
+                    ("gs".to_owned(), graphics.gs.len().to_string()),
+                    ("root".to_owned(), root),
+                    (
+                        "topology".to_owned(),
+                        graphics.primitive_topology_type.to_string(),
+                    ),
+                    (
+                        "fill".to_owned(),
+                        graphics.rasterizer_state.fill_mode.to_string(),
+                    ),
+                    (
+                        "cull".to_owned(),
+                        graphics.rasterizer_state.cull_mode.to_string(),
+                    ),
+                    (
+                        "depth".to_owned(),
+                        format!(
+                            "{}/{}/{}",
+                            u8::from(graphics.depth_stencil_state.depth_enable),
+                            graphics.depth_stencil_state.depth_write_mask,
+                            graphics.depth_stencil_state.depth_func
+                        ),
+                    ),
+                    ("blendTargets".to_owned(), channels.to_string()),
+                    (
+                        "samples".to_owned(),
+                        format!("{}x{}", graphics.sample_count, graphics.sample_quality),
+                    ),
+                    ("rtvs".to_owned(), graphics.num_render_targets.to_string()),
+                    ("dsv".to_owned(), format!("0x{:x}", graphics.dsv_format)),
+                    ("inputs".to_owned(), graphics.input_layout.len().to_string()),
+                    (
+                        "so".to_owned(),
+                        format!(
+                            "{}/{}",
+                            graphics.stream_output.entries.len(),
+                            graphics.stream_output.buffer_strides.len()
+                        ),
+                    ),
+                    ("flags".to_owned(), format!("{:#x}", graphics.flags)),
+                    ("nodeMask".to_owned(), graphics.node_mask.to_string()),
+                ];
+                if graphics.flags != 0 {
+                    fields.push((
+                        "flagNames".to_owned(),
+                        md::names::pipeline_state_flags(graphics.flags),
+                    ));
+                }
                 pipelines.push(PipelineInfo {
                     id: *id,
                     kind: "graphics".to_owned(),
-                    fields: vec![
-                        ("vs".to_owned(), graphics.vs.len().to_string()),
-                        ("ps".to_owned(), graphics.ps.len().to_string()),
-                        ("ds".to_owned(), graphics.ds.len().to_string()),
-                        ("hs".to_owned(), graphics.hs.len().to_string()),
-                        ("gs".to_owned(), graphics.gs.len().to_string()),
-                        ("root".to_owned(), root),
-                        (
-                            "topology".to_owned(),
-                            graphics.primitive_topology_type.to_string(),
-                        ),
-                        (
-                            "fill".to_owned(),
-                            graphics.rasterizer_state.fill_mode.to_string(),
-                        ),
-                        (
-                            "cull".to_owned(),
-                            graphics.rasterizer_state.cull_mode.to_string(),
-                        ),
-                        (
-                            "depth".to_owned(),
-                            format!(
-                                "{}/{}/{}",
-                                u8::from(graphics.depth_stencil_state.depth_enable),
-                                graphics.depth_stencil_state.depth_write_mask,
-                                graphics.depth_stencil_state.depth_func
-                            ),
-                        ),
-                        ("blendTargets".to_owned(), channels.to_string()),
-                        (
-                            "samples".to_owned(),
-                            format!("{}x{}", graphics.sample_count, graphics.sample_quality),
-                        ),
-                        ("rtvs".to_owned(), graphics.num_render_targets.to_string()),
-                        ("dsv".to_owned(), format!("0x{:x}", graphics.dsv_format)),
-                        ("inputs".to_owned(), graphics.input_layout.len().to_string()),
-                        (
-                            "so".to_owned(),
-                            format!(
-                                "{}/{}",
-                                graphics.stream_output.entries.len(),
-                                graphics.stream_output.buffer_strides.len()
-                            ),
-                        ),
-                        ("flags".to_owned(), format!("{:#x}", graphics.flags)),
-                        ("nodeMask".to_owned(), graphics.node_mask.to_string()),
-                    ],
+                    fields,
                 });
             }
             md::PipelineDesc::Compute(compute) => {
                 let root = compute
                     .root_signature
                     .map_or_else(|| "none".to_owned(), |root| root.raw().to_string());
+                let mut fields = vec![
+                    ("cs".to_owned(), compute.cs.len().to_string()),
+                    ("root".to_owned(), root),
+                    ("flags".to_owned(), format!("{:#x}", compute.flags)),
+                    ("nodeMask".to_owned(), compute.node_mask.to_string()),
+                ];
+                if compute.flags != 0 {
+                    fields.push((
+                        "flagNames".to_owned(),
+                        md::names::pipeline_state_flags(compute.flags),
+                    ));
+                }
                 pipelines.push(PipelineInfo {
                     id: *id,
                     kind: "compute".to_owned(),
-                    fields: vec![
-                        ("cs".to_owned(), compute.cs.len().to_string()),
-                        ("root".to_owned(), root),
-                        ("flags".to_owned(), format!("{:#x}", compute.flags)),
-                        ("nodeMask".to_owned(), compute.node_mask.to_string()),
-                    ],
+                    fields,
                 });
             }
             md::PipelineDesc::Stream(stream) => {
@@ -4223,6 +4266,12 @@ pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
                 fields.push(("root".to_owned(), root));
                 fields.push(("flags".to_owned(), format!("{flags:#x}")));
                 fields.push(("nodeMask".to_owned(), node_mask.to_string()));
+                if flags != 0 {
+                    fields.push((
+                        "flagNames".to_owned(),
+                        md::names::pipeline_state_flags(flags),
+                    ));
+                }
                 pipelines.push(PipelineInfo {
                     id: *id,
                     kind: "stream".to_owned(),
@@ -4237,6 +4286,8 @@ pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
         let mut hit_groups = 0usize;
         let mut work_graphs = 0usize;
         let mut generic_programs = 0usize;
+        let mut object_flags = 0u32;
+        let mut program_flags = 0u32;
         for subobject in &state_object.desc.subobjects {
             match subobject {
                 md::StateSubobject::DxilLibrary { exports: names, .. } => {
@@ -4247,6 +4298,13 @@ pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
                 md::StateSubobject::WorkGraph { .. } => work_graphs += 1,
                 md::StateSubobject::GenericProgram { .. }
                 | md::StateSubobject::PartialGraphicsProgram { .. } => generic_programs += 1,
+                md::StateSubobject::StateObjectConfig { flags } => object_flags |= *flags,
+                md::StateSubobject::Flags { flags } => program_flags |= *flags,
+                md::StateSubobject::Graphics(subobject) => {
+                    if let md::PipelineSubobject::Flags(flags) = subobject.as_ref() {
+                        program_flags |= *flags;
+                    }
+                }
                 _ => {}
             }
         }
@@ -4261,41 +4319,56 @@ pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
                 .collect::<Vec<_>>()
                 .join(",")
         };
+        let mut flags = vec![
+            (
+                "type".to_owned(),
+                match state_object.desc.object_type {
+                    0 => "collection",
+                    3 => "raytracing",
+                    4 => "executable",
+                    _ => "other",
+                }
+                .to_owned(),
+            ),
+            (
+                "objectType".to_owned(),
+                state_object.desc.object_type.to_string(),
+            ),
+            (
+                "base".to_owned(),
+                state_object
+                    .base
+                    .map_or_else(|| "none".to_owned(), |base| base.raw().to_string()),
+            ),
+            ("roots".to_owned(), roots),
+            (
+                "subobjects".to_owned(),
+                state_object.desc.subobjects.len().to_string(),
+            ),
+            ("libraries".to_owned(), libraries.to_string()),
+            ("exports".to_owned(), exports.to_string()),
+            ("hitGroups".to_owned(), hit_groups.to_string()),
+            ("workGraphs".to_owned(), work_graphs.to_string()),
+            ("programs".to_owned(), generic_programs.to_string()),
+        ];
+        if object_flags != 0 {
+            flags.push(("flags".to_owned(), format!("{object_flags:#x}")));
+            flags.push((
+                "flagNames".to_owned(),
+                md::names::state_object_flags(object_flags),
+            ));
+        }
+        if program_flags != 0 {
+            flags.push(("programFlags".to_owned(), format!("{program_flags:#x}")));
+            flags.push((
+                "programFlagNames".to_owned(),
+                md::names::pipeline_state_flags(program_flags),
+            ));
+        }
         pipelines.push(PipelineInfo {
             id: *id,
             kind: "state-object".to_owned(),
-            fields: vec![
-                (
-                    "type".to_owned(),
-                    match state_object.desc.object_type {
-                        0 => "collection",
-                        3 => "raytracing",
-                        4 => "executable",
-                        _ => "other",
-                    }
-                    .to_owned(),
-                ),
-                (
-                    "objectType".to_owned(),
-                    state_object.desc.object_type.to_string(),
-                ),
-                (
-                    "base".to_owned(),
-                    state_object
-                        .base
-                        .map_or_else(|| "none".to_owned(), |base| base.raw().to_string()),
-                ),
-                ("roots".to_owned(), roots),
-                (
-                    "subobjects".to_owned(),
-                    state_object.desc.subobjects.len().to_string(),
-                ),
-                ("libraries".to_owned(), libraries.to_string()),
-                ("exports".to_owned(), exports.to_string()),
-                ("hitGroups".to_owned(), hit_groups.to_string()),
-                ("workGraphs".to_owned(), work_graphs.to_string()),
-                ("programs".to_owned(), generic_programs.to_string()),
-            ],
+            fields: flags,
         });
     }
     pipelines

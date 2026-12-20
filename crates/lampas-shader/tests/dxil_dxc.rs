@@ -134,6 +134,30 @@ fn dxc_compute_cbuffer_layout_matches_hlsl_rules() {
 }
 
 #[test]
+fn dxc_shader_model_6_10_reflects_debug_break_and_swizzle_instructions() {
+    let code = include_bytes!("fixtures/debug_break_cs610.dxil");
+    let (_, metadata) = lampas_shader::dxil::reflect::dxil_metadata(code)
+        .expect("metadata parses")
+        .expect("DXIL metadata is present");
+    assert_eq!(metadata.shader_model, "cs");
+    assert_eq!(metadata.shader_model_version, (6, 10));
+    let reflection = reflect::reflection(code)
+        .expect("reflection parses")
+        .expect("reflection is present");
+    let binding = reflection
+        .bindings
+        .iter()
+        .find(|binding| binding.name == "output")
+        .expect("output binding");
+    assert_eq!(
+        binding.kind,
+        lampas_shader::BindingKind::StorageBuffer { read_only: false }
+    );
+    assert_eq!((binding.register, binding.space), (0, 0));
+    assert_eq!(binding.layout.as_ref().map(LayoutType::size), Some(4));
+}
+
+#[test]
 fn dxc_bindings_include_cbuffer_register() {
     let code = include_bytes!("fixtures/cbuffer_cs66.dxil");
     let reflection = reflect::reflection(code)

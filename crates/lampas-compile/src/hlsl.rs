@@ -359,19 +359,29 @@ mod native {
     fn load_create_instance() -> Result<usize, String> {
         let configured = lampas_environment::configured_path(lampas_environment::Component::Dxc)
             .map_err(|error| error.to_string())?;
-        let mut module = unsafe { LoadLibraryW(PCWSTR(wide("dxcompiler.dll").as_ptr())) }.ok();
+        let mut candidates = Vec::new();
+        if let Some(path) = configured.filter(|path| path.is_file()) {
+            candidates.push(path);
+        }
+        if let Ok(loader) = std::env::current_exe()
+            && let Some(directory) = loader.parent()
+        {
+            let candidate = directory.join("dxcompiler.dll");
+            if candidate.is_file() {
+                candidates.push(candidate);
+            }
+        }
+        candidates.extend(windows_sdk_candidates());
+        candidates.extend(sdk_candidates());
+        let mut module = None;
+        for candidate in candidates {
+            module = load_library(&candidate);
+            if module.is_some() {
+                break;
+            }
+        }
         if module.is_none() {
-            let mut candidates = windows_sdk_candidates();
-            if let Some(path) = configured.filter(|path| path.is_file()) {
-                candidates.insert(0, path);
-            }
-            candidates.extend(sdk_candidates());
-            for candidate in candidates {
-                module = load_library(&candidate);
-                if module.is_some() {
-                    break;
-                }
-            }
+            module = unsafe { LoadLibraryW(PCWSTR(wide("dxcompiler.dll").as_ptr())) }.ok();
         }
         let module = module.ok_or_else(|| {
             "dxcompiler.dll was not found in the loader path, Windows SDK, configured environment, or Vulkan SDK"

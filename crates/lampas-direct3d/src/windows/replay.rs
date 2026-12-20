@@ -571,6 +571,106 @@ fn standard_swizzle_supported(device: &ID3D12Device) -> bool {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+struct DebugBreakFeatureData {
+    halt_supported: i32,
+    live_debugging_supported: i32,
+    cpu_supported: i32,
+}
+
+fn replay_debug_break_support(device: &ID3D12Device) -> md::DebugBreakSupport {
+    let mut data = DebugBreakFeatureData::default();
+    let result = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE(74),
+            (&mut data as *mut DebugBreakFeatureData).cast(),
+            std::mem::size_of::<DebugBreakFeatureData>() as u32,
+        )
+    };
+    if result.is_err() {
+        return md::DebugBreakSupport::default();
+    }
+    md::DebugBreakSupport {
+        halt_supported: data.halt_supported != 0,
+        live_debugging_supported: data.live_debugging_supported != 0,
+        cpu_supported: data.cpu_supported != 0,
+    }
+}
+
+fn captured_debug_break_flags(capture: &Capture) -> (bool, bool) {
+    fn note_pipeline(flags: u32, always_break: &mut bool, force_nop: &mut bool) {
+        *always_break |= flags & md::names::PIPELINE_STATE_FLAG_DEBUG_BREAK_ALWAYS_BREAK != 0;
+        *force_nop |= flags & md::names::PIPELINE_STATE_FLAG_DEBUG_BREAK_FORCE_NOP != 0;
+    }
+    let mut always_break = false;
+    let mut force_nop = false;
+    for pipeline in capture.pipelines.values() {
+        match pipeline {
+            md::PipelineDesc::Graphics(graphics) => {
+                note_pipeline(graphics.flags, &mut always_break, &mut force_nop)
+            }
+            md::PipelineDesc::Compute(compute) => {
+                note_pipeline(compute.flags, &mut always_break, &mut force_nop)
+            }
+            md::PipelineDesc::Stream(stream) => {
+                for subobject in &stream.subobjects {
+                    if let md::PipelineSubobject::Flags(flags) = subobject {
+                        note_pipeline(*flags, &mut always_break, &mut force_nop);
+                    }
+                }
+            }
+        }
+    }
+    for state_object in capture.state_objects.values() {
+        for subobject in &state_object.desc.subobjects {
+            match subobject {
+                md::StateSubobject::StateObjectConfig { flags } => {
+                    always_break |=
+                        flags & md::names::STATE_OBJECT_FLAG_DEBUG_BREAK_ALWAYS_BREAK != 0;
+                    force_nop |= flags & md::names::STATE_OBJECT_FLAG_DEBUG_BREAK_FORCE_NOP != 0;
+                }
+                md::StateSubobject::Flags { flags } => {
+                    note_pipeline(*flags, &mut always_break, &mut force_nop);
+                }
+                md::StateSubobject::Graphics(subobject) => {
+                    if let md::PipelineSubobject::Flags(flags) = subobject.as_ref() {
+                        note_pipeline(*flags, &mut always_break, &mut force_nop);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (always_break, force_nop)
+}
+
+fn verify_debug_break_support(capture: &Capture, device: &ID3D12Device) -> Result<(), Error> {
+    if capture.debug_break.is_none() {
+        return Ok(());
+    }
+    let (always_break, force_nop) = captured_debug_break_flags(capture);
+    if !always_break && !force_nop {
+        return Ok(());
+    }
+    let replay = replay_debug_break_support(device);
+    if always_break && !replay.halt_supported {
+        return Err(Error::Windows(
+            "replay device does not support Direct3D 12 DebugBreak always-break pipeline flags captured by this frame"
+                .to_owned(),
+        ));
+    }
+    if force_nop
+        && !(replay.halt_supported || replay.live_debugging_supported || replay.cpu_supported)
+    {
+        return Err(Error::Windows(
+            "replay device does not support Direct3D 12 DebugBreak pipeline flags captured by this frame"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 struct DepthUavFeatureData {
     supported: i32,
     d32s8_interleaved: i32,
@@ -1199,6 +1299,7 @@ impl ReplayState {
             .map_or(0xc000, |info| info.feature_level);
         let device = create_replay_device(factory.as_ref(), capture, feature)?;
         verify_depth_uav_support(capture, &device)?;
+        verify_debug_break_support(capture, &device)?;
         apply_annotation_mode(&device, capture.annotation_mode)?;
         apply_dump_file(&device, capture.dump_file.as_ref())?;
         let info_queue = if validate {

@@ -4,9 +4,76 @@ use std::path::{Path, PathBuf};
 use lampas_environment::{Component, Entry};
 
 use crate::Error;
-use crate::spec::NDK_VERSION;
+use crate::spec::{DXC_VERSION, NDK_VERSION};
 
 pub const MINIMUM_NDK_REVISION: (u64, u64, u64) = (27, 0, 0);
+
+fn version_tuple(version: &str) -> Option<(u64, u64, u64, u64)> {
+    let mut parts = version.split('.');
+    let first = parts.next()?.parse().ok()?;
+    let second = parts.next()?.parse().ok()?;
+    let third = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+    let fourth = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+    Some((first, second, third, fourth))
+}
+
+#[cfg(windows)]
+fn dxc_file_version(path: &Path) -> Option<(u64, u64, u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut handle = 0u32;
+    let size = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle) };
+    if size == 0 {
+        return None;
+    }
+    let mut data = vec![0u8; size as usize];
+    if unsafe { GetFileVersionInfoW(wide.as_ptr(), 0, size, data.as_mut_ptr().cast()) } == 0 {
+        return None;
+    }
+    let mut pointer: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut length = 0u32;
+    let root: Vec<u16> = "\\".encode_utf16().chain([0]).collect();
+    if unsafe {
+        VerQueryValueW(
+            data.as_ptr().cast(),
+            root.as_ptr(),
+            &mut pointer,
+            &mut length,
+        )
+    } == 0
+        || pointer.is_null()
+        || length < 16
+    {
+        return None;
+    }
+    let fields = pointer.cast::<u32>();
+    if unsafe { *fields } != 0xFEEF_04BD {
+        return None;
+    }
+    let ms = unsafe { *fields.add(2) };
+    let ls = unsafe { *fields.add(3) };
+    Some((
+        u64::from(ms >> 16),
+        u64::from(ms & 0xffff),
+        u64::from(ls >> 16),
+        u64::from(ls & 0xffff),
+    ))
+}
+
+#[cfg(not(windows))]
+fn dxc_file_version(_path: &Path) -> Option<(u64, u64, u64, u64)> {
+    None
+}
+
+fn dxc_version_supported(path: &Path) -> bool {
+    let Some(required) = version_tuple(DXC_VERSION) else {
+        return true;
+    };
+    dxc_file_version(path).is_none_or(|version| version >= required)
+}
 
 pub fn ndk_revision(path: &Path) -> Option<String> {
     let text = fs::read_to_string(path.join("source.properties")).ok()?;
@@ -91,7 +158,7 @@ pub fn configured_valid(component: Component, entry: &Entry) -> bool {
         Component::Adb => entry.path.is_file(),
         Component::Ndk => ndk_layout_valid(&entry.path).is_ok(),
         Component::D3d12 => entry.path.is_file(),
-        Component::Dxc => entry.path.is_file(),
+        Component::Dxc => entry.path.is_file() && dxc_version_supported(&entry.path),
     }
 }
 
@@ -110,7 +177,9 @@ pub fn managed_valid(root: &Path, component: Component) -> bool {
         }
         Component::Dxc => {
             let directory = lampas_environment::component_directory(root, component);
-            directory.join("dxcompiler.dll").is_file() && directory.join("dxil.dll").is_file()
+            directory.join("dxcompiler.dll").is_file()
+                && directory.join("dxil.dll").is_file()
+                && dxc_version_supported(&directory.join("dxcompiler.dll"))
         }
     }
 }
@@ -153,7 +222,7 @@ pub fn validate_installed_tree(
             }
         }
         Component::Dxc => {
-            for name in ["dxcompiler.dll", "dxil.dll"] {
+            for name in ["dxcompiler.dll", "dxil.dll", "dxc.exe"] {
                 if !root.join(name).is_file() {
                     return Err(Error::IncompleteInstallation {
                         component: component.name(),
@@ -280,18 +349,20 @@ fn probe_dxc() -> Option<PathBuf> {
     for variable in ["VULKAN_SDK", "VK_SDK_PATH"] {
         if let Some(root) = env_path(variable) {
             let candidate = root.join("Bin").join("dxcompiler.dll");
-            if candidate.is_file() {
+            if candidate.is_file() && dxc_version_supported(&candidate) {
                 return Some(candidate);
             }
         }
     }
-    if let Some(candidate) = windows_sdk_dxcompiler() {
+    if let Some(candidate) = windows_sdk_dxcompiler()
+        && dxc_version_supported(&candidate)
+    {
         return Some(candidate);
     }
     let path = std::env::var_os("PATH")?;
     for directory in std::env::split_paths(&path) {
         let candidate = directory.join("dxcompiler.dll");
-        if candidate.is_file() {
+        if candidate.is_file() && dxc_version_supported(&candidate) {
             return Some(candidate);
         }
     }

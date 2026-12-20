@@ -1375,6 +1375,9 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> Option<*m
         guard
             .records
             .push(md::Record::DepthUavSupport(depth_uav_support(inner)));
+        guard
+            .records
+            .push(md::Record::DebugBreakSupport(debug_break_support(inner)));
         if let Some(runtime) = crate::windows::runtime::current_runtime() {
             guard.records.push(md::Record::Runtime(runtime));
         }
@@ -1626,7 +1629,36 @@ device_slots!(
     GetResourceTiling,
 );
 
+const D3D12_FEATURE_DEBUG_BREAK: D3D12_FEATURE = D3D12_FEATURE(74);
 const D3D12_FEATURE_UAV_OF_DEPTH_STENCIL: D3D12_FEATURE = D3D12_FEATURE(81);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DebugBreakFeatureData {
+    halt_supported: i32,
+    live_debugging_supported: i32,
+    cpu_supported: i32,
+}
+
+pub(crate) fn debug_break_support(device: *mut c_void) -> md::DebugBreakSupport {
+    let mut data = DebugBreakFeatureData::default();
+    let result = unsafe {
+        (device_vtable(device).CheckFeatureSupport)(
+            device,
+            D3D12_FEATURE_DEBUG_BREAK,
+            (&mut data as *mut DebugBreakFeatureData).cast(),
+            std::mem::size_of::<DebugBreakFeatureData>() as u32,
+        )
+    };
+    if result.0 < 0 {
+        return md::DebugBreakSupport::default();
+    }
+    md::DebugBreakSupport {
+        halt_supported: data.halt_supported != 0,
+        live_debugging_supported: data.live_debugging_supported != 0,
+        cpu_supported: data.cpu_supported != 0,
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
