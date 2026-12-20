@@ -200,6 +200,7 @@ fn build_input_with(path: &Path, run_offset: u64, keep_index: bool) {
         waits: vec![],
         signals: vec![],
         fence: ObjectId::NONE,
+        counter_pass_index: None,
     };
     let payload = Record::Submit(submission).encode().unwrap();
     frames
@@ -296,6 +297,7 @@ fn build_stream_input(path: &Path, corrupt_second: bool) {
         waits: vec![],
         signals: vec![],
         fence: ObjectId::NONE,
+        counter_pass_index: None,
     };
     frames
         .push(

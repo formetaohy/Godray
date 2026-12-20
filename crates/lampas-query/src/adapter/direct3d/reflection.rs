@@ -139,6 +139,7 @@ fn convert(
                 push_constants: Vec::new(),
                 types,
                 features: reflection.features,
+                constant_data: Vec::new(),
                 issue: None,
             }
         }
@@ -152,6 +153,7 @@ fn convert(
             push_constants: Vec::new(),
             types: Vec::new(),
             features: Vec::new(),
+            constant_data: Vec::new(),
             issue: Some("shader carries no reflection chunk or metadata".to_owned()),
         },
         Err(error) => ShaderReflection {
@@ -164,6 +166,7 @@ fn convert(
             push_constants: Vec::new(),
             types: Vec::new(),
             features: Vec::new(),
+            constant_data: Vec::new(),
             issue: Some(error),
         },
     }
@@ -379,6 +382,7 @@ fn library_shader_reflection(
             push_constants: Vec::new(),
             types: Vec::new(),
             features: Vec::new(),
+            constant_data: Vec::new(),
             issue: Some("DXIL library is empty".to_owned()),
         };
     }
@@ -462,6 +466,7 @@ fn library_shader_reflection(
                 push_constants: Vec::new(),
                 types,
                 features: library.reflection.features.clone(),
+                constant_data: Vec::new(),
                 issue: None,
             }
         }
@@ -475,6 +480,7 @@ fn library_shader_reflection(
             push_constants: Vec::new(),
             types: Vec::new(),
             features: Vec::new(),
+            constant_data: Vec::new(),
             issue: Some("DXIL library carries no runtime data chunk".to_owned()),
         },
         Err(error) => ShaderReflection {
@@ -487,6 +493,7 @@ fn library_shader_reflection(
             push_constants: Vec::new(),
             types: Vec::new(),
             features: Vec::new(),
+            constant_data: Vec::new(),
             issue: Some(error),
         },
     }

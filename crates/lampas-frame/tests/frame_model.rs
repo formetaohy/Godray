@@ -138,6 +138,7 @@ fn submit(capture: &mut Capture, commands: Vec<Command>) {
         waits: Vec::<SemaphoreSignal>::new(),
         signals: Vec::<SemaphoreSignal>::new(),
         fence: ObjectId::NONE,
+        counter_pass_index: None,
     }));
 }
 
@@ -842,6 +843,7 @@ fn optical_flow_bind_sparse_events_drive_later_frame_edges() {
         waits: Vec::<SemaphoreSignal>::new(),
         signals: Vec::<SemaphoreSignal>::new(),
         fence: ObjectId::NONE,
+        counter_pass_index: None,
     }));
     let frame = Frame::build(&capture, 1).unwrap();
     let event = frame

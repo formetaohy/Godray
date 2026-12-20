@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rspirv::binary::Disassemble;
 use rspirv::dr::{Instruction, Module, Operand};
@@ -11,7 +11,8 @@ use crate::heap::{HeapBinding, collect_heap_bindings};
 use crate::interface::{ScalarKind, ScalarType};
 use crate::layout::{LayoutMember, LayoutType};
 use crate::rewrite::{
-    ConstantIndex, DecorationIndex, TypeIndex, TypeNode, id_ref, load_analysis_module,
+    ConstantIndex, DecorationIndex, PreservedEdits, TypeIndex, TypeNode, id_ref,
+    load_analysis_module,
 };
 
 const MAX_TYPE_DEPTH: u32 = 16;
@@ -199,6 +200,17 @@ impl ReflectedType {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConstantData {
+    pub id: u32,
+    pub name: Option<String>,
+    pub specialization: bool,
+    pub element_bits: u32,
+    pub elements: u32,
+    pub utf8: bool,
+    pub text: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct Reflection {
     pub entry_points: Vec<EntryPoint>,
@@ -208,6 +220,8 @@ pub struct Reflection {
     pub push_constant_bytes: u32,
     pub push_constant_blocks: Vec<PushConstantBlock>,
     pub types: Vec<ReflectedType>,
+    pub features: Vec<String>,
+    pub constant_data: Vec<ConstantData>,
 }
 
 impl Reflection {
@@ -250,6 +264,8 @@ impl Reflection {
             &decorations,
             &constants,
         );
+        let features = collect_features(&module, &analysis.edits);
+        let constant_data = collect_constant_data(&analysis.edits, &types, &names, &constants);
         Ok(Reflection {
             entry_points,
             bindings,
@@ -258,6 +274,8 @@ impl Reflection {
             push_constant_bytes,
             push_constant_blocks,
             types: reflected_types,
+            features,
+            constant_data,
         })
     }
 
@@ -374,6 +392,9 @@ fn collect_reflected_types(types: &TypeIndex) -> Vec<ReflectedType> {
 pub struct Disassembly {
     module: Module,
     replacements: HashMap<u32, (u16, String)>,
+    capabilities: Vec<String>,
+    decorations: Vec<String>,
+    split_barrier_extension: bool,
 }
 
 impl Disassembly {
@@ -387,57 +408,296 @@ impl Disassembly {
             .raw_disassembly_entries()
             .map(|(id, opcode, text)| (id, (opcode, text)))
             .collect();
+        let capabilities = analysis
+            .edits
+            .capability_instructions()
+            .iter()
+            .filter_map(|instruction| {
+                let value = *instruction.get(1)?;
+                let name = crate::raw::capability_name(value)?;
+                Some(format!("OpCapability {name}"))
+            })
+            .collect();
+        let mut decorations = Vec::new();
+        for instruction in analysis.edits.decoration_instructions() {
+            let Some(&header) = instruction.first() else {
+                continue;
+            };
+            let opcode = (header & 0xffff) as u16;
+            if (opcode as u32 == Op::Decorate as u32 || opcode as u32 == Op::DecorateId as u32)
+                && instruction.len() >= 3
+                && let Some(name) = crate::raw::decoration_name(instruction[2])
+            {
+                decorations.push(format!("OpDecorate %{} {name}", instruction[1]));
+            }
+        }
+        let split_barrier_extension = analysis.module.extensions.iter().any(|instruction| {
+            matches!(
+                instruction.operands.as_slice(),
+                [Operand::LiteralString(extension)] if extension == "SPV_EXT_split_barrier"
+            )
+        });
         Ok(Self {
             module: analysis.module,
             replacements,
+            capabilities,
+            decorations,
+            split_barrier_extension,
         })
     }
 
     pub fn text(&self) -> String {
         let text = self.module.disassemble();
-        if self.replacements.is_empty() {
-            return text;
-        }
-        let mut output = String::with_capacity(text.len());
+        let mut lines: Vec<String> = Vec::new();
         for line in text.split_inclusive('\n') {
             let trimmed = line.trim_start();
-            let expected: &[u16] = if trimmed.contains("OpTypeOpaque") {
-                &[5387]
-            } else if trimmed.contains("OpCooperativeMatrixLoadKHR") {
-                &[5450]
-            } else if trimmed.contains("OpUndef") {
-                &[5451, 5452, 5453]
-            } else if trimmed.contains("OpCooperativeVectorOuterProductAccumulateNV") {
-                &[5454]
-            } else {
-                &[]
-            };
-            let replacement = if expected.is_empty() {
+            let replacement = if self.replacements.is_empty() {
                 None
             } else {
-                trimmed
-                    .split(|c: char| c.is_whitespace() || c == ',' || c == ')' || c == '(')
-                    .filter_map(|token| {
-                        token
-                            .strip_prefix('%')
-                            .and_then(|id| id.parse::<u32>().ok())
-                            .and_then(|id| self.replacements.get(&id))
-                    })
-                    .find(|(opcode, _)| expected.contains(opcode))
-                    .map(|(_, text)| text)
+                let expected: &[u16] = if trimmed.contains("OpTypeOpaque") {
+                    &[5387]
+                } else if trimmed.contains("OpCooperativeMatrixLoadKHR") {
+                    &[5450]
+                } else if trimmed.contains("OpUndef") {
+                    &[5451, 5452, 5453, 5121, 5147, 5148]
+                } else if trimmed.contains("OpCooperativeVectorOuterProductAccumulateNV") {
+                    &[5454]
+                } else if trimmed.contains("OpReturnValue") {
+                    &[5121]
+                } else {
+                    &[]
+                };
+                if expected.is_empty() {
+                    None
+                } else {
+                    trimmed
+                        .split(|c: char| c.is_whitespace() || c == ',' || c == ')' || c == '(')
+                        .filter_map(|token| {
+                            token
+                                .strip_prefix('%')
+                                .and_then(|id| id.parse::<u32>().ok())
+                                .and_then(|id| self.replacements.get(&id))
+                        })
+                        .find(|(opcode, _)| expected.contains(opcode))
+                        .map(|(_, text)| text)
+                }
             };
             match replacement {
                 Some(raw) => {
-                    output.push_str(raw);
+                    let mut replaced = raw.clone();
                     if line.ends_with('\n') {
-                        output.push('\n');
+                        replaced.push('\n');
                     }
+                    lines.push(replaced);
                 }
-                None => output.push_str(line),
+                None => lines.push(line.to_owned()),
             }
+        }
+        if !self.capabilities.is_empty() {
+            let insert = lines
+                .iter()
+                .rposition(|line| line.trim_start().starts_with("OpCapability "))
+                .map_or(0, |index| index + 1);
+            for (offset, capability) in self.capabilities.iter().enumerate() {
+                lines.insert(insert + offset, format!("{capability}\n"));
+            }
+        }
+        if !self.decorations.is_empty() {
+            let insert = lines
+                .iter()
+                .rposition(|line| {
+                    let trimmed = line.trim_start();
+                    trimmed.starts_with("OpDecorate ")
+                        || trimmed.starts_with("OpDecorateId ")
+                        || trimmed.starts_with("OpMemberDecorate ")
+                        || trimmed.starts_with("OpMemberDecorateString ")
+                        || trimmed.starts_with("OpGroupDecorate ")
+                })
+                .map_or_else(
+                    || {
+                        lines
+                            .iter()
+                            .position(|line| line.trim_start().starts_with("OpType"))
+                            .unwrap_or(lines.len())
+                    },
+                    |index| index + 1,
+                );
+            for (offset, decoration) in self.decorations.iter().enumerate() {
+                lines.insert(insert + offset, format!("{decoration}\n"));
+            }
+        }
+        let mut output = lines.concat();
+        if self.split_barrier_extension {
+            output = output
+                .replace("SplitBarrierINTEL", "SplitBarrierEXT")
+                .replace("OpControlBarrierArriveINTEL", "OpControlBarrierArriveEXT")
+                .replace("OpControlBarrierWaitINTEL", "OpControlBarrierWaitEXT");
         }
         output
     }
+}
+
+fn collect_features(module: &Module, edits: &PreservedEdits) -> Vec<String> {
+    let mut features = BTreeSet::new();
+    let split_extension = module.extensions.iter().any(|instruction| {
+        matches!(
+            instruction.operands.as_slice(),
+            [Operand::LiteralString(extension)] if extension == "SPV_EXT_split_barrier"
+        )
+    });
+    for instruction in &module.extensions {
+        if let Some(Operand::LiteralString(extension)) = instruction.operands.first() {
+            match extension.as_str() {
+                "SPV_EXT_split_barrier" => {
+                    features.insert("SplitBarrierEXT");
+                }
+                "SPV_INTEL_split_barrier" => {
+                    features.insert("SplitBarrierINTEL");
+                }
+                "SPV_KHR_abort" => {
+                    features.insert("AbortKHR");
+                }
+                "SPV_KHR_constant_data" => {
+                    features.insert("ConstantDataKHR");
+                }
+                _ => {}
+            }
+        }
+    }
+    if split_extension {
+        features.remove("SplitBarrierINTEL");
+    }
+    for instruction in &module.capabilities {
+        if matches!(
+            instruction.operands.first(),
+            Some(Operand::Capability(
+                rspirv::spirv::Capability::SplitBarrierINTEL
+            ))
+        ) {
+            features.insert(if split_extension {
+                "SplitBarrierEXT"
+            } else {
+                "SplitBarrierINTEL"
+            });
+        }
+    }
+    for instruction in edits.capability_instructions() {
+        if let Some(name) = instruction
+            .get(1)
+            .and_then(|value| crate::raw::capability_name(*value))
+        {
+            features.insert(name);
+        }
+    }
+    for instruction in edits.raw().instructions.values() {
+        if let Some(name) = crate::raw::opcode_feature(instruction.opcode) {
+            features.insert(name);
+        }
+    }
+    for function in &module.functions {
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                if matches!(
+                    instruction.class.opcode,
+                    Op::ControlBarrierArriveINTEL | Op::ControlBarrierWaitINTEL
+                ) {
+                    features.insert(if split_extension {
+                        "SplitBarrierEXT"
+                    } else {
+                        "SplitBarrierINTEL"
+                    });
+                }
+            }
+        }
+    }
+    features.into_iter().map(str::to_owned).collect()
+}
+
+fn collect_constant_data(
+    edits: &PreservedEdits,
+    types: &TypeIndex,
+    names: &HashMap<u32, String>,
+    constants: &ConstantIndex,
+) -> Vec<ConstantData> {
+    let mut utf8_types = HashSet::new();
+    for instruction in edits.decoration_instructions() {
+        let Some(&header) = instruction.first() else {
+            continue;
+        };
+        let opcode = (header & 0xffff) as u16;
+        if (opcode as u32 == Op::Decorate as u32 || opcode as u32 == Op::DecorateId as u32)
+            && instruction.len() >= 3
+            && instruction[2] == crate::raw::DECORATION_UTF_ENCODED_KHR
+        {
+            utf8_types.insert(instruction[1]);
+        }
+    }
+    let mut entries = Vec::new();
+    for instruction in edits.raw().instructions.values() {
+        let specialization = match instruction.opcode {
+            crate::raw::OP_CONSTANT_DATA_KHR => false,
+            crate::raw::OP_SPEC_CONSTANT_DATA_KHR => true,
+            _ => continue,
+        };
+        let words = &instruction.words;
+        if words.len() < 3 {
+            continue;
+        }
+        let (result_type, result_id) = (words[1], words[2]);
+        let data = &words[3..];
+        let (element_bits, declared) = match types.node(result_type) {
+            Some(TypeNode::Array { element, length }) => {
+                let bits = match types.node(*element) {
+                    Some(TypeNode::Int { width, .. }) => *width,
+                    _ => 0,
+                };
+                (bits, constants.u32(*length))
+            }
+            Some(TypeNode::RuntimeArray { element }) => {
+                let bits = match types.node(*element) {
+                    Some(TypeNode::Int { width, .. }) => *width,
+                    _ => 0,
+                };
+                (bits, None)
+            }
+            _ => (0, None),
+        };
+        let elements = declared.unwrap_or_else(|| {
+            (data.len() as u32 * 32)
+                .checked_div(element_bits)
+                .unwrap_or(0)
+        });
+        let utf8 = utf8_types.contains(&result_type);
+        let text = if utf8 && element_bits == 8 && elements > 0 {
+            let count = elements as usize;
+            let mut bytes = Vec::with_capacity(count);
+            for word in data {
+                for byte in word.to_le_bytes() {
+                    if bytes.len() >= count {
+                        break;
+                    }
+                    bytes.push(byte);
+                }
+            }
+            while bytes.last() == Some(&0) {
+                bytes.pop();
+            }
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        } else {
+            None
+        };
+        entries.push(ConstantData {
+            id: result_id,
+            name: names.get(&result_id).cloned(),
+            specialization,
+            element_bits,
+            elements,
+            utf8,
+            text,
+        });
+    }
+    entries.sort_by_key(|entry| entry.id);
+    entries
 }
 
 fn collect_names(module: &Module) -> (HashMap<u32, String>, HashMap<(u32, u32), String>) {

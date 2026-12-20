@@ -1,5 +1,6 @@
 pub mod d3d11;
 pub mod debug;
+pub mod dxdmp;
 pub mod file;
 pub mod layout;
 pub mod slices;

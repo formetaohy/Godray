@@ -47,5 +47,6 @@ pub use meshout::{
     instrument,
 };
 pub use reflect::{
-    Disassembly, EntryPoint, PushConstantBlock, ReflectedType, Reflection, ShaderStage,
+    ConstantData, Disassembly, EntryPoint, PushConstantBlock, ReflectedType, Reflection,
+    ShaderStage,
 };

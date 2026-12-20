@@ -1574,3 +1574,105 @@ fn workgroup_simulation_verifies_subgroup_data_flow_and_reports_mismatch() {
         simulation.diagnostics
     );
 }
+
+fn raw_inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
+    let mut words = vec![((operands.len() as u32 + 1) << 16) | opcode];
+    words.extend_from_slice(operands);
+    words
+}
+
+fn split_barrier_module() -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(Op::Capability, &[6141]));
+    let mut extension = vec![];
+    extension.extend(pack_name("SPV_EXT_split_barrier"));
+    words.extend(inst(Op::Extension, &extension));
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
+    let mut entry = vec![ExecutionModel::GLCompute as u32, 1];
+    entry.extend(pack_name("main"));
+    words.extend(inst(Op::EntryPoint, &entry));
+    words.extend(inst(
+        Op::ExecutionMode,
+        &[1, rspirv::spirv::ExecutionMode::LocalSize as u32, 4, 1, 1],
+    ));
+    words.extend(inst(Op::TypeVoid, &[2]));
+    words.extend(inst(Op::TypeInt, &[3, 32, 0]));
+    words.extend(inst(Op::TypeFunction, &[4, 2]));
+    words.extend(inst(
+        Op::TypePointer,
+        &[5, StorageClass::Workgroup as u32, 3],
+    ));
+    words.extend(inst(Op::Constant, &[3, 6, 0]));
+    words.extend(inst(Op::Constant, &[3, 7, 1]));
+    words.extend(inst(Op::Constant, &[3, 8, 2]));
+    words.extend(inst(
+        Op::Constant,
+        &[
+            3,
+            9,
+            rspirv::spirv::MemorySemantics::ACQUIRE_RELEASE.bits()
+                | rspirv::spirv::MemorySemantics::WORKGROUP_MEMORY.bits(),
+        ],
+    ));
+    words.extend(inst(Op::Variable, &[5, 10, StorageClass::Workgroup as u32]));
+    words.extend(inst(Op::Function, &[2, 1, 0, 4]));
+    words.extend(inst(Op::Label, &[20]));
+    words.extend(inst(Op::Load, &[3, 21, 10]));
+    words.extend(inst(Op::IAdd, &[3, 22, 21, 7]));
+    words.extend(inst(Op::Store, &[10, 22]));
+    words.extend(raw_inst(6142, &[8, 8, 9]));
+    words.extend(inst(Op::Load, &[3, 23, 10]));
+    words.extend(raw_inst(6143, &[8, 8, 9]));
+    words.extend(inst(Op::Load, &[3, 24, 10]));
+    words.extend(inst(Op::Return, &[]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+    words
+}
+
+#[test]
+fn split_barrier_trace_instruments_arrive_and_wait_markers() {
+    let source = split_barrier_module();
+    let instrumented = instrument(
+        &source,
+        &TraceConfig {
+            scope: TraceScope::Workgroup {
+                workgroup: [0, 0, 0],
+            },
+            capacity: 8,
+            spec_id: None,
+        },
+    )
+    .expect("split barrier trace instruments");
+    assert_eq!(instrumented.points.len(), 5);
+    let count_opcode = |words: &[u32], opcode: u16| -> usize {
+        let mut cursor = 5usize;
+        let mut count = 0usize;
+        while cursor < words.len() {
+            let header = words[cursor];
+            let length = (header >> 16) as usize;
+            let code = (header & 0xffff) as u16;
+            if code == opcode {
+                count += 1;
+            }
+            cursor += length;
+        }
+        count
+    };
+    assert_eq!(count_opcode(&instrumented.spirv, 6142), 1);
+    assert_eq!(count_opcode(&instrumented.spirv, 6143), 1);
+    let module = load_module(&instrumented.spirv).expect("split barrier traced module loads");
+    let ops: Vec<Op> = module.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .map(|instruction| instruction.class.opcode)
+        .collect();
+    assert!(ops.contains(&Op::ControlBarrierArriveINTEL));
+    assert!(ops.contains(&Op::ControlBarrierWaitINTEL));
+    assert_eq!(lampas_shader::trace::BarrierKind::Arrive.wire(), 2);
+    assert_eq!(
+        lampas_shader::trace::BarrierKind::from_wire(3),
+        Some(lampas_shader::trace::BarrierKind::Wait)
+    );
+}

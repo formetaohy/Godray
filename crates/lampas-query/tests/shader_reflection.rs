@@ -124,6 +124,7 @@ fn reflection_text_formats_entries_bindings_layouts_and_issues() {
         }],
         types: Vec::new(),
         features: Vec::new(),
+        constant_data: Vec::new(),
         issue: None,
     };
     let broken = ShaderReflection {
@@ -136,6 +137,7 @@ fn reflection_text_formats_entries_bindings_layouts_and_issues() {
         push_constants: Vec::new(),
         types: Vec::new(),
         features: Vec::new(),
+        constant_data: Vec::new(),
         issue: Some("missing reflection chunk".to_owned()),
     };
     let text = reflection_text(&[shader, broken]);
@@ -306,6 +308,7 @@ fn reflection_types_render_cooperative_and_linalg_metadata() {
         heap_bindings: Vec::new(),
         push_constants: Vec::new(),
         features: Vec::new(),
+        constant_data: Vec::new(),
         types: vec![
             TypeReflection {
                 kind: "cooperativeMatrix".to_owned(),

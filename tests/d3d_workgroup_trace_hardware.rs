@@ -372,3 +372,194 @@ fn direct3d12_workgroup_trace_reports_shared_memory_subgroups_and_barriers_hardw
         "{single}"
     );
 }
+
+#[test]
+fn direct3d12_dxbc_workgroup_trace_reports_shared_memory_and_barriers_hardware() {
+    let directory = TempDir::new("dxbc");
+    let registry = directory.path().join("registry");
+    let shaders = directory.path().join("shaders");
+    std::fs::create_dir_all(&registry).unwrap();
+    std::fs::create_dir_all(&shaders).unwrap();
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("workgroup_trace_cs50.dxbc");
+    std::fs::copy(&fixture, shaders.join("workgroup_trace_cs60.dxil")).unwrap();
+    let target = match launch(&registry, "trace-dxbc-probe", &shaders) {
+        Ok(target) => target,
+        Err(reason) if skip(&reason) => {
+            eprintln!("skipping Direct3D 12 DXBC workgroup trace hardware test: {reason}");
+            return;
+        }
+        Err(reason) => panic!("DXBC trace probe launch failed: {reason}"),
+    };
+    let capture_path = directory.path().join("trace.lcap");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    let output = lampas(
+        &registry,
+        &[
+            "capture",
+            "--target",
+            &target.name,
+            "--frames",
+            "1",
+            "--timeout",
+            "30",
+            "--out",
+            &capture_arg,
+        ],
+    );
+    if !output.status.success() {
+        let reason = format!(
+            "capture failed:\nstdout:{}\nstderr:{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        );
+        if skip(&reason) {
+            eprintln!("skipping Direct3D 12 DXBC workgroup trace hardware test: {reason}");
+            return;
+        }
+        panic!("DXBC workgroup trace capture failed: {reason}");
+    }
+    drop(target);
+    run_ok(&registry, &["validate", &capture_arg], "capture validation");
+    let capture =
+        lampas_direct3d::file::Capture::load(&capture_path, lampas_format::Verification::Complete)
+            .unwrap();
+    let frame = capture
+        .frame_indices()
+        .into_iter()
+        .next()
+        .expect("capture holds a frame");
+    let event = capture
+        .frames
+        .get(&frame)
+        .expect("capture frame exists")
+        .commands()
+        .enumerate()
+        .find_map(|(index, command)| match command {
+            md::Command::Dispatch { x: 2, y: 1, z: 1 } => Some(index as u32 + 1),
+            _ => None,
+        })
+        .expect("capture holds the compute dispatch");
+    let frame_arg = frame.to_string();
+    let event_arg = event.to_string();
+    let trace_json = run_ok(
+        &registry,
+        &[
+            "trace",
+            &capture_arg,
+            &event_arg,
+            "--frame",
+            &frame_arg,
+            "--stage",
+            "compute",
+            "--workgroup",
+            "0",
+            "0",
+            "0",
+            "--json",
+        ],
+        "DXBC workgroup trace json",
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&trace_json).unwrap();
+    assert_eq!(parsed["stage"], "compute");
+    assert_eq!(parsed["workgroup"], serde_json::json!([0, 0, 0]));
+    assert!(parsed.get("invocation").is_none(), "{trace_json}");
+    let simulation = &parsed["simulation"];
+    let invocations: Vec<u64> = simulation["invocations"]
+        .as_array()
+        .expect("simulation invocations")
+        .iter()
+        .map(|value| value.as_u64().unwrap())
+        .collect();
+    assert_eq!(invocations, (0..32).collect::<Vec<_>>(), "{trace_json}");
+    assert_eq!(simulation["consistent"], true, "{trace_json}");
+    let phases = simulation["phases"].as_array().unwrap();
+    assert!(phases.len() >= 2, "{trace_json}");
+    let barrier_total: usize = phases
+        .iter()
+        .map(|phase| phase["barriers"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(barrier_total, 64, "{trace_json}");
+    assert!(
+        simulation
+            .get("subgroups")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(Vec::is_empty),
+        "{trace_json}"
+    );
+
+    let records = parsed["records"].as_array().unwrap();
+    let mut shared_stores = 0usize;
+    let mut shared_reads = 0usize;
+    let mut shared_atomics = 0usize;
+    let mut barriers = 0usize;
+    let mut saw_invocation: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    for record in records {
+        let invocation = record["invocation"].as_u64().expect("record invocation");
+        saw_invocation.insert(invocation);
+        if record["memory"] == "workgroup" {
+            match record["access"].as_str() {
+                Some("write") => {
+                    shared_stores += 1;
+                    let values = record["values"].as_array().unwrap();
+                    assert_eq!(values.len(), 1, "{record}");
+                    assert_eq!(
+                        values[0].as_u64().unwrap(),
+                        invocation + 1,
+                        "shared store value must belong to its invocation: {record}"
+                    );
+                }
+                Some("read") => {
+                    shared_reads += 1;
+                    assert_eq!(record["values"].as_array().unwrap().len(), 1, "{record}");
+                }
+                Some("atomic") => shared_atomics += 1,
+                _ => {}
+            }
+        }
+        if record["barrier"] == "control" {
+            barriers += 1;
+            assert!(record.get("point").is_none(), "{record}");
+        }
+    }
+    assert_eq!(saw_invocation.len(), 32, "every invocation must be traced");
+    assert_eq!(
+        shared_stores, 32,
+        "each invocation writes shared memory once"
+    );
+    assert_eq!(
+        shared_reads, 33,
+        "each invocation reads shared memory once and thread 0 reads it again"
+    );
+    assert_eq!(
+        shared_atomics, 32,
+        "each invocation updates shared memory atomically once"
+    );
+    assert_eq!(barriers, 64, "each invocation executes two barriers");
+
+    let trace_text = run_ok(
+        &registry,
+        &[
+            "trace",
+            &capture_arg,
+            &event_arg,
+            "--frame",
+            &frame_arg,
+            "--stage",
+            "compute",
+            "--workgroup",
+            "0",
+            "0",
+            "0",
+        ],
+        "DXBC workgroup trace text",
+    );
+    let header = trace_text.lines().next().unwrap();
+    assert!(
+        header.contains("scope workgroup=0,0,0 invocations 32") && header.contains("phases "),
+        "{header}"
+    );
+    assert!(trace_text.contains("barrier control"), "{trace_text}");
+}

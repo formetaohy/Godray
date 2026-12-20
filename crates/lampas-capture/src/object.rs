@@ -4457,6 +4457,9 @@ pub unsafe extern "system" fn create_query_pool(
         raw if raw == vk::QueryType::OCCLUSION.as_raw() => QueryKind::Occlusion,
         raw if raw == vk::QueryType::PIPELINE_STATISTICS.as_raw() => QueryKind::PipelineStatistics,
         raw if raw == vk::QueryType::TIMESTAMP.as_raw() => QueryKind::Timestamp,
+        raw if raw == lampas_model::vulkan::QUERY_TYPE_TIME_ELAPSED_QCOM as i32 => {
+            QueryKind::TimeElapsed
+        }
         raw if raw == vk::QueryType::TRANSFORM_FEEDBACK_STREAM_EXT.as_raw() => {
             QueryKind::TransformFeedback
         }

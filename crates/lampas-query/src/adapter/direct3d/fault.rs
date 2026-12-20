@@ -30,7 +30,7 @@ pub(crate) fn reason_name(reason: i32) -> &'static str {
     }
 }
 
-fn device_state_name(state: u32) -> &'static str {
+pub(crate) fn device_state_name(state: u32) -> &'static str {
     match state {
         3 => "hung",
         6 => "fault",

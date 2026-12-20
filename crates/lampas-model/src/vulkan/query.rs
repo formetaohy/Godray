@@ -5,11 +5,14 @@ use crate::codec::{get_bytes, get_vec, put_bytes, put_vec};
 use crate::error::Result;
 use crate::vulkan::video::VideoProfile;
 
+pub const QUERY_TYPE_TIME_ELAPSED_QCOM: u32 = 1_000_173_000;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum QueryKind {
     Occlusion,
     PipelineStatistics,
     Timestamp,
+    TimeElapsed,
     TransformFeedback,
     Performance,
     VideoEncodeFeedback,
@@ -23,6 +26,7 @@ impl QueryKind {
             Self::Occlusion => 0,
             Self::PipelineStatistics => 1,
             Self::Timestamp => 2,
+            Self::TimeElapsed => 8,
             Self::TransformFeedback => 3,
             Self::Performance => 4,
             Self::Other => 5,
@@ -36,6 +40,7 @@ impl QueryKind {
             0 => Some(Self::Occlusion),
             1 => Some(Self::PipelineStatistics),
             2 => Some(Self::Timestamp),
+            8 => Some(Self::TimeElapsed),
             3 => Some(Self::TransformFeedback),
             4 => Some(Self::Performance),
             5 => Some(Self::Other),
@@ -50,6 +55,7 @@ impl QueryKind {
             Self::Occlusion => "occlusion",
             Self::PipelineStatistics => "pipeline statistics",
             Self::Timestamp => "timestamp",
+            Self::TimeElapsed => "time elapsed",
             Self::TransformFeedback => "transform feedback",
             Self::Performance => "performance",
             Self::VideoEncodeFeedback => "video encode feedback",
@@ -62,6 +68,7 @@ impl QueryKind {
         match self {
             Self::Occlusion
             | Self::Timestamp
+            | Self::TimeElapsed
             | Self::Performance
             | Self::AccelerationStructureProperties
             | Self::Other => 1,
@@ -227,6 +234,7 @@ impl QueryPool {
             QueryKind::Occlusion
             | QueryKind::PipelineStatistics
             | QueryKind::Timestamp
+            | QueryKind::TimeElapsed
             | QueryKind::TransformFeedback
             | QueryKind::AccelerationStructureProperties
             | QueryKind::Other => self.kind.counters(self.statistics),
@@ -286,7 +294,7 @@ impl QueryPool {
     pub fn counter_names(&self) -> Vec<String> {
         match self.kind {
             QueryKind::Occlusion => vec!["samples".to_owned()],
-            QueryKind::Timestamp => vec!["ticks".to_owned()],
+            QueryKind::Timestamp | QueryKind::TimeElapsed => vec!["ticks".to_owned()],
             QueryKind::TransformFeedback => vec![
                 "primitives written".to_owned(),
                 "primitives generated".to_owned(),
@@ -1025,5 +1033,45 @@ mod performance_query_tests {
         assert_eq!(decoded.performance_counters, pool.performance_counters);
         assert_eq!(decoded.performance_queue_family, Some(1));
         assert_eq!(decoded.performance_passes, Some(2));
+    }
+}
+
+#[cfg(test)]
+mod elapsed_timer_tests {
+    use super::*;
+
+    #[test]
+    fn elapsed_timer_query_kind_round_trips_and_reports_ticks() {
+        assert_eq!(QueryKind::TimeElapsed.code(), 8);
+        assert_eq!(QueryKind::from_code(8), Some(QueryKind::TimeElapsed));
+        assert_eq!(QueryKind::TimeElapsed.name(), "time elapsed");
+        assert_eq!(QueryKind::TimeElapsed.counters(0), 1);
+        assert_eq!(QueryKind::TimeElapsed.counters(0xffff_ffff), 1);
+        let pool = QueryPool {
+            kind: QueryKind::TimeElapsed,
+            query_type: QUERY_TYPE_TIME_ELAPSED_QCOM,
+            count: 2,
+            statistics: 0,
+            flags: 0,
+            video_profile: None,
+            video_encode_feedback: None,
+            video_encode_per_partition_feedback: None,
+            performance_counters: Vec::new(),
+            performance_queue_family: None,
+            performance_passes: None,
+        };
+        assert_eq!(pool.counters(), 1);
+        assert_eq!(pool.counter_names(), vec!["ticks"]);
+        let layout = pool.result_layout(true, true);
+        assert_eq!(layout.width, 8);
+        assert_eq!(layout.primary, 1);
+        assert_eq!(layout.counters, 1);
+        assert!(layout.availability);
+        let mut writer = Writer::new();
+        pool.encode(&mut writer).unwrap();
+        let bytes = writer.finish();
+        let decoded = QueryPool::decode(&mut Reader::new(&bytes)).unwrap();
+        assert_eq!(decoded.kind, QueryKind::TimeElapsed);
+        assert_eq!(decoded.query_type, QUERY_TYPE_TIME_ELAPSED_QCOM);
     }
 }

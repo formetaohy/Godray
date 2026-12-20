@@ -201,6 +201,22 @@ mod tests {
             ))
         );
         assert_eq!(
+            feature_size(1_000_173_000),
+            Some(("PHYSICAL_DEVICE_ELAPSED_TIMER_QUERY_FEATURES_QCOM", 4))
+        );
+        assert_eq!(
+            feature_size(1_000_231_000),
+            Some(("PHYSICAL_DEVICE_SHADER_CONSTANT_DATA_FEATURES_KHR", 4))
+        );
+        assert_eq!(
+            feature_size(1_000_233_000),
+            Some(("PHYSICAL_DEVICE_SHADER_ABORT_FEATURES_KHR", 4))
+        );
+        assert_eq!(
+            feature_size(1_000_305_000),
+            Some(("PHYSICAL_DEVICE_SHADER_SPLIT_BARRIER_FEATURES_EXT", 4))
+        );
+        assert_eq!(
             feature_size(1_000_714_000),
             Some(("PHYSICAL_DEVICE_YCBCR_IMAGE_MIPMAPS_FEATURES_NV", 4))
         );

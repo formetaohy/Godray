@@ -48,7 +48,8 @@ pub use d3d11::{
     instrumentation as instrumentation_d3d11, mesh as mesh_d3d11, messages as messages_d3d11,
     profile as profile_d3d11, read_stream_output_vertices as read_stream_output_vertices_d3d11,
     replay as replay_d3d11, shader_instrumentation as shader_instrumentation_d3d11,
-    shader_trace as shader_trace_d3d11, stream_output_vertices as stream_output_vertices_d3d11,
+    shader_trace as shader_trace_d3d11, shader_trace_scope as shader_trace_scope_d3d11,
+    stream_output_vertices as stream_output_vertices_d3d11,
 };
 #[cfg(windows)]
 pub use inject::spawn_captured;
@@ -331,6 +332,21 @@ pub fn shader_trace_d3d11(
     _event: u32,
     _stage: lampas_model::direct3d11::ShaderStage,
     _invocation: lampas_shader::trace::Invocation,
+    _validate: bool,
+    _capacity: u32,
+) -> Result<lampas_shader::trace::Trace, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 11 shader trace is only available on Windows".to_owned(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn shader_trace_scope_d3d11(
+    _capture: &crate::d3d11::Capture,
+    _frame: u32,
+    _event: u32,
+    _stage: lampas_model::direct3d11::ShaderStage,
+    _scope: lampas_shader::trace::TraceScope,
     _validate: bool,
     _capacity: u32,
 ) -> Result<lampas_shader::trace::Trace, crate::file::Error> {

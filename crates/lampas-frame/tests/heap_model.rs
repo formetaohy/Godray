@@ -183,6 +183,7 @@ fn submit(capture: &mut Capture, sequence: u64, commands: Vec<Command>) {
         waits: Vec::new(),
         signals: Vec::new(),
         fence: ObjectId::NONE,
+        counter_pass_index: None,
     }));
 }
 

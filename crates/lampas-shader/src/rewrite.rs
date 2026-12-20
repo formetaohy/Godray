@@ -692,12 +692,10 @@ impl Consumer for ModuleLoader {
 pub(crate) enum UnsupportedKind {
     Result,
     None,
-    Terminator,
 }
 
 fn unsupported_kind(opcode: u16) -> Option<UnsupportedKind> {
     match raw::shape(opcode)? {
-        raw::RawShape::Terminator => Some(UnsupportedKind::Terminator),
         raw::RawShape::Result => Some(UnsupportedKind::Result),
         raw::RawShape::Unit => Some(UnsupportedKind::None),
         raw::RawShape::Managed => None,
@@ -850,6 +848,14 @@ impl PreservedEdits {
 
     pub(crate) fn raw(&self) -> &RawIndex {
         &self.raw
+    }
+
+    pub(crate) fn capability_instructions(&self) -> &[Vec<u32>] {
+        &self.capabilities
+    }
+
+    pub(crate) fn decoration_instructions(&self) -> &[Vec<u32>] {
+        &self.decorations
     }
 
     fn record(&mut self, opcode: u16) {
@@ -1062,10 +1068,6 @@ fn sanitize_words(words: &[u32]) -> Option<SanitizedModule> {
                         edits.fail(opcode);
                     }
                 }
-                Some(UnsupportedKind::Terminator) => {
-                    output.push(code_in(1, rspirv::spirv::Op::Unreachable as u32));
-                    edits.fail(opcode);
-                }
                 None => {
                     if in_function {
                         let next = raw.get(index + 1).map(|entry| entry.0);
@@ -1192,6 +1194,11 @@ fn restore_preserved(words: Vec<u32>, edits: &PreservedEdits) -> Vec<u32> {
             edits.raw.instruction(instruction[2])
         } else if opcode == Op::CooperativeVectorOuterProductAccumulateNV as u16 && length >= 5 {
             edits.raw.instruction(instruction[4])
+        } else if opcode == Op::ReturnValue as u16 && length >= 2 {
+            edits
+                .raw
+                .instruction(instruction[1])
+                .filter(|raw| raw.opcode == crate::raw::OP_ABORT_KHR)
         } else {
             None
         };

@@ -3,7 +3,7 @@ use lampas_shader::metallib::air;
 use lampas_shader::metallib::container::{Library, replace_bitcode};
 use lampas_shader::msl;
 use lampas_shader::trace as shader_trace;
-use lampas_shader::trace::{Invocation, MAX_CAPACITY, Trace, TracePoint, TraceScope, TraceStage};
+use lampas_shader::trace::{MAX_CAPACITY, Trace, TracePoint, TraceScope, TraceStage};
 
 use crate::InstrumentedShader;
 use crate::file::{Capture, Error};
@@ -15,9 +15,11 @@ pub struct TracePlan {
     pub pipeline: ObjectId,
     pub shader: ObjectId,
     pub stage: TraceStage,
-    pub invocation: Invocation,
+    pub scope: TraceScope,
     pub capacity: u32,
     pub buffer_index: u32,
+    pub buffer_bytes: u64,
+    pub counter_offset: Option<u64>,
     pub event: u32,
     pub instrumented: InstrumentedShader,
     pub points: Vec<TracePoint>,
@@ -30,14 +32,22 @@ fn invalid_capacity(capacity: u32) -> Error {
     ))
 }
 
+struct AirTrace {
+    bitcode: Vec<u8>,
+    buffer_index: u32,
+    points: Vec<TracePoint>,
+    buffer_bytes: u64,
+    counter_offset: Option<u64>,
+}
+
 fn instrument_bitcode(
     data: &[u8],
     function: &str,
     stage: TraceStage,
-    invocation: Invocation,
+    scope: TraceScope,
     capacity: u32,
     reserved: &[u32],
-) -> Result<(Vec<u8>, u32, Vec<TracePoint>), Error> {
+) -> Result<AirTrace, Error> {
     let library = Library::parse(data)
         .map_err(|error| Error::Metal(format!("Metal metallib parsing: {error}")))?;
     let entry = library
@@ -55,26 +65,33 @@ fn instrument_bitcode(
         ))
     })?;
     let instrumented =
-        air::instrument::instrument_trace(bitcode, function, stage, invocation, capacity, reserved)
+        air::instrument::instrument_trace(bitcode, function, stage, scope, capacity, reserved)
             .map_err(|error| {
                 Error::Metal(format!("Metal shader trace instrumentation: {error}"))
             })?;
     let updated = replace_bitcode(data, function, &instrumented.bitcode)
         .map_err(|error| Error::Metal(format!("Metal metallib rewriting: {error}")))?;
-    Ok((updated, instrumented.buffer_index, instrumented.points))
+    Ok(AirTrace {
+        bitcode: updated,
+        buffer_index: instrumented.buffer_index,
+        points: instrumented.points,
+        buffer_bytes: instrumented.buffer_bytes,
+        counter_offset: instrumented.counter_offset,
+    })
 }
 
 pub fn plan(
     capture: &Capture,
     frame: u32,
     event: u32,
-    invocation: Invocation,
+    scope: impl Into<TraceScope>,
     capacity: u32,
 ) -> Result<TracePlan, Error> {
+    let scope = scope.into();
     if capacity == 0 || capacity > MAX_CAPACITY {
         return Err(invalid_capacity(capacity));
     }
-    let stage = invocation.stage();
+    let stage = scope.stage();
     if !matches!(
         stage,
         TraceStage::Vertex
@@ -120,7 +137,7 @@ pub fn plan(
             &msl::TraceConfig {
                 function: function.name.clone(),
                 stage,
-                invocation,
+                scope,
                 capacity,
                 reserved_buffers: reserved.iter().copied().collect(),
             },
@@ -131,9 +148,11 @@ pub fn plan(
             pipeline,
             shader: function_id,
             stage,
-            invocation,
+            scope,
             capacity,
             buffer_index: instrumented.buffer_index,
+            buffer_bytes: instrumented.buffer_bytes,
+            counter_offset: instrumented.counter_offset,
             event,
             instrumented: InstrumentedShader::Source(instrumented.source),
             points: instrumented.points,
@@ -141,11 +160,11 @@ pub fn plan(
         });
     }
     let reserved: Vec<u32> = reserved.into_iter().collect();
-    let (metallib, buffer_index, points) = instrument_bitcode(
+    let traced = instrument_bitcode(
         &library.data,
         &function.name,
         stage,
-        invocation,
+        scope,
         capacity,
         &reserved,
     )?;
@@ -153,12 +172,14 @@ pub fn plan(
         pipeline,
         shader: function_id,
         stage,
-        invocation,
+        scope,
         capacity,
-        buffer_index,
+        buffer_index: traced.buffer_index,
+        buffer_bytes: traced.buffer_bytes,
+        counter_offset: traced.counter_offset,
         event,
-        instrumented: InstrumentedShader::Metallib(metallib),
-        points,
+        instrumented: InstrumentedShader::Metallib(traced.bitcode),
+        points: traced.points,
         indirect,
     })
 }
@@ -167,11 +188,11 @@ pub fn trace(
     capture: &Capture,
     frame: u32,
     event: u32,
-    invocation: Invocation,
+    scope: impl Into<TraceScope>,
     validate: bool,
     capacity: u32,
 ) -> Result<Trace, Error> {
-    let plan = plan(capture, frame, event, invocation, capacity)?;
+    let plan = plan(capture, frame, event, scope, capacity)?;
     if validate {
         let report = crate::validation::validate_frame(capture, frame, None);
         if report.errors > 0 {
@@ -191,7 +212,7 @@ pub fn trace(
         shader_object: false,
         stage: plan.stage,
         group: None,
-        scope: TraceScope::Invocation(plan.invocation),
+        scope: plan.scope,
         points: plan.points,
         records,
         capacity: plan.capacity,

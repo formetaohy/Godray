@@ -4571,6 +4571,9 @@ impl Scene {
                 vk::QueryType::PIPELINE_STATISTICS
             }
             lampas_model::vulkan::QueryKind::Timestamp => vk::QueryType::TIMESTAMP,
+            lampas_model::vulkan::QueryKind::TimeElapsed => {
+                vk::QueryType::from_raw(lampas_model::vulkan::QUERY_TYPE_TIME_ELAPSED_QCOM as i32)
+            }
             lampas_model::vulkan::QueryKind::TransformFeedback => {
                 vk::QueryType::TRANSFORM_FEEDBACK_STREAM_EXT
             }
@@ -4584,11 +4587,47 @@ impl Scene {
                 return Ok(());
             }
             lampas_model::vulkan::QueryKind::Performance => {
-                warnings.push(format!(
-                    "query pool #{id} holds performance counters, which replay cannot record without the profiling lock, so replay skips its queries",
-                    id = id.raw()
-                ));
-                self.query_pools.insert(id, None);
+                if !context.performance_query_supported() {
+                    warnings.push(format!(
+                        "query pool #{id} holds performance counters, but the replay device does not expose VK_KHR_performance_query profiling lock commands, so replay skips its queries",
+                        id = id.raw()
+                    ));
+                    self.query_pools.insert(id, None);
+                    return Ok(());
+                }
+                let Some(family) = pool.performance_queue_family else {
+                    warnings.push(format!(
+                        "query pool #{id} holds performance counters but capture recorded no queue family for them, so replay skips its queries",
+                        id = id.raw()
+                    ));
+                    self.query_pools.insert(id, None);
+                    return Ok(());
+                };
+                let indices: Vec<u32> = pool
+                    .performance_counters
+                    .iter()
+                    .map(|counter| counter.index)
+                    .collect();
+                if indices.is_empty() {
+                    warnings.push(format!(
+                        "query pool #{id} holds performance counters but capture recorded no counter indices, so replay skips its queries",
+                        id = id.raw()
+                    ));
+                    self.query_pools.insert(id, None);
+                    return Ok(());
+                }
+                let mut performance = vk::QueryPoolPerformanceCreateInfoKHR::default()
+                    .queue_family_index(family)
+                    .counter_indices(&indices);
+                let info = vk::QueryPoolCreateInfo::default()
+                    .flags(vk::QueryPoolCreateFlags::from_raw(pool.flags))
+                    .query_type(vk::QueryType::PERFORMANCE_QUERY_KHR)
+                    .query_count(pool.count)
+                    .push_next(&mut performance);
+                let handle = check("vkCreateQueryPool", unsafe {
+                    context.device.create_query_pool(&info, None)
+                })?;
+                self.query_pools.insert(id, Some(handle));
                 return Ok(());
             }
         };

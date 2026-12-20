@@ -151,6 +151,7 @@ impl Timing {
                 }
                 QueryKind::Occlusion
                 | QueryKind::PipelineStatistics
+                | QueryKind::TimeElapsed
                 | QueryKind::TransformFeedback
                 | QueryKind::Performance
                 | QueryKind::VideoEncodeFeedback

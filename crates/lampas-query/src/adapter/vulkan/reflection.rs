@@ -4,8 +4,8 @@ use lampas_model::vulkan::{Object, SHADER_CODE_TYPE_SPIRV, ShaderObject};
 use lampas_shader::{ArrayShape, Binding, Reflection};
 
 use crate::reflection::{
-    BindingReflection, EntryReflection, HeapBindingReflection, PushConstantReflection,
-    ShaderReflection, TypeReflection,
+    BindingReflection, ConstantDataReflection, EntryReflection, HeapBindingReflection,
+    PushConstantReflection, ShaderReflection, TypeReflection,
 };
 
 pub fn words_of_object(object: &ShaderObject) -> Option<Vec<u32>> {
@@ -224,7 +224,20 @@ pub(crate) fn convert_reflection(label: String, reflection: Reflection) -> Shade
         heap_bindings,
         push_constants,
         types: reflection.types.iter().map(convert_type).collect(),
-        features: Vec::new(),
+        features: reflection.features.clone(),
+        constant_data: reflection
+            .constant_data
+            .iter()
+            .map(|constant| ConstantDataReflection {
+                id: constant.id,
+                name: constant.name.clone(),
+                specialization: constant.specialization,
+                element_bits: constant.element_bits,
+                elements: constant.elements,
+                utf8: constant.utf8,
+                text: constant.text.clone(),
+            })
+            .collect(),
         issue: None,
     }
 }
@@ -252,6 +265,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                             push_constants: Vec::new(),
                             types: Vec::new(),
                             features: Vec::new(),
+                            constant_data: Vec::new(),
                             issue: Some("shader object code is not SPIR-V".to_owned()),
                         });
                         continue;
@@ -272,6 +286,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                 push_constants: Vec::new(),
                 types: Vec::new(),
                 features: Vec::new(),
+                constant_data: Vec::new(),
                 issue: Some(error.to_string()),
             }),
         }
@@ -304,6 +319,8 @@ mod tests {
             heap_complete: true,
             push_constant_bytes: 0,
             push_constant_blocks: Vec::new(),
+            features: Vec::new(),
+            constant_data: Vec::new(),
             types: vec![
                 ReflectedType::CooperativeMatrix {
                     component: Some(scalar),
@@ -347,5 +364,46 @@ mod tests {
         assert!(vector.dynamic);
         assert_eq!(vector.components, None);
         assert_eq!(vector.bytes, None);
+    }
+
+    #[test]
+    fn shader_extensions_surface_features_and_constant_data() {
+        let reflection = Reflection {
+            entry_points: Vec::new(),
+            bindings: Vec::new(),
+            heap_bindings: Vec::new(),
+            heap_complete: true,
+            push_constant_bytes: 0,
+            push_constant_blocks: Vec::new(),
+            types: Vec::new(),
+            features: vec![
+                "AbortKHR".to_owned(),
+                "ConstantDataKHR".to_owned(),
+                "SplitBarrierEXT".to_owned(),
+            ],
+            constant_data: vec![lampas_shader::ConstantData {
+                id: 10,
+                name: Some("greeting".to_owned()),
+                specialization: false,
+                element_bits: 8,
+                elements: 6,
+                utf8: true,
+                text: Some("hello".to_owned()),
+            }],
+        };
+        let shader = convert_reflection("shader:1".to_owned(), reflection);
+        assert_eq!(shader.features.len(), 3);
+        assert_eq!(shader.constant_data.len(), 1);
+        assert_eq!(shader.constant_data[0].text.as_deref(), Some("hello"));
+        let view = crate::view::ShaderReflectionView::from(&shader);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["constant_data"][0]["text"], "hello");
+        assert_eq!(json["constant_data"][0]["utf8"], true);
+        let text = crate::reflection::reflection_text(std::slice::from_ref(&shader));
+        assert!(text.contains("feature shader:1 name=AbortKHR"), "{text}");
+        assert!(
+            text.contains("constantData shader:1 id=10 elementBits=8 elements=6 utf8=1 name=greeting text=hello"),
+            "{text}"
+        );
     }
 }

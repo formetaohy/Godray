@@ -147,6 +147,7 @@ fn submit(
         waits,
         signals,
         fence: ObjectId::NONE,
+        counter_pass_index: None,
     }));
 }
 
@@ -675,6 +676,7 @@ fn frame_frontier_orders_synchronized_waits_signals_and_ownership() {
         waits: Vec::new(),
         signals: vec![signal(semaphore())],
         fence: ObjectId::NONE,
+        counter_pass_index: None,
     }));
     submit(
         &mut capture,

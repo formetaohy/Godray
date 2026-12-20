@@ -454,6 +454,22 @@ fn detail_reports_compression_controls_usage2_and_device_extension_properties() 
             reordering_hint: 1,
             max_shader_binding_table_record_index: Some(4096),
         }),
+        shader_split_barrier: Some(lampas_model::vulkan::ShaderSplitBarrierProperties {
+            reserved_shared_memory: 128,
+        }),
+        shader_abort: Some(lampas_model::vulkan::ShaderAbortProperties {
+            max_message_size: 2048,
+        }),
+        ycbcr_image_mipmap_formats: vec![lampas_model::vulkan::YcbcrImageMipmapFormat {
+            format: 1000156000,
+            image_type: 1,
+            tiling: 0,
+            usage: 0x10,
+            flags: 0,
+            multi_level_views: true,
+            multi_level_ycbcr_conversion: false,
+            precise_level_dimensions: false,
+        }],
     });
     let frame = Frame::build(&capture, 0).unwrap();
     let text = summary(&capture, Path::new("capture.lcap"), &frame);
@@ -467,6 +483,15 @@ fn detail_reports_compression_controls_usage2_and_device_extension_properties() 
         text.contains("rayTracingInvocationReorder hint=REORDER maxSbtRecordIndex=4096\n"),
         "{text}"
     );
+    assert!(
+        text.contains("shaderSplitBarrier reservedSharedMemory=128\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("shaderAbort maxAbortMessageSize=2048\n"),
+        "{text}"
+    );
+    assert!(text.contains("ycbcrImageMipmaps format="), "{text}");
 }
 
 #[test]
@@ -554,6 +579,7 @@ fn multi_device_capture_attributes_resources_and_submissions() {
             waits: Vec::new(),
             signals: Vec::new(),
             fence: ObjectId::NONE,
+            counter_pass_index: None,
         }));
     }
     let text = submissions(&capture, 0);

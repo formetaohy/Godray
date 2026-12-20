@@ -945,11 +945,6 @@ pub(crate) fn dispatch(
                         || primitive.is_some()
                         || invocation_index.is_some()
                         || tess_coord.is_some();
-                    if values_requested && workgroup.is_some() {
-                        return Err(Error::ShaderInstrumentationSelection(
-                            "Metal shader trace does not support workgroup scope",
-                        ));
-                    }
                     if values_requested
                         && (*records == 0 || *records > lampas_shader::trace::MAX_CAPACITY)
                     {
@@ -958,8 +953,9 @@ pub(crate) fn dispatch(
                         });
                     }
                     let selection = if values_requested {
-                        Some(crate::trace_invocation(
+                        Some(crate::trace_scope(
                             *stage,
+                            workgroup.as_deref(),
                             pixel.as_deref(),
                             *vertex,
                             *instance,
@@ -1142,13 +1138,9 @@ pub(crate) fn dispatch(
                 });
             }
             metal_trace_stage(*stage, "shader trace")?;
-            if workgroup.is_some() {
-                return Err(Error::ShaderTraceSelection(
-                    "Metal shader trace does not support workgroup scope",
-                ));
-            }
-            let invocation = crate::trace_invocation(
+            let scope = crate::trace_scope(
                 *stage,
+                workgroup.as_deref(),
                 pixel.as_deref(),
                 *vertex,
                 *instance,
@@ -1176,7 +1168,7 @@ pub(crate) fn dispatch(
                 None
             };
             let trace =
-                lampas_metal::trace::trace(&data, index, *event, invocation, *validate, *records)?;
+                lampas_metal::trace::trace(&data, index, *event, scope, *validate, *records)?;
             let view = lampas_query::view::ShaderTraceView::from_trace(&trace)
                 .with_validation(validation.as_ref().map(|validation| {
                     lampas_query::view::ValidationView {

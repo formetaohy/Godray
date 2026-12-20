@@ -857,6 +857,7 @@ mod tests {
             waits: Vec::new(),
             signals: Vec::new(),
             fence: ObjectId::NONE,
+            counter_pass_index: None,
         }));
         let scan = FrameScan::load(&capture, 0).unwrap();
         assert!(scan.recordings().contains(&1));

@@ -170,6 +170,13 @@ fn scan_submit_captures(
                 ),
             }
         }
+        let perf = unsafe {
+            crate::ffi::chain_find::<vk::PerformanceQuerySubmitInfoKHR<'_>>(
+                submit.p_next,
+                vk::StructureType::PERFORMANCE_QUERY_SUBMIT_INFO_KHR.as_raw(),
+            )
+        };
+        let counter_pass_index = perf.map(|pointer| unsafe { (*pointer).counter_pass_index });
         let timeline = timeline_values(submit);
         let waits = binary_signals(
             submit.wait_semaphore_count,
@@ -191,6 +198,7 @@ fn scan_submit_captures(
             waits,
             signals,
             kind,
+            counter_pass_index,
         });
     }
     captures
@@ -199,6 +207,13 @@ fn scan_submit_captures(
 fn scan_semaphore_captures(submits: &[vk::SubmitInfo2<'_>]) -> Vec<SubmitCapture> {
     let mut captures = Vec::with_capacity(submits.len());
     for submit in submits {
+        let perf = unsafe {
+            crate::ffi::chain_find::<vk::PerformanceQuerySubmitInfoKHR<'_>>(
+                submit.p_next,
+                vk::StructureType::PERFORMANCE_QUERY_SUBMIT_INFO_KHR.as_raw(),
+            )
+        };
+        let counter_pass_index = perf.map(|pointer| unsafe { (*pointer).counter_pass_index });
         let mut recordings = Vec::new();
         let mut command_buffer_masks = Vec::new();
         if !submit.p_command_buffer_infos.is_null() {
@@ -237,6 +252,7 @@ fn scan_semaphore_captures(submits: &[vk::SubmitInfo2<'_>]) -> Vec<SubmitCapture
             waits,
             signals,
             kind: lampas_model::vulkan::SubmissionKind::Submit2,
+            counter_pass_index,
         });
     }
     captures

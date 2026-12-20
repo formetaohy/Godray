@@ -578,6 +578,7 @@ fn vulkan_stack_reports_command_and_resource_module_offsets() {
                 waits: Vec::new(),
                 signals: Vec::new(),
                 fence: lampas_core::ObjectId::NONE,
+                counter_pass_index: None,
             })
             .encode()
             .unwrap(),
@@ -700,6 +701,9 @@ fn vulkan_extension_summary_pipelines_and_instrumentation_commands_report_captur
                 external_compute_queue: None,
                 shader_tile_image: None,
                 ray_tracing_invocation_reorder: None,
+                shader_split_barrier: None,
+                shader_abort: None,
+                ycbcr_image_mipmap_formats: Vec::new(),
             }),
         ),
         (

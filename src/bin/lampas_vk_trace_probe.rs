@@ -150,6 +150,13 @@ fn find_physical(
     Err("trace unsupported: no physical device exposes graphics presentation".to_owned())
 }
 
+#[repr(C)]
+struct ExtensionFeature {
+    s_type: i32,
+    p_next: *mut std::ffi::c_void,
+    enabled: u32,
+}
+
 fn run() -> Result<(), String> {
     let window = Window::create()?;
     let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;
@@ -178,10 +185,88 @@ fn run() -> Result<(), String> {
     let queue_create = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(found.queue_family)
         .queue_priorities(&priorities)];
-    let device_extensions = [ash::khr::swapchain::NAME.as_ptr()];
-    let device_create = vk::DeviceCreateInfo::default()
-        .queue_create_infos(&queue_create)
-        .enabled_extension_names(&device_extensions);
+    let properties = unsafe { instance.enumerate_device_extension_properties(found.physical) }
+        .map_err(|error| format!("device extensions: {error}"))?;
+    let has_extension = |name: &std::ffi::CStr| {
+        properties
+            .iter()
+            .any(|property| property.extension_name_as_c_str() == Ok(name))
+    };
+    let split_barrier_available = has_extension(c"VK_EXT_shader_split_barrier");
+    let constant_data_available = has_extension(c"VK_KHR_shader_constant_data");
+    let shader_abort_available = has_extension(c"VK_KHR_shader_abort")
+        && has_extension(c"VK_KHR_device_fault")
+        && constant_data_available;
+    let mut split_barrier = ExtensionFeature {
+        s_type: 1_000_305_000,
+        p_next: std::ptr::null_mut(),
+        enabled: 0,
+    };
+    let mut constant_data = ExtensionFeature {
+        s_type: 1_000_231_000,
+        p_next: std::ptr::null_mut(),
+        enabled: 0,
+    };
+    let mut shader_abort = ExtensionFeature {
+        s_type: 1_000_233_000,
+        p_next: std::ptr::null_mut(),
+        enabled: 0,
+    };
+    let prepend = |tail: *mut std::ffi::c_void, feature: *mut ExtensionFeature| unsafe {
+        (*feature).p_next = tail;
+        feature.cast::<std::ffi::c_void>()
+    };
+    let mut query_tail: *mut std::ffi::c_void = std::ptr::null_mut();
+    if split_barrier_available {
+        query_tail = prepend(query_tail, &mut split_barrier);
+    }
+    if constant_data_available {
+        query_tail = prepend(query_tail, &mut constant_data);
+    }
+    if shader_abort_available {
+        query_tail = prepend(query_tail, &mut shader_abort);
+    }
+    let mut features2 = vk::PhysicalDeviceFeatures2 {
+        p_next: query_tail,
+        ..Default::default()
+    };
+    unsafe { instance.get_physical_device_features2(found.physical, &mut features2) };
+    let split_barrier_enabled = split_barrier_available && split_barrier.enabled != 0;
+    let constant_data_enabled = constant_data_available && constant_data.enabled != 0;
+    let shader_abort_enabled = shader_abort_available && shader_abort.enabled != 0;
+    if !split_barrier_enabled || !constant_data_enabled {
+        return Err(
+            "trace unsupported: missing VK_EXT_shader_split_barrier or VK_KHR_shader_constant_data features"
+                .to_owned(),
+        );
+    }
+    split_barrier.p_next = std::ptr::null_mut();
+    split_barrier.enabled = 1;
+    constant_data.p_next = std::ptr::null_mut();
+    constant_data.enabled = 1;
+    shader_abort.p_next = std::ptr::null_mut();
+    shader_abort.enabled = 1;
+    let mut device_extensions = vec![ash::khr::swapchain::NAME.as_ptr()];
+    let mut feature_tail: *mut std::ffi::c_void = std::ptr::null_mut();
+    if split_barrier_enabled {
+        feature_tail = prepend(feature_tail, &mut split_barrier);
+        device_extensions.push(c"VK_EXT_shader_split_barrier".as_ptr());
+    }
+    if constant_data_enabled {
+        feature_tail = prepend(feature_tail, &mut constant_data);
+        device_extensions.push(c"VK_KHR_shader_constant_data".as_ptr());
+    }
+    if shader_abort_enabled {
+        feature_tail = prepend(feature_tail, &mut shader_abort);
+        device_extensions.push(c"VK_KHR_device_fault".as_ptr());
+        device_extensions.push(c"VK_KHR_shader_abort".as_ptr());
+    }
+    let device_create = vk::DeviceCreateInfo {
+        p_next: feature_tail,
+        ..Default::default()
+    }
+    .queue_create_infos(&queue_create)
+    .enabled_extension_names(&device_extensions);
     let device = unsafe { instance.create_device(found.physical, &device_create, None) }
         .map_err(|error| format!("vkCreateDevice: {error}"))?;
     let queue = unsafe { device.get_device_queue(found.queue_family, 0) };

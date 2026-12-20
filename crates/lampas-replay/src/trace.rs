@@ -64,7 +64,13 @@ pub fn trace(
                 spec_id: instrumented.spec_id,
                 patch: target.patch,
             }],
-            size: (u64::from(capacity) + 1) * u64::from(trace::RECORD_BYTES),
+            size: (u64::from(capacity)
+                + if matches!(scope, TraceScope::Workgroup { .. }) {
+                    2
+                } else {
+                    1
+                })
+                * u64::from(trace::RECORD_BYTES),
             mesh_output: None,
             task_output: None,
             slots: 0,
@@ -72,7 +78,7 @@ pub fn trace(
             fill: Some(0xFF),
             prefill: match scope {
                 TraceScope::Workgroup { .. } => vec![(
-                    u64::from(capacity) * u64::from(trace::RECORD_BYTES) + 4,
+                    u64::from(capacity + 1) * u64::from(trace::RECORD_BYTES),
                     vec![0u8; 4],
                 )],
                 TraceScope::Invocation(_) => Vec::new(),

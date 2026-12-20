@@ -64,6 +64,17 @@ pub struct TypeReflection {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConstantDataReflection {
+    pub id: u32,
+    pub name: Option<String>,
+    pub specialization: bool,
+    pub element_bits: u32,
+    pub elements: u32,
+    pub utf8: bool,
+    pub text: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShaderReflection {
     pub label: String,
     pub stage: Option<String>,
@@ -74,6 +85,7 @@ pub struct ShaderReflection {
     pub push_constants: Vec<PushConstantReflection>,
     pub types: Vec<TypeReflection>,
     pub features: Vec<String>,
+    pub constant_data: Vec<ConstantDataReflection>,
     pub issue: Option<String>,
 }
 
@@ -258,6 +270,27 @@ pub fn reflection_text(shaders: &[ShaderReflection]) -> String {
         }
         for feature in &shader.features {
             let _ = writeln!(out, "feature {} name={}", shader.label, quote(feature));
+        }
+        for constant in &shader.constant_data {
+            let _ = write!(
+                out,
+                "constantData {} id={} elementBits={} elements={} utf8={}",
+                shader.label,
+                constant.id,
+                constant.element_bits,
+                constant.elements,
+                u8::from(constant.utf8)
+            );
+            if constant.specialization {
+                out.push_str(" specialization=1");
+            }
+            if let Some(name) = &constant.name {
+                let _ = write!(out, " name={}", quote(name));
+            }
+            if let Some(text) = &constant.text {
+                let _ = write!(out, " text={}", quote(text));
+            }
+            out.push('\n');
         }
     }
     out

@@ -427,6 +427,7 @@ pub struct Submission {
     pub waits: Vec<SemaphoreSignal>,
     pub signals: Vec<SemaphoreSignal>,
     pub fence: ObjectId,
+    pub counter_pass_index: Option<u32>,
 }
 
 impl Submission {
@@ -460,21 +461,44 @@ impl Submission {
             Ok(())
         })?;
         writer.u32(self.fence.raw());
+        match self.counter_pass_index {
+            Some(index) => {
+                writer.bool(true);
+                writer.u32(index);
+            }
+            None => writer.bool(false),
+        }
         Ok(())
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let sequence = reader.u64()?;
+        let queue = reader.u32()?;
+        let frame_index = reader.u32()?;
+        let descriptor_sequence = reader.u64()?;
+        let kind = SubmissionKind::decode(reader)?;
+        let command_buffers = get_vec(reader, Recording::decode)?;
+        let command_buffer_device_masks = get_vec(reader, |reader| Ok(reader.u32()?))?;
+        let waits = get_vec(reader, SemaphoreSignal::decode)?;
+        let signals = get_vec(reader, SemaphoreSignal::decode)?;
+        let fence = ObjectId::from_raw(reader.u32()?);
+        let counter_pass_index = if reader.bool()? {
+            Some(reader.u32()?)
+        } else {
+            None
+        };
         Ok(Self {
-            sequence: reader.u64()?,
-            queue: reader.u32()?,
-            frame_index: reader.u32()?,
-            descriptor_sequence: reader.u64()?,
-            kind: SubmissionKind::decode(reader)?,
-            command_buffers: get_vec(reader, Recording::decode)?,
-            command_buffer_device_masks: get_vec(reader, |reader| Ok(reader.u32()?))?,
-            waits: get_vec(reader, SemaphoreSignal::decode)?,
-            signals: get_vec(reader, SemaphoreSignal::decode)?,
-            fence: ObjectId::from_raw(reader.u32()?),
+            sequence,
+            queue,
+            frame_index,
+            descriptor_sequence,
+            kind,
+            command_buffers,
+            command_buffer_device_masks,
+            waits,
+            signals,
+            fence,
+            counter_pass_index,
         })
     }
 }

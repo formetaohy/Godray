@@ -454,8 +454,20 @@ pub fn profile_frame(
     let data = replayer.profile_data.take().ok_or_else(|| {
         Error::ProfileUnsupported("profiling was not requested for this replay".to_owned())
     })?;
+    let mut profile = profile_report(&model, data);
+    if options.profile_counters {
+        for warning in &replayer.warnings {
+            if (warning.contains("performance query")
+                || warning.contains("performance counters")
+                || warning.contains("VK_KHR_performance_query"))
+                && !profile.diagnostics.contains(warning)
+            {
+                profile.diagnostics.push(warning.clone());
+            }
+        }
+    }
     let validation = validation_report(&replayer.federation);
-    Ok((profile_report(&model, data), validation))
+    Ok((profile, validation))
 }
 
 pub fn execute_instrumented(
@@ -656,10 +668,40 @@ fn execute_core_with(
         )?,
     };
     trace("plan custom border colors");
-    crate::bordercolor::plan_private(&federation, capture);
-    trace("create scene");
     let mut warnings = capture.warnings.clone();
     warnings.extend(federation.warnings.iter().cloned());
+    let mut performance_query_locks = Vec::new();
+    for entry in capture.objects.iter() {
+        let Object::QueryPool(pool) = &entry.object else {
+            continue;
+        };
+        if pool.kind != lampas_model::vulkan::QueryKind::Performance
+            || pool.performance_queue_family.is_none()
+            || pool.performance_counters.is_empty()
+        {
+            continue;
+        }
+        let realm = federation.realm_of(capture, entry.id)?;
+        if federation.realm(realm).performance_query_supported()
+            && !performance_query_locks
+                .iter()
+                .any(|lock: &(usize, crate::realm::ProfilingLock)| lock.0 == realm)
+        {
+            match federation.realm(realm).acquire_profiling_lock() {
+                Ok(Some(lock)) => performance_query_locks.push((realm, lock)),
+                Ok(None) => {}
+                Err(error) => {
+                    federation.realm(realm).block_performance_query();
+                    warnings.push(format!(
+                        "the replay device could not acquire the VK_KHR_performance_query profiling lock ({error}), so replay skips performance query pools and their commands while profile --counters still reports the captured counter results"
+                    ));
+                }
+            }
+        }
+    }
+    let _performance_query_locks = performance_query_locks;
+    crate::bordercolor::plan_private(&federation, capture);
+    trace("create scene");
     let mut scene = Scene::create(&federation, capture, frame, &mut warnings)?;
     for entry in capture.objects.iter() {
         if !matches!(entry.object, Object::Buffer(_)) {
@@ -10416,6 +10458,7 @@ impl Replayer {
             }
         }
         let mut profile_samples = Vec::new();
+        let mut profile_diagnostics = Vec::new();
         let mut profiling = false;
         for (realm_index, profiler) in std::mem::take(&mut self.profilers).into_iter().enumerate() {
             let Some(profiler) = profiler else {
@@ -10424,6 +10467,11 @@ impl Replayer {
             profiling = true;
             let data = profiler.finish(&self.federation.realm(realm_index).device)?;
             profile_samples.extend(data.samples);
+            for diagnostic in data.diagnostics {
+                if !profile_diagnostics.contains(&diagnostic) {
+                    profile_diagnostics.push(diagnostic);
+                }
+            }
         }
         if profiling {
             profile_samples.sort_by_key(|sample| sample.event);
@@ -10432,7 +10480,7 @@ impl Replayer {
             self.profile_data = Some(crate::profile::ProfileData {
                 samples: profile_samples,
                 captured,
-                diagnostics: Vec::new(),
+                diagnostics: profile_diagnostics,
             });
         }
         for item in recorded.into_iter().flatten() {
@@ -10953,7 +11001,7 @@ impl Replayer {
         }
         if comparison.not_reproducible > 0 {
             self.warnings.push(format!(
-                "{} captured query value(s) belong to timestamp, performance or vendor counter pools, whose readings replay cannot reproduce on another device, so replay reported them without comparing them",
+                "{} captured query value(s) belong to timestamp, elapsed timer, performance or vendor counter pools, whose readings replay cannot reproduce on another device, so replay reported them without comparing them",
                 comparison.not_reproducible
             ));
         }
@@ -10969,6 +11017,7 @@ impl Replayer {
                 QueryProvenance::Compared
             }
             lampas_model::vulkan::QueryKind::Timestamp
+            | lampas_model::vulkan::QueryKind::TimeElapsed
             | lampas_model::vulkan::QueryKind::Performance
             | lampas_model::vulkan::QueryKind::VideoEncodeFeedback
             | lampas_model::vulkan::QueryKind::Other => QueryProvenance::NotReproducible,
@@ -11063,6 +11112,14 @@ impl Replayer {
         let (local_waits, local_signals) =
             self.local_semaphores(capture, item.realm, waits, &submission.signals)?;
         let queue = self.federation.realm(item.realm).queue(submission.queue)?;
+        let counter_pass_index = submission.counter_pass_index.filter(|_| {
+            self.federation
+                .realm(item.realm)
+                .performance_query_supported()
+        });
+        if counter_pass_index.is_some() {
+            self.federation.wait_idle()?;
+        }
         self.signal_leading(item.realm, queue, &item.leading)?;
         let injected = self.upload_wait(item.realm);
         let result = match submission.kind {
@@ -11093,10 +11150,16 @@ impl Replayer {
                             .device_mask(submission.command_buffer_device_mask(index))
                     })
                     .collect();
-                let info = vk::SubmitInfo2::default()
+                let mut performance = counter_pass_index.map(|index| {
+                    vk::PerformanceQuerySubmitInfoKHR::default().counter_pass_index(index)
+                });
+                let mut info = vk::SubmitInfo2::default()
                     .command_buffer_infos(&buffers)
                     .wait_semaphore_infos(&wait_infos)
                     .signal_semaphore_infos(&signal_infos);
+                if let Some(performance) = performance.as_mut() {
+                    info = info.push_next(performance);
+                }
                 unsafe {
                     self.federation.realm(item.realm).device.queue_submit2(
                         queue,
@@ -11168,6 +11231,12 @@ impl Replayer {
                 }
                 if device_group {
                     info = info.push_next(&mut device_group_info);
+                }
+                let mut performance = counter_pass_index.map(|index| {
+                    vk::PerformanceQuerySubmitInfoKHR::default().counter_pass_index(index)
+                });
+                if let Some(performance) = performance.as_mut() {
+                    info = info.push_next(performance);
                 }
                 unsafe {
                     self.federation.realm(item.realm).device.queue_submit(
@@ -14025,5 +14094,63 @@ mod tests {
         host.command = None;
         let error = edit_ordinal(&[host], 0, data, 1).unwrap_err();
         assert!(error.to_string().contains("no recorded command"), "{error}");
+    }
+
+    #[test]
+    fn captured_counters_merge_into_matching_profile_spans_and_report_diagnostics() {
+        use lampas_frame::counters::{CapturedCounterSample, CapturedCounters};
+        use lampas_model::profile::{CounterValue, ProfileKind, ProfileSpan};
+
+        let span = |event, kind, pass| ProfileSpan {
+            event,
+            kind,
+            depth: 0,
+            pass,
+            label: format!("event {event}"),
+            nanos: None,
+            counters: Vec::new(),
+        };
+        let mut spans = vec![
+            span(5, ProfileKind::Pass, Some(5)),
+            span(10, ProfileKind::Draw, Some(5)),
+            span(20, ProfileKind::Dispatch, None),
+        ];
+        let captured = CapturedCounters {
+            samples: vec![
+                CapturedCounterSample {
+                    begin_event: Some(8),
+                    end_event: Some(12),
+                    pass: Some(5),
+                    label: "draw range".to_owned(),
+                    counters: vec![CounterValue::named("a", 2), CounterValue::named("b", 3)],
+                },
+                CapturedCounterSample {
+                    begin_event: None,
+                    end_event: None,
+                    pass: Some(5),
+                    label: "pass bound".to_owned(),
+                    counters: vec![CounterValue::named("a", 4)],
+                },
+                CapturedCounterSample {
+                    begin_event: None,
+                    end_event: None,
+                    pass: Some(99),
+                    label: "orphan".to_owned(),
+                    counters: vec![CounterValue::named("a", 8)],
+                },
+            ],
+            diagnostics: vec!["first diagnostic".to_owned()],
+        };
+        let mut diagnostics = vec!["first diagnostic".to_owned()];
+        attach_captured_counters(&mut spans, &captured, &mut diagnostics);
+        assert_eq!(
+            spans[1].counters,
+            vec![CounterValue::named("a", 2), CounterValue::named("b", 3)]
+        );
+        assert_eq!(spans[0].counters, vec![CounterValue::named("a", 4)]);
+        assert!(spans[2].counters.is_empty());
+        assert_eq!(diagnostics.len(), 2);
+        assert_eq!(diagnostics[0], "first diagnostic");
+        assert!(diagnostics[1].contains("orphan"));
     }
 }

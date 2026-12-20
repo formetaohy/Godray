@@ -110,6 +110,7 @@ pub struct SubmitCapture {
     pub waits: Vec<SemaphoreSignal>,
     pub signals: Vec<SemaphoreSignal>,
     pub kind: SubmissionKind,
+    pub counter_pass_index: Option<u32>,
 }
 
 pub struct SubmitReserve {
@@ -929,6 +930,7 @@ impl Layer {
                 } else {
                     ObjectId::NONE
                 },
+                counter_pass_index: submit.counter_pass_index,
             }));
         }
         let ordered: Vec<u32> = recordings

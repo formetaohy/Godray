@@ -299,6 +299,7 @@ mod tests {
             waits,
             signals,
             fence: ObjectId::NONE,
+            counter_pass_index: None,
         }
     }
 

@@ -1105,11 +1105,6 @@ pub(crate) fn dispatch(
                         || primitive.is_some()
                         || invocation_index.is_some()
                         || tess_coord.is_some();
-                    if values_requested && workgroup.is_some() {
-                        return Err(d3d_error(
-                            "Direct3D 11 shader trace does not support workgroup scope",
-                        ));
-                    }
                     if values_requested
                         && (*records == 0 || *records > lampas_shader::trace::MAX_CAPACITY)
                     {
@@ -1118,8 +1113,9 @@ pub(crate) fn dispatch(
                         });
                     }
                     let selection = if values_requested {
-                        Some(crate::trace_invocation(
+                        Some(crate::trace_scope(
                             *stage,
+                            workgroup.as_deref(),
                             pixel.as_deref(),
                             *vertex,
                             *instance,
@@ -1144,7 +1140,7 @@ pub(crate) fn dispatch(
                                 index, *event, &report,
                             );
                         if let Some(selection) = selection {
-                            let trace = lampas_direct3d::windows::shader_trace_d3d11(
+                            let trace = lampas_direct3d::windows::shader_trace_scope_d3d11(
                                 &data,
                                 index,
                                 *event,
@@ -1163,7 +1159,7 @@ pub(crate) fn dispatch(
                         index, *event, &report,
                     );
                     if let Some(selection) = selection {
-                        let trace = lampas_direct3d::windows::shader_trace_d3d11(
+                        let trace = lampas_direct3d::windows::shader_trace_scope_d3d11(
                             &data,
                             index,
                             *event,
@@ -1268,13 +1264,9 @@ pub(crate) fn dispatch(
                     max: lampas_shader::trace::MAX_CAPACITY,
                 });
             }
-            if workgroup.is_some() {
-                return Err(d3d_error(
-                    "Direct3D 11 shader trace does not support workgroup scope",
-                ));
-            }
-            let invocation = crate::trace_invocation(
+            let scope = crate::trace_scope(
                 *stage,
+                workgroup.as_deref(),
                 pixel.as_deref(),
                 *vertex,
                 *instance,
@@ -1285,12 +1277,12 @@ pub(crate) fn dispatch(
             )?;
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
-            let trace = lampas_direct3d::windows::shader_trace_d3d11(
+            let trace = lampas_direct3d::windows::shader_trace_scope_d3d11(
                 &data,
                 index,
                 *event,
                 shader_stage,
-                invocation,
+                scope,
                 *validate,
                 *records,
             )?;

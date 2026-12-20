@@ -22,14 +22,17 @@ pub mod present_timing;
 pub mod push_bank;
 pub mod query;
 pub mod ray_tracing_invocation_reorder;
+pub mod shader_abort;
 pub mod shader_tile_image;
 pub mod sparse;
+pub mod split_barrier;
 pub mod state;
 pub mod state_override;
 pub mod stats;
 pub mod submit;
 pub mod tensor;
 pub mod video;
+pub mod ycbcr_image_mipmaps;
 
 pub use acceleration::{
     AddressPatch, ClusterBuild, ClusterInput, ExecutionLayout, PartitionedBuild, ResourceRange,
@@ -125,13 +128,15 @@ pub use present_timing::{
 };
 pub use push_bank::PushConstantBankProperties;
 pub use query::{
-    EventObject, FenceObject, PerformanceCounter, QueryCalibration, QueryClock, QueryKind,
-    QueryOrigin, QueryPool, QueryRange, QueryResult, QueryResultLayout, TimeDomain,
-    statistics_names,
+    EventObject, FenceObject, PerformanceCounter, QUERY_TYPE_TIME_ELAPSED_QCOM, QueryCalibration,
+    QueryClock, QueryKind, QueryOrigin, QueryPool, QueryRange, QueryResult, QueryResultLayout,
+    TimeDomain, statistics_names,
 };
 pub use ray_tracing_invocation_reorder::RayTracingInvocationReorderProperties;
+pub use shader_abort::ShaderAbortProperties;
 pub use shader_tile_image::ShaderTileImageProperties;
 pub use sparse::{SparseBufferMemory, SparseImageAspect, SparseImageMemory};
+pub use split_barrier::ShaderSplitBarrierProperties;
 pub use state::{
     CoarseSampleLocation, CoarseSampleOrder, ColorBlendAdvanced, ColorBlendAttachment,
     ColorBlendEquation, DynamicKind, DynamicState, SampleLocation, ShadingRatePalette,
@@ -155,3 +160,4 @@ pub use video::{
     VideoRateControlLayerCodec, VideoRateControlState, VideoReferenceSlot, VideoRgbConversion,
     VideoSession, VideoSessionParameters, VideoSessionParametersUpdate, VideoStdHeader,
 };
+pub use ycbcr_image_mipmaps::{YcbcrImageMipmapFormat, YcbcrImageMipmapsImageFormatPropertiesNv};

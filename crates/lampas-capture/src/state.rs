@@ -271,6 +271,9 @@ pub struct PhysicalDeviceData {
     pub shader_tile_image: Option<lampas_model::vulkan::ShaderTileImageProperties>,
     pub ray_tracing_invocation_reorder:
         Option<lampas_model::vulkan::RayTracingInvocationReorderProperties>,
+    pub shader_split_barrier: Option<lampas_model::vulkan::ShaderSplitBarrierProperties>,
+    pub shader_abort: Option<lampas_model::vulkan::ShaderAbortProperties>,
+    pub ycbcr_image_mipmap_formats: Vec<lampas_model::vulkan::YcbcrImageMipmapFormat>,
 }
 
 impl PhysicalDeviceData {
@@ -304,6 +307,9 @@ impl PhysicalDeviceData {
             external_compute_queue: None,
             shader_tile_image: None,
             ray_tracing_invocation_reorder: None,
+            shader_split_barrier: None,
+            shader_abort: None,
+            ycbcr_image_mipmap_formats: Vec::new(),
         }
     }
 
@@ -332,8 +338,41 @@ impl PhysicalDeviceData {
             external_compute_queue: self.external_compute_queue,
             shader_tile_image: self.shader_tile_image,
             ray_tracing_invocation_reorder: self.ray_tracing_invocation_reorder,
+            shader_split_barrier: self.shader_split_barrier,
+            shader_abort: self.shader_abort,
+            ycbcr_image_mipmap_formats: self.ycbcr_image_mipmap_formats.clone(),
         }
     }
+}
+
+pub fn record_ycbcr_image_mipmap_format(
+    physical_device: vk::PhysicalDevice,
+    entry: lampas_model::vulkan::YcbcrImageMipmapFormat,
+) {
+    update_physical_device_shared(physical_device, |data| {
+        let key = |candidate: &lampas_model::vulkan::YcbcrImageMipmapFormat| {
+            (
+                candidate.format,
+                candidate.image_type,
+                candidate.tiling,
+                candidate.usage,
+                candidate.flags,
+            )
+        };
+        if let Some(existing) = data
+            .ycbcr_image_mipmap_formats
+            .iter_mut()
+            .find(|candidate| key(candidate) == key(&entry))
+        {
+            if *existing == entry {
+                return false;
+            }
+            *existing = entry;
+            return true;
+        }
+        data.ycbcr_image_mipmap_formats.push(entry);
+        true
+    });
 }
 
 pub fn record_shader_instrumentation_metrics(

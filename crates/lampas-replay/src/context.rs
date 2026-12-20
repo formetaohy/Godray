@@ -240,6 +240,11 @@ pub type FnCmdNextSubpass2 = for<'a, 'b> unsafe extern "system" fn(
 );
 pub type FnCmdEndRenderPass2 =
     for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::SubpassEndInfo<'a>);
+pub type FnAcquireProfilingLock = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::AcquireProfilingLockInfoKHR<'a>,
+) -> vk::Result;
+pub type FnReleaseProfilingLock = unsafe extern "system" fn(vk::Device);
 
 pub struct OptionalCommands {
     pub bind_buffer_memory2: Option<vk::PFN_vkBindBufferMemory2>,
@@ -263,6 +268,8 @@ pub struct OptionalCommands {
     pub push_descriptor_set: Option<FnCmdPushDescriptorSet>,
     pub begin_query_indexed: Option<FnCmdBeginQueryIndexed>,
     pub end_query_indexed: Option<FnCmdEndQueryIndexed>,
+    pub acquire_profiling_lock: Option<FnAcquireProfilingLock>,
+    pub release_profiling_lock: Option<FnReleaseProfilingLock>,
     pub set_viewport_with_count: Option<FnCmdSetViewportWithCount>,
     pub set_scissor_with_count: Option<FnCmdSetScissorWithCount>,
     pub begin_conditional_rendering: Option<FnCmdBeginConditionalRendering>,

@@ -470,6 +470,9 @@ fn capture_merges_extension_properties_and_loads_shader_instrumentation_values()
         external_compute_queue: None,
         shader_tile_image: None,
         ray_tracing_invocation_reorder: None,
+        shader_split_barrier: None,
+        shader_abort: None,
+        ycbcr_image_mipmap_formats: Vec::new(),
     };
     let mut later = base.clone();
     later.push_constant_bank = None;

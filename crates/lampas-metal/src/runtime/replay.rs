@@ -1688,6 +1688,7 @@ struct ProbeSpec<'a> {
     buffer_index: u32,
     buffer_length: usize,
     buffer_fill: u8,
+    buffer_zero_offset: Option<usize>,
     event: u32,
     indirect: Option<crate::probe::IndirectTracePlan>,
     label: &'static str,
@@ -5361,6 +5362,17 @@ impl Replay {
         unsafe {
             std::ptr::write_bytes(pointer, spec.buffer_fill, length);
         }
+        if let Some(offset) = spec.buffer_zero_offset {
+            let end = offset.checked_add(4).filter(|end| *end <= length);
+            let Some(end) = end else {
+                return Err(metal(format!(
+                    "Metal {label} counter offset lies outside its output buffer"
+                )));
+            };
+            unsafe {
+                std::ptr::write_bytes(pointer.add(offset), 0, end - offset);
+            }
+        }
         *self.probe.borrow_mut() = Some(ProbeState {
             event: spec.event,
             pipeline: spec.pipeline,
@@ -5383,12 +5395,13 @@ impl Replay {
         capture: &file::Capture,
         plan: &crate::trace::TracePlan,
     ) -> Result<(), file::Error> {
-        let capacity = usize::try_from(plan.capacity)
-            .map_err(|_| metal("Metal shader trace capacity exceeds addressable memory"))?;
-        let length = capacity
-            .checked_add(2)
-            .and_then(|slots| slots.checked_mul(RECORD_BYTES as usize))
-            .ok_or_else(|| metal("Metal shader trace buffer size overflows address space"))?;
+        let length = usize::try_from(plan.buffer_bytes)
+            .map_err(|_| metal("Metal shader trace buffer size exceeds addressable memory"))?;
+        let counter_offset = plan
+            .counter_offset
+            .map(usize::try_from)
+            .transpose()
+            .map_err(|_| metal("Metal shader trace counter offset exceeds addressable memory"))?;
         self.prepare_probe(
             capture,
             ProbeSpec {
@@ -5399,6 +5412,7 @@ impl Replay {
                 buffer_index: plan.buffer_index,
                 buffer_length: length,
                 buffer_fill: 0xFF,
+                buffer_zero_offset: counter_offset,
                 event: plan.event,
                 indirect: plan.indirect,
                 label: "shader trace",
@@ -5425,6 +5439,7 @@ impl Replay {
                 buffer_index: plan.buffer_index,
                 buffer_length: length,
                 buffer_fill: 0x00,
+                buffer_zero_offset: None,
                 event: plan.event,
                 indirect: plan.indirect,
                 label: "shader instrumentation",
@@ -5456,6 +5471,7 @@ impl Replay {
                 buffer_index: plan.buffer_index,
                 buffer_length: length,
                 buffer_fill: 0,
+                buffer_zero_offset: None,
                 event: plan.event,
                 indirect: plan.indirect,
                 label: "shader access trace",
@@ -5486,6 +5502,7 @@ impl Replay {
                 buffer_index: plan.buffer_index,
                 buffer_length: length,
                 buffer_fill: 0,
+                buffer_zero_offset: None,
                 event: plan.event,
                 indirect: plan.indirect,
                 label: "shader messages",

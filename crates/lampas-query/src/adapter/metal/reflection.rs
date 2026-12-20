@@ -39,6 +39,7 @@ fn convert(
             push_constants: Vec::new(),
             types: Vec::new(),
             features: Vec::new(),
+            constant_data: Vec::new(),
             issue: Some(format!(
                 "Metal library {} is missing",
                 function.library.raw()
@@ -113,6 +114,7 @@ fn convert(
                 push_constants: Vec::new(),
                 types: Vec::new(),
                 features: Vec::new(),
+                constant_data: Vec::new(),
                 issue: None,
             }
         }
@@ -126,6 +128,7 @@ fn convert(
             push_constants: Vec::new(),
             types: Vec::new(),
             features: Vec::new(),
+            constant_data: Vec::new(),
             issue: Some(format!(
                 "Metal shader source has no entry function {}",
                 function.name
@@ -141,6 +144,7 @@ fn convert(
             push_constants: Vec::new(),
             types: Vec::new(),
             features: Vec::new(),
+            constant_data: Vec::new(),
             issue: Some(error.to_string()),
         },
     }

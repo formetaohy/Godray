@@ -116,6 +116,7 @@ fn vulkan_capture() -> VkCapture {
         waits: Vec::<SemaphoreSignal>::new(),
         signals: Vec::<SemaphoreSignal>::new(),
         fence: ObjectId::NONE,
+        counter_pass_index: None,
     }));
     capture
 }
@@ -183,6 +184,7 @@ fn vulkan_ownership_transfer_stage_mask_requires_use_all_stages_flag() {
             waits: Vec::<SemaphoreSignal>::new(),
             signals: Vec::<SemaphoreSignal>::new(),
             fence: ObjectId::NONE,
+            counter_pass_index: None,
         }));
         let frame = VkFrame::build(&capture, 0).unwrap();
         let report = lampas_query::adapter::vulkan::sync_report(&capture, &frame);
@@ -516,6 +518,7 @@ fn vulkan_sync_diagnoses_layout_mismatches_and_filters_timeline() {
         waits: Vec::<SemaphoreSignal>::new(),
         signals: Vec::<SemaphoreSignal>::new(),
         fence: ObjectId::NONE,
+        counter_pass_index: None,
     }));
     let frame = VkFrame::build(&capture, 0).unwrap();
     let report = lampas_query::adapter::vulkan::sync_report(&capture, &frame);
@@ -1046,6 +1049,7 @@ fn vulkan_event_split_barriers_diagnose_signaling_queues_and_closure() {
             waits: Vec::<SemaphoreSignal>::new(),
             signals: Vec::<SemaphoreSignal>::new(),
             fence: ObjectId::NONE,
+            counter_pass_index: None,
         }));
     }
     let frame = VkFrame::build(&capture, 0).unwrap();

@@ -936,6 +936,14 @@ pub(crate) fn dispatch(
             }
         }
         Command::Fault { capture, json } => {
+            if lampas_direct3d::dxdmp::is_dump_file(capture)? {
+                let dump = lampas_direct3d::dxdmp::parse_file(capture)?;
+                return Ok(Some(if *json {
+                    crate::views::json(&lampas_query::adapter::direct3d::dump_view(&dump))?
+                } else {
+                    lampas_query::adapter::direct3d::dump_text(&dump)
+                }));
+            }
             if !is_direct3d(capture)? {
                 return Ok(None);
             }

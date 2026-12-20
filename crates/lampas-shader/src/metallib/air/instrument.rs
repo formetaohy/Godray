@@ -1,8 +1,8 @@
 use crate::counts::Plan;
 use crate::error::{Error, Result};
 use crate::trace::{
-    Invocation, MAX_CAPACITY, PAYLOAD_WORD, RECORD_WORDS, ScalarKind, TraceMemory, TracePoint,
-    TraceStage,
+    BARRIER_TAG, Invocation, MAX_CAPACITY, PAYLOAD_WORD, RECORD_WORDS, ScalarKind, SubgroupOp,
+    SubgroupOperation, TraceAccess, TraceMemory, TracePoint, TraceRole, TraceScope, TraceStage,
 };
 
 use super::build::{BodyEditor, Code};
@@ -221,23 +221,74 @@ fn validate_stage(stage: TraceStage, label: &str) -> Result<()> {
     }
 }
 
-fn expect_invocation(stage: TraceStage, invocation: Invocation) -> Result<()> {
-    let matches = matches!(
-        (stage, invocation),
-        (TraceStage::Vertex, Invocation::Vertex { .. })
-            | (TraceStage::Fragment, Invocation::Fragment { .. })
-            | (TraceStage::Compute, Invocation::Compute { .. })
-            | (TraceStage::Object, Invocation::Object { .. })
-            | (TraceStage::Mesh, Invocation::Mesh { .. })
-            | (TraceStage::Tile, Invocation::Tile { .. })
-    );
-    if matches {
+fn expect_scope(stage: TraceStage, scope: TraceScope) -> Result<()> {
+    let valid = match scope {
+        TraceScope::Invocation(invocation) => matches!(
+            (stage, invocation),
+            (TraceStage::Vertex, Invocation::Vertex { .. })
+                | (TraceStage::Fragment, Invocation::Fragment { .. })
+                | (TraceStage::Compute, Invocation::Compute { .. })
+                | (TraceStage::Object, Invocation::Object { .. })
+                | (TraceStage::Mesh, Invocation::Mesh { .. })
+                | (TraceStage::Tile, Invocation::Tile { .. })
+        ),
+        TraceScope::Workgroup { .. } => stage == TraceStage::Compute,
+    };
+    if valid {
         Ok(())
     } else {
         Err(Error::MslUnsupported(
-            "shader trace invocation does not match its shader stage".to_owned(),
+            "shader trace scope does not match its shader stage".to_owned(),
         ))
     }
+}
+
+enum TraceAction {
+    Result(usize),
+    Store(usize),
+    Barrier,
+}
+
+fn pointer_address_space(module: &Module, body: &FunctionBody, id: u32) -> Option<u32> {
+    let ty = module.value_type(Some(body), id)?;
+    match module.types.get(ty as usize)? {
+        Type::Pointer { address_space } => Some(*address_space),
+        Type::TypedPointer { address_space, .. } => Some(*address_space),
+        _ => None,
+    }
+}
+
+fn air_subgroup_op(name: &str) -> Option<SubgroupOp> {
+    if !name.contains("simdgroup") && !name.starts_with("air.simd") {
+        return None;
+    }
+    Some(if name.contains("ballot") {
+        SubgroupOp::Ballot
+    } else if name.contains("broadcast") {
+        SubgroupOp::Broadcast
+    } else if name.contains("shuffle") {
+        SubgroupOp::Shuffle
+    } else if name.ends_with("_all") || name.contains("_all.") {
+        SubgroupOp::All
+    } else if name.ends_with("_any") || name.contains("_any.") {
+        SubgroupOp::Any
+    } else if name.contains("sum") || name.contains("add") {
+        SubgroupOp::Add
+    } else if name.contains("prod") || name.contains("mul") {
+        SubgroupOp::Mul
+    } else if name.contains("min") {
+        SubgroupOp::Min
+    } else if name.contains("max") {
+        SubgroupOp::Max
+    } else if name.contains("and") {
+        SubgroupOp::BitAnd
+    } else if name.contains("xor") {
+        SubgroupOp::BitXor
+    } else if name.contains("or") {
+        SubgroupOp::BitOr
+    } else {
+        SubgroupOp::Other
+    })
 }
 
 fn traceable_type(module: &Module, ty: u32) -> Option<(ScalarKind, u32, u32)> {
@@ -316,6 +367,8 @@ pub struct TraceInstrumented {
     pub points: Vec<TracePoint>,
     pub buffer_index: u32,
     pub capacity: u32,
+    pub buffer_bytes: u64,
+    pub counter_offset: Option<u64>,
 }
 
 struct PointWriter<'a> {
@@ -337,8 +390,10 @@ impl<'a> PointWriter<'a> {
         let word_id = i32_id(self.module, i64::from(word))?;
         let offset = code.binop(BinopKind::Add, self.i32_ty, self.base, word_id);
         let index = code.select(self.cond, offset, self.scratch, self.i32_ty);
+        let sentinel = i32_id(self.module, i32_value(u32::MAX))?;
+        let stored = code.select(self.cond, value, sentinel, self.i32_ty);
         let pointer = code.gep(self.i32_ty, self.ptr1, self.buffer_arg, &[index]);
-        code.store(value, pointer);
+        code.store(stored, pointer);
         Ok(())
     }
 
@@ -400,7 +455,7 @@ pub fn instrument_trace(
     bitcode: &[u8],
     function: &str,
     stage: TraceStage,
-    invocation: Invocation,
+    scope: TraceScope,
     capacity: u32,
     reserved_buffers: &[u32],
 ) -> Result<TraceInstrumented> {
@@ -411,7 +466,8 @@ pub fn instrument_trace(
         });
     }
     validate_stage(stage, "trace")?;
-    expect_invocation(stage, invocation)?;
+    expect_scope(stage, scope)?;
+    let workgroup_scope = scope.workgroup();
     let mut module = super::decode(bitcode)?;
     let parsed = interface::parse(&module);
     let entry = parsed
@@ -434,15 +490,22 @@ pub fn instrument_trace(
         })?
         .clone();
     let lines = super::instruction_lines(&module, &snapshot);
-    let builtins: &[(&str, &str)] = match stage {
-        TraceStage::Vertex => &[("air.vertex_id", "uint"), ("air.instance_id", "uint")],
-        TraceStage::Fragment => &[("air.position", "float4")],
+    let mut builtins: Vec<(&str, &str)> = match stage {
+        TraceStage::Vertex => vec![("air.vertex_id", "uint"), ("air.instance_id", "uint")],
+        TraceStage::Fragment => vec![("air.position", "float4")],
         TraceStage::Compute | TraceStage::Object | TraceStage::Mesh => {
-            &[("air.thread_position_in_grid", "uint3")]
+            vec![("air.thread_position_in_grid", "uint3")]
         }
-        TraceStage::Tile => &[("air.pixel_position_in_tile", "uint2")],
-        _ => &[],
+        TraceStage::Tile => vec![("air.pixel_position_in_tile", "uint2")],
+        _ => Vec::new(),
     };
+    if workgroup_scope.is_some() {
+        builtins.extend([
+            ("air.threadgroup_position_in_grid", "uint3"),
+            ("air.thread_index_in_threadgroup", "uint"),
+            ("air.thread_index_in_simdgroup", "uint"),
+        ]);
+    }
     let old_param_count = match module
         .types
         .get(module.globals[global_index].type_id as usize)
@@ -453,7 +516,7 @@ pub fn instrument_trace(
     let mut new_param_types: Vec<u32> = Vec::new();
     let mut builtin_param_indexes: Vec<u32> = Vec::new();
     let mut builtin_is_new: Vec<bool> = Vec::new();
-    for (kind, _) in builtins {
+    for (kind, _) in &builtins {
         if let Some(argument) = entry.arguments.iter().find(|arg| arg.kind == *kind) {
             builtin_param_indexes.push(argument.param_index);
             builtin_is_new.push(false);
@@ -471,11 +534,12 @@ pub fn instrument_trace(
                 element: element_ty,
                 scalable: false,
             }),
-            "air.thread_position_in_grid" => module.ensure_type(Type::Vector {
-                count: 3,
-                element: element_ty,
-                scalable: false,
-            }),
+            "air.thread_position_in_grid" | "air.threadgroup_position_in_grid" => module
+                .ensure_type(Type::Vector {
+                    count: 3,
+                    element: element_ty,
+                    scalable: false,
+                }),
             "air.pixel_position_in_tile" => module.ensure_type(Type::Vector {
                 count: 2,
                 element: element_ty,
@@ -505,6 +569,38 @@ pub fn instrument_trace(
         let Some((kind, components, _)) = traceable_type(&module, result_ty) else {
             continue;
         };
+        let instruction = snapshot.instructions.get(index);
+        let (memory, access, subgroup) = match instruction {
+            Some(Instruction::Load { pointer, .. })
+                if workgroup_scope.is_some()
+                    && pointer_address_space(&module, &snapshot, *pointer) == Some(3) =>
+            {
+                (TraceMemory::Workgroup, TraceAccess::Read, None)
+            }
+            Some(Instruction::AtomicRmw { pointer, .. })
+            | Some(Instruction::CmpXchg { pointer, .. })
+                if workgroup_scope.is_some()
+                    && pointer_address_space(&module, &snapshot, *pointer) == Some(3) =>
+            {
+                (TraceMemory::Workgroup, TraceAccess::Atomic, None)
+            }
+            Some(Instruction::Call { callee, .. }) if workgroup_scope.is_some() => {
+                let name = super::emit::callee_name(&module, *callee).unwrap_or_default();
+                let subgroup = (components == 1).then(|| {
+                    air_subgroup_op(name).map(|op| SubgroupOperation {
+                        op,
+                        source: None,
+                        lane: None,
+                    })
+                });
+                (
+                    TraceMemory::Register,
+                    TraceAccess::Value,
+                    subgroup.flatten(),
+                )
+            }
+            _ => (TraceMemory::Register, TraceAccess::Value, None),
+        };
         point_specs.push((
             index,
             TracePoint {
@@ -512,20 +608,87 @@ pub fn instrument_trace(
                 instruction: lines.get(index).cloned().unwrap_or_default(),
                 kind,
                 components,
-                memory: TraceMemory::Register,
-                access: crate::trace::TraceAccess::Value,
-                role: crate::trace::TraceRole::Value,
-                subgroup: None,
+                memory,
+                access,
+                role: TraceRole::Value,
+                subgroup,
                 source: snapshot.instruction_sources.get(index).cloned().flatten(),
             },
         ));
     }
-    if point_specs.is_empty() {
+    let mut points: Vec<TracePoint> = point_specs.iter().map(|(_, point)| point.clone()).collect();
+    let mut actions: Vec<(usize, TraceAction)> = point_specs
+        .iter()
+        .map(|(index, point)| (*index, TraceAction::Result(point.result_id as usize)))
+        .collect();
+    if workgroup_scope.is_some() {
+        for (index, instruction) in snapshot.instructions.iter().enumerate() {
+            match instruction {
+                Instruction::Store { value, pointer, .. }
+                    if pointer_address_space(&module, &snapshot, *pointer) == Some(3) =>
+                {
+                    let Some(value_ty) = module.value_type(Some(&snapshot), *value) else {
+                        continue;
+                    };
+                    let Some((kind, components, _)) = traceable_type(&module, value_ty) else {
+                        continue;
+                    };
+                    if components * kind.words() > RECORD_WORDS - PAYLOAD_WORD {
+                        continue;
+                    }
+                    let point = points.len();
+                    points.push(TracePoint {
+                        result_id: point as u32,
+                        instruction: lines.get(index).cloned().unwrap_or_default(),
+                        kind,
+                        components,
+                        memory: TraceMemory::Workgroup,
+                        access: TraceAccess::Write,
+                        role: TraceRole::Value,
+                        subgroup: None,
+                        source: snapshot.instruction_sources.get(index).cloned().flatten(),
+                    });
+                    actions.push((index, TraceAction::Store(point)));
+                }
+                Instruction::Call { callee, .. } => {
+                    let name = super::emit::callee_name(&module, *callee).unwrap_or_default();
+                    if name.contains("barrier") {
+                        actions.push((index, TraceAction::Barrier));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let has_subgroup = points.iter().any(|point| point.subgroup.is_some());
+    let lane_point = if workgroup_scope.is_some() && has_subgroup {
+        let point = points.len();
+        points.push(TracePoint {
+            result_id: point as u32,
+            instruction: "air.thread_index_in_simdgroup".to_owned(),
+            kind: ScalarKind::Uint32,
+            components: 1,
+            memory: TraceMemory::Register,
+            access: TraceAccess::Value,
+            role: TraceRole::SubgroupLane,
+            subgroup: None,
+            source: None,
+        });
+        Some(point)
+    } else {
+        None
+    };
+    if points.is_empty() {
         return Err(metal(format!(
             "Metal shader function {function} has no traceable scalar values"
         )));
     }
 
+    let atomic_add = if workgroup_scope.is_some() {
+        Some(declare_atomic_add(&mut module, &types)?)
+    } else {
+        None
+    };
     let mut int_values: Vec<i64> = vec![0, 1, 2, 3, 4, 16];
     for word in 0..=RECORD_WORDS {
         int_values.push(i64::from(word));
@@ -533,31 +696,47 @@ pub fn instrument_trace(
     int_values.push(i64::from(capacity));
     let scratch_base = (i64::from(capacity) + 1) * i64::from(RECORD_WORDS);
     int_values.push(scratch_base);
-    for (index, _) in &point_specs {
-        int_values.push(i64::from(*index as u32));
+    int_values.push(i32_value(u32::MAX));
+    int_values.push(i64::from(capacity) * i64::from(RECORD_WORDS));
+    if workgroup_scope.is_some() {
+        int_values.push(i32_value(BARRIER_TAG));
+        int_values.push(i64::from(RECORD_WORDS));
+        for word in 0..=RECORD_WORDS {
+            int_values.push(i64::from(word));
+        }
+    }
+    for point in &points {
+        int_values.push(i64::from(point.result_id));
     }
     for param_index in old_param_count..old_param_count + new_param_types.len() as u32 + 1 {
         int_values.push(i64::from(param_index));
     }
     int_values.push(i32_value(buffer_index));
-    match invocation {
-        Invocation::Vertex { vertex, instance } => {
-            int_values.push(i32_value(vertex));
-            int_values.push(i32_value(instance));
+    match scope {
+        TraceScope::Invocation(invocation) => match invocation {
+            Invocation::Vertex { vertex, instance } => {
+                int_values.push(i32_value(vertex));
+                int_values.push(i32_value(instance));
+            }
+            Invocation::Fragment { x, y } => {
+                int_values.push(i32_value(x));
+                int_values.push(i32_value(y));
+            }
+            Invocation::Compute { x, y, z }
+            | Invocation::Object { x, y, z }
+            | Invocation::Mesh { x, y, z }
+            | Invocation::Tile { x, y, z } => {
+                int_values.push(i32_value(x));
+                int_values.push(i32_value(y));
+                int_values.push(i32_value(z));
+            }
+            _ => {}
+        },
+        TraceScope::Workgroup { workgroup } => {
+            for coordinate in workgroup {
+                int_values.push(i32_value(coordinate));
+            }
         }
-        Invocation::Fragment { x, y } => {
-            int_values.push(i32_value(x));
-            int_values.push(i32_value(y));
-        }
-        Invocation::Compute { x, y, z }
-        | Invocation::Object { x, y, z }
-        | Invocation::Mesh { x, y, z }
-        | Invocation::Tile { x, y, z } => {
-            int_values.push(i32_value(x));
-            int_values.push(i32_value(y));
-            int_values.push(i32_value(z));
-        }
-        _ => {}
     }
     int_values.sort_unstable();
     int_values.dedup();
@@ -567,7 +746,7 @@ pub fn instrument_trace(
         types.i1,
         Constant::Integer { value: 1, width: 1 },
     )?;
-    let needs_64 = point_specs.iter().any(|(_, point)| {
+    let needs_64 = points.iter().any(|point| {
         matches!(
             point.kind,
             ScalarKind::Int64 | ScalarKind::Uint64 | ScalarKind::Float64
@@ -583,7 +762,7 @@ pub fn instrument_trace(
             },
         )?;
     }
-    if let Invocation::Fragment { x, y } = invocation {
+    if let TraceScope::Invocation(Invocation::Fragment { x, y }) = scope {
         let x = x as f32;
         let y = y as f32;
         for value in [x, x + 1.0, y, y + 1.0] {
@@ -650,12 +829,31 @@ pub fn instrument_trace(
     let mut editor = BodyEditor::new(&mut module, global_index)?;
     let zero = i32_id(editor.module, 0)?;
     let one = i32_id(editor.module, 1)?;
+    let two = i32_id(editor.module, 2)?;
+    let true_i1 = i1_id(editor.module, 1)?;
     let i32_ty = types.i32;
     let i1_ty = types.i1;
+    let ptr1 = types.ptr1;
+    let capacity_id = i32_id(editor.module, i64::from(capacity))?;
+    let sixteen = i32_id(editor.module, i64::from(RECORD_WORDS))?;
+    let scratch_id = i32_id(
+        editor.module,
+        if workgroup_scope.is_some() {
+            i64::from(capacity) * i64::from(RECORD_WORDS)
+        } else {
+            scratch_base
+        },
+    )?;
+    let shift32 = if needs_64 {
+        Some(i64_id(editor.module, 32)?)
+    } else {
+        None
+    };
 
     let mut setup = Code::new();
-    let counter_marker = setup.alloca(i32_ty, i32_ty, one, types.ptr0);
-    setup.store(zero, counter_marker);
+    let mut local_counter_marker = None;
+    let mut workgroup_counter_marker = None;
+    let mut invocation_marker = None;
     let mut guard_marker: Option<u32> = None;
     let combine = |code: &mut Code, current: Option<u32>, condition: u32| -> u32 {
         match current {
@@ -663,60 +861,13 @@ pub fn instrument_trace(
             Some(previous) => code.binop(BinopKind::And, i1_ty, previous, condition),
         }
     };
-    match invocation {
-        Invocation::Vertex { vertex, instance } => {
-            for (position, target) in [("air.vertex_id", vertex), ("air.instance_id", instance)] {
-                let index = builtins
-                    .iter()
-                    .position(|(name, _)| *name == position)
-                    .ok_or_else(|| metal("vertex builtin is missing"))?;
-                let (value, ty) = builtin_value(builtin_param_indexes[index], editor.module)?;
-                let element_ty = match editor.module.types.get(ty as usize) {
-                    Some(Type::Vector { element, .. }) => *element,
-                    _ => ty,
-                };
-                let lane = if matches!(
-                    editor.module.types.get(ty as usize),
-                    Some(Type::Vector { .. })
-                ) {
-                    let axis = i32_id(editor.module, 0)?;
-                    setup.extract_element(value, axis, element_ty)
-                } else {
-                    value
-                };
-                let target_id = i32_id(editor.module, i32_value(target))?;
-                let condition = setup.cmp(32, element_ty, lane, target_id, i1_ty, false);
-                guard_marker = Some(combine(&mut setup, guard_marker, condition));
-            }
-        }
-        Invocation::Fragment { x, y } => {
-            let (value, ty) = builtin_value(builtin_param_indexes[0], editor.module)?;
-            let element_ty = match editor.module.types.get(ty as usize) {
-                Some(Type::Vector { element, .. }) => *element,
-                _ => types.float,
-            };
-            let ix = i32_id(editor.module, 0)?;
-            let iy = i32_id(editor.module, 1)?;
-            let px = setup.extract_element(value, ix, element_ty);
-            let py = setup.extract_element(value, iy, element_ty);
-            let x0 = float_id(editor.module, x as f32)?;
-            let x1 = float_id(editor.module, x as f32 + 1.0)?;
-            let y0 = float_id(editor.module, y as f32)?;
-            let y1 = float_id(editor.module, y as f32 + 1.0)?;
-            let ax = setup.cmp(3, element_ty, px, x0, i1_ty, true);
-            let bx = setup.cmp(4, element_ty, px, x1, i1_ty, true);
-            let ay = setup.cmp(3, element_ty, py, y0, i1_ty, true);
-            let by = setup.cmp(4, element_ty, py, y1, i1_ty, true);
-            guard_marker = Some(combine(&mut setup, None, ax));
-            guard_marker = Some(combine(&mut setup, guard_marker, bx));
-            guard_marker = Some(combine(&mut setup, guard_marker, ay));
-            guard_marker = Some(combine(&mut setup, guard_marker, by));
-        }
-        Invocation::Compute { x, y, z }
-        | Invocation::Object { x, y, z }
-        | Invocation::Mesh { x, y, z }
-        | Invocation::Tile { x, y, z } => {
-            let (value, ty) = builtin_value(builtin_param_indexes[0], editor.module)?;
+    if let Some(workgroup) = workgroup_scope {
+        if local_counter_marker.is_none() {
+            let position = builtins
+                .iter()
+                .position(|(name, _)| *name == "air.threadgroup_position_in_grid")
+                .ok_or_else(|| metal("workgroup builtin is missing"))?;
+            let (value, ty) = builtin_value(builtin_param_indexes[position], editor.module)?;
             let components = match editor.module.types.get(ty as usize) {
                 Some(Type::Vector { count, .. }) => *count as usize,
                 _ => 1,
@@ -725,11 +876,11 @@ pub fn instrument_trace(
                 Some(Type::Vector { element, .. }) => *element,
                 _ => ty,
             };
-            for (axis, coordinate) in [x, y, z].into_iter().enumerate() {
+            for (axis, coordinate) in workgroup.into_iter().enumerate() {
                 if axis >= components {
                     if coordinate != 0 {
                         return Err(metal(
-                            "shader trace invocation coordinate is outside the shader grid width",
+                            "shader trace workgroup coordinate is outside the shader grid width",
                         ));
                     }
                     continue;
@@ -744,118 +895,375 @@ pub fn instrument_trace(
                 let condition = setup.cmp(32, element_ty, lane, target_id, i1_ty, false);
                 guard_marker = Some(combine(&mut setup, guard_marker, condition));
             }
+            let tid_position = builtins
+                .iter()
+                .position(|(name, _)| *name == "air.thread_index_in_threadgroup")
+                .ok_or_else(|| metal("thread index builtin is missing"))?;
+            let (tid_value, _) = builtin_value(builtin_param_indexes[tid_position], editor.module)?;
+            invocation_marker = Some(setup.binop(BinopKind::Add, i32_ty, tid_value, one));
+            let counter_index = i32_id(
+                editor.module,
+                (i64::from(capacity) + 1) * i64::from(RECORD_WORDS),
+            )?;
+            workgroup_counter_marker = Some(setup.gep(i32_ty, ptr1, buffer_arg, &[counter_index]));
+            if let Some(lane_point) = lane_point {
+                let guard = guard_marker.ok_or_else(|| metal("trace guard is missing"))?;
+                let lane_position = builtins
+                    .iter()
+                    .position(|(name, _)| *name == "air.thread_index_in_simdgroup")
+                    .ok_or_else(|| metal("simdgroup lane builtin is missing"))?;
+                let (lane_value, _) =
+                    builtin_value(builtin_param_indexes[lane_position], editor.module)?;
+                let (callee, atomic_ty) =
+                    atomic_add.ok_or_else(|| metal("atomic add helper is missing"))?;
+                let counter_ptr = workgroup_counter_marker
+                    .ok_or_else(|| metal("workgroup trace counter is missing"))?;
+                let add = setup.select(guard, one, zero, i32_ty);
+                let count = setup.call(
+                    atomic_ty,
+                    callee,
+                    vec![counter_ptr, add, zero, two, true_i1],
+                    Some(i32_ty),
+                );
+                let lt = setup.cmp(36, i32_ty, count, capacity_id, i1_ty, false);
+                let slot = setup.select(lt, count, capacity_id, i32_ty);
+                let base = setup.binop(BinopKind::Mul, i32_ty, slot, sixteen);
+                let point_id = i32_id(editor.module, i64::from(lane_point as u32))?;
+                let writer = PointWriter {
+                    module: editor.module,
+                    i32_ty,
+                    i64_ty: types.i64,
+                    f32_ty: types.float,
+                    ptr1,
+                    buffer_arg,
+                    base,
+                    cond: guard,
+                    scratch: scratch_id,
+                    shift32: shift32.unwrap_or(zero),
+                    kind: ScalarKind::Uint32,
+                };
+                writer.write_word(&mut setup, 0, point_id)?;
+                writer.write_word(&mut setup, 1, invocation_marker.expect("invocation"))?;
+                writer.write_word(&mut setup, 2, lane_value)?;
+            }
         }
-        _ => return Err(metal("unsupported trace invocation stage")),
+    } else {
+        let counter_marker = setup.alloca(i32_ty, i32_ty, one, types.ptr0);
+        setup.store(zero, counter_marker);
+        local_counter_marker = Some(counter_marker);
+        let invocation = match scope {
+            TraceScope::Invocation(invocation) => invocation,
+            TraceScope::Workgroup { .. } => unreachable!("handled above"),
+        };
+        match invocation {
+            Invocation::Vertex { vertex, instance } => {
+                for (position, target) in [("air.vertex_id", vertex), ("air.instance_id", instance)]
+                {
+                    let index = builtins
+                        .iter()
+                        .position(|(name, _)| *name == position)
+                        .ok_or_else(|| metal("vertex builtin is missing"))?;
+                    let (value, ty) = builtin_value(builtin_param_indexes[index], editor.module)?;
+                    let element_ty = match editor.module.types.get(ty as usize) {
+                        Some(Type::Vector { element, .. }) => *element,
+                        _ => ty,
+                    };
+                    let lane = if matches!(
+                        editor.module.types.get(ty as usize),
+                        Some(Type::Vector { .. })
+                    ) {
+                        let axis = i32_id(editor.module, 0)?;
+                        setup.extract_element(value, axis, element_ty)
+                    } else {
+                        value
+                    };
+                    let target_id = i32_id(editor.module, i32_value(target))?;
+                    let condition = setup.cmp(32, element_ty, lane, target_id, i1_ty, false);
+                    guard_marker = Some(combine(&mut setup, guard_marker, condition));
+                }
+            }
+            Invocation::Fragment { x, y } => {
+                let (value, ty) = builtin_value(builtin_param_indexes[0], editor.module)?;
+                let element_ty = match editor.module.types.get(ty as usize) {
+                    Some(Type::Vector { element, .. }) => *element,
+                    _ => types.float,
+                };
+                let ix = i32_id(editor.module, 0)?;
+                let iy = i32_id(editor.module, 1)?;
+                let px = setup.extract_element(value, ix, element_ty);
+                let py = setup.extract_element(value, iy, element_ty);
+                let x0 = float_id(editor.module, x as f32)?;
+                let x1 = float_id(editor.module, x as f32 + 1.0)?;
+                let y0 = float_id(editor.module, y as f32)?;
+                let y1 = float_id(editor.module, y as f32 + 1.0)?;
+                let ax = setup.cmp(3, element_ty, px, x0, i1_ty, true);
+                let bx = setup.cmp(4, element_ty, px, x1, i1_ty, true);
+                let ay = setup.cmp(3, element_ty, py, y0, i1_ty, true);
+                let by = setup.cmp(4, element_ty, py, y1, i1_ty, true);
+                guard_marker = Some(combine(&mut setup, None, ax));
+                guard_marker = Some(combine(&mut setup, guard_marker, bx));
+                guard_marker = Some(combine(&mut setup, guard_marker, ay));
+                guard_marker = Some(combine(&mut setup, guard_marker, by));
+            }
+            Invocation::Compute { x, y, z }
+            | Invocation::Object { x, y, z }
+            | Invocation::Mesh { x, y, z }
+            | Invocation::Tile { x, y, z } => {
+                let (value, ty) = builtin_value(builtin_param_indexes[0], editor.module)?;
+                let components = match editor.module.types.get(ty as usize) {
+                    Some(Type::Vector { count, .. }) => *count as usize,
+                    _ => 1,
+                };
+                let element_ty = match editor.module.types.get(ty as usize) {
+                    Some(Type::Vector { element, .. }) => *element,
+                    _ => ty,
+                };
+                for (axis, coordinate) in [x, y, z].into_iter().enumerate() {
+                    if axis >= components {
+                        if coordinate != 0 {
+                            return Err(metal(
+                                "shader trace invocation coordinate is outside the shader grid width",
+                            ));
+                        }
+                        continue;
+                    }
+                    let lane = if components == 1 {
+                        value
+                    } else {
+                        let index_const = i32_id(editor.module, axis as i64)?;
+                        setup.extract_element(value, index_const, element_ty)
+                    };
+                    let target_id = i32_id(editor.module, i32_value(coordinate))?;
+                    let condition = setup.cmp(32, element_ty, lane, target_id, i1_ty, false);
+                    guard_marker = Some(combine(&mut setup, guard_marker, condition));
+                }
+            }
+            _ => return Err(metal("unsupported trace invocation stage")),
+        }
     }
     let guard_marker = guard_marker.ok_or_else(|| metal("trace guard is missing"))?;
     let setup_len = setup.items.len();
     let setup_results = editor.insert(0, setup)?;
-    let counter_ptr = resolve_inserted(&setup_results, counter_marker)?;
     let guard_id = resolve_inserted(&setup_results, guard_marker)?;
+    let local_counter_ptr = local_counter_marker
+        .map(|marker| resolve_inserted(&setup_results, marker))
+        .transpose()?;
+    let workgroup_counter_ptr = workgroup_counter_marker
+        .map(|marker| resolve_inserted(&setup_results, marker))
+        .transpose()?;
+    let invocation_id = invocation_marker
+        .map(|marker| resolve_inserted(&setup_results, marker))
+        .transpose()?;
 
-    let capacity_id = i32_id(editor.module, i64::from(capacity))?;
-    let sixteen = i32_id(editor.module, i64::from(RECORD_WORDS))?;
-    let scratch_id = i32_id(editor.module, scratch_base)?;
-    let shift32 = if needs_64 {
-        Some(i64_id(editor.module, 32)?)
-    } else {
-        None
-    };
-    let ptr1 = types.ptr1;
-
-    let mut points_by_index: Vec<(usize, TracePoint)> = point_specs.clone();
-    points_by_index.sort_by_key(|(index, _)| std::cmp::Reverse(*index));
-    for (original_index, _) in points_by_index {
+    actions.sort_by_key(|(index, _)| std::cmp::Reverse(*index));
+    for (original_index, action) in actions {
         let current_index = original_index + setup_len;
-        let point = point_specs
-            .iter()
-            .find(|(index, _)| *index == original_index)
-            .map(|(_, point)| point.clone())
-            .ok_or_else(|| metal("trace point disappeared"))?;
-        let point_value = editor
-            .module
-            .function_body(global_index)
-            .ok_or_else(|| metal("function body is missing"))?
-            .instruction_values
-            .get(current_index)
-            .copied()
-            .flatten()
-            .ok_or_else(|| metal("trace point value is missing"))?;
-        let result_ty = {
-            let body = editor
-                .module
-                .function_body(global_index)
-                .ok_or_else(|| metal("function body is missing"))?;
-            let module_count = editor.module.module_value_count();
-            body.local_types
-                .get((point_value - module_count) as usize)
-                .copied()
-                .ok_or_else(|| metal("trace point type is missing"))?
-        };
-        let (point_kind, components, element_ty) = traceable_type(editor.module, result_ty)
-            .ok_or_else(|| metal("trace point type is not traceable"))?;
-
         let mut capture = Code::new();
-        let writer = PointWriter {
-            module: editor.module,
-            i32_ty,
-            i64_ty: types.i64,
-            f32_ty: types.float,
-            ptr1,
-            buffer_arg,
-            base: 0,
-            cond: 0,
-            scratch: scratch_id,
-            shift32: shift32.unwrap_or(zero),
-            kind: point_kind,
+        let record_base = |code: &mut Code| -> Result<(u32, u32)> {
+            if let Some(counter_ptr) = workgroup_counter_ptr {
+                let (callee, atomic_ty) =
+                    atomic_add.ok_or_else(|| metal("atomic add helper is missing"))?;
+                let add = code.select(guard_id, one, zero, i32_ty);
+                let count = code.call(
+                    atomic_ty,
+                    callee,
+                    vec![counter_ptr, add, zero, two, true_i1],
+                    Some(i32_ty),
+                );
+                let lt = code.cmp(36, i32_ty, count, capacity_id, i1_ty, false);
+                let slot = code.select(lt, count, capacity_id, i32_ty);
+                let base = code.binop(BinopKind::Mul, i32_ty, slot, sixteen);
+                Ok((base, guard_id))
+            } else {
+                let counter_ptr =
+                    local_counter_ptr.ok_or_else(|| metal("local trace counter is missing"))?;
+                let count = code.load(i32_ty, counter_ptr);
+                let le = code.cmp(37, i32_ty, count, capacity_id, i1_ty, false);
+                let cond = code.binop(BinopKind::And, i1_ty, guard_id, le);
+                let lt = code.cmp(36, i32_ty, count, capacity_id, i1_ty, false);
+                let slot = code.select(lt, count, capacity_id, i32_ty);
+                let base = code.binop(BinopKind::Mul, i32_ty, slot, sixteen);
+                Ok((base, cond))
+            }
         };
-        let count = capture.load(i32_ty, counter_ptr);
-        let le = capture.cmp(37, i32_ty, count, capacity_id, i1_ty, false);
-        let cond = capture.binop(BinopKind::And, i1_ty, guard_id, le);
-        let lt = capture.cmp(36, i32_ty, count, capacity_id, i1_ty, false);
-        let slot = capture.select(lt, count, capacity_id, i32_ty);
-        let base = capture.binop(BinopKind::Mul, i32_ty, slot, sixteen);
-        let writer = PointWriter {
-            module: writer.module,
-            i32_ty,
-            i64_ty: writer.i64_ty,
-            f32_ty: writer.f32_ty,
-            ptr1,
-            buffer_arg,
-            base,
-            cond,
-            scratch: scratch_id,
-            shift32: writer.shift32,
-            kind: point_kind,
-        };
-        let point_index_id = i32_id(writer.module, i64::from(point.result_id))?;
-        writer.write_word(&mut capture, 0, point_index_id)?;
-        let mut word = PAYLOAD_WORD;
-        if components == 1 {
-            writer.component(&mut capture, &mut word, point_value)?;
-        } else {
-            for component in 0..components {
-                let index_id = i32_id(writer.module, i64::from(component))?;
-                let element = capture.extract_element(point_value, index_id, element_ty);
-                writer.component(&mut capture, &mut word, element)?;
+        match action {
+            TraceAction::Result(point_id) => {
+                let point = points
+                    .get(point_id)
+                    .cloned()
+                    .ok_or_else(|| metal("trace point disappeared"))?;
+                let point_value = editor
+                    .module
+                    .function_body(global_index)
+                    .ok_or_else(|| metal("function body is missing"))?
+                    .instruction_values
+                    .get(current_index)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| metal("trace point value is missing"))?;
+                let result_ty = {
+                    let body = editor
+                        .module
+                        .function_body(global_index)
+                        .ok_or_else(|| metal("function body is missing"))?;
+                    let module_count = editor.module.module_value_count();
+                    body.local_types
+                        .get((point_value - module_count) as usize)
+                        .copied()
+                        .ok_or_else(|| metal("trace point type is missing"))?
+                };
+                let (point_kind, components, element_ty) = traceable_type(editor.module, result_ty)
+                    .ok_or_else(|| metal("trace point type is not traceable"))?;
+                let (base, cond) = record_base(&mut capture)?;
+                let writer = PointWriter {
+                    module: editor.module,
+                    i32_ty,
+                    i64_ty: types.i64,
+                    f32_ty: types.float,
+                    ptr1,
+                    buffer_arg,
+                    base,
+                    cond,
+                    scratch: scratch_id,
+                    shift32: shift32.unwrap_or(zero),
+                    kind: point_kind,
+                };
+                let point_index_id = i32_id(writer.module, i64::from(point.result_id))?;
+                writer.write_word(&mut capture, 0, point_index_id)?;
+                if let Some(invocation) = invocation_id {
+                    writer.write_word(&mut capture, 1, invocation)?;
+                }
+                let mut word = PAYLOAD_WORD;
+                if components == 1 {
+                    writer.component(&mut capture, &mut word, point_value)?;
+                } else {
+                    for component in 0..components {
+                        let index_id = i32_id(writer.module, i64::from(component))?;
+                        let element = capture.extract_element(point_value, index_id, element_ty);
+                        writer.component(&mut capture, &mut word, element)?;
+                    }
+                }
+                if word > RECORD_WORDS {
+                    return Err(metal(format!(
+                        "Metal trace point {} payload exceeds the record size",
+                        point.result_id
+                    )));
+                }
+                if let Some(counter_ptr) = local_counter_ptr {
+                    let count = capture.load(i32_ty, counter_ptr);
+                    let next_count = capture.binop(BinopKind::Add, i32_ty, count, one);
+                    capture.store(next_count, counter_ptr);
+                }
+                editor.insert(current_index + 1, capture)?;
+            }
+            TraceAction::Store(point_id) => {
+                let point = points
+                    .get(point_id)
+                    .cloned()
+                    .ok_or_else(|| metal("trace point disappeared"))?;
+                let instruction = editor
+                    .module
+                    .function_body(global_index)
+                    .ok_or_else(|| metal("function body is missing"))?
+                    .instructions
+                    .get(current_index)
+                    .cloned()
+                    .ok_or_else(|| metal("trace store instruction is missing"))?;
+                let Instruction::Store { value, .. } = instruction else {
+                    continue;
+                };
+                let value_ty = {
+                    let body = editor
+                        .module
+                        .function_body(global_index)
+                        .ok_or_else(|| metal("function body is missing"))?;
+                    editor
+                        .module
+                        .value_type(Some(body), value)
+                        .ok_or_else(|| metal("trace store value type is missing"))?
+                };
+                let (point_kind, components, element_ty) = traceable_type(editor.module, value_ty)
+                    .ok_or_else(|| metal("trace store value is not traceable"))?;
+                let (base, cond) = record_base(&mut capture)?;
+                let writer = PointWriter {
+                    module: editor.module,
+                    i32_ty,
+                    i64_ty: types.i64,
+                    f32_ty: types.float,
+                    ptr1,
+                    buffer_arg,
+                    base,
+                    cond,
+                    scratch: scratch_id,
+                    shift32: shift32.unwrap_or(zero),
+                    kind: point_kind,
+                };
+                let point_index_id = i32_id(writer.module, i64::from(point.result_id))?;
+                writer.write_word(&mut capture, 0, point_index_id)?;
+                if let Some(invocation) = invocation_id {
+                    writer.write_word(&mut capture, 1, invocation)?;
+                }
+                let mut word = PAYLOAD_WORD;
+                if components == 1 {
+                    writer.component(&mut capture, &mut word, value)?;
+                } else {
+                    for component in 0..components {
+                        let index_id = i32_id(writer.module, i64::from(component))?;
+                        let element = capture.extract_element(value, index_id, element_ty);
+                        writer.component(&mut capture, &mut word, element)?;
+                    }
+                }
+                editor.insert(current_index + 1, capture)?;
+            }
+            TraceAction::Barrier => {
+                let (base, cond) = record_base(&mut capture)?;
+                let writer = PointWriter {
+                    module: editor.module,
+                    i32_ty,
+                    i64_ty: types.i64,
+                    f32_ty: types.float,
+                    ptr1,
+                    buffer_arg,
+                    base,
+                    cond,
+                    scratch: scratch_id,
+                    shift32: shift32.unwrap_or(zero),
+                    kind: ScalarKind::Uint32,
+                };
+                let tag = i32_id(writer.module, i32_value(BARRIER_TAG))?;
+                let kind_wire = i32_id(writer.module, 0)?;
+                let semantics = i32_id(writer.module, 1)?;
+                writer.write_word(&mut capture, 0, tag)?;
+                if let Some(invocation) = invocation_id {
+                    writer.write_word(&mut capture, 1, invocation)?;
+                }
+                writer.write_word(&mut capture, 2, kind_wire)?;
+                writer.write_word(&mut capture, 3, zero)?;
+                writer.write_word(&mut capture, 4, zero)?;
+                writer.write_word(&mut capture, 5, semantics)?;
+                editor.insert(current_index + 1, capture)?;
             }
         }
-        if word > RECORD_WORDS {
-            return Err(metal(format!(
-                "Metal trace point {} payload exceeds the record size",
-                point.result_id
-            )));
-        }
-        let next_count = capture.binop(BinopKind::Add, i32_ty, count, one);
-        capture.store(next_count, counter_ptr);
-        editor.insert(current_index + 1, capture)?;
     }
     let encoded = super::encode(editor.module)?;
+    let (buffer_bytes, counter_offset) = if workgroup_scope.is_some() {
+        (
+            u64::from(capacity + 2) * u64::from(crate::trace::RECORD_BYTES),
+            Some(u64::from(capacity + 1) * u64::from(crate::trace::RECORD_BYTES)),
+        )
+    } else {
+        (
+            u64::from(capacity + 2) * u64::from(crate::trace::RECORD_BYTES),
+            None,
+        )
+    };
     Ok(TraceInstrumented {
         bitcode: encoded,
-        points: point_specs.into_iter().map(|(_, point)| point).collect(),
+        points,
         buffer_index,
         capacity,
+        buffer_bytes,
+        counter_offset,
     })
 }
 

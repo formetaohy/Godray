@@ -339,6 +339,27 @@ fn plans_vertex_fragment_and_compute_traces() {
 }
 
 #[test]
+fn plans_compute_workgroup_trace_with_atomic_counter_layout() {
+    use lampas_shader::trace::TraceScope;
+    let dir = TempDir::new("workgroup");
+    let capture = load(&dir, "metal.lcap");
+    let scope = TraceScope::Workgroup {
+        workgroup: [1, 2, 0],
+    };
+    let plan = trace::plan(&capture, 1, 10, scope, 8).unwrap();
+    assert_eq!(plan.stage, TraceStage::Compute);
+    assert_eq!(plan.scope, scope);
+    assert_eq!(plan.buffer_bytes, 10 * 64);
+    assert_eq!(plan.counter_offset, Some(9 * 64));
+    let source = plan.instrumented.source().expect("source");
+    assert!(source.contains("[[threadgroup_position_in_grid]]"));
+    assert!(source.contains("[[thread_index_in_threadgroup]]"));
+    assert!(source.contains("#include <metal_atomic>"));
+    assert!(source.contains("atomic_fetch_add_explicit"));
+    assert!(source.contains("metal::uint((__lampas_trace_tgid).x) == 1u"));
+}
+
+#[test]
 fn plans_shader_instrumentation_for_vertex_fragment_and_compute_events() {
     let dir = TempDir::new("instrumentation");
     let capture = load(&dir, "metal.lcap");

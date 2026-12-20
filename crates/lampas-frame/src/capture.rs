@@ -2280,6 +2280,38 @@ fn merge_physical_device(target: &mut PhysicalDeviceInfo, incoming: PhysicalDevi
     if incoming.ray_tracing_invocation_reorder.is_some() {
         target.ray_tracing_invocation_reorder = incoming.ray_tracing_invocation_reorder;
     }
+    if incoming.shader_split_barrier.is_some() {
+        target.shader_split_barrier = incoming.shader_split_barrier;
+    }
+    if incoming.shader_abort.is_some() {
+        target.shader_abort = incoming.shader_abort;
+    }
+    for format in incoming.ycbcr_image_mipmap_formats {
+        let key = (
+            format.format,
+            format.image_type,
+            format.tiling,
+            format.usage,
+            format.flags,
+        );
+        if let Some(existing) = target
+            .ycbcr_image_mipmap_formats
+            .iter_mut()
+            .find(|candidate| {
+                (
+                    candidate.format,
+                    candidate.image_type,
+                    candidate.tiling,
+                    candidate.usage,
+                    candidate.flags,
+                ) == key
+            })
+        {
+            *existing = format;
+        } else {
+            target.ycbcr_image_mipmap_formats.push(format);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1863,13 +1863,8 @@ fn instrument_pipeline_shader(
     } else {
         match mode {
             PlanMode::Trace { scope, capacity } => {
-                let TraceScope::Invocation(invocation) = scope else {
-                    return Err(windows_error(
-                        "Direct3D 12 DXBC compute workgroup trace is not supported",
-                    ));
-                };
-                let instrumented = dxbc_trace::instrument_reserved_with_lines(
-                    bytecode, invocation, capacity, occupied, lines,
+                let instrumented = dxbc_trace::instrument_reserved_scope_with_lines(
+                    bytecode, scope, capacity, occupied, lines,
                 )
                 .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
                 Ok(TracedShader {
@@ -1877,9 +1872,8 @@ fn instrument_pipeline_shader(
                     points: instrumented.points,
                     message_sites: Vec::new(),
                     uav_slot: instrumented.uav_slot,
-                    buffer_bytes: (u64::from(capacity) + 1)
-                        * u64::from(lampas_shader::dxbc::trace::RECORD_BYTES),
-                    counter_offset: None,
+                    buffer_bytes: instrumented.buffer_bytes,
+                    counter_offset: instrumented.counter_offset,
                     counts: None,
                     access_sites: 0,
                     access_unresolved: false,

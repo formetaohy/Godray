@@ -259,7 +259,7 @@ fn air_trace_points_carry_instruction_sources() {
         &bitcode,
         "main",
         lampas_shader::trace::TraceStage::Compute,
-        lampas_shader::trace::Invocation::Compute { x: 1, y: 2, z: 0 },
+        lampas_shader::trace::Invocation::Compute { x: 1, y: 2, z: 0 }.into(),
         4,
         &[1],
     )

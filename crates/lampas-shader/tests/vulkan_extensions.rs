@@ -256,3 +256,209 @@ fn invocation_reorder_reflects_and_tracks_traced_acceleration_reads() {
     assert!(ops.contains(&Op::HitObjectTraceRayEXT));
     assert!(ops.contains(&Op::TraceRayKHR));
 }
+
+fn raw(opcode: u32, operands: &[u32]) -> Vec<u32> {
+    let mut words = vec![((operands.len() as u32 + 1) << 16) | opcode];
+    words.extend_from_slice(operands);
+    words
+}
+
+fn shader_extension_module() -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(Op::Capability, &[6141]));
+    words.extend(inst(Op::Capability, &[5120]));
+    words.extend(inst(Op::Capability, &[5146]));
+    for name in [
+        "SPV_EXT_split_barrier",
+        "SPV_KHR_abort",
+        "SPV_KHR_constant_data",
+    ] {
+        let mut extension = vec![];
+        extension.extend(pack_name(name));
+        words.extend(inst(Op::Extension, &extension));
+    }
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
+    let mut entry = vec![ExecutionModel::GLCompute as u32, 1];
+    entry.extend(pack_name("main"));
+    entry.push(41);
+    words.extend(inst(Op::EntryPoint, &entry));
+    words.extend(inst(
+        Op::ExecutionMode,
+        &[1, ExecutionMode::LocalSize as u32, 4, 1, 1],
+    ));
+    words.extend(inst(
+        Op::Decorate,
+        &[41, Decoration::DescriptorSet as u32, 0],
+    ));
+    words.extend(inst(Op::Decorate, &[41, Decoration::Binding as u32, 0]));
+    words.extend(raw(Op::Decorate as u32, &[8, 5145]));
+    for (id, name) in [(10u32, "greeting"), (11, "format")] {
+        let mut operand = vec![id];
+        operand.extend(pack_name(name));
+        words.extend(inst(Op::Name, &operand));
+    }
+    words.extend(inst(Op::TypeVoid, &[2]));
+    words.extend(inst(Op::TypeFunction, &[3, 2]));
+    words.extend(inst(Op::TypeInt, &[4, 32, 0]));
+    words.extend(inst(Op::TypeInt, &[5, 8, 0]));
+    words.extend(inst(Op::Constant, &[4, 6, 6]));
+    words.extend(inst(Op::Constant, &[4, 7, 2]));
+    words.extend(inst(Op::Constant, &[4, 20, 2]));
+    words.extend(inst(Op::Constant, &[4, 21, 0x108]));
+    words.extend(inst(Op::TypeArray, &[8, 5, 6]));
+    words.extend(inst(Op::TypeArray, &[9, 5, 7]));
+    let mut greeting = vec![8, 10, 0x6c6c_6568, 0x0000_006f];
+    words.extend(raw(5147, &greeting)); // OpConstantDataKHR
+    greeting = vec![9, 11, 0x0000_7525];
+    words.extend(raw(5148, &greeting)); // OpSpecConstantDataKHR
+    words.extend(inst(Op::TypeStruct, &[30, 8, 9, 4]));
+    words.extend(inst(Op::ConstantNull, &[4, 32]));
+    words.extend(inst(Op::ConstantComposite, &[30, 31, 10, 11, 32]));
+    words.extend(inst(
+        Op::TypePointer,
+        &[40, StorageClass::StorageBuffer as u32, 4],
+    ));
+    words.extend(inst(
+        Op::Variable,
+        &[40, 41, StorageClass::StorageBuffer as u32],
+    ));
+    words.extend(inst(Op::Function, &[2, 1, 0, 3]));
+    words.extend(inst(Op::Label, &[50]));
+    words.extend(inst(Op::Load, &[4, 42, 41]));
+    words.extend(raw(6142, &[20, 20, 21]));
+    words.extend(raw(6143, &[20, 20, 21]));
+    words.extend(raw(5121, &[30, 31]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+    words
+}
+
+#[test]
+fn shader_extensions_reflect_disassemble_and_preserve_instrumentation() {
+    let words = shader_extension_module();
+    let reflection = Reflection::parse(&words).expect("extension module reflects");
+    assert_eq!(
+        reflection.features,
+        vec![
+            "AbortKHR".to_owned(),
+            "ConstantDataKHR".to_owned(),
+            "SplitBarrierEXT".to_owned(),
+        ]
+    );
+    assert_eq!(reflection.constant_data.len(), 2);
+    assert_eq!(
+        reflection.constant_data[0],
+        lampas_shader::ConstantData {
+            id: 10,
+            name: Some("greeting".to_owned()),
+            specialization: false,
+            element_bits: 8,
+            elements: 6,
+            utf8: true,
+            text: Some("hello".to_owned()),
+        }
+    );
+    assert_eq!(
+        reflection.constant_data[1],
+        lampas_shader::ConstantData {
+            id: 11,
+            name: Some("format".to_owned()),
+            specialization: true,
+            element_bits: 8,
+            elements: 2,
+            utf8: false,
+            text: None,
+        }
+    );
+
+    let disassembly = Disassembly::parse(&words).expect("extension module disassembles");
+    let text = disassembly.text();
+    for needle in [
+        "OpCapability AbortKHR",
+        "OpCapability ConstantDataKHR",
+        "SplitBarrierEXT",
+        "OpControlBarrierArriveEXT",
+        "OpControlBarrierWaitEXT",
+        "OpAbortKHR %30 %31",
+        "OpConstantDataKHR %8 0x6c6c6568 0x0000006f",
+        "OpSpecConstantDataKHR %9 0x00007525",
+        "UTFEncodedKHR",
+    ] {
+        assert!(
+            text.contains(needle),
+            "missing {needle} in disassembly:\n{text}"
+        );
+    }
+
+    let access = access::spirv(&words).expect("extension module access parses");
+    assert!(access.complete);
+    assert!(
+        access
+            .reads
+            .contains(&Binding::new(BindingClass::UnorderedAccess, 0, 0))
+    );
+
+    let counted = spirv_counts::instrument(&words, None).expect("extension module counts");
+    let counted_text = Disassembly::parse(&counted.spirv)
+        .expect("instrumented extension module disassembles")
+        .text();
+    for needle in [
+        "OpCapability AbortKHR",
+        "OpCapability ConstantDataKHR",
+        "OpControlBarrierArriveEXT",
+        "OpControlBarrierWaitEXT",
+        "OpAbortKHR %30 %31",
+        "OpConstantDataKHR %8 0x6c6c6568 0x0000006f",
+        "OpSpecConstantDataKHR %9 0x00007525",
+        "UTFEncodedKHR",
+    ] {
+        assert!(
+            counted_text.contains(needle),
+            "missing {needle} after count instrumentation:\n{counted_text}"
+        );
+    }
+
+    let traced = access_trace::instrument(&words, ShaderStage::Compute, None, 8)
+        .expect("extension module access trace instruments");
+    let traced_text = Disassembly::parse(&traced.spirv)
+        .expect("traced extension module disassembles")
+        .text();
+    for needle in [
+        "OpControlBarrierArriveEXT",
+        "OpControlBarrierWaitEXT",
+        "OpAbortKHR %30 %31",
+        "OpConstantDataKHR %8 0x6c6c6568 0x0000006f",
+        "UTFEncodedKHR",
+    ] {
+        assert!(
+            traced_text.contains(needle),
+            "missing {needle} after access trace instrumentation:\n{traced_text}"
+        );
+    }
+
+    let traced = lampas_shader::trace::instrument(
+        &words,
+        &lampas_shader::trace::TraceConfig {
+            scope: lampas_shader::trace::TraceScope::Invocation(
+                lampas_shader::trace::Invocation::Compute { x: 0, y: 0, z: 0 },
+            ),
+            capacity: 8,
+            spec_id: None,
+        },
+    )
+    .expect("extension module shader trace instruments");
+    let shader_traced = Disassembly::parse(&traced.spirv)
+        .expect("shader traced extension module disassembles")
+        .text();
+    for needle in [
+        "OpAbortKHR %30 %31",
+        "OpConstantDataKHR %8 0x6c6c6568 0x0000006f",
+        "OpSpecConstantDataKHR %9 0x00007525",
+        "UTFEncodedKHR",
+    ] {
+        assert!(
+            shader_traced.contains(needle),
+            "missing {needle} after shader trace instrumentation:\n{shader_traced}"
+        );
+    }
+}

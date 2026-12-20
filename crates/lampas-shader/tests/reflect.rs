@@ -485,7 +485,7 @@ fn reflection_and_disassembly_accept_newer_spirv_instructions_and_enumerants() {
     words.extend(inst(Op::Label, &[8]));
     words.extend(raw_inst(5451, &[4, 9, 5, 5, 7]));
     words.extend(raw_inst(5454, &[5, 5, 5, 5]));
-    words.extend(raw_inst(5121, &[5, 5]));
+    words.extend(raw_inst(6500, &[5, 5]));
     words.extend(inst(Op::Label, &[10]));
     words.extend(inst(Op::Return, &[]));
     words.extend(inst(Op::FunctionEnd, &[]));

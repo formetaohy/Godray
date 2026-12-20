@@ -470,6 +470,8 @@ pub enum ScalarValue {
 pub enum BarrierKind {
     Control,
     Memory,
+    Arrive,
+    Wait,
 }
 
 impl BarrierKind {
@@ -477,6 +479,8 @@ impl BarrierKind {
         match self {
             Self::Control => "control",
             Self::Memory => "memory",
+            Self::Arrive => "arrive",
+            Self::Wait => "wait",
         }
     }
 
@@ -484,6 +488,8 @@ impl BarrierKind {
         match self {
             Self::Control => 0,
             Self::Memory => 1,
+            Self::Arrive => 2,
+            Self::Wait => 3,
         }
     }
 
@@ -491,6 +497,8 @@ impl BarrierKind {
         match value {
             0 => Some(Self::Control),
             1 => Some(Self::Memory),
+            2 => Some(Self::Arrive),
+            3 => Some(Self::Wait),
             _ => None,
         }
     }
@@ -1305,6 +1313,8 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
                 let marker = match instruction.class.opcode {
                     Op::ControlBarrier => Some(BarrierKind::Control),
                     Op::MemoryBarrier => Some(BarrierKind::Memory),
+                    Op::ControlBarrierArriveINTEL => Some(BarrierKind::Arrive),
+                    Op::ControlBarrierWaitINTEL => Some(BarrierKind::Wait),
                     _ => None,
                 };
                 if let Some(kind) = marker {
@@ -1543,7 +1553,7 @@ fn barrier_signature(
         .map(|operand| constant_word(constants, operand))
         .collect();
     match kind {
-        BarrierKind::Control => BarrierSignature {
+        BarrierKind::Control | BarrierKind::Arrive | BarrierKind::Wait => BarrierSignature {
             execution_scope: words.first().copied().flatten(),
             memory_scope: words.get(1).copied().flatten(),
             semantics: words.get(2).copied().flatten().unwrap_or(0),
@@ -1767,7 +1777,7 @@ impl<'a> TraceEmitter<'a> {
         let atomic = workgroup.then(|| {
             let scope = edit.constant_u32(Scope::Device as u32);
             let semantics = edit.constant_u32(MemorySemantics::ACQUIRE_RELEASE.bits());
-            let offset = edit.constant_u64(u64::from(capacity) * u64::from(RECORD_BYTES) + 4);
+            let offset = edit.constant_u64(u64::from(capacity + 1) * u64::from(RECORD_BYTES));
             (scope, semantics, offset)
         });
         let pointer = edit.type_pointer(StorageClass::PhysicalStorageBuffer, uint);

@@ -1295,6 +1295,7 @@ fn write_vulkan_state_capture(path: &Path, base: u32, dispatch_x: u32) {
             waits: Vec::new(),
             signals: Vec::new(),
             fence: lampas_core::ObjectId::NONE,
+            counter_pass_index: None,
         }),
         VkRecord::FrameEnd(1),
     ] {

@@ -155,6 +155,9 @@ pub struct PhysicalDeviceInfo {
     pub shader_tile_image: Option<crate::vulkan::ShaderTileImageProperties>,
     pub ray_tracing_invocation_reorder:
         Option<crate::vulkan::RayTracingInvocationReorderProperties>,
+    pub shader_split_barrier: Option<crate::vulkan::ShaderSplitBarrierProperties>,
+    pub shader_abort: Option<crate::vulkan::ShaderAbortProperties>,
+    pub ycbcr_image_mipmap_formats: Vec<crate::vulkan::YcbcrImageMipmapFormat>,
 }
 
 impl PhysicalDeviceInfo {
@@ -234,6 +237,24 @@ impl PhysicalDeviceInfo {
             }
             None => writer.bool(false),
         }
+        match &self.shader_split_barrier {
+            Some(properties) => {
+                writer.bool(true);
+                properties.encode(writer);
+            }
+            None => writer.bool(false),
+        }
+        match &self.shader_abort {
+            Some(properties) => {
+                writer.bool(true);
+                properties.encode(writer);
+            }
+            None => writer.bool(false),
+        }
+        crate::codec::put_vec(writer, &self.ycbcr_image_mipmap_formats, |writer, entry| {
+            entry.encode(writer);
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -315,6 +336,18 @@ impl PhysicalDeviceInfo {
         } else {
             None
         };
+        let shader_split_barrier = if reader.bool()? {
+            Some(crate::vulkan::ShaderSplitBarrierProperties::decode(reader)?)
+        } else {
+            None
+        };
+        let shader_abort = if reader.bool()? {
+            Some(crate::vulkan::ShaderAbortProperties::decode(reader)?)
+        } else {
+            None
+        };
+        let ycbcr_image_mipmap_formats =
+            crate::codec::get_vec(reader, crate::vulkan::YcbcrImageMipmapFormat::decode)?;
         Ok(Self {
             index,
             name,
@@ -339,6 +372,9 @@ impl PhysicalDeviceInfo {
             external_compute_queue,
             shader_tile_image,
             ray_tracing_invocation_reorder,
+            shader_split_barrier,
+            shader_abort,
+            ycbcr_image_mipmap_formats,
         })
     }
 }

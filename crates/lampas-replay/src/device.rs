@@ -461,6 +461,8 @@ fn replay_ignored_device_extension(name: &str) -> bool {
 const ASTC_HDR_FEATURES: u32 = 1_000_066_000;
 const ASTC_DECODE_FEATURES: u32 = 1_000_067_001;
 const ACCELERATION_STRUCTURE_FEATURES: u32 = 1_000_150_013;
+const PERFORMANCE_QUERY_FEATURES: u32 = 1_000_116_000;
+const PERFORMANCE_QUERY_EXTENSION: &str = "VK_KHR_performance_query";
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Requirements {
@@ -756,7 +758,68 @@ impl Profile {
                 );
             }
         }
+        let mut clear_performance_query = false;
+        if let Some(position) = self
+            .blocks
+            .iter()
+            .position(|block| block.structure_type == PERFORMANCE_QUERY_FEATURES)
+        {
+            let supported = chain.values(position + 1).to_vec();
+            let block = &mut self.blocks[position];
+            for (field, label) in [
+                (0, "performanceCounterQueryPools"),
+                (1, "performanceCounterMultipleQueryPools"),
+            ] {
+                if block.values.get(field).copied().unwrap_or(0) != 0
+                    && supported.get(field).copied().unwrap_or(0) == 0
+                {
+                    block.values[field] = 0;
+                    if field == 0 {
+                        clear_performance_query = true;
+                    }
+                    warnings.push(format!(
+                        "the replay device does not support {label}, so replay cleared that feature and cannot recreate some performance query pools"
+                    ));
+                }
+            }
+        }
+        if clear_performance_query {
+            self.enabled_extensions
+                .retain(|name| name != PERFORMANCE_QUERY_EXTENSION);
+            self.blocks
+                .retain(|block| block.structure_type != PERFORMANCE_QUERY_FEATURES);
+        }
         Ok(())
+    }
+
+    pub fn relax_extensions(&mut self, available: &[String], warnings: &mut Vec<String>) {
+        if self
+            .enabled_extensions
+            .iter()
+            .any(|name| name == PERFORMANCE_QUERY_EXTENSION)
+            && !available
+                .iter()
+                .any(|name| name == PERFORMANCE_QUERY_EXTENSION)
+        {
+            self.enabled_extensions
+                .retain(|name| name != PERFORMANCE_QUERY_EXTENSION);
+            self.blocks
+                .retain(|block| block.structure_type != PERFORMANCE_QUERY_FEATURES);
+            warnings.push(
+                "the replay device does not support VK_KHR_performance_query, so replay skips performance query pools and their commands while profile --counters still reports the captured counter results"
+                    .to_owned(),
+            );
+        }
+    }
+
+    pub fn performance_query_enabled(&self) -> bool {
+        self.enabled_extensions
+            .iter()
+            .any(|name| name == PERFORMANCE_QUERY_EXTENSION)
+            && self.blocks.iter().any(|block| {
+                block.structure_type == PERFORMANCE_QUERY_FEATURES
+                    && block.values.first().copied().unwrap_or(0) != 0
+            })
     }
 
     pub fn format_capabilities(&self) -> FormatCapabilities {
@@ -1141,6 +1204,52 @@ mod tests {
             name: name.to_owned(),
             kind,
         }
+    }
+
+    fn performance_query_profile(features: Vec<u32>) -> Profile {
+        Profile {
+            instance_api_version: vk::API_VERSION_1_3,
+            device_api_version: vk::API_VERSION_1_3,
+            device_flags: 0,
+            enabled_extensions: vec![PERFORMANCE_QUERY_EXTENSION.to_owned()],
+            instance_extensions: Vec::new(),
+            core: vec![0; CORE_WORDS],
+            blocks: vec![FeatureBlock::of(
+                PERFORMANCE_QUERY_FEATURES,
+                "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PERFORMANCE_QUERY_FEATURES_KHR",
+                features,
+            )],
+            queues: Vec::new(),
+            reserved_external_compute_queues: None,
+        }
+    }
+
+    #[test]
+    fn missing_performance_query_extension_relaxes_extension_and_feature_block() {
+        let mut profile = performance_query_profile(vec![1, 0]);
+        assert!(profile.performance_query_enabled());
+        let mut warnings = Vec::new();
+        profile.relax_extensions(&["VK_KHR_swapchain".to_owned()], &mut warnings);
+        assert!(!profile.performance_query_enabled());
+        assert!(profile.enabled_extensions.is_empty());
+        assert!(profile.blocks.is_empty());
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("VK_KHR_performance_query"))
+        );
+        assert!(!performance_query_profile(vec![0, 1]).performance_query_enabled());
+        let mut profile = performance_query_profile(vec![1, 1]);
+        let mut warnings = Vec::new();
+        profile.relax_extensions(
+            &[
+                PERFORMANCE_QUERY_EXTENSION.to_owned(),
+                "VK_KHR_swapchain".to_owned(),
+            ],
+            &mut warnings,
+        );
+        assert!(profile.performance_query_enabled());
+        assert!(warnings.is_empty());
     }
 
     #[test]

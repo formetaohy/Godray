@@ -24,7 +24,7 @@ pub use instrumentation::{instrumentation, shader_instrumentation};
 pub use mesh::{capture_mesh, capture_meshes};
 pub use message::messages;
 pub use replay::{profile, read_stream_output_vertices, replay, stream_output_vertices};
-pub use trace::shader_trace;
+pub use trace::{shader_trace, shader_trace_scope};
 
 pub(crate) fn unwrap_pointer(pointer: *mut std::ffi::c_void) -> Option<*mut std::ffi::c_void> {
     capture::unwrap_pointer(pointer)

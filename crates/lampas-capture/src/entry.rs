@@ -120,6 +120,10 @@ fn instance_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         | b"vkGetPhysicalDeviceQueueFamilyProperties2KHR" => {
             as_entry(get_physical_device_queue_family_properties2 as *const ())
         }
+        b"vkGetPhysicalDeviceImageFormatProperties2"
+        | b"vkGetPhysicalDeviceImageFormatProperties2KHR" => {
+            as_entry(get_physical_device_image_format_properties2 as *const ())
+        }
         b"vkCreateDevice" => as_entry(create_device as *const ()),
         b"vkGetDeviceProcAddr" => as_entry(get_device_proc_addr as *const ()),
         b"vkGetInstanceProcAddr" => as_entry(get_instance_proc_addr as *const ()),
@@ -450,6 +454,111 @@ pub unsafe extern "system" fn get_physical_device_properties(
     record_properties(physical_device, unsafe { &*properties });
 }
 
+pub unsafe extern "system" fn get_physical_device_image_format_properties2(
+    physical_device: vk::PhysicalDevice,
+    format_info: *const c_void,
+    properties: *mut c_void,
+) -> vk::Result {
+    let Some(instance) = state::instance_for_physical_device(physical_device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(next) = state::instance_next(instance) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let supported = unsafe {
+        crate::translate::device_extension_supported(
+            next.get_instance_proc_addr,
+            instance,
+            physical_device,
+            c"VK_NV_ycbcr_image_mipmaps",
+        )
+    };
+    let existing = if properties.is_null() {
+        None
+    } else {
+        let body = unsafe { &*properties.cast::<vk::ImageFormatProperties2<'static>>() };
+        unsafe {
+            crate::ffi::chain_find::<lampas_model::vulkan::ycbcr_image_mipmaps::YcbcrImageMipmapsImageFormatPropertiesNv>(
+                body.p_next,
+                lampas_model::vulkan::ycbcr_image_mipmaps::STRUCTURE_TYPE_YCBCR_IMAGE_MIPMAPS_IMAGE_FORMAT_PROPERTIES_NV,
+            )
+        }
+    };
+    let mut probe =
+        lampas_model::vulkan::ycbcr_image_mipmaps::YcbcrImageMipmapsImageFormatPropertiesNv {
+            s_type: lampas_model::vulkan::ycbcr_image_mipmaps::STRUCTURE_TYPE_YCBCR_IMAGE_MIPMAPS_IMAGE_FORMAT_PROPERTIES_NV,
+            p_next: std::ptr::null_mut(),
+            multi_level_views: 0,
+            multi_level_ycbcr_conversion: 0,
+            precise_level_dimensions: 0,
+        };
+    let mut restore: Option<*mut c_void> = None;
+    let mut injected = false;
+    if supported && !properties.is_null() && existing.is_none() {
+        let body = unsafe { &mut *properties.cast::<vk::ImageFormatProperties2<'static>>() };
+        restore = Some(body.p_next);
+        probe.p_next = body.p_next;
+        body.p_next = (&raw mut probe).cast();
+        injected = true;
+    }
+    let result = match next.get_physical_device_image_format_properties2 {
+        Some(call) => unsafe { call(physical_device, format_info, properties) },
+        None => {
+            if properties.is_null() || format_info.is_null() {
+                vk::Result::ERROR_INITIALIZATION_FAILED
+            } else {
+                let info =
+                    unsafe { &*format_info.cast::<vk::PhysicalDeviceImageFormatInfo2<'static>>() };
+                let body =
+                    unsafe { &mut *properties.cast::<vk::ImageFormatProperties2<'static>>() };
+                unsafe {
+                    (next.get_physical_device_image_format_properties)(
+                        physical_device,
+                        info.format,
+                        info.ty,
+                        info.tiling,
+                        info.usage,
+                        info.flags,
+                        &mut body.image_format_properties,
+                    )
+                }
+            }
+        }
+    };
+    if let Some(previous) = restore {
+        let body = unsafe { &mut *properties.cast::<vk::ImageFormatProperties2<'static>>() };
+        body.p_next = previous;
+    }
+    if supported && result == vk::Result::SUCCESS && !format_info.is_null() && !properties.is_null()
+    {
+        let source: Option<*const lampas_model::vulkan::ycbcr_image_mipmaps::YcbcrImageMipmapsImageFormatPropertiesNv> =
+            if injected {
+                Some(&raw const probe)
+            } else {
+                existing
+            };
+        if let Some(source) = source {
+            let source = unsafe { &*source };
+            let info =
+                unsafe { &*format_info.cast::<vk::PhysicalDeviceImageFormatInfo2<'static>>() };
+            state::record_ycbcr_image_mipmap_format(
+                physical_device,
+                lampas_model::vulkan::YcbcrImageMipmapFormat {
+                    format: info.format.as_raw() as u32,
+                    image_type: info.ty.as_raw() as u32,
+                    tiling: info.tiling.as_raw() as u32,
+                    usage: info.usage.as_raw(),
+                    flags: info.flags.as_raw(),
+                    multi_level_views: source.multi_level_views != 0,
+                    multi_level_ycbcr_conversion: source.multi_level_ycbcr_conversion != 0,
+                    precise_level_dimensions: source.precise_level_dimensions != 0,
+                },
+            );
+        }
+    }
+    result
+}
+
 pub unsafe extern "system" fn get_physical_device_properties2(
     physical_device: vk::PhysicalDevice,
     properties: *mut c_void,
@@ -609,13 +718,39 @@ fn record_extension_properties(physical_device: vk::PhysicalDevice, chain: *mut 
         max_shader_binding_table_record_index: None,
     }))
     .filter(|properties| properties.reordering_hint != 0);
+    let shader_split_barrier = unsafe {
+        crate::ffi::chain_find::<lampas_model::vulkan::split_barrier::PhysicalDeviceShaderSplitBarrierPropertiesExt>(
+            chain,
+            lampas_model::vulkan::split_barrier::STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SPLIT_BARRIER_PROPERTIES_EXT,
+        )
+    }
+    .map(|pointer| unsafe {
+        lampas_model::vulkan::ShaderSplitBarrierProperties {
+            reserved_shared_memory: (*pointer).split_barrier_reserved_shared_memory,
+        }
+    })
+    .filter(|properties| properties.reserved_shared_memory != 0);
+    let shader_abort = unsafe {
+        crate::ffi::chain_find::<lampas_model::vulkan::shader_abort::PhysicalDeviceShaderAbortPropertiesKhr>(
+            chain,
+            lampas_model::vulkan::shader_abort::STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ABORT_PROPERTIES_KHR,
+        )
+    }
+    .map(|pointer| unsafe {
+        lampas_model::vulkan::ShaderAbortProperties {
+            max_message_size: (*pointer).max_shader_abort_message_size,
+        }
+    })
+    .filter(|properties| properties.max_message_size != 0);
     state::update_physical_device_shared(physical_device, |data| {
         let changed = data.push_constant_bank != push
             || data.pipeline_binary != binary
             || data.shader_instrumentation != instrumentation
             || data.external_compute_queue != external_compute_queue
             || data.shader_tile_image != shader_tile_image
-            || data.ray_tracing_invocation_reorder != ray_tracing_invocation_reorder;
+            || data.ray_tracing_invocation_reorder != ray_tracing_invocation_reorder
+            || data.shader_split_barrier != shader_split_barrier
+            || data.shader_abort != shader_abort;
         if push.is_some() {
             data.push_constant_bank = push;
         }
@@ -633,6 +768,12 @@ fn record_extension_properties(physical_device: vk::PhysicalDevice, chain: *mut 
         }
         if ray_tracing_invocation_reorder.is_some() {
             data.ray_tracing_invocation_reorder = ray_tracing_invocation_reorder;
+        }
+        if shader_split_barrier.is_some() {
+            data.shader_split_barrier = shader_split_barrier;
+        }
+        if shader_abort.is_some() {
+            data.shader_abort = shader_abort;
         }
         changed
     });
@@ -714,6 +855,24 @@ fn probe_extension_properties(
         if supported(c"VK_NV_ray_tracing_invocation_reorder") {
             reorder_nv.p_next = tail;
             tail = (&raw mut reorder_nv).cast();
+        }
+        let mut split_barrier = lampas_model::vulkan::split_barrier::PhysicalDeviceShaderSplitBarrierPropertiesExt {
+            s_type: lampas_model::vulkan::split_barrier::STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SPLIT_BARRIER_PROPERTIES_EXT,
+            p_next: tail,
+            split_barrier_reserved_shared_memory: 0,
+        };
+        if supported(c"VK_EXT_shader_split_barrier") {
+            split_barrier.p_next = tail;
+            tail = (&raw mut split_barrier).cast();
+        }
+        let mut shader_abort = lampas_model::vulkan::shader_abort::PhysicalDeviceShaderAbortPropertiesKhr {
+            s_type: lampas_model::vulkan::shader_abort::STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ABORT_PROPERTIES_KHR,
+            p_next: tail,
+            max_shader_abort_message_size: 0,
+        };
+        if supported(c"VK_KHR_shader_abort") {
+            shader_abort.p_next = tail;
+            tail = (&raw mut shader_abort).cast();
         }
         external_compute.p_next = tail;
         instrumentation.p_next = (&raw mut external_compute).cast();

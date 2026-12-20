@@ -56,6 +56,7 @@ pub struct Realm {
     pub name: String,
     pub format_capabilities: crate::device::FormatCapabilities,
     pub warnings: Vec<String>,
+    performance_query_available: std::sync::atomic::AtomicBool,
     border_colors: std::sync::Mutex<BorderColorTable>,
 }
 
@@ -130,6 +131,20 @@ impl Realm {
             });
         }
         let mut feature_warnings = Vec::new();
+        let available: Vec<String> =
+            unsafe { instance.enumerate_device_extension_properties(physical) }
+                .map_err(|source| Error::Vulkan {
+                    call: "vkEnumerateDeviceExtensionProperties",
+                    source,
+                })?
+                .iter()
+                .map(|extension| {
+                    unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) }
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+        profile.relax_extensions(&available, &mut feature_warnings);
         profile.relax_features(entry, instance, physical, &mut feature_warnings)?;
         let unsupported = profile.missing_features(entry, instance, physical)?;
         if !unsupported.is_empty() {
@@ -199,19 +214,6 @@ impl Realm {
                 .queue_flags
                 .contains(vk::QueueFlags::GRAPHICS)
         });
-        let available: Vec<String> =
-            unsafe { instance.enumerate_device_extension_properties(physical) }
-                .map_err(|source| Error::Vulkan {
-                    call: "vkEnumerateDeviceExtensionProperties",
-                    source,
-                })?
-                .iter()
-                .map(|extension| {
-                    unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) }
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .collect();
         let enabled_extensions = profile.extensions(&available)?;
         let host_pointer_alignment = if enabled_extensions
             .iter()
@@ -483,6 +485,9 @@ impl Realm {
             name,
             format_capabilities: crate::device::FormatCapabilities::default(),
             warnings: Vec::new(),
+            performance_query_available: std::sync::atomic::AtomicBool::new(
+                profile.performance_query_enabled(),
+            ),
             border_colors: std::sync::Mutex::new(BorderColorTable {
                 registered: BTreeMap::new(),
                 private: BTreeMap::new(),
@@ -944,10 +949,58 @@ impl Realm {
         })
     }
 
+    pub fn performance_query_supported(&self) -> bool {
+        self.performance_query_available
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && self.optional.acquire_profiling_lock.is_some()
+            && self.optional.release_profiling_lock.is_some()
+    }
+
+    pub fn block_performance_query(&self) {
+        self.performance_query_available
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn acquire_profiling_lock(&self) -> Result<Option<ProfilingLock>, Error> {
+        let acquire = self
+            .optional
+            .acquire_profiling_lock
+            .ok_or(Error::MissingExtension("VK_KHR_performance_query"))?;
+        let release = self
+            .optional
+            .release_profiling_lock
+            .ok_or(Error::MissingExtension("VK_KHR_performance_query"))?;
+        let info = vk::AcquireProfilingLockInfoKHR::default()
+            .flags(vk::AcquireProfilingLockFlagsKHR::empty())
+            .timeout(1_000_000_000);
+        let source = unsafe { acquire(self.device.handle(), &info) };
+        if source != vk::Result::SUCCESS {
+            return Err(Error::Vulkan {
+                call: "vkAcquireProfilingLockKHR",
+                source,
+            });
+        }
+        Ok(Some(ProfilingLock {
+            release,
+            device: self.device.handle(),
+        }))
+    }
+
     pub fn wait_idle(&self) -> Result<(), Error> {
         check("vkDeviceWaitIdle", unsafe {
             self.device.device_wait_idle()
         })
+    }
+}
+
+pub struct ProfilingLock {
+    release: crate::context::FnReleaseProfilingLock,
+    device: vk::Device,
+}
+
+impl Drop for ProfilingLock {
+    fn drop(&mut self) {
+        unsafe { (self.release)(self.device) };
     }
 }
 
@@ -1324,6 +1377,8 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         get_gpa_session_results_amd: None,
         reset_gpa_session_amd: None,
         cmd_copy_gpa_session_results_amd: None,
+        acquire_profiling_lock: None,
+        release_profiling_lock: None,
         cmd_push_constants2: None,
         create_pipeline_binaries_khr: None,
         destroy_pipeline_binary_khr: None,
@@ -1890,5 +1945,7 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_copy_gpa_session_results_amd,
         c"vkCmdCopyGpaSessionResultsAMD"
     );
+    extended!(acquire_profiling_lock, c"vkAcquireProfilingLockKHR");
+    extended!(release_profiling_lock, c"vkReleaseProfilingLockKHR");
     optional
 }

@@ -110,6 +110,9 @@ fn simple_record_variants_round_trip_and_report_identity() {
             external_compute_queue: None,
             shader_tile_image: None,
             ray_tracing_invocation_reorder: None,
+            shader_split_barrier: None,
+            shader_abort: None,
+            ycbcr_image_mipmap_formats: Vec::new(),
         }),
         Record::DriverState(DriverState {
             physical_device: 2,
@@ -815,6 +818,7 @@ fn device_group_records_round_trip_arches_and_present_bindings() {
                 device_index: 1,
             }],
             fence: ObjectId::NONE,
+            counter_pass_index: Some(1),
         }),
         Record::Acquire(Acquire {
             sequence: 2,
@@ -1069,6 +1073,22 @@ fn shader_instrumentation_values_and_extension_properties_round_trip() {
                 max_shader_binding_table_record_index: Some(4096),
             },
         ),
+        shader_split_barrier: Some(lampas_model::vulkan::ShaderSplitBarrierProperties {
+            reserved_shared_memory: 64,
+        }),
+        shader_abort: Some(lampas_model::vulkan::ShaderAbortProperties {
+            max_message_size: 4096,
+        }),
+        ycbcr_image_mipmap_formats: vec![lampas_model::vulkan::YcbcrImageMipmapFormat {
+            format: 1000156000,
+            image_type: 1,
+            tiling: 0,
+            usage: 0x10,
+            flags: 0,
+            multi_level_views: true,
+            multi_level_ycbcr_conversion: false,
+            precise_level_dimensions: true,
+        }],
     });
     let decoded = round_trip(&physical);
     assert_eq!(decoded.chunk_id(), ids::PHYSICAL_DEVICE);

@@ -6,7 +6,7 @@ fn fragment_config() -> TraceConfig {
     TraceConfig {
         function: "shade".to_owned(),
         stage: TraceStage::Fragment,
-        invocation: Invocation::Fragment { x: 3, y: 4 },
+        scope: Invocation::Fragment { x: 3, y: 4 }.into(),
         capacity: 16,
         reserved_buffers: Vec::new(),
     }
@@ -150,10 +150,11 @@ vertex float4 vs(VIn in [[stage_in]], constant Params &p [[buffer(1)]]) {
         &TraceConfig {
             function: "vs".to_owned(),
             stage: TraceStage::Vertex,
-            invocation: Invocation::Vertex {
+            scope: Invocation::Vertex {
                 vertex: 5,
                 instance: 2,
-            },
+            }
+            .into(),
             capacity: 8,
             reserved_buffers: vec![0, 1, 2],
         },
@@ -215,10 +216,11 @@ vertex VertexOut vs(uint vid [[vertex_id]]) {
         &TraceConfig {
             function: "vs".to_owned(),
             stage: TraceStage::Vertex,
-            invocation: Invocation::Vertex {
+            scope: Invocation::Vertex {
                 vertex: 0,
                 instance: 0,
-            },
+            }
+            .into(),
             capacity: 8,
             reserved_buffers: Vec::new(),
         },
@@ -269,7 +271,7 @@ fragment float4 fs(Out in [[stage_in]]) {
         &TraceConfig {
             function: "fs".to_owned(),
             stage: TraceStage::Fragment,
-            invocation: Invocation::Fragment { x: 0, y: 0 },
+            scope: Invocation::Fragment { x: 0, y: 0 }.into(),
             capacity: 4,
             reserved_buffers: Vec::new(),
         },
@@ -299,7 +301,7 @@ fragment float4 fs(float4 p [[position]]) {
         &TraceConfig {
             function: "fs".to_owned(),
             stage: TraceStage::Fragment,
-            invocation: Invocation::Fragment { x: 2, y: 1 },
+            scope: Invocation::Fragment { x: 2, y: 1 }.into(),
             capacity: 4,
             reserved_buffers: Vec::new(),
         },
@@ -322,7 +324,7 @@ using namespace metal;
         &TraceConfig {
             function: "cs".to_owned(),
             stage: TraceStage::Compute,
-            invocation: Invocation::Compute { x: 4, y: 5, z: 6 },
+            scope: Invocation::Compute { x: 4, y: 5, z: 6 }.into(),
             capacity: 4,
             reserved_buffers: Vec::new(),
         },
@@ -345,7 +347,7 @@ kernel void cs(device float* out [[buffer(0)]]) {
         &TraceConfig {
             function: "cs".to_owned(),
             stage: TraceStage::Compute,
-            invocation: Invocation::Compute { x: 1, y: 0, z: 0 },
+            scope: Invocation::Compute { x: 1, y: 0, z: 0 }.into(),
             capacity: 4,
             reserved_buffers: Vec::new(),
         },
@@ -397,7 +399,7 @@ fragment float4 fs() {
         &TraceConfig {
             function: "fs".to_owned(),
             stage: TraceStage::Fragment,
-            invocation: Invocation::Fragment { x: 0, y: 0 },
+            scope: Invocation::Fragment { x: 0, y: 0 }.into(),
             capacity: 8,
             reserved_buffers: Vec::new(),
         },
@@ -440,7 +442,7 @@ fn rejects_invalid_inputs() {
     let base = TraceConfig {
         function: "main".to_owned(),
         stage: TraceStage::Fragment,
-        invocation: Invocation::Fragment { x: 0, y: 0 },
+        scope: Invocation::Fragment { x: 0, y: 0 }.into(),
         capacity: 4,
         reserved_buffers: Vec::new(),
     };
@@ -474,10 +476,10 @@ fn rejects_invalid_inputs() {
         instrument(
             "fragment float4 main() { return float4(1.0); }",
             &TraceConfig {
-                invocation: Invocation::Vertex {
+                scope: Invocation::Vertex {
                     vertex: 0,
                     instance: 0
-                },
+                }.into(),
                 ..base.clone()
             }
         , &lampas_shader::msl::CompileOptions::default()),
@@ -512,7 +514,7 @@ fn rejects_invalid_inputs() {
             "fragment float4 main() { float x = 1.0; return float4(x); }",
             &TraceConfig {
                 stage: TraceStage::RayGeneration,
-                invocation: Invocation::Fragment { x: 0, y: 0 },
+                scope: Invocation::Fragment { x: 0, y: 0 }.into(),
                 ..base.clone()
             }
         , &lampas_shader::msl::CompileOptions::default()),
@@ -550,7 +552,7 @@ fn rejects_invalid_inputs() {
             &TraceConfig {
                 function: "main".to_owned(),
                 stage: TraceStage::Fragment,
-                invocation: Invocation::Fragment { x: 0, y: 0 },
+                scope: Invocation::Fragment { x: 0, y: 0 }.into(),
                 capacity: 4,
                 reserved_buffers: vec![0, 2, 4, 6],
             }
@@ -613,7 +615,7 @@ fragment float4 main() {
         &TraceConfig {
             function: "main".to_owned(),
             stage: TraceStage::Fragment,
-            invocation: Invocation::Fragment { x: 0, y: 0 },
+            scope: Invocation::Fragment { x: 0, y: 0 }.into(),
             capacity: 12,
             reserved_buffers: Vec::new(),
         },
@@ -661,7 +663,7 @@ void object_main(device float* values [[buffer(1)]], uint3 gid [[thread_position
         &TraceConfig {
             function: "object_main".to_owned(),
             stage: TraceStage::Object,
-            invocation: Invocation::Object { x: 1, y: 2, z: 0 },
+            scope: Invocation::Object { x: 1, y: 2, z: 0 }.into(),
             capacity: 8,
             reserved_buffers: vec![0],
         },
@@ -693,7 +695,7 @@ void mesh_main(device float* values [[buffer(0)]], Mesh output, uint3 gid [[thre
         &TraceConfig {
             function: "mesh_main".to_owned(),
             stage: TraceStage::Mesh,
-            invocation: Invocation::Mesh { x: 3, y: 4, z: 0 },
+            scope: Invocation::Mesh { x: 3, y: 4, z: 0 }.into(),
             capacity: 8,
             reserved_buffers: Vec::new(),
         },
@@ -721,7 +723,7 @@ kernel void tile_main(device float* values [[buffer(0)]], uint2 gid [[thread_pos
         &TraceConfig {
             function: "tile_main".to_owned(),
             stage: TraceStage::Tile,
-            invocation: Invocation::Tile { x: 2, y: 1, z: 0 },
+            scope: Invocation::Tile { x: 2, y: 1, z: 0 }.into(),
             capacity: 8,
             reserved_buffers: Vec::new(),
         },
@@ -748,7 +750,7 @@ fragment float4 tile_frag(device float* values [[buffer(0)]], uint2 position [[p
         &TraceConfig {
             function: "tile_frag".to_owned(),
             stage: TraceStage::Tile,
-            invocation: Invocation::Tile { x: 3, y: 5, z: 0 },
+            scope: Invocation::Tile { x: 3, y: 5, z: 0 }.into(),
             capacity: 8,
             reserved_buffers: Vec::new(),
         },
@@ -768,7 +770,7 @@ fragment float4 tile_frag(device float* values [[buffer(0)]], uint2 position [[p
         &TraceConfig {
             function: "mesh_main".to_owned(),
             stage: TraceStage::Object,
-            invocation: Invocation::Object { x: 0, y: 0, z: 0 },
+            scope: Invocation::Object { x: 0, y: 0, z: 0 }.into(),
             capacity: 4,
             reserved_buffers: Vec::new(),
         },
@@ -932,7 +934,7 @@ fragment float4 shade(float4 pos [[position]], constant float4 &inactive [[buffe
         &TraceConfig {
             function: "shade".to_owned(),
             stage: TraceStage::Fragment,
-            invocation: Invocation::Fragment { x: 1, y: 1 },
+            scope: Invocation::Fragment { x: 1, y: 1 }.into(),
             capacity: 16,
             reserved_buffers: Vec::new(),
         },
@@ -982,4 +984,69 @@ kernel void write_textures(
         reflection.bindings[2].kind,
         BindingKind::SampledImage { .. }
     ));
+}
+
+#[test]
+fn workgroup_trace_instruments_threadgroup_memory_barriers_and_subgroups() {
+    let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void cs(uint idx [[thread_index_in_threadgroup]],
+               uint3 group [[threadgroup_position_in_grid]],
+               device uint* out [[buffer(0)]])
+{
+    threadgroup uint shared_data[32];
+    shared_data[idx] = idx + 1u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint value = shared_data[(idx + 1u) & 31u];
+    uint total = simd_sum(value);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    out[idx] = total;
+}
+"#;
+    let result = instrument(
+        source,
+        &TraceConfig {
+            function: "cs".to_owned(),
+            stage: TraceStage::Compute,
+            scope: lampas_shader::trace::TraceScope::Workgroup {
+                workgroup: [2, 0, 1],
+            },
+            capacity: 8,
+            reserved_buffers: Vec::new(),
+        },
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .expect("instrumented workgroup kernel");
+    use lampas_shader::trace::{SubgroupOp, TraceAccess, TraceMemory, TraceRole};
+    assert_eq!(result.buffer_index, 1);
+    assert_eq!(result.buffer_bytes, 10 * 64);
+    assert_eq!(result.counter_offset, Some(9 * 64));
+    assert_eq!(result.points.len(), 4, "{:?}", result.points);
+    assert_eq!(result.points[0].memory, TraceMemory::Workgroup);
+    assert_eq!(result.points[0].access, TraceAccess::Write);
+    assert_eq!(result.points[1].memory, TraceMemory::Workgroup);
+    assert_eq!(result.points[1].access, TraceAccess::Read);
+    assert_eq!(
+        result.points[2].subgroup.map(|op| op.op),
+        Some(SubgroupOp::Add)
+    );
+    assert_eq!(result.points[3].role, TraceRole::SubgroupLane);
+    assert!(result.source.contains("[[threadgroup_position_in_grid]]"));
+    assert!(result.source.contains("metal::uint((group).x) == 2u"));
+    assert!(result.source.contains("metal::uint((group).z) == 1u"));
+    assert!(result.source.contains("[[thread_index_in_threadgroup]]"));
+    assert!(result.source.contains("[[thread_index_in_simdgroup]]"));
+    assert!(result.source.contains("#include <metal_atomic>"));
+    assert!(result.source.contains(
+        "metal::atomic_fetch_add_explicit(__lampas_trace_counter, 1u, metal::memory_order_relaxed)"
+    ));
+    assert!(result.source.contains("__lampas_trace_buffer + 144u"));
+    assert!(result.source.contains("4294967294u"));
+    assert!(
+        result
+            .source
+            .contains("__lampas_trace_buffer[__lampas_trace_base + 1u] = (metal::uint(idx) + 1u);")
+    );
+    assert_eq!(result.source.matches("4294967294u").count(), 2);
 }

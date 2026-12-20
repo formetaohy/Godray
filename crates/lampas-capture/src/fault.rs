@@ -5,13 +5,14 @@ use ash::vk;
 use lampas_format::SectionKind;
 use lampas_model::Record;
 use lampas_model::vulkan::fault::{QUERY_EXT_INFO, QUERY_KHR_DEBUG_INFO, QUERY_KHR_REPORTS};
+use lampas_model::vulkan::shader_abort::{
+    DeviceFaultShaderAbortMessageInfoKhr, STRUCTURE_TYPE_DEVICE_FAULT_SHADER_ABORT_MESSAGE_INFO_KHR,
+};
 use lampas_model::vulkan::{DeviceFaultEvent, FaultAddress, FaultReport, FaultVendorInfo};
 
 use crate::state;
 
 pub const VK_MAX_DESCRIPTION_SIZE: usize = 256;
-
-pub const STRUCTURE_TYPE_DEVICE_FAULT_SHADER_ABORT_MESSAGE_INFO_KHR: i32 = 1_000_233_001;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -61,14 +62,6 @@ pub struct DeviceFaultDebugInfoKhr {
 }
 
 #[repr(C)]
-pub struct DeviceFaultShaderAbortMessageInfoKhr {
-    pub s_type: i32,
-    pub p_next: *mut c_void,
-    pub message_data_size: u64,
-    pub p_message_data: *mut c_void,
-}
-
-#[repr(C)]
 pub struct DeviceFaultCountsExt {
     pub s_type: i32,
     pub p_next: *mut c_void,
@@ -102,7 +95,6 @@ const _: () = {
     assert!(std::mem::size_of::<DeviceFaultVendorInfo>() == 272);
     assert!(std::mem::size_of::<DeviceFaultInfoKhr>() == 608);
     assert!(std::mem::size_of::<DeviceFaultDebugInfoKhr>() == 32);
-    assert!(std::mem::size_of::<DeviceFaultShaderAbortMessageInfoKhr>() == 32);
     assert!(std::mem::size_of::<DeviceFaultCountsExt>() == 32);
     assert!(std::mem::size_of::<DeviceFaultInfoExt>() == 296);
 };

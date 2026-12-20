@@ -12,7 +12,8 @@ use std::fmt::Write as _;
 
 use crate::error::{Error, Result};
 use crate::trace::{
-    Invocation, MAX_CAPACITY, PAYLOAD_WORD, RECORD_WORDS, ScalarKind, TraceMemory, TracePoint,
+    BARRIER_TAG, BarrierKind, Invocation, MAX_CAPACITY, PAYLOAD_WORD, RECORD_WORDS, ScalarKind,
+    SubgroupOp, SubgroupOperation, TraceAccess, TraceMemory, TracePoint, TraceRole, TraceScope,
     TraceStage,
 };
 
@@ -28,7 +29,7 @@ pub struct CompileOptions {
 pub struct TraceConfig {
     pub function: String,
     pub stage: TraceStage,
-    pub invocation: Invocation,
+    pub scope: TraceScope,
     pub capacity: u32,
     pub reserved_buffers: Vec<u32>,
 }
@@ -39,6 +40,8 @@ pub struct Instrumented {
     pub points: Vec<TracePoint>,
     pub buffer_index: u32,
     pub capacity: u32,
+    pub buffer_bytes: u64,
+    pub counter_offset: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1094,6 +1097,19 @@ struct PendingPoint {
     prelude: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PendingBarrier {
+    offset: usize,
+    kind: BarrierKind,
+    semantics: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WorkgroupEmit<'a> {
+    counter_word: u32,
+    invocation: &'a str,
+}
+
 #[derive(Clone)]
 enum ReturnShape {
     None,
@@ -1188,8 +1204,11 @@ struct Instrumenter<'a> {
     current_statement: usize,
     return_shape: ReturnShape,
     scopes: Vec<BTreeMap<String, Option<ValueType>>>,
+    shared: BTreeMap<String, ValueType>,
+    workgroup: bool,
     points: Vec<TracePoint>,
     pending: Vec<PendingPoint>,
+    pending_barriers: Vec<PendingBarrier>,
 }
 
 impl<'a> Instrumenter<'a> {
@@ -1212,14 +1231,24 @@ impl<'a> Instrumenter<'a> {
         }
     }
 
-    fn add_point(&mut self, name: &str, value: ValueType) {
-        self.push_point(
+    fn add_point_with(
+        &mut self,
+        name: &str,
+        value: ValueType,
+        memory: TraceMemory,
+        access: TraceAccess,
+        subgroup: Option<SubgroupOperation>,
+    ) {
+        self.push_point_with(
             name.to_owned(),
             value,
             self.current_offset,
             None,
             self.current_instruction.clone(),
             self.current_statement,
+            memory,
+            access,
+            subgroup,
         );
     }
 
@@ -1232,16 +1261,41 @@ impl<'a> Instrumenter<'a> {
         instruction: String,
         location: usize,
     ) {
+        self.push_point_with(
+            variable,
+            variable_type,
+            offset,
+            prelude,
+            instruction,
+            location,
+            TraceMemory::Register,
+            TraceAccess::Value,
+            None,
+        );
+    }
+
+    fn push_point_with(
+        &mut self,
+        variable: String,
+        variable_type: ValueType,
+        offset: usize,
+        prelude: Option<String>,
+        instruction: String,
+        location: usize,
+        memory: TraceMemory,
+        access: TraceAccess,
+        subgroup: Option<SubgroupOperation>,
+    ) {
         let point_index = self.points.len() as u32;
         self.points.push(TracePoint {
             result_id: point_index,
             instruction,
             kind: variable_type.kind(),
             components: variable_type.components,
-            memory: TraceMemory::Register,
-            access: crate::trace::TraceAccess::Value,
-            role: crate::trace::TraceRole::Value,
-            subgroup: None,
+            memory,
+            access,
+            role: TraceRole::Value,
+            subgroup,
             source: Some(self.line_index.locate(location)),
         });
         self.pending.push(PendingPoint {
@@ -1251,6 +1305,47 @@ impl<'a> Instrumenter<'a> {
             variable,
             prelude,
         });
+    }
+
+    fn statement_metadata(
+        &self,
+        indices: &[usize],
+    ) -> (TraceMemory, TraceAccess, Option<SubgroupOperation>) {
+        let mut shared = false;
+        let mut atomic = false;
+        let mut subgroup = None;
+        for &index in indices {
+            let text = self.text(index);
+            if self.tokens[index].kind != TokenKind::Ident {
+                continue;
+            }
+            if self.shared.contains_key(text) {
+                shared = true;
+            }
+            if text.starts_with("atomic_") {
+                atomic = true;
+            }
+            if subgroup.is_none() {
+                subgroup = simd_subgroup_op(text).map(|op| SubgroupOperation {
+                    op,
+                    source: None,
+                    lane: None,
+                });
+            }
+        }
+        if shared {
+            (
+                TraceMemory::Workgroup,
+                if atomic {
+                    TraceAccess::Atomic
+                } else {
+                    TraceAccess::Read
+                },
+                subgroup,
+            )
+        } else {
+            (TraceMemory::Register, TraceAccess::Value, subgroup)
+        }
     }
 
     fn parse_block(&mut self, start: usize, end: usize) -> Result<()> {
@@ -1505,6 +1600,92 @@ impl<'a> Instrumenter<'a> {
         );
         self.current_offset = self.tokens[semicolon].end;
         self.current_statement = self.tokens[indices[0]].start;
+        let first = self.text(indices[0]);
+        let barrier_call = self.workgroup
+            && indices.iter().take(4).any(|&index| {
+                self.tokens[index].kind == TokenKind::Ident
+                    && matches!(
+                        self.text(index),
+                        "threadgroup_barrier" | "simdgroup_barrier"
+                    )
+            });
+        if barrier_call {
+            let mut semantics = 0u32;
+            let simdgroup = indices.iter().take(4).any(|&index| {
+                self.tokens[index].kind == TokenKind::Ident
+                    && self.text(index) == "simdgroup_barrier"
+            });
+            for &index in indices {
+                if self.tokens[index].kind != TokenKind::Ident {
+                    continue;
+                }
+                match self.text(index) {
+                    "mem_threadgroup" => semantics |= 1,
+                    "mem_device" => semantics |= 2,
+                    "mem_texture" => semantics |= 4,
+                    "mem_simdgroup" => semantics |= 8,
+                    _ => {}
+                }
+            }
+            if semantics == 0 {
+                semantics = if simdgroup { 8 } else { 1 };
+            }
+            self.pending_barriers.push(PendingBarrier {
+                offset: self.current_offset,
+                kind: BarrierKind::Control,
+                semantics,
+            });
+            return Ok(());
+        }
+        if self.workgroup
+            && self.tokens[indices[0]].kind == TokenKind::Ident
+            && self.shared.contains_key(first)
+            && indices.len() > 3
+            && self.text(indices[1]) == "["
+        {
+            let mut depth = 0i32;
+            let mut close = None;
+            for (position, &index) in indices.iter().enumerate().skip(1) {
+                match self.text(index) {
+                    "[" => depth += 1,
+                    "]" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(position);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(close) = close
+                && indices
+                    .get(close + 1)
+                    .is_some_and(|index| self.text(*index) == "=")
+                && let Some(&rhs_start) = indices.get(close + 2)
+                && rhs_start < semicolon
+                && let Some(element) = self.shared.get(first).copied()
+            {
+                let rhs = self.source[self.tokens[rhs_start].start..self.tokens[semicolon].start]
+                    .trim()
+                    .to_owned();
+                let point = self.points.len() as u32;
+                let variable = format!("__lampas_trace_shared{point}");
+                let prelude = format!("auto {variable} = ({rhs});");
+                self.push_point_with(
+                    variable,
+                    element,
+                    self.current_offset,
+                    Some(prelude),
+                    self.current_instruction.clone(),
+                    self.current_statement,
+                    TraceMemory::Workgroup,
+                    TraceAccess::Write,
+                    None,
+                );
+                return Ok(());
+            }
+        }
         let declaration = self.analyze_declaration(indices, trace_insert)?;
         if declaration {
             return Ok(());
@@ -1512,7 +1693,12 @@ impl<'a> Instrumenter<'a> {
         if let Some((name, value)) = self.analyze_assignment(indices)
             && trace_insert
         {
-            self.add_point(&name, value);
+            let (memory, access, subgroup) = if self.workgroup {
+                self.statement_metadata(indices)
+            } else {
+                (TraceMemory::Register, TraceAccess::Value, None)
+            };
+            self.add_point_with(&name, value, memory, access, subgroup);
         }
         Ok(())
     }
@@ -1577,6 +1763,9 @@ impl<'a> Instrumenter<'a> {
     fn analyze_declaration(&mut self, indices: &[usize], trace_insert: bool) -> Result<bool> {
         let start = indices[0];
         let end = *indices.last().expect("indices are not empty") + 1;
+        let threadgroup_declaration = indices.iter().any(|index| {
+            self.tokens[*index].kind == TokenKind::Ident && self.text(*index) == "threadgroup"
+        });
         let Some((value, mut cursor)) = parse_type(self.source, self.tokens, start, end) else {
             return Ok(false);
         };
@@ -1713,12 +1902,22 @@ impl<'a> Instrumenter<'a> {
                 }
             }
         }
+        let metadata = if self.workgroup && !threadgroup_declaration {
+            self.statement_metadata(indices)
+        } else {
+            (TraceMemory::Register, TraceAccess::Value, None)
+        };
         for (name, value) in &parsed {
             self.insert_symbol(name.clone(), *value);
         }
+        if threadgroup_declaration {
+            for (name, _) in &parsed {
+                self.shared.insert(name.clone(), value);
+            }
+        }
         if trace_insert {
             for (name, value) in candidates {
-                self.add_point(&name, value);
+                self.add_point_with(&name, value, metadata.0, metadata.1, metadata.2);
             }
         }
         Ok(true)
@@ -1738,22 +1937,48 @@ fn emit_point_code(
     variable: &str,
     value_type: ValueType,
     capacity: u32,
+    workgroup: Option<WorkgroupEmit<'_>>,
 ) -> Result<()> {
     let _ = writeln!(out, "{{");
-    let _ = writeln!(
-        out,
-        "  if (__lampas_trace_match && __lampas_trace_count <= {capacity}u) {{"
-    );
-    let _ = writeln!(
-        out,
-        "    metal::uint __lampas_trace_slot = __lampas_trace_count < {capacity}u ? __lampas_trace_count : {capacity}u;"
-    );
-    let _ = writeln!(
-        out,
-        "    metal::uint __lampas_trace_base = __lampas_trace_slot * {}u;",
-        RECORD_WORDS
-    );
-    emit_store(out, 0, &format!("{point_index}u"));
+    if let Some(workgroup) = workgroup {
+        let _ = writeln!(out, "  if (__lampas_trace_match) {{");
+        let _ = writeln!(
+            out,
+            "    device metal::atomic_uint* __lampas_trace_counter = reinterpret_cast<device metal::atomic_uint*>(__lampas_trace_buffer + {}u);",
+            workgroup.counter_word
+        );
+        let _ = writeln!(
+            out,
+            "    metal::uint __lampas_trace_count = metal::atomic_fetch_add_explicit(__lampas_trace_counter, 1u, metal::memory_order_relaxed);"
+        );
+        let _ = writeln!(
+            out,
+            "    metal::uint __lampas_trace_slot = __lampas_trace_count < {}u ? __lampas_trace_count : {}u;",
+            capacity, capacity
+        );
+        let _ = writeln!(
+            out,
+            "    metal::uint __lampas_trace_base = __lampas_trace_slot * {}u;",
+            RECORD_WORDS
+        );
+        emit_store(out, 0, &format!("{point_index}u"));
+        emit_store(out, 1, workgroup.invocation);
+    } else {
+        let _ = writeln!(
+            out,
+            "  if (__lampas_trace_match && __lampas_trace_count <= {capacity}u) {{"
+        );
+        let _ = writeln!(
+            out,
+            "    metal::uint __lampas_trace_slot = __lampas_trace_count < {capacity}u ? __lampas_trace_count : {capacity}u;"
+        );
+        let _ = writeln!(
+            out,
+            "    metal::uint __lampas_trace_base = __lampas_trace_slot * {}u;",
+            RECORD_WORDS
+        );
+        emit_store(out, 0, &format!("{point_index}u"));
+    }
     let letters = ["x", "y", "z", "w"];
     let mut word = PAYLOAD_WORD;
     for component in 0..value_type.components {
@@ -1796,29 +2021,160 @@ fn emit_point_code(
             }
         }
     }
-    let _ = writeln!(out, "    __lampas_trace_count = __lampas_trace_count + 1u;");
+    if workgroup.is_none() {
+        let _ = writeln!(out, "    __lampas_trace_count = __lampas_trace_count + 1u;");
+    }
     let _ = writeln!(out, "  }}");
     let _ = writeln!(out, "}}");
     Ok(())
 }
 
-fn expect_stage_invocation(stage: TraceStage, invocation: Invocation) -> Result<()> {
-    let matches_stage = matches!(
-        (stage, invocation),
-        (TraceStage::Vertex, Invocation::Vertex { .. })
-            | (TraceStage::Fragment, Invocation::Fragment { .. })
-            | (TraceStage::Compute, Invocation::Compute { .. })
-            | (TraceStage::Object, Invocation::Object { .. })
-            | (TraceStage::Mesh, Invocation::Mesh { .. })
-            | (TraceStage::Tile, Invocation::Tile { .. })
+fn emit_barrier_code(
+    out: &mut String,
+    barrier: PendingBarrier,
+    capacity: u32,
+    workgroup: WorkgroupEmit<'_>,
+) {
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  if (__lampas_trace_match) {{");
+    let _ = writeln!(
+        out,
+        "    device metal::atomic_uint* __lampas_trace_counter = reinterpret_cast<device metal::atomic_uint*>(__lampas_trace_buffer + {}u);",
+        workgroup.counter_word
     );
-    if matches_stage {
+    let _ = writeln!(
+        out,
+        "    metal::uint __lampas_trace_count = metal::atomic_fetch_add_explicit(__lampas_trace_counter, 1u, metal::memory_order_relaxed);"
+    );
+    let _ = writeln!(
+        out,
+        "    metal::uint __lampas_trace_slot = __lampas_trace_count < {capacity}u ? __lampas_trace_count : {capacity}u;"
+    );
+    let _ = writeln!(
+        out,
+        "    metal::uint __lampas_trace_base = __lampas_trace_slot * {}u;",
+        RECORD_WORDS
+    );
+    emit_store(out, 0, &format!("{}u", BARRIER_TAG));
+    emit_store(out, 1, workgroup.invocation);
+    emit_store(out, 2, &format!("{}u", barrier.kind.wire()));
+    emit_store(out, 3, "0u");
+    emit_store(out, 4, "0u");
+    emit_store(out, 5, &format!("{}u", barrier.semantics));
+    let _ = writeln!(out, "  }}");
+    let _ = writeln!(out, "}}");
+}
+
+fn expect_stage_scope(stage: TraceStage, scope: TraceScope) -> Result<()> {
+    let matches_scope = match scope {
+        TraceScope::Invocation(invocation) => matches!(
+            (stage, invocation),
+            (TraceStage::Vertex, Invocation::Vertex { .. })
+                | (TraceStage::Fragment, Invocation::Fragment { .. })
+                | (TraceStage::Compute, Invocation::Compute { .. })
+                | (TraceStage::Object, Invocation::Object { .. })
+                | (TraceStage::Mesh, Invocation::Mesh { .. })
+                | (TraceStage::Tile, Invocation::Tile { .. })
+        ),
+        TraceScope::Workgroup { .. } => stage == TraceStage::Compute,
+    };
+    if matches_scope {
         Ok(())
     } else {
         Err(Error::MslUnsupported(
-            "shader trace invocation does not match its shader stage".to_owned(),
+            "shader trace scope does not match its shader stage".to_owned(),
         ))
     }
+}
+
+fn workgroup_guard(
+    source: &str,
+    tokens: &[Token],
+    found: &FoundFunction,
+    added_params: &mut Vec<String>,
+    target: [u32; 3],
+) -> (String, String, String) {
+    let (expr, components) = if let Some(param) = found
+        .params
+        .iter()
+        .find(|param| param_has(param, "threadgroup_position_in_grid").is_some())
+    {
+        (
+            param_expression(param),
+            parse_builtin_components(source, tokens, param),
+        )
+    } else {
+        let name = "__lampas_trace_tgid".to_owned();
+        added_params.push(format!(
+            "metal::uint3 {name} [[threadgroup_position_in_grid]]"
+        ));
+        (name, 3)
+    };
+    let letters = ["x", "y", "z"];
+    let mut conditions = Vec::new();
+    for (component, value) in target.iter().enumerate() {
+        if (component as u32) < components {
+            let reference = if components == 1 {
+                expr.clone()
+            } else {
+                format!("({expr}).{}", letters[component])
+            };
+            conditions.push(format!("metal::uint({reference}) == {value}u"));
+        } else if *value != 0 {
+            conditions.push("(1u == 0u)".to_owned());
+        }
+    }
+    let invocation = if let Some(param) = found
+        .params
+        .iter()
+        .find(|param| param_has(param, "thread_index_in_threadgroup").is_some())
+    {
+        param_expression(param)
+    } else {
+        let name = "__lampas_trace_inv".to_owned();
+        added_params.push(format!(
+            "metal::uint {name} [[thread_index_in_threadgroup]]"
+        ));
+        name
+    };
+    let lane = if let Some(param) = found
+        .params
+        .iter()
+        .find(|param| param_has(param, "thread_index_in_simdgroup").is_some())
+    {
+        param_expression(param)
+    } else {
+        let name = "__lampas_trace_lane".to_owned();
+        added_params.push(format!("metal::uint {name} [[thread_index_in_simdgroup]]"));
+        name
+    };
+    (
+        format!("({})", conditions.join(" && ")),
+        format!("(metal::uint({invocation}) + 1u)"),
+        format!("metal::uint({lane})"),
+    )
+}
+
+fn simd_subgroup_op(name: &str) -> Option<SubgroupOp> {
+    if !name.starts_with("simd_") {
+        return None;
+    }
+    Some(match name {
+        "simd_sum" => SubgroupOp::Add,
+        "simd_product" => SubgroupOp::Mul,
+        "simd_min" => SubgroupOp::Min,
+        "simd_max" => SubgroupOp::Max,
+        "simd_and" => SubgroupOp::BitAnd,
+        "simd_or" => SubgroupOp::BitOr,
+        "simd_xor" => SubgroupOp::BitXor,
+        "simd_broadcast" => SubgroupOp::Broadcast,
+        "simd_shuffle" => SubgroupOp::Shuffle,
+        "simd_all" => SubgroupOp::All,
+        "simd_any" => SubgroupOp::Any,
+        "simd_ballot" => SubgroupOp::Ballot,
+        name if name.starts_with("simd_prefix_") => SubgroupOp::Other,
+        _ => SubgroupOp::Other,
+    })
 }
 
 fn grid_guard(
@@ -1884,7 +2240,8 @@ pub fn instrument(
             config.stage.name()
         )));
     }
-    expect_stage_invocation(config.stage, config.invocation)?;
+    expect_stage_scope(config.stage, config.scope)?;
+    let workgroup_scope = config.scope.workgroup();
     let processed = preprocess::preprocess(source, options)?;
     let source = processed.as_ref();
     let tokens = lex(source)?;
@@ -1910,125 +2267,137 @@ pub fn instrument(
     let mut added_params = vec![format!(
         "device metal::uint* __lampas_trace_buffer [[buffer({buffer_index})]]"
     )];
-    let guard = match (&config.invocation, config.stage) {
-        (Invocation::Vertex { vertex, instance }, TraceStage::Vertex) => {
-            let vertex_param = found
-                .params
-                .iter()
-                .find(|param| param_has(param, "vertex_id").is_some());
-            let instance_param = found
-                .params
-                .iter()
-                .find(|param| param_has(param, "instance_id").is_some());
-            let vertex_expr = match vertex_param {
-                Some(param) => param_expression(param),
-                None => {
-                    let name = "__lampas_trace_vertex_id".to_owned();
-                    added_params.push(format!("metal::uint {name} [[vertex_id]]"));
-                    name
-                }
-            };
-            let instance_expr = match instance_param {
-                Some(param) => param_expression(param),
-                None => {
-                    let name = "__lampas_trace_instance_id".to_owned();
-                    added_params.push(format!("metal::uint {name} [[instance_id]]"));
-                    name
-                }
-            };
-            format!(
-                "(metal::uint({vertex_expr}) == {vertex}u && metal::uint({instance_expr}) == {instance}u)"
-            )
+    let mut workgroup_invocation = None;
+    let mut workgroup_lane = None;
+    let guard = match config.scope {
+        TraceScope::Workgroup { workgroup } => {
+            let (guard, invocation, lane) =
+                workgroup_guard(source, &tokens, &found, &mut added_params, workgroup);
+            workgroup_invocation = Some(invocation);
+            workgroup_lane = Some(lane);
+            guard
         }
-        (Invocation::Fragment { x, y }, TraceStage::Fragment) => {
-            let mut position_expr = None;
-            for param in &found.params {
-                if param_has(param, "position").is_some() {
-                    position_expr = Some(param_expression(param));
-                    break;
-                }
-                if param_has(param, "stage_in").is_some() {
-                    let type_name = param
-                        .type_indices
-                        .iter()
-                        .rev()
-                        .filter_map(|index| {
-                            let token = tokens[*index];
-                            (token.kind == TokenKind::Ident && !is_qualifier(token.text(source)))
-                                .then(|| token.text(source))
-                        })
-                        .find(|name| *name != "metal");
-                    if let Some(type_name) = type_name
-                        && let Some(definition) = structs.get(type_name)
-                        && let Some(field) = definition.fields.iter().find(|entry| {
-                            entry
-                                .attributes
-                                .iter()
-                                .any(|attribute| attribute.name == "position")
-                        })
-                    {
-                        position_expr = Some(format!("{}.{}", param.name, field.name));
-                        break;
-                    }
-                }
-            }
-            let position_expr = match position_expr {
-                Some(expression) => expression,
-                None => {
-                    let name = "__lampas_trace_position".to_owned();
-                    added_params.push(format!("metal::float4 {name} [[position]]"));
-                    name
-                }
-            };
-            let x0 = float_literal(*x as f32);
-            let x1 = float_literal(*x as f32 + 1.0);
-            let y0 = float_literal(*y as f32);
-            let y1 = float_literal(*y as f32 + 1.0);
-            format!(
-                "((({position_expr}).x >= {x0} && ({position_expr}).x < {x1}) && (({position_expr}).y >= {y0} && ({position_expr}).y < {y1}))"
-            )
-        }
-        (Invocation::Compute { x, y, z }, TraceStage::Compute) => {
-            grid_guard(source, &tokens, &found, &mut added_params, [*x, *y, *z])
-        }
-        (Invocation::Object { x, y, z }, TraceStage::Object) => {
-            grid_guard(source, &tokens, &found, &mut added_params, [*x, *y, *z])
-        }
-        (Invocation::Mesh { x, y, z }, TraceStage::Mesh) => {
-            grid_guard(source, &tokens, &found, &mut added_params, [*x, *y, *z])
-        }
-        (Invocation::Tile { x, y, z }, TraceStage::Tile) => {
-            if found.qualifier == TraceStage::Fragment {
-                let position_expr = match found
+        TraceScope::Invocation(invocation) => match (invocation, config.stage) {
+            (Invocation::Vertex { vertex, instance }, TraceStage::Vertex) => {
+                let vertex_param = found
                     .params
                     .iter()
-                    .find(|param| param_has(param, "pixel_position_in_tile").is_some())
-                {
+                    .find(|param| param_has(param, "vertex_id").is_some());
+                let instance_param = found
+                    .params
+                    .iter()
+                    .find(|param| param_has(param, "instance_id").is_some());
+                let vertex_expr = match vertex_param {
                     Some(param) => param_expression(param),
                     None => {
-                        let name = "__lampas_trace_tile_position".to_owned();
-                        added_params
-                            .push(format!("metal::uint2 {name} [[pixel_position_in_tile]]"));
+                        let name = "__lampas_trace_vertex_id".to_owned();
+                        added_params.push(format!("metal::uint {name} [[vertex_id]]"));
                         name
                     }
                 };
-                let mut conditions = vec![
-                    format!("metal::uint(({position_expr}).x) == {}u", *x),
-                    format!("metal::uint(({position_expr}).y) == {}u", *y),
-                ];
-                if *z != 0 {
-                    conditions.push("(1u == 0u)".to_owned());
-                }
-                format!("({})", conditions.join(" && "))
-            } else {
-                grid_guard(source, &tokens, &found, &mut added_params, [*x, *y, *z])
+                let instance_expr = match instance_param {
+                    Some(param) => param_expression(param),
+                    None => {
+                        let name = "__lampas_trace_instance_id".to_owned();
+                        added_params.push(format!("metal::uint {name} [[instance_id]]"));
+                        name
+                    }
+                };
+                format!(
+                    "(metal::uint({vertex_expr}) == {vertex}u && metal::uint({instance_expr}) == {instance}u)"
+                )
             }
-        }
-        _ => {
-            return Err(Error::MslUnsupported(
-                "shader trace invocation does not match its shader stage".to_owned(),
-            ));
-        }
+            (Invocation::Fragment { x, y }, TraceStage::Fragment) => {
+                let mut position_expr = None;
+                for param in &found.params {
+                    if param_has(param, "position").is_some() {
+                        position_expr = Some(param_expression(param));
+                        break;
+                    }
+                    if param_has(param, "stage_in").is_some() {
+                        let type_name = param
+                            .type_indices
+                            .iter()
+                            .rev()
+                            .filter_map(|index| {
+                                let token = tokens[*index];
+                                (token.kind == TokenKind::Ident
+                                    && !is_qualifier(token.text(source)))
+                                .then(|| token.text(source))
+                            })
+                            .find(|name| *name != "metal");
+                        if let Some(type_name) = type_name
+                            && let Some(definition) = structs.get(type_name)
+                            && let Some(field) = definition.fields.iter().find(|entry| {
+                                entry
+                                    .attributes
+                                    .iter()
+                                    .any(|attribute| attribute.name == "position")
+                            })
+                        {
+                            position_expr = Some(format!("{}.{}", param.name, field.name));
+                            break;
+                        }
+                    }
+                }
+                let position_expr = match position_expr {
+                    Some(expression) => expression,
+                    None => {
+                        let name = "__lampas_trace_position".to_owned();
+                        added_params.push(format!("metal::float4 {name} [[position]]"));
+                        name
+                    }
+                };
+                let x0 = float_literal(x as f32);
+                let x1 = float_literal(x as f32 + 1.0);
+                let y0 = float_literal(y as f32);
+                let y1 = float_literal(y as f32 + 1.0);
+                format!(
+                    "((({position_expr}).x >= {x0} && ({position_expr}).x < {x1}) && (({position_expr}).y >= {y0} && ({position_expr}).y < {y1}))"
+                )
+            }
+            (Invocation::Compute { x, y, z }, TraceStage::Compute) => {
+                grid_guard(source, &tokens, &found, &mut added_params, [x, y, z])
+            }
+            (Invocation::Object { x, y, z }, TraceStage::Object) => {
+                grid_guard(source, &tokens, &found, &mut added_params, [x, y, z])
+            }
+            (Invocation::Mesh { x, y, z }, TraceStage::Mesh) => {
+                grid_guard(source, &tokens, &found, &mut added_params, [x, y, z])
+            }
+            (Invocation::Tile { x, y, z }, TraceStage::Tile) => {
+                if found.qualifier == TraceStage::Fragment {
+                    let position_expr = match found
+                        .params
+                        .iter()
+                        .find(|param| param_has(param, "pixel_position_in_tile").is_some())
+                    {
+                        Some(param) => param_expression(param),
+                        None => {
+                            let name = "__lampas_trace_tile_position".to_owned();
+                            added_params
+                                .push(format!("metal::uint2 {name} [[pixel_position_in_tile]]"));
+                            name
+                        }
+                    };
+                    let mut conditions = vec![
+                        format!("metal::uint(({position_expr}).x) == {x}u"),
+                        format!("metal::uint(({position_expr}).y) == {y}u"),
+                    ];
+                    if z != 0 {
+                        conditions.push("(1u == 0u)".to_owned());
+                    }
+                    format!("({})", conditions.join(" && "))
+                } else {
+                    grid_guard(source, &tokens, &found, &mut added_params, [x, y, z])
+                }
+            }
+            _ => {
+                return Err(Error::MslUnsupported(
+                    "shader trace invocation does not match its shader stage".to_owned(),
+                ));
+            }
+        },
     };
 
     let params_empty = found.params.is_empty();
@@ -2038,15 +2407,48 @@ pub fn instrument(
         format!(", {}", added_params.join(", "))
     };
     let mut token_edits: Vec<(usize, String)> = Vec::new();
-    token_edits.push((0, "#include <metal_stdlib>\n".to_owned()));
+    token_edits.push((
+        0,
+        if workgroup_scope.is_some() {
+            "#include <metal_stdlib>\n#include <metal_atomic>\n".to_owned()
+        } else {
+            "#include <metal_stdlib>\n".to_owned()
+        },
+    ));
     token_edits.push((tokens[found.param_close].start, param_insertion));
     token_edits.push((
         tokens[found.body_open].end,
-        format!("\nmetal::uint __lampas_trace_count = 0u;\nbool __lampas_trace_match = {guard};\n"),
+        if workgroup_scope.is_some() {
+            format!("\nbool __lampas_trace_match = {guard};\n")
+        } else {
+            format!(
+                "\nmetal::uint __lampas_trace_count = 0u;\nbool __lampas_trace_match = {guard};\n"
+            )
+        },
     ));
 
     let return_type = return_shape(source, &tokens, &found, &structs);
     let line_index = crate::debug::LineIndex::new(source);
+    let mut shared = BTreeMap::new();
+    for param in &found.params {
+        if param
+            .type_indices
+            .iter()
+            .any(|index| tokens[*index].text(source) == "threadgroup")
+        {
+            let value = param
+                .type_indices
+                .first()
+                .zip(param.type_indices.last())
+                .and_then(|(first, last)| parse_type(source, &tokens, *first, *last + 1))
+                .map(|(value, _)| value)
+                .unwrap_or(ValueType {
+                    scalar: SourceScalar::UnsignedInt,
+                    components: 1,
+                });
+            shared.insert(param.name.clone(), value);
+        }
+    }
     let mut instrumenter = Instrumenter {
         source,
         tokens: &tokens,
@@ -2056,20 +2458,63 @@ pub fn instrument(
         current_statement: 0,
         return_shape: return_type,
         scopes: vec![BTreeMap::new()],
+        shared,
+        workgroup: workgroup_scope.is_some(),
         points: Vec::new(),
         pending: Vec::new(),
+        pending_barriers: Vec::new(),
     };
     for param in &found.params {
         instrumenter.insert_symbol(param.name.clone(), None);
     }
     instrumenter.parse_range(found.body_open + 1, found.body_close)?;
-    if instrumenter.points.is_empty() {
+    if instrumenter.points.is_empty()
+        && instrumenter.pending.is_empty()
+        && instrumenter.pending_barriers.is_empty()
+    {
         return Err(Error::MslUnsupported(format!(
             "shader function {} has no traceable scalar values",
             config.function
         )));
     }
+    if workgroup_scope.is_some()
+        && instrumenter
+            .points
+            .iter()
+            .any(|point| point.subgroup.is_some())
+        && let Some(lane) = workgroup_lane
+    {
+        let point = instrumenter.points.len() as u32;
+        let offset = tokens[found.body_open].end;
+        instrumenter.points.push(TracePoint {
+            result_id: point,
+            instruction: "thread_index_in_simdgroup".to_owned(),
+            kind: ScalarKind::Uint32,
+            components: 1,
+            memory: TraceMemory::Register,
+            access: TraceAccess::Value,
+            role: TraceRole::SubgroupLane,
+            subgroup: None,
+            source: Some(line_index.locate(offset)),
+        });
+        instrumenter.pending.push(PendingPoint {
+            offset,
+            point_index: point,
+            variable_type: ValueType {
+                scalar: SourceScalar::UnsignedInt,
+                components: 1,
+            },
+            variable: "__lampas_trace_lane_value".to_owned(),
+            prelude: Some(format!("auto __lampas_trace_lane_value = {lane};")),
+        });
+    }
     let points = instrumenter.points;
+    let workgroup_emit = workgroup_invocation
+        .as_deref()
+        .map(|invocation| WorkgroupEmit {
+            counter_word: (config.capacity + 1) * RECORD_WORDS,
+            invocation,
+        });
     let mut point_edits: Vec<(usize, u32, String)> = Vec::new();
     for pending in &instrumenter.pending {
         let mut code = String::new();
@@ -2082,6 +2527,7 @@ pub fn instrument(
             &pending.variable,
             pending.variable_type,
             config.capacity,
+            workgroup_emit,
         )?;
         point_edits.push((pending.offset, pending.point_index, code));
     }
@@ -2097,6 +2543,13 @@ pub fn instrument(
         }
     }
     token_edits.extend(merged);
+    if let Some(workgroup) = workgroup_emit {
+        for barrier in &instrumenter.pending_barriers {
+            let mut code = String::new();
+            emit_barrier_code(&mut code, *barrier, config.capacity, workgroup);
+            token_edits.push((barrier.offset, code));
+        }
+    }
     token_edits.sort_by_key(|(offset, _)| *offset);
     let mut merged: Vec<(usize, String)> = Vec::new();
     for (offset, text) in token_edits {
@@ -2126,11 +2579,24 @@ pub fn instrument(
         cursor = offset;
     }
     output.push_str(&source[cursor..]);
+    let (buffer_bytes, counter_offset) = if workgroup_scope.is_some() {
+        (
+            u64::from(config.capacity + 2) * u64::from(crate::trace::RECORD_BYTES),
+            Some(u64::from(config.capacity + 1) * u64::from(crate::trace::RECORD_BYTES)),
+        )
+    } else {
+        (
+            u64::from(config.capacity + 2) * u64::from(crate::trace::RECORD_BYTES),
+            None,
+        )
+    };
     Ok(Instrumented {
         source: output,
         points,
         buffer_index,
         capacity: config.capacity,
+        buffer_bytes,
+        counter_offset,
     })
 }
 

@@ -120,11 +120,6 @@ pub fn instrument_library_scope(
     capacity: u32,
     reserved_uav_slots: u32,
 ) -> Result<Instrumented> {
-    if matches!(scope, TraceScope::Workgroup { .. }) {
-        return Err(Error::DxilUnsupported(
-            "workgroup shader trace is not supported for DXIL libraries".to_owned(),
-        ));
-    }
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;
     let module = ModuleText::parse(&lines[start..])?;
@@ -2082,6 +2077,58 @@ attributes #3 = { noduplicate nounwind }
             result
                 .ir
                 .contains("i32 78, %dx.types.Handle %tr.h, i32 0, i32 576")
+        );
+    }
+
+    #[test]
+    fn workgroup_scope_instruments_dxil_library_compute_export() {
+        let library = WORKGROUP_IR
+            .replace("!\"cs\", i32 6, i32 0", "!\"lib\", i32 6, i32 6")
+            .replace(
+                "!dx.entryPoints = !{!7}",
+                "!dx.entryPoints = !{!8, !9}\n\
+                 !8 = !{null, !\"\", null, !3, null}\n\
+                 !9 = !{void ()* @main, !\"main\", null, !3, !10}\n\
+                 !10 = !{i32 8, i32 5}",
+            );
+        let result = instrument_library_scope(
+            &library,
+            "main",
+            TraceScope::Workgroup {
+                workgroup: [1, 2, 3],
+            },
+            8,
+            0,
+        )
+        .expect("instrumented library workgroup trace");
+        assert!(
+            result
+                .points
+                .iter()
+                .any(|point| point.memory == TraceMemory::Workgroup
+                    && point.access == TraceAccess::Write)
+        );
+        assert!(result.points.iter().any(
+            |point| point.memory == TraceMemory::Workgroup && point.access == TraceAccess::Read
+        ));
+        assert!(
+            result
+                .ir
+                .contains("%tr.gg0 = call i32 @dx.op.groupId.i32(i32 94, i32 0)")
+        );
+        assert!(result.ir.contains("icmp eq i32 %tr.gg0, 1"));
+        assert!(
+            result
+                .ir
+                .contains("%tr.gg2 = call i32 @dx.op.groupId.i32(i32 94, i32 2)")
+        );
+        assert!(result.ir.contains("icmp eq i32 %tr.gg2, 3"));
+        assert!(result.ir.contains("flattenedThreadIdInGroup"));
+        assert!(result.ir.contains("@lampas.trace"));
+        assert!(
+            result
+                .ir
+                .contains(&format!("i32 {}", crate::trace::BARRIER_TAG as i32))
         );
     }
 

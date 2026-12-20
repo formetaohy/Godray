@@ -867,6 +867,7 @@ mod tests {
             push_constants: Vec::new(),
             types: Vec::new(),
             features: Vec::new(),
+            constant_data: Vec::new(),
             issue: None,
         }
     }

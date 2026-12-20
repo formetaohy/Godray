@@ -198,6 +198,37 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
                 ),
             );
         }
+        if let Some(barrier) = device.shader_split_barrier {
+            fact(
+                "shaderSplitBarrier",
+                format!("reservedSharedMemory={}", barrier.reserved_shared_memory),
+            );
+        }
+        if let Some(abort) = device.shader_abort {
+            fact(
+                "shaderAbort",
+                format!("maxAbortMessageSize={}", abort.max_message_size),
+            );
+        }
+        for entry in &device.ycbcr_image_mipmap_formats {
+            let format = names::format(entry.format).map_or_else(
+                || entry.format.to_string(),
+                |name| format!("{name}({})", entry.format),
+            );
+            fact(
+                "ycbcrImageMipmaps",
+                format!(
+                    "format={format} type={} tiling={} usage={} flags={} multiLevelViews={} multiLevelYcbcrConversion={} preciseLevelDimensions={}",
+                    names::image_type(entry.image_type).unwrap_or("?"),
+                    names::image_tiling(entry.tiling).unwrap_or("?"),
+                    names::image_usage(entry.usage),
+                    names::image_create(entry.flags),
+                    flag(entry.multi_level_views),
+                    flag(entry.multi_level_ycbcr_conversion),
+                    flag(entry.precise_level_dimensions)
+                ),
+            );
+        }
         for (index, metric) in device.shader_instrumentation_metrics.iter().enumerate() {
             fact(
                 "instrumentationMetric",

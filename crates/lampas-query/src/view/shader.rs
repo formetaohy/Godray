@@ -4,8 +4,8 @@ use lampas_shader::LayoutType;
 use lampas_shader::debug::{ShaderDebugInfo, ShaderLine};
 
 use crate::reflection::{
-    BindingReflection, EntryReflection, HeapBindingReflection, PushConstantReflection,
-    ShaderReflection,
+    BindingReflection, ConstantDataReflection, EntryReflection, HeapBindingReflection,
+    PushConstantReflection, ShaderReflection,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -199,6 +199,34 @@ impl From<&crate::reflection::TypeReflection> for TypeReflectionView {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ConstantDataReflectionView {
+    pub id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub specialization: bool,
+    pub element_bits: u32,
+    pub elements: u32,
+    pub utf8: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl From<&ConstantDataReflection> for ConstantDataReflectionView {
+    fn from(constant: &ConstantDataReflection) -> Self {
+        Self {
+            id: constant.id,
+            name: constant.name.clone(),
+            specialization: constant.specialization,
+            element_bits: constant.element_bits,
+            elements: constant.elements,
+            utf8: constant.utf8,
+            text: constant.text.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ShaderReflectionView {
     pub label: String,
@@ -214,6 +242,8 @@ pub struct ShaderReflectionView {
     pub types: Vec<TypeReflectionView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub constant_data: Vec<ConstantDataReflectionView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue: Option<String>,
 }
@@ -230,6 +260,7 @@ impl From<&ShaderReflection> for ShaderReflectionView {
             push_constants: shader.push_constants.iter().map(Into::into).collect(),
             types: shader.types.iter().map(Into::into).collect(),
             features: shader.features.clone(),
+            constant_data: shader.constant_data.iter().map(Into::into).collect(),
             issue: shader.issue.clone(),
         }
     }
@@ -511,6 +542,7 @@ mod tests {
                 push_constants: Vec::new(),
                 types: Vec::new(),
                 features: Vec::new(),
+                constant_data: Vec::new(),
                 issue: None,
             },
             ShaderReflection {
@@ -523,6 +555,7 @@ mod tests {
                 push_constants: Vec::new(),
                 types: Vec::new(),
                 features: Vec::new(),
+                constant_data: Vec::new(),
                 issue: Some("broken".to_owned()),
             },
         ];

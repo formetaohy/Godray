@@ -2,12 +2,13 @@ use std::collections::BTreeSet;
 
 use crate::error::{Error, Result};
 use crate::trace::{
-    Invocation, MAX_CAPACITY, PAYLOAD_WORD, ScalarKind, TraceAccess, TraceMemory, TracePoint,
-    TraceRole,
+    BARRIER_TAG, BarrierKind, BarrierSignature, INVOCATION_WORD, Invocation, MAX_CAPACITY,
+    PAYLOAD_WORD, ScalarKind, TraceAccess, TraceMemory, TracePoint, TraceRole, TraceScope,
 };
 
 use super::checksum::dxbc_checksum;
 use super::mnemonics::mnemonic;
+use super::operand::{Operand, parse_instruction};
 use super::signature::{Signature, StreamOutputLayout, output_signature, stream_output_layout};
 
 const OP_MOV: u16 = 54;
@@ -22,6 +23,7 @@ const OP_IF: u16 = 31;
 const OP_RET: u16 = 62;
 const OP_ENDIF: u16 = 21;
 const OP_STORE_RAW: u16 = 166;
+const OP_IMM_ATOMIC_IADD: u16 = 180;
 const OP_DCL_TEMPS: u16 = 104;
 const OP_DCL_INPUT: u16 = 95;
 const OP_DCL_INPUT_SGV: u16 = 96;
@@ -30,6 +32,11 @@ const OP_DCL_UAV_RAW: u16 = 157;
 const OP_DCL_UAV_TYPED: u16 = 156;
 const OP_DCL_UAV_STRUCTURED: u16 = 158;
 pub(super) const OP_CUSTOMDATA: u16 = 53;
+const OP_LD_RAW: u16 = 165;
+const OP_STORE_STRUCTURED: u16 = 168;
+const OP_LD_STRUCTURED: u16 = 167;
+const OP_ATOMIC_MIN: u16 = 169;
+const OP_ATOMIC_MAX: u16 = 189;
 const OP_SYNC: u16 = 190;
 const OP_HS_DECLS: u16 = 113;
 const OP_HS_CONTROL_POINT_PHASE: u16 = 114;
@@ -44,14 +51,20 @@ const OPERAND_TYPE_INPUT_PRIMITIVE_ID: u32 = 11;
 const OPERAND_TYPE_INPUT_CONTROL_POINT_ID: u32 = 22;
 const OPERAND_TYPE_INPUT_DOMAIN_POINT: u32 = 28;
 const OPERAND_TYPE_UNORDERED_ACCESS_VIEW: u32 = 30;
+const OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY: u32 = 31;
 const OPERAND_TYPE_INPUT_THREAD_ID: u32 = 32;
+const OPERAND_TYPE_INPUT_THREAD_GROUP_ID: u32 = 33;
+const OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED: u32 = 36;
 const OPERAND_TYPE_INPUT_GS_INSTANCE_ID: u32 = 37;
+
+const SYNC_THREAD_GROUP: u32 = 1 << 11;
+const SYNC_GROUP_MEMORY: u32 = 1 << 12;
 
 const NAME_POSITION: u32 = 1;
 const NAME_VERTEX_ID: u32 = 6;
 const NAME_INSTANCE_ID: u32 = 8;
 
-const EXTRA_TEMPS: u32 = 6;
+const EXTRA_TEMPS: u32 = 8;
 pub const RECORD_BYTES: u32 = crate::trace::RECORD_BYTES;
 const MAX_UAV_SLOTS: u32 = 8;
 
@@ -60,6 +73,8 @@ pub struct Instrumented {
     pub points: Vec<TracePoint>,
     pub uav_slot: u32,
     pub capacity: u32,
+    pub buffer_bytes: u64,
+    pub counter_offset: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -473,8 +488,12 @@ pub(super) fn input_register(register: u32, swizzle: u8) -> Vec<u32> {
     ]
 }
 
+fn builtin_component(register_type: u32, component: u32) -> Vec<u32> {
+    vec![2 | (2 << 2) | (component << 4) | (register_type << 12)]
+}
+
 fn thread_id(component: u32) -> Vec<u32> {
-    vec![2 | (2 << 2) | (component << 4) | (OPERAND_TYPE_INPUT_THREAD_ID << 12)]
+    builtin_component(OPERAND_TYPE_INPUT_THREAD_ID, component)
 }
 
 pub(super) fn special_scalar(register_type: u32) -> Vec<u32> {
@@ -554,7 +573,7 @@ pub(super) fn ensure_special_decl(
 }
 
 fn build_guard(
-    invocation: Invocation,
+    scope: TraceScope,
     tokens: &mut [u32],
     instructions: &[&Instruction],
     new_decls: &mut Vec<u32>,
@@ -572,164 +591,25 @@ fn build_guard(
         used.insert(register);
         Ok(register)
     };
-    match invocation {
-        Invocation::Vertex { vertex, instance } => {
-            let find_sgv = |semantic: u32,
-                            tokens: &mut [u32],
-                            new_decls: &mut Vec<u32>,
-                            used: &mut BTreeSet<u32>|
-             -> Result<u32> {
-                for instruction in instructions {
-                    if instruction.opcode == OP_DCL_INPUT_SGV && instruction.len >= 4 {
-                        let name = tokens[instruction.start + 3] & 0xffff;
-                        if name == semantic {
-                            let register = tokens[instruction.start + 2];
-                            let token = tokens[instruction.start + 1];
-                            let mask = ((token >> 4) & 0xf) | 1;
-                            tokens[instruction.start + 1] = (token & !0xf0) | (mask << 4);
-                            return Ok(register);
-                        }
-                    }
-                }
-                let register = allocate_input(used)?;
-                new_decls.extend_from_slice(&[
-                    (4u32 << 24) | u32::from(OP_DCL_INPUT_SGV),
-                    0x0010_1012,
-                    register,
-                    semantic,
-                ]);
-                Ok(register)
-            };
-            let vertex_register = find_sgv(NAME_VERTEX_ID, tokens, new_decls, used_inputs)?;
-            signature_inputs.push(SignatureInput {
-                name: "SV_VertexID",
-                semantic_index: 0,
-                system_value_type: NAME_VERTEX_ID,
-                component_type: 1,
-                register: vertex_register,
-                mask: 1,
-                used_mask: 1,
-            });
-            emit(
-                &mut out,
-                OP_INE,
-                0,
-                &[
-                    dest_temp(match_temp, 1),
-                    input_register(vertex_register, 0),
-                    immediate(vertex),
-                ],
+    match scope {
+        TraceScope::Workgroup { workgroup } => {
+            ensure_special_decl(
+                tokens,
+                instructions,
+                new_decls,
+                OPERAND_TYPE_INPUT_THREAD_GROUP_ID,
+                &[(2u32 << 24) | u32::from(OP_DCL_INPUT), 0x0002_1072],
+                Some(7),
             );
-            let instance_register = find_sgv(NAME_INSTANCE_ID, tokens, new_decls, used_inputs)?;
-            signature_inputs.push(SignatureInput {
-                name: "SV_InstanceID",
-                semantic_index: 0,
-                system_value_type: NAME_INSTANCE_ID,
-                component_type: 1,
-                register: instance_register,
-                mask: 1,
-                used_mask: 1,
-            });
-            emit(
-                &mut out,
-                OP_INE,
-                0,
-                &[
-                    dest_temp(compare_temp, 1),
-                    input_register(instance_register, 0),
-                    immediate(instance),
-                ],
+            ensure_special_decl(
+                tokens,
+                instructions,
+                new_decls,
+                OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED,
+                &[(2u32 << 24) | u32::from(OP_DCL_INPUT), 0x0002_4012],
+                Some(1),
             );
-            emit_or(&mut out, match_temp, match_temp, compare_temp);
-        }
-        Invocation::Fragment { x, y } => {
-            let mut existing = None;
-            for instruction in instructions {
-                if instruction.opcode == OP_DCL_INPUT_PS_SIV && instruction.len >= 4 {
-                    let name = tokens[instruction.start + 3] & 0xffff;
-                    if name == NAME_POSITION {
-                        let register = tokens[instruction.start + 2];
-                        let token = tokens[instruction.start + 1];
-                        let mask = ((token >> 4) & 0xf) | 3;
-                        tokens[instruction.start + 1] = (token & !0xf0) | (mask << 4);
-                        existing = Some(register);
-                        break;
-                    }
-                }
-            }
-            let register = match existing {
-                Some(register) => register,
-                None => {
-                    let register = allocate_input(used_inputs)?;
-                    new_decls.extend_from_slice(&[
-                        (4u32 << 24) | 0x2064,
-                        0x0010_1032,
-                        register,
-                        NAME_POSITION,
-                    ]);
-                    register
-                }
-            };
-            signature_inputs.push(SignatureInput {
-                name: "SV_Position",
-                semantic_index: 0,
-                system_value_type: NAME_POSITION,
-                component_type: 3,
-                register,
-                mask: 0xf,
-                used_mask: 0x3,
-            });
-            let coordinate = |component: u32| -> u8 { (component as u8) * 0x55 };
-            emit(
-                &mut out,
-                OP_LT,
-                0,
-                &[
-                    dest_temp(match_temp, 1),
-                    input_register(register, coordinate(0)),
-                    immediate((x as f32).to_bits()),
-                ],
-            );
-            let append_compare = |out: &mut Vec<u32>, opcode: u16, component: u32, value: f32| {
-                emit(
-                    out,
-                    opcode,
-                    0,
-                    &[
-                        dest_temp(compare_temp, 1),
-                        input_register(register, coordinate(component)),
-                        immediate(value.to_bits()),
-                    ],
-                );
-                emit_or(out, match_temp, match_temp, compare_temp);
-            };
-            append_compare(&mut out, OP_GE, 0, (x as f32) + 1.0);
-            append_compare(&mut out, OP_LT, 1, y as f32);
-            append_compare(&mut out, OP_GE, 1, (y as f32) + 1.0);
-        }
-        Invocation::Object { .. } | Invocation::Tile { .. } => {
-            return Err(Error::DxbcUnsupported(format!(
-                "stage {} cannot be traced through DXBC",
-                invocation.stage().name()
-            )));
-        }
-        Invocation::Compute { x, y, z } => {
-            let mut found = None;
-            for instruction in instructions {
-                if instruction.opcode == OP_DCL_INPUT && instruction.len >= 2 {
-                    let operand = tokens[instruction.start + 1];
-                    if (operand >> 12) & 0xff == OPERAND_TYPE_INPUT_THREAD_ID {
-                        tokens[instruction.start + 1] = (operand & !0xf0) | (7 << 4);
-                        found = Some(());
-                        break;
-                    }
-                }
-            }
-            if found.is_none() {
-                new_decls.extend_from_slice(&[(2u32 << 24) | u32::from(OP_DCL_INPUT), 0x0002_0072]);
-            }
-            let targets = [x, y, z];
-            for (component, target) in targets.into_iter().enumerate() {
+            for (component, target) in workgroup.into_iter().enumerate() {
                 let destination = if component == 0 {
                     match_temp
                 } else {
@@ -741,7 +621,7 @@ fn build_guard(
                     0,
                     &[
                         dest_temp(destination, 1),
-                        thread_id(component as u32),
+                        builtin_component(OPERAND_TYPE_INPUT_THREAD_GROUP_ID, component as u32),
                         immediate(target),
                     ],
                 );
@@ -749,149 +629,350 @@ fn build_guard(
                     emit_or(&mut out, match_temp, match_temp, compare_temp);
                 }
             }
+            let invocation = base_temp + 6;
+            emit(
+                &mut out,
+                OP_MOV,
+                0,
+                &[
+                    dest_temp(invocation, 1),
+                    builtin_component(OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED, 0),
+                ],
+            );
+            emit(
+                &mut out,
+                OP_IADD,
+                0,
+                &[
+                    dest_temp(invocation, 1),
+                    src_temp_component(invocation, 0),
+                    immediate(1),
+                ],
+            );
         }
-        Invocation::Geometry {
-            primitive,
-            invocation,
-        } => {
-            ensure_special_decl(
-                tokens,
-                instructions,
-                new_decls,
-                OPERAND_TYPE_INPUT_PRIMITIVE_ID,
-                &[(2u32 << 24) | u32::from(OP_DCL_INPUT), 0xb000],
-                None,
-            );
-            ensure_special_decl(
-                tokens,
-                instructions,
-                new_decls,
-                OPERAND_TYPE_INPUT_GS_INSTANCE_ID,
-                &[(2u32 << 24) | u32::from(OP_DCL_INPUT), 0x25000],
-                None,
-            );
-            emit(
-                &mut out,
-                OP_INE,
-                0,
-                &[
-                    dest_temp(match_temp, 1),
-                    special_scalar(OPERAND_TYPE_INPUT_PRIMITIVE_ID),
-                    immediate(primitive),
-                ],
-            );
-            emit(
-                &mut out,
-                OP_INE,
-                0,
-                &[
-                    dest_temp(compare_temp, 1),
-                    special_component(OPERAND_TYPE_INPUT_GS_INSTANCE_ID, 0),
-                    immediate(invocation),
-                ],
-            );
-            emit_or(&mut out, match_temp, match_temp, compare_temp);
-        }
-        Invocation::TessellationControl { patch, vertex } => {
-            ensure_special_decl(
-                tokens,
-                instructions,
-                new_decls,
-                OPERAND_TYPE_INPUT_PRIMITIVE_ID,
-                &[(2u32 << 24) | u32::from(OP_DCL_INPUT), 0xb000],
-                None,
-            );
-            ensure_special_decl(
-                tokens,
-                instructions,
-                new_decls,
-                OPERAND_TYPE_INPUT_CONTROL_POINT_ID,
-                &[(2u32 << 24) | u32::from(OP_DCL_INPUT), 0x16000],
-                None,
-            );
-            emit(
-                &mut out,
-                OP_INE,
-                0,
-                &[
-                    dest_temp(match_temp, 1),
-                    special_scalar(OPERAND_TYPE_INPUT_PRIMITIVE_ID),
-                    immediate(patch),
-                ],
-            );
-            emit(
-                &mut out,
-                OP_INE,
-                0,
-                &[
-                    dest_temp(compare_temp, 1),
-                    special_scalar(OPERAND_TYPE_INPUT_CONTROL_POINT_ID),
-                    immediate(vertex),
-                ],
-            );
-            emit_or(&mut out, match_temp, match_temp, compare_temp);
-        }
-        Invocation::TessellationEvaluation { patch, coord } => {
-            ensure_special_decl(
-                tokens,
-                instructions,
-                new_decls,
-                OPERAND_TYPE_INPUT_PRIMITIVE_ID,
-                &[(2u32 << 24) | u32::from(OP_DCL_INPUT), 0xb000],
-                None,
-            );
-            ensure_special_decl(
-                tokens,
-                instructions,
-                new_decls,
-                OPERAND_TYPE_INPUT_DOMAIN_POINT,
-                &[(2u32 << 24) | u32::from(OP_DCL_INPUT), 0x1c072],
-                Some(7),
-            );
-            emit(
-                &mut out,
-                OP_INE,
-                0,
-                &[
-                    dest_temp(match_temp, 1),
-                    special_scalar(OPERAND_TYPE_INPUT_PRIMITIVE_ID),
-                    immediate(patch),
-                ],
-            );
-            const EPSILON: f32 = 1e-6;
-            for (component, target) in coord.into_iter().enumerate() {
-                let lower = (target - EPSILON).to_bits();
-                let upper = (target + EPSILON).to_bits();
+        TraceScope::Invocation(invocation) => match invocation {
+            Invocation::Vertex { vertex, instance } => {
+                let find_sgv = |semantic: u32,
+                                tokens: &mut [u32],
+                                new_decls: &mut Vec<u32>,
+                                used: &mut BTreeSet<u32>|
+                 -> Result<u32> {
+                    for instruction in instructions {
+                        if instruction.opcode == OP_DCL_INPUT_SGV && instruction.len >= 4 {
+                            let name = tokens[instruction.start + 3] & 0xffff;
+                            if name == semantic {
+                                let register = tokens[instruction.start + 2];
+                                let token = tokens[instruction.start + 1];
+                                let mask = ((token >> 4) & 0xf) | 1;
+                                tokens[instruction.start + 1] = (token & !0xf0) | (mask << 4);
+                                return Ok(register);
+                            }
+                        }
+                    }
+                    let register = allocate_input(used)?;
+                    new_decls.extend_from_slice(&[
+                        (4u32 << 24) | u32::from(OP_DCL_INPUT_SGV),
+                        0x0010_1012,
+                        register,
+                        semantic,
+                    ]);
+                    Ok(register)
+                };
+                let vertex_register = find_sgv(NAME_VERTEX_ID, tokens, new_decls, used_inputs)?;
+                signature_inputs.push(SignatureInput {
+                    name: "SV_VertexID",
+                    semantic_index: 0,
+                    system_value_type: NAME_VERTEX_ID,
+                    component_type: 1,
+                    register: vertex_register,
+                    mask: 1,
+                    used_mask: 1,
+                });
                 emit(
                     &mut out,
-                    OP_LT,
+                    OP_INE,
                     0,
                     &[
-                        dest_temp(compare_temp, 1),
-                        domain_component(component as u32),
-                        immediate(lower),
+                        dest_temp(match_temp, 1),
+                        input_register(vertex_register, 0),
+                        immediate(vertex),
                     ],
                 );
-                emit_or(&mut out, match_temp, match_temp, compare_temp);
+                let instance_register = find_sgv(NAME_INSTANCE_ID, tokens, new_decls, used_inputs)?;
+                signature_inputs.push(SignatureInput {
+                    name: "SV_InstanceID",
+                    semantic_index: 0,
+                    system_value_type: NAME_INSTANCE_ID,
+                    component_type: 1,
+                    register: instance_register,
+                    mask: 1,
+                    used_mask: 1,
+                });
                 emit(
                     &mut out,
-                    OP_LT,
+                    OP_INE,
                     0,
                     &[
                         dest_temp(compare_temp, 1),
-                        immediate(upper),
-                        domain_component(component as u32),
+                        input_register(instance_register, 0),
+                        immediate(instance),
                     ],
                 );
                 emit_or(&mut out, match_temp, match_temp, compare_temp);
             }
-        }
-        other => {
-            return Err(Error::DxbcUnsupported(format!(
-                "stage {} cannot be traced through DXBC",
-                other.stage().name()
-            )));
-        }
+            Invocation::Fragment { x, y } => {
+                let mut existing = None;
+                for instruction in instructions {
+                    if instruction.opcode == OP_DCL_INPUT_PS_SIV && instruction.len >= 4 {
+                        let name = tokens[instruction.start + 3] & 0xffff;
+                        if name == NAME_POSITION {
+                            let register = tokens[instruction.start + 2];
+                            let token = tokens[instruction.start + 1];
+                            let mask = ((token >> 4) & 0xf) | 3;
+                            tokens[instruction.start + 1] = (token & !0xf0) | (mask << 4);
+                            existing = Some(register);
+                            break;
+                        }
+                    }
+                }
+                let register = match existing {
+                    Some(register) => register,
+                    None => {
+                        let register = allocate_input(used_inputs)?;
+                        new_decls.extend_from_slice(&[
+                            (4u32 << 24) | 0x2064,
+                            0x0010_1032,
+                            register,
+                            NAME_POSITION,
+                        ]);
+                        register
+                    }
+                };
+                signature_inputs.push(SignatureInput {
+                    name: "SV_Position",
+                    semantic_index: 0,
+                    system_value_type: NAME_POSITION,
+                    component_type: 3,
+                    register,
+                    mask: 0xf,
+                    used_mask: 0x3,
+                });
+                let coordinate = |component: u32| -> u8 { (component as u8) * 0x55 };
+                emit(
+                    &mut out,
+                    OP_LT,
+                    0,
+                    &[
+                        dest_temp(match_temp, 1),
+                        input_register(register, coordinate(0)),
+                        immediate((x as f32).to_bits()),
+                    ],
+                );
+                let append_compare =
+                    |out: &mut Vec<u32>, opcode: u16, component: u32, value: f32| {
+                        emit(
+                            out,
+                            opcode,
+                            0,
+                            &[
+                                dest_temp(compare_temp, 1),
+                                input_register(register, coordinate(component)),
+                                immediate(value.to_bits()),
+                            ],
+                        );
+                        emit_or(out, match_temp, match_temp, compare_temp);
+                    };
+                append_compare(&mut out, OP_GE, 0, (x as f32) + 1.0);
+                append_compare(&mut out, OP_LT, 1, y as f32);
+                append_compare(&mut out, OP_GE, 1, (y as f32) + 1.0);
+            }
+            Invocation::Object { .. } | Invocation::Tile { .. } => {
+                return Err(Error::DxbcUnsupported(format!(
+                    "stage {} cannot be traced through DXBC",
+                    invocation.stage().name()
+                )));
+            }
+            Invocation::Compute { x, y, z } => {
+                let mut found = None;
+                for instruction in instructions {
+                    if instruction.opcode == OP_DCL_INPUT && instruction.len >= 2 {
+                        let operand = tokens[instruction.start + 1];
+                        if (operand >> 12) & 0xff == OPERAND_TYPE_INPUT_THREAD_ID {
+                            tokens[instruction.start + 1] = (operand & !0xf0) | (7 << 4);
+                            found = Some(());
+                            break;
+                        }
+                    }
+                }
+                if found.is_none() {
+                    new_decls
+                        .extend_from_slice(&[(2u32 << 24) | u32::from(OP_DCL_INPUT), 0x0002_0072]);
+                }
+                let targets = [x, y, z];
+                for (component, target) in targets.into_iter().enumerate() {
+                    let destination = if component == 0 {
+                        match_temp
+                    } else {
+                        compare_temp
+                    };
+                    emit(
+                        &mut out,
+                        OP_INE,
+                        0,
+                        &[
+                            dest_temp(destination, 1),
+                            thread_id(component as u32),
+                            immediate(target),
+                        ],
+                    );
+                    if component > 0 {
+                        emit_or(&mut out, match_temp, match_temp, compare_temp);
+                    }
+                }
+            }
+            Invocation::Geometry {
+                primitive,
+                invocation,
+            } => {
+                ensure_special_decl(
+                    tokens,
+                    instructions,
+                    new_decls,
+                    OPERAND_TYPE_INPUT_PRIMITIVE_ID,
+                    &[(2u32 << 24) | u32::from(OP_DCL_INPUT), 0xb000],
+                    None,
+                );
+                ensure_special_decl(
+                    tokens,
+                    instructions,
+                    new_decls,
+                    OPERAND_TYPE_INPUT_GS_INSTANCE_ID,
+                    &[(2u32 << 24) | u32::from(OP_DCL_INPUT), 0x25000],
+                    None,
+                );
+                emit(
+                    &mut out,
+                    OP_INE,
+                    0,
+                    &[
+                        dest_temp(match_temp, 1),
+                        special_scalar(OPERAND_TYPE_INPUT_PRIMITIVE_ID),
+                        immediate(primitive),
+                    ],
+                );
+                emit(
+                    &mut out,
+                    OP_INE,
+                    0,
+                    &[
+                        dest_temp(compare_temp, 1),
+                        special_component(OPERAND_TYPE_INPUT_GS_INSTANCE_ID, 0),
+                        immediate(invocation),
+                    ],
+                );
+                emit_or(&mut out, match_temp, match_temp, compare_temp);
+            }
+            Invocation::TessellationControl { patch, vertex } => {
+                ensure_special_decl(
+                    tokens,
+                    instructions,
+                    new_decls,
+                    OPERAND_TYPE_INPUT_PRIMITIVE_ID,
+                    &[(2u32 << 24) | u32::from(OP_DCL_INPUT), 0xb000],
+                    None,
+                );
+                ensure_special_decl(
+                    tokens,
+                    instructions,
+                    new_decls,
+                    OPERAND_TYPE_INPUT_CONTROL_POINT_ID,
+                    &[(2u32 << 24) | u32::from(OP_DCL_INPUT), 0x16000],
+                    None,
+                );
+                emit(
+                    &mut out,
+                    OP_INE,
+                    0,
+                    &[
+                        dest_temp(match_temp, 1),
+                        special_scalar(OPERAND_TYPE_INPUT_PRIMITIVE_ID),
+                        immediate(patch),
+                    ],
+                );
+                emit(
+                    &mut out,
+                    OP_INE,
+                    0,
+                    &[
+                        dest_temp(compare_temp, 1),
+                        special_scalar(OPERAND_TYPE_INPUT_CONTROL_POINT_ID),
+                        immediate(vertex),
+                    ],
+                );
+                emit_or(&mut out, match_temp, match_temp, compare_temp);
+            }
+            Invocation::TessellationEvaluation { patch, coord } => {
+                ensure_special_decl(
+                    tokens,
+                    instructions,
+                    new_decls,
+                    OPERAND_TYPE_INPUT_PRIMITIVE_ID,
+                    &[(2u32 << 24) | u32::from(OP_DCL_INPUT), 0xb000],
+                    None,
+                );
+                ensure_special_decl(
+                    tokens,
+                    instructions,
+                    new_decls,
+                    OPERAND_TYPE_INPUT_DOMAIN_POINT,
+                    &[(2u32 << 24) | u32::from(OP_DCL_INPUT), 0x1c072],
+                    Some(7),
+                );
+                emit(
+                    &mut out,
+                    OP_INE,
+                    0,
+                    &[
+                        dest_temp(match_temp, 1),
+                        special_scalar(OPERAND_TYPE_INPUT_PRIMITIVE_ID),
+                        immediate(patch),
+                    ],
+                );
+                const EPSILON: f32 = 1e-6;
+                for (component, target) in coord.into_iter().enumerate() {
+                    let lower = (target - EPSILON).to_bits();
+                    let upper = (target + EPSILON).to_bits();
+                    emit(
+                        &mut out,
+                        OP_LT,
+                        0,
+                        &[
+                            dest_temp(compare_temp, 1),
+                            domain_component(component as u32),
+                            immediate(lower),
+                        ],
+                    );
+                    emit_or(&mut out, match_temp, match_temp, compare_temp);
+                    emit(
+                        &mut out,
+                        OP_LT,
+                        0,
+                        &[
+                            dest_temp(compare_temp, 1),
+                            immediate(upper),
+                            domain_component(component as u32),
+                        ],
+                    );
+                    emit_or(&mut out, match_temp, match_temp, compare_temp);
+                }
+            }
+            other => {
+                return Err(Error::DxbcUnsupported(format!(
+                    "stage {} cannot be traced through DXBC",
+                    other.stage().name()
+                )));
+            }
+        },
     }
     emit(
         &mut out,
@@ -1005,23 +1086,297 @@ fn emit_point(
     );
 }
 
-fn invocation_program_type(invocation: Invocation) -> Result<u32> {
-    match invocation {
-        Invocation::Fragment { .. } => Ok(0),
-        Invocation::Vertex { .. } => Ok(1),
-        Invocation::Geometry { .. } => Ok(2),
-        Invocation::TessellationControl { .. } => Ok(3),
-        Invocation::TessellationEvaluation { .. } => Ok(4),
-        Invocation::Compute { .. } => Ok(5),
+fn instruction_word_flags(tokens: &[u32], start: usize) -> u32 {
+    tokens.get(start).copied().unwrap_or(0)
+}
+
+fn operand_kind(
+    operand: &Operand,
+    temp_kinds: &std::collections::BTreeMap<u32, ScalarKind>,
+) -> ScalarKind {
+    if operand.register_type == OPERAND_TYPE_TEMP
+        && operand.index_dimension == 1
+        && let Some(Some(register)) = operand.index.first()
+        && let Some(kind) = temp_kinds.get(register)
+    {
+        return *kind;
+    }
+    ScalarKind::Uint32
+}
+
+fn source_component_operand(operand: &Operand, component: u32) -> Option<Vec<u32>> {
+    if operand.relative {
+        return None;
+    }
+    if operand.register_type == OPERAND_TYPE_IMMEDIATE32 {
+        let count = usize::from(operand.immediate_count);
+        if count == 0 {
+            return None;
+        }
+        let index = (component as usize).min(count - 1);
+        return Some(immediate(operand.immediates[index]));
+    }
+    if operand.index_dimension > 1 {
+        return None;
+    }
+    let mut header = 2 | (2 << 2) | ((component & 3) << 4) | (operand.register_type << 12);
+    if operand.index_dimension == 1 {
+        let register = operand.index.first().copied().flatten()?;
+        header |= 1 << 20;
+        Some(vec![header, register])
+    } else {
+        Some(vec![header])
+    }
+}
+
+fn emit_workgroup_allocate(
+    out: &mut Vec<u32>,
+    slot: u32,
+    capacity: u32,
+    counter_offset: u64,
+    base_temp: u32,
+    model: ResourceModel,
+) -> u32 {
+    let offset = u32::try_from(counter_offset).expect("trace counter offset fits u32");
+    emit(
+        out,
+        OP_IMM_ATOMIC_IADD,
+        0,
+        &[
+            dest_temp(base_temp + 7, 1),
+            uav_pointer_operand(slot, model),
+            immediate(offset),
+            immediate(1),
+        ],
+    );
+    emit(
+        out,
+        OP_UMIN,
+        0,
+        &[
+            dest_temp(base_temp, 1),
+            src_temp_component(base_temp + 7, 0),
+            immediate(capacity),
+        ],
+    );
+    emit(
+        out,
+        OP_ISHL,
+        0,
+        &[
+            dest_temp(base_temp + 2, 1),
+            src_temp_component(base_temp, 0),
+            immediate(6),
+        ],
+    );
+    base_temp + 2
+}
+
+fn emit_workgroup_header(
+    out: &mut Vec<u32>,
+    slot: u32,
+    address_temp: u32,
+    base_temp: u32,
+    tag: u32,
+    model: ResourceModel,
+) {
+    emit(
+        out,
+        OP_MOV,
+        0,
+        &[dest_temp(base_temp + 3, 1), immediate(tag)],
+    );
+    emit_store_raw(
+        out,
+        slot,
+        address_temp,
+        src_temp_component(base_temp + 3, 0),
+        model,
+    );
+    emit(
+        out,
+        OP_IADD,
+        0,
+        &[
+            dest_temp(base_temp + 1, 1),
+            src_temp_component(address_temp, 0),
+            immediate(INVOCATION_WORD * 4),
+        ],
+    );
+    emit_store_raw(
+        out,
+        slot,
+        base_temp + 1,
+        src_temp_component(base_temp + 6, 0),
+        model,
+    );
+    emit(
+        out,
+        OP_IADD,
+        0,
+        &[
+            dest_temp(base_temp + 1, 1),
+            src_temp_component(address_temp, 0),
+            immediate(PAYLOAD_WORD * 4),
+        ],
+    );
+}
+
+fn emit_workgroup_word(
+    out: &mut Vec<u32>,
+    slot: u32,
+    base_temp: u32,
+    model: ResourceModel,
+    value: u32,
+    advance: bool,
+) {
+    emit(
+        out,
+        OP_MOV,
+        0,
+        &[dest_temp(base_temp + 3, 1), immediate(value)],
+    );
+    emit_store_raw(
+        out,
+        slot,
+        base_temp + 1,
+        src_temp_component(base_temp + 3, 0),
+        model,
+    );
+    if advance {
+        emit(
+            out,
+            OP_IADD,
+            0,
+            &[
+                dest_temp(base_temp + 1, 1),
+                src_temp_component(base_temp + 1, 0),
+                immediate(4),
+            ],
+        );
+    }
+}
+
+fn advance_workgroup_payload(out: &mut Vec<u32>, base_temp: u32) {
+    emit(
+        out,
+        OP_IADD,
+        0,
+        &[
+            dest_temp(base_temp + 1, 1),
+            src_temp_component(base_temp + 1, 0),
+            immediate(4),
+        ],
+    );
+}
+
+fn emit_workgroup_point(
+    out: &mut Vec<u32>,
+    slot: u32,
+    capacity: u32,
+    counter_offset: u64,
+    point: u32,
+    base_temp: u32,
+    dest: Dest,
+    model: ResourceModel,
+) {
+    let address = emit_workgroup_allocate(out, slot, capacity, counter_offset, base_temp, model);
+    emit_workgroup_header(out, slot, address, base_temp, point, model);
+    let mut remaining = dest.mask.count_ones();
+    for component in 0..4u32 {
+        if dest.mask & (1 << component) == 0 {
+            continue;
+        }
+        emit_store_raw(
+            out,
+            slot,
+            base_temp + 1,
+            src_register_component(dest.register_type, dest.register, component),
+            model,
+        );
+        remaining -= 1;
+        if remaining > 0 {
+            advance_workgroup_payload(out, base_temp);
+        }
+    }
+}
+
+fn emit_workgroup_inline_point(
+    out: &mut Vec<u32>,
+    slot: u32,
+    capacity: u32,
+    counter_offset: u64,
+    base_temp: u32,
+    point: u32,
+    components: &[u32],
+    value: &Operand,
+    model: ResourceModel,
+) {
+    let address = emit_workgroup_allocate(out, slot, capacity, counter_offset, base_temp, model);
+    emit_workgroup_header(out, slot, address, base_temp, point, model);
+    let mut remaining = components.len();
+    for &component in components {
+        if let Some(source) = source_component_operand(value, component) {
+            emit(out, OP_MOV, 0, &[dest_temp(base_temp + 3, 1), source]);
+            emit_store_raw(
+                out,
+                slot,
+                base_temp + 1,
+                src_temp_component(base_temp + 3, 0),
+                model,
+            );
+        } else {
+            emit_workgroup_word(out, slot, base_temp, model, 0, false);
+        }
+        remaining = remaining.saturating_sub(1);
+        if remaining > 0 {
+            advance_workgroup_payload(out, base_temp);
+        }
+    }
+}
+
+fn emit_workgroup_barrier(
+    out: &mut Vec<u32>,
+    slot: u32,
+    capacity: u32,
+    counter_offset: u64,
+    base_temp: u32,
+    kind: BarrierKind,
+    signature: BarrierSignature,
+    model: ResourceModel,
+) {
+    let address = emit_workgroup_allocate(out, slot, capacity, counter_offset, base_temp, model);
+    emit_workgroup_header(out, slot, address, base_temp, BARRIER_TAG, model);
+    let execution = signature
+        .execution_scope
+        .map_or(0, |scope| scope.wrapping_add(1));
+    let memory = signature
+        .memory_scope
+        .map_or(0, |scope| scope.wrapping_add(1));
+    let words = [kind.wire(), execution, memory, signature.semantics];
+    for (index, word) in words.into_iter().enumerate() {
+        emit_workgroup_word(out, slot, base_temp, model, word, index + 1 < words.len());
+    }
+}
+
+fn invocation_program_type(stage: crate::trace::TraceStage) -> Result<u32> {
+    use crate::trace::TraceStage;
+    match stage {
+        TraceStage::Fragment => Ok(0),
+        TraceStage::Vertex => Ok(1),
+        TraceStage::Geometry => Ok(2),
+        TraceStage::TessellationControl => Ok(3),
+        TraceStage::TessellationEvaluation => Ok(4),
+        TraceStage::Compute => Ok(5),
         other => Err(Error::DxbcUnsupported(format!(
             "stage {} cannot be traced through DXBC",
-            other.stage().name()
+            other.name()
         ))),
     }
 }
 
 pub fn instrument(code: &[u8], invocation: Invocation, capacity: u32) -> Result<Instrumented> {
-    instrument_reserved_with_lines(code, invocation, capacity, 0, None)
+    instrument_scope(code, TraceScope::Invocation(invocation), capacity)
 }
 
 pub fn instrument_with_lines(
@@ -1030,7 +1385,7 @@ pub fn instrument_with_lines(
     capacity: u32,
     lines: Option<&crate::dxbc::spdb::LineTable>,
 ) -> Result<Instrumented> {
-    instrument_reserved_with_lines(code, invocation, capacity, 0, lines)
+    instrument_scope_with_lines(code, TraceScope::Invocation(invocation), capacity, lines)
 }
 
 pub fn instrument_reserved(
@@ -1039,12 +1394,47 @@ pub fn instrument_reserved(
     capacity: u32,
     reserved_uav_slots: u32,
 ) -> Result<Instrumented> {
-    instrument_reserved_with_lines(code, invocation, capacity, reserved_uav_slots, None)
+    instrument_reserved_scope_with_lines(
+        code,
+        TraceScope::Invocation(invocation),
+        capacity,
+        reserved_uav_slots,
+        None,
+    )
 }
 
 pub fn instrument_reserved_with_lines(
     code: &[u8],
     invocation: Invocation,
+    capacity: u32,
+    reserved_uav_slots: u32,
+    lines: Option<&crate::dxbc::spdb::LineTable>,
+) -> Result<Instrumented> {
+    instrument_reserved_scope_with_lines(
+        code,
+        TraceScope::Invocation(invocation),
+        capacity,
+        reserved_uav_slots,
+        lines,
+    )
+}
+
+pub fn instrument_scope(code: &[u8], scope: TraceScope, capacity: u32) -> Result<Instrumented> {
+    instrument_scope_with_lines(code, scope, capacity, None)
+}
+
+pub fn instrument_scope_with_lines(
+    code: &[u8],
+    scope: TraceScope,
+    capacity: u32,
+    lines: Option<&crate::dxbc::spdb::LineTable>,
+) -> Result<Instrumented> {
+    instrument_reserved_scope_with_lines(code, scope, capacity, 0, lines)
+}
+
+pub fn instrument_reserved_scope_with_lines(
+    code: &[u8],
+    scope: TraceScope,
     capacity: u32,
     reserved_uav_slots: u32,
     lines: Option<&crate::dxbc::spdb::LineTable>,
@@ -1055,6 +1445,7 @@ pub fn instrument_reserved_with_lines(
             max: MAX_CAPACITY,
         });
     }
+    let workgroup_scope = matches!(scope, TraceScope::Workgroup { .. });
     let mut container = Container::parse(code)?;
     let chunk_index = container
         .chunks
@@ -1073,12 +1464,12 @@ pub fn instrument_reserved_with_lines(
     if tokens.len() < 2 {
         return Err(Error::DxbcMalformed("empty shader program"));
     }
-    let expected_type = invocation_program_type(invocation)?;
+    let expected_type = invocation_program_type(scope.stage())?;
     let program_type = tokens[0] >> 16;
     if program_type != expected_type {
         return Err(Error::DxbcUnsupported(format!(
             "shader program type {program_type} cannot run a {} invocation",
-            invocation.stage().name()
+            scope.stage().name()
         )));
     }
     let major = ((tokens[0] >> 4) & 0xf) as u8;
@@ -1089,7 +1480,7 @@ pub fn instrument_reserved_with_lines(
         ResourceModel::Legacy
     };
     let instructions = parse_instructions(&tokens)?;
-    let hull = matches!(invocation, Invocation::TessellationControl { .. });
+    let hull = scope.stage() == crate::trace::TraceStage::TessellationControl;
     let (region_start, region_end) = if hull {
         let phase = instructions
             .iter()
@@ -1112,9 +1503,10 @@ pub fn instrument_reserved_with_lines(
         .iter()
         .filter(|instruction| instruction.start >= region_start && instruction.start < region_end)
         .collect();
-    if traceable
-        .iter()
-        .any(|instruction| instruction.opcode == OP_SYNC)
+    if !workgroup_scope
+        && traceable
+            .iter()
+            .any(|instruction| instruction.opcode == OP_SYNC)
     {
         return Err(Error::DxbcUnsupported(
             "compute shaders using thread group synchronization".to_owned(),
@@ -1203,7 +1595,7 @@ pub fn instrument_reserved_with_lines(
     new_decls.extend_from_slice(&uav_declaration(uav_slot, model));
     let mut signature_inputs = Vec::new();
     let mut prologue = build_guard(
-        invocation,
+        scope,
         &mut tokens,
         &traceable,
         &mut new_decls,
@@ -1216,9 +1608,24 @@ pub fn instrument_reserved_with_lines(
     output.push(0);
     let scratch_temp = base_temp + 4;
     let match_temp = base_temp + 5;
+    let counter_offset = workgroup_scope.then(|| u64::from(capacity + 1) * u64::from(RECORD_BYTES));
+    let mut temp_kinds: std::collections::BTreeMap<u32, ScalarKind> =
+        std::collections::BTreeMap::new();
+    let operand_lists: Vec<Option<Vec<Operand>>> = instructions
+        .iter()
+        .map(|instruction| {
+            parse_instruction(
+                &tokens,
+                instruction.start,
+                instruction.len,
+                instruction.operand_start,
+            )
+            .ok()
+        })
+        .collect();
     let mut points = Vec::new();
     let mut inserted = false;
-    for instruction in &instructions {
+    for (instruction_index, instruction) in instructions.iter().enumerate() {
         if !inserted && instruction.start >= first_exec {
             output.extend_from_slice(&new_decls);
             output.append(&mut prologue);
@@ -1231,6 +1638,102 @@ pub fn instrument_reserved_with_lines(
         }
         if instruction.start < region_start || instruction.start >= region_end {
             output.extend_from_slice(&words);
+            if let Some(dest) = instruction.dest
+                && dest.register_type == OPERAND_TYPE_TEMP
+                && let Some(kind) = instruction_kind(instruction.opcode)
+            {
+                temp_kinds.insert(dest.register, kind);
+            }
+            continue;
+        }
+        let operands = operand_lists[instruction_index].as_deref().unwrap_or(&[]);
+        let tgsm = operands
+            .iter()
+            .find(|operand| operand.register_type == OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY);
+        let tgsm_access = match instruction.opcode {
+            OP_LD_RAW | OP_LD_STRUCTURED => Some(TraceAccess::Read),
+            OP_STORE_RAW | OP_STORE_STRUCTURED => Some(TraceAccess::Write),
+            OP_ATOMIC_MIN..=OP_ATOMIC_MAX => Some(TraceAccess::Atomic),
+            _ => None,
+        };
+        let workgroup_memory = workgroup_scope && tgsm.is_some() && tgsm_access.is_some();
+        if instruction.opcode == OP_SYNC && workgroup_scope {
+            output.extend_from_slice(&words);
+            let flags = instruction_word_flags(&tokens, instruction.start);
+            let threads = flags & SYNC_THREAD_GROUP != 0;
+            let group_memory = flags & SYNC_GROUP_MEMORY != 0;
+            let kind = if threads {
+                BarrierKind::Control
+            } else {
+                BarrierKind::Memory
+            };
+            let signature = BarrierSignature {
+                execution_scope: None,
+                memory_scope: None,
+                semantics: u32::from(threads) | (u32::from(group_memory) << 1),
+            };
+            emit(&mut output, OP_IF, 0, &[src_temp_component(match_temp, 0)]);
+            emit_workgroup_barrier(
+                &mut output,
+                uav_slot,
+                capacity,
+                counter_offset.expect("workgroup trace has a counter"),
+                base_temp,
+                kind,
+                signature,
+                model,
+            );
+            emit(&mut output, OP_ENDIF, 0, &[]);
+            continue;
+        }
+        if workgroup_memory && instruction.dest.is_none() {
+            output.extend_from_slice(&words);
+            let access = tgsm_access.expect("shared memory instruction has an access");
+            let shared = tgsm.expect("shared memory instruction references TGSM");
+            let Some(value) = operands.last() else {
+                continue;
+            };
+            let mask = shared.component_mask();
+            let components: Vec<u32> = if mask == 0 {
+                vec![0]
+            } else {
+                (0..4).filter(|c| mask & (1 << c) != 0).collect()
+            };
+            let kind = operand_kind(value, &temp_kinds);
+            let point = points.len() as u32;
+            points.push(TracePoint {
+                result_id: point,
+                instruction: format!(
+                    "{} g{}",
+                    mnemonic(instruction.opcode),
+                    shared.index.first().and_then(|index| *index).unwrap_or(0)
+                ),
+                kind,
+                components: components.len() as u32,
+                memory: TraceMemory::Workgroup,
+                access,
+                role: TraceRole::Value,
+                subgroup: None,
+                source: lines.and_then(|table| {
+                    u32::try_from(instruction.start)
+                        .ok()
+                        .and_then(|offset| offset.checked_mul(4))
+                        .and_then(|offset| table.lookup(offset))
+                }),
+            });
+            emit(&mut output, OP_IF, 0, &[src_temp_component(match_temp, 0)]);
+            emit_workgroup_inline_point(
+                &mut output,
+                uav_slot,
+                capacity,
+                counter_offset.expect("workgroup trace has a counter"),
+                base_temp,
+                point,
+                &components,
+                value,
+                model,
+            );
+            emit(&mut output, OP_ENDIF, 0, &[]);
             continue;
         }
         let Some(dest) = instruction.dest else {
@@ -1241,6 +1744,9 @@ pub fn instrument_reserved_with_lines(
             output.extend_from_slice(&words);
             continue;
         };
+        if dest.register_type == OPERAND_TYPE_TEMP {
+            temp_kinds.insert(dest.register, kind);
+        }
         let components = dest.mask.count_ones();
         if components == 0 || components * kind.words() > RECORD_BYTES / 4 - PAYLOAD_WORD {
             output.extend_from_slice(&words);
@@ -1282,18 +1788,26 @@ pub fn instrument_reserved_with_lines(
                 );
             }
         }
+        let memory = if dest.register_type == OPERAND_TYPE_OUTPUT {
+            TraceMemory::Output
+        } else if workgroup_memory {
+            TraceMemory::Workgroup
+        } else {
+            TraceMemory::Register
+        };
+        let access = match memory {
+            TraceMemory::Output => TraceAccess::Write,
+            TraceMemory::Workgroup => tgsm_access.unwrap_or(TraceAccess::Value),
+            TraceMemory::Register => TraceAccess::Value,
+        };
         let point = points.len() as u32;
         points.push(TracePoint {
             result_id: point,
             instruction: point_text(instruction.opcode, dest),
             kind,
             components,
-            memory: if dest.register_type == OPERAND_TYPE_OUTPUT {
-                TraceMemory::Output
-            } else {
-                TraceMemory::Register
-            },
-            access: TraceAccess::Value,
+            memory,
+            access,
             role: TraceRole::Value,
             subgroup: None,
             source: lines.and_then(|table| {
@@ -1304,15 +1818,28 @@ pub fn instrument_reserved_with_lines(
             }),
         });
         emit(&mut output, OP_IF, 0, &[src_temp_component(match_temp, 0)]);
-        emit_point(
-            &mut output,
-            uav_slot,
-            capacity,
-            point,
-            base_temp,
-            trace_dest,
-            model,
-        );
+        if workgroup_scope {
+            emit_workgroup_point(
+                &mut output,
+                uav_slot,
+                capacity,
+                counter_offset.expect("workgroup trace has a counter"),
+                point,
+                base_temp,
+                trace_dest,
+                model,
+            );
+        } else {
+            emit_point(
+                &mut output,
+                uav_slot,
+                capacity,
+                point,
+                base_temp,
+                trace_dest,
+                model,
+            );
+        }
         emit(&mut output, OP_ENDIF, 0, &[]);
     }
     if !inserted {
@@ -1336,11 +1863,18 @@ pub fn instrument_reserved_with_lines(
             None => container.chunks.push((*b"ISGN", payload)),
         }
     }
+    let buffer_bytes = if workgroup_scope {
+        u64::from(capacity + 2) * u64::from(RECORD_BYTES)
+    } else {
+        u64::from(capacity + 1) * u64::from(RECORD_BYTES)
+    };
     Ok(Instrumented {
         bytecode: container.assemble(),
         points,
         uav_slot,
         capacity,
+        buffer_bytes,
+        counter_offset,
     })
 }
 
@@ -1727,7 +2261,8 @@ pub fn instrument_hull_output(code: &[u8], reserved_uav_slots: u32) -> Result<Hu
 #[cfg(test)]
 mod tests {
     use super::{
-        NAME_POSITION, OP_IF, OP_RET, RECORD_BYTES, SignatureInput, instrument, instrument_reserved,
+        NAME_POSITION, OP_IF, OP_RET, RECORD_BYTES, SignatureInput, instrument,
+        instrument_reserved, instrument_scope,
     };
     use crate::dxbc::checksum::dxbc_checksum;
     use crate::error::Error;
@@ -2115,6 +2650,74 @@ mod tests {
         assert_eq!(u32::from_le_bytes(updated[32..36].try_into().unwrap()), 60);
         assert_eq!(&updated[56..60], b"FOO\0");
         assert_eq!(&updated[60..71], b"SV_Position");
+    }
+
+    #[test]
+    fn workgroup_scope_instruments_tgsm_atomics_barriers_and_invocation_ids() {
+        let code = include_bytes!("../../../../tests/fixtures/workgroup_trace_cs50.dxbc");
+        let result = instrument_scope(
+            code,
+            crate::trace::TraceScope::Workgroup {
+                workgroup: [0, 0, 0],
+            },
+            8,
+        )
+        .expect("instrumented compute workgroup");
+        assert_eq!(result.buffer_bytes, (8 + 2) * u64::from(RECORD_BYTES));
+        assert_eq!(result.counter_offset, Some(9 * u64::from(RECORD_BYTES)));
+        let shared: Vec<_> = result
+            .points
+            .iter()
+            .filter(|point| point.memory == crate::trace::TraceMemory::Workgroup)
+            .collect();
+        assert_eq!(shared.len(), 4, "{shared:?}");
+        assert_eq!(shared[0].access, crate::trace::TraceAccess::Write);
+        assert_eq!(shared[1].access, crate::trace::TraceAccess::Read);
+        assert_eq!(shared[2].access, crate::trace::TraceAccess::Atomic);
+        assert_eq!(shared[3].access, crate::trace::TraceAccess::Read);
+        assert!(
+            shared[0].instruction.contains("store_structured"),
+            "{}",
+            shared[0].instruction
+        );
+        assert!(
+            shared[2].instruction.contains("atomic_iadd"),
+            "{}",
+            shared[2].instruction
+        );
+        let tokens = shex_tokens(&result.bytecode);
+        assert!(
+            tokens
+                .windows(2)
+                .any(|pair| pair == [0x0200_005f, 0x0002_1072]),
+            "group id input declaration"
+        );
+        assert!(
+            tokens.windows(2).any(|pair| {
+                pair[0] == 0x0200_005f && (pair[1] >> 12) & 0xff == 36 && (pair[1] & 0xf0) != 0
+            }),
+            "flattened thread input declaration"
+        );
+        let counter = tokens
+            .iter()
+            .position(|token| token & 0x7ff == 180 && (token >> 24) & 0x7f >= 4)
+            .expect("atomic slot allocation instruction");
+        let length = ((tokens[counter] >> 24) & 0x7f) as usize;
+        assert!(
+            tokens[counter..counter + length].contains(&576),
+            "atomic slot allocation at the trace counter"
+        );
+        assert!(
+            tokens.contains(&crate::trace::BARRIER_TAG),
+            "barrier tag must be emitted"
+        );
+        assert!(
+            result
+                .points
+                .iter()
+                .any(|point| point.memory == crate::trace::TraceMemory::Register),
+            "register points stay traceable"
+        );
     }
 
     #[test]

@@ -1697,6 +1697,7 @@ mod tests {
             waits: Vec::new(),
             signals: Vec::new(),
             fence: ObjectId::NONE,
+            counter_pass_index: None,
         }));
         let frame = Frame::build(&capture, 0).unwrap();
         let scene = scene(&capture, &frame).unwrap();
@@ -1878,6 +1879,7 @@ mod tests {
             waits: Vec::new(),
             signals: Vec::new(),
             fence: ObjectId::NONE,
+            counter_pass_index: None,
         }));
         let frame = Frame::build(&capture, 0).unwrap();
         let scene = scene(&capture, &frame).unwrap();
@@ -2060,6 +2062,7 @@ mod tests {
             waits: Vec::new(),
             signals: Vec::new(),
             fence: ObjectId::NONE,
+            counter_pass_index: None,
         }));
         let frame = Frame::build(&capture, 0).unwrap();
         let scene = scene(&capture, &frame).unwrap();
@@ -2203,6 +2206,7 @@ mod tests {
             waits: Vec::new(),
             signals: Vec::new(),
             fence: ObjectId::NONE,
+            counter_pass_index: None,
         }));
         let frame = Frame::build(&capture, 0).unwrap();
         let scene = scene(&capture, &frame).unwrap();
@@ -2280,6 +2284,7 @@ mod tests {
             waits: Vec::new(),
             signals: Vec::new(),
             fence: ObjectId::NONE,
+            counter_pass_index: None,
         }));
     }
 

@@ -39,6 +39,7 @@ fn capture_with(roots: &[u32], seeded: &[(u32, Vec<Command>)]) -> Capture {
         waits: vec![],
         signals: vec![],
         fence: ObjectId::NONE,
+        counter_pass_index: None,
     }));
     capture
 }

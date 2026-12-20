@@ -57,6 +57,8 @@ pub enum Error {
     #[error("{0}")]
     Direct3D(#[from] lampas_direct3d::file::Error),
     #[error("{0}")]
+    DxDump(#[from] lampas_direct3d::dxdmp::Error),
+    #[error("{0}")]
     Metal(#[from] lampas_metal::file::Error),
     #[error("Direct3D 11 captures do not support {command} yet")]
     Direct3D11Unsupported { command: &'static str },
@@ -1061,7 +1063,9 @@ enum Command {
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
     },
-    #[command(about = "Show captured GPU device fault reports and shader abort messages")]
+    #[command(
+        about = "Show captured GPU device fault reports, shader abort messages or DirectX dump files"
+    )]
     Fault {
         capture: PathBuf,
         #[arg(long, help = "Emit machine readable json")]

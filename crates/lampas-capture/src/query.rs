@@ -46,6 +46,7 @@ impl Request {
                 QueryKind::Occlusion
                     | QueryKind::PipelineStatistics
                     | QueryKind::Timestamp
+                    | QueryKind::TimeElapsed
                     | QueryKind::TransformFeedback
             ) {
                 continue;

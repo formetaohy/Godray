@@ -285,7 +285,7 @@ fn air_trace_instrumentation_adds_records_and_metadata() {
         &bitcode,
         "main",
         TraceStage::Compute,
-        Invocation::Compute { x: 1, y: 2, z: 0 },
+        Invocation::Compute { x: 1, y: 2, z: 0 }.into(),
         4,
         &[1],
     )
@@ -303,6 +303,63 @@ fn air_trace_instrumentation_adds_records_and_metadata() {
         body.instructions
             .iter()
             .any(|instruction| matches!(instruction, air::ir::Instruction::Alloca { .. }))
+    );
+    let stores = body
+        .instructions
+        .iter()
+        .filter(|instruction| matches!(instruction, air::ir::Instruction::Store { .. }))
+        .count();
+    assert!(stores > 4, "expected trace record stores, found {stores}");
+    let reencoded = air::encode(&decoded).expect("re-encode");
+    air::decode(&reencoded).expect("decode re-encoded");
+}
+
+#[test]
+fn air_workgroup_trace_instruments_guard_counter_and_builtins() {
+    use lampas_shader::trace::TraceScope;
+    let (module, _) = build_kernel_module();
+    let bitcode = air::encode(&module).unwrap();
+    let instrumented = air::instrument::instrument_trace(
+        &bitcode,
+        "main",
+        TraceStage::Compute,
+        TraceScope::Workgroup {
+            workgroup: [1, 2, 3],
+        },
+        4,
+        &[1],
+    )
+    .expect("instrument workgroup trace");
+    assert_eq!(instrumented.buffer_index, 2);
+    assert_eq!(instrumented.buffer_bytes, 6 * 64);
+    assert_eq!(instrumented.counter_offset, Some(5 * 64));
+    let decoded = air::decode(&instrumented.bitcode).expect("decode instrumented");
+    let interface = air::interface::parse(&decoded);
+    let entry = &interface.entries[0];
+    for kind in [
+        "air.threadgroup_position_in_grid",
+        "air.thread_index_in_threadgroup",
+        "air.thread_index_in_simdgroup",
+    ] {
+        assert!(
+            entry.arguments.iter().any(|argument| argument.kind == kind),
+            "missing builtin {kind}"
+        );
+    }
+    assert!(
+        decoded
+            .globals
+            .iter()
+            .any(|global| global.name == "air.atomic.global.add.u.i32" && global.is_proto)
+    );
+    let body = decoded.function_body(0).expect("body");
+    assert!(
+        body.instructions
+            .iter()
+            .filter(|instruction| matches!(instruction, air::ir::Instruction::Call { .. }))
+            .count()
+            > 0,
+        "workgroup trace must allocate record slots with an atomic add"
     );
     let stores = body
         .instructions
