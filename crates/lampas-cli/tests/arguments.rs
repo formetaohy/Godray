@@ -325,6 +325,8 @@ fn accepts_each_command_with_key_option_combinations() {
             "1",
             "--right-frame",
             "2",
+            "--category",
+            "state,binding",
             "--fail-on-difference",
             "--json",
         ],

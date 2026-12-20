@@ -3807,7 +3807,22 @@ impl Replayer {
                 viewports,
                 counted,
             } => {
-                let values: Vec<vk::Viewport> = viewports.iter().map(viewport).collect();
+                let mut values: Vec<vk::Viewport> = viewports.iter().map(viewport).collect();
+                if let Some(viewport) = self.state_override.viewport {
+                    let overridden = vk::Viewport {
+                        x: viewport.x,
+                        y: viewport.y,
+                        width: viewport.width,
+                        height: viewport.height,
+                        min_depth: viewport.min_depth,
+                        max_depth: viewport.max_depth,
+                    };
+                    if let Some(first_viewport) = values.first_mut() {
+                        *first_viewport = overridden;
+                    } else {
+                        values.push(overridden);
+                    }
+                }
                 if *counted {
                     match self.realm().optional.set_viewport_with_count {
                         Some(set) => unsafe { set(buffer, values.len() as u32, values.as_ptr()) },
@@ -3828,7 +3843,24 @@ impl Replayer {
                 scissors,
                 counted,
             } => {
-                let values: Vec<vk::Rect2D> = scissors.iter().map(scissor).collect();
+                let mut values: Vec<vk::Rect2D> = scissors.iter().map(scissor).collect();
+                if let Some(scissor) = self.state_override.scissor {
+                    let overridden = vk::Rect2D {
+                        offset: vk::Offset2D {
+                            x: scissor.left,
+                            y: scissor.top,
+                        },
+                        extent: vk::Extent2D {
+                            width: scissor.width(),
+                            height: scissor.height(),
+                        },
+                    };
+                    if let Some(first_scissor) = values.first_mut() {
+                        *first_scissor = overridden;
+                    } else {
+                        values.push(overridden);
+                    }
+                }
                 if *counted {
                     match self.realm().optional.set_scissor_with_count {
                         Some(set) => unsafe { set(buffer, values.len() as u32, values.as_ptr()) },
@@ -7856,747 +7888,763 @@ impl Replayer {
         state: DynamicState,
         ordinal: u32,
     ) -> Result<(), Error> {
-        let mut state = self.state_override.apply_vulkan_dynamic(state);
-        if let Some(variant) = self.variant
-            && ordinal >= variant.start
-            && ordinal < variant.end
-        {
-            if variant.kind.suppresses(&state) {
-                return Ok(());
-            }
-            if let Some(rewritten) = variant.kind.rewrites(&state) {
-                state = rewritten;
-            }
-        }
+        let states = self.state_override.apply_vulkan_dynamic_states(state);
         let device = &self.realm().device;
-        unsafe {
-            match state {
-                DynamicState::CullMode(value) => {
-                    device.cmd_set_cull_mode(buffer, vk::CullModeFlags::from_raw(value))
+        for mut state in states {
+            if let Some(variant) = self.variant
+                && ordinal >= variant.start
+                && ordinal < variant.end
+            {
+                if variant.kind.suppresses(&state) {
+                    continue;
                 }
-                DynamicState::FrontFace(value) => {
-                    device.cmd_set_front_face(buffer, vk::FrontFace::from_raw(value as i32))
+                if let Some(rewritten) = variant.kind.rewrites(&state) {
+                    state = rewritten;
                 }
-                DynamicState::PrimitiveTopology(value) => device.cmd_set_primitive_topology(
-                    buffer,
-                    vk::PrimitiveTopology::from_raw(value as i32),
-                ),
-                DynamicState::PrimitiveRestartEnable(value) => {
-                    device.cmd_set_primitive_restart_enable(buffer, value)
-                }
-                DynamicState::PrimitiveRestartIndex(value) => {
-                    let Some(set) = self.realm().optional.set_primitive_restart_index else {
-                        return Err(Error::MissingExtension("VK_EXT_primitive_restart_index"));
-                    };
-                    set(buffer, value);
-                }
-                DynamicState::DepthTestEnable(value) => {
-                    device.cmd_set_depth_test_enable(buffer, value)
-                }
-                DynamicState::DepthWriteEnable(value) => {
-                    device.cmd_set_depth_write_enable(buffer, value)
-                }
-                DynamicState::DepthCompareOp(value) => {
-                    device.cmd_set_depth_compare_op(buffer, vk::CompareOp::from_raw(value as i32))
-                }
-                DynamicState::DepthBoundsTestEnable(value) => {
-                    device.cmd_set_depth_bounds_test_enable(buffer, value)
-                }
-                DynamicState::DepthBias {
-                    constant,
-                    clamp,
-                    slope,
-                } => device.cmd_set_depth_bias(buffer, constant, clamp, slope),
-                DynamicState::DepthBiasEnable(value) => {
-                    device.cmd_set_depth_bias_enable(buffer, value)
-                }
-                DynamicState::StencilTestEnable(value) => {
-                    device.cmd_set_stencil_test_enable(buffer, value)
-                }
-                DynamicState::StencilOp {
-                    faces,
-                    fail_op,
-                    pass_op,
-                    depth_fail_op,
-                    compare_op,
-                } => device.cmd_set_stencil_op(
-                    buffer,
-                    vk::StencilFaceFlags::from_raw(faces),
-                    vk::StencilOp::from_raw(fail_op as i32),
-                    vk::StencilOp::from_raw(pass_op as i32),
-                    vk::StencilOp::from_raw(depth_fail_op as i32),
-                    vk::CompareOp::from_raw(compare_op as i32),
-                ),
-                DynamicState::StencilCompareMask { faces, mask } => device
-                    .cmd_set_stencil_compare_mask(
+            }
+            unsafe {
+                match state {
+                    DynamicState::CullMode(value) => {
+                        device.cmd_set_cull_mode(buffer, vk::CullModeFlags::from_raw(value))
+                    }
+                    DynamicState::FrontFace(value) => {
+                        device.cmd_set_front_face(buffer, vk::FrontFace::from_raw(value as i32))
+                    }
+                    DynamicState::PrimitiveTopology(value) => device.cmd_set_primitive_topology(
+                        buffer,
+                        vk::PrimitiveTopology::from_raw(value as i32),
+                    ),
+                    DynamicState::PrimitiveRestartEnable(value) => {
+                        device.cmd_set_primitive_restart_enable(buffer, value)
+                    }
+                    DynamicState::PrimitiveRestartIndex(value) => {
+                        let Some(set) = self.realm().optional.set_primitive_restart_index else {
+                            return Err(Error::MissingExtension("VK_EXT_primitive_restart_index"));
+                        };
+                        set(buffer, value);
+                    }
+                    DynamicState::DepthTestEnable(value) => {
+                        device.cmd_set_depth_test_enable(buffer, value)
+                    }
+                    DynamicState::DepthWriteEnable(value) => {
+                        device.cmd_set_depth_write_enable(buffer, value)
+                    }
+                    DynamicState::DepthCompareOp(value) => device
+                        .cmd_set_depth_compare_op(buffer, vk::CompareOp::from_raw(value as i32)),
+                    DynamicState::DepthBoundsTestEnable(value) => {
+                        device.cmd_set_depth_bounds_test_enable(buffer, value)
+                    }
+                    DynamicState::DepthBias {
+                        constant,
+                        clamp,
+                        slope,
+                    } => device.cmd_set_depth_bias(buffer, constant, clamp, slope),
+                    DynamicState::DepthBiasEnable(value) => {
+                        device.cmd_set_depth_bias_enable(buffer, value)
+                    }
+                    DynamicState::StencilTestEnable(value) => {
+                        device.cmd_set_stencil_test_enable(buffer, value)
+                    }
+                    DynamicState::StencilOp {
+                        faces,
+                        fail_op,
+                        pass_op,
+                        depth_fail_op,
+                        compare_op,
+                    } => device.cmd_set_stencil_op(
                         buffer,
                         vk::StencilFaceFlags::from_raw(faces),
-                        mask,
+                        vk::StencilOp::from_raw(fail_op as i32),
+                        vk::StencilOp::from_raw(pass_op as i32),
+                        vk::StencilOp::from_raw(depth_fail_op as i32),
+                        vk::CompareOp::from_raw(compare_op as i32),
                     ),
-                DynamicState::StencilWriteMask { faces, mask } => device
-                    .cmd_set_stencil_write_mask(
-                        buffer,
-                        vk::StencilFaceFlags::from_raw(faces),
-                        mask,
-                    ),
-                DynamicState::StencilReference { faces, reference } => device
-                    .cmd_set_stencil_reference(
-                        buffer,
-                        vk::StencilFaceFlags::from_raw(faces),
-                        reference,
-                    ),
-                DynamicState::RasterizerDiscardEnable(value) => {
-                    device.cmd_set_rasterizer_discard_enable(buffer, value)
-                }
-                DynamicState::BlendConstants(values) => {
-                    device.cmd_set_blend_constants(buffer, &values)
-                }
-                DynamicState::LogicOp(value) => {
-                    let Some(set) = self.realm().optional.set_logic_op else {
-                        return Err(Error::UnsupportedCommand("dynamic logic op"));
-                    };
-                    set(buffer, vk::LogicOp::from_raw(value as i32))
-                }
-                DynamicState::LineWidth(value) => device.cmd_set_line_width(buffer, value),
-                DynamicState::ColorWriteEnable { enables } => {
-                    let Some(set) = self.realm().optional.set_color_write_enable else {
-                        return Err(Error::UnsupportedCommand("dynamic color write enable"));
-                    };
-                    let values: Vec<vk::Bool32> = enables
-                        .iter()
-                        .map(|enable| vk::Bool32::from(*enable != 0))
-                        .collect();
-                    set(buffer, values.len() as u32, values.as_ptr())
-                }
-                DynamicState::DepthBounds { min, max } => {
-                    device.cmd_set_depth_bounds(buffer, min, max)
-                }
-                DynamicState::DepthBias2 {
-                    constant,
-                    clamp,
-                    slope,
-                    representation,
-                    exact,
-                } => {
-                    let Some(set) = self.realm().optional.set_depth_bias2 else {
-                        return Err(Error::UnsupportedCommand("dynamic depth bias 2"));
-                    };
-                    let mut representation_info = vk::DepthBiasRepresentationInfoEXT::default()
-                        .depth_bias_representation(vk::DepthBiasRepresentationEXT::from_raw(
-                            representation as i32,
-                        ))
-                        .depth_bias_exact(exact);
-                    let info = vk::DepthBiasInfoEXT::default()
-                        .depth_bias_constant_factor(constant)
-                        .depth_bias_clamp(clamp)
-                        .depth_bias_slope_factor(slope)
-                        .push_next(&mut representation_info);
-                    set(buffer, &info);
-                }
-                DynamicState::AlphaToCoverageEnable(value) => {
-                    let Some(set) = self.realm().optional.set_alpha_to_coverage_enable else {
-                        return Err(Error::UnsupportedCommand(
-                            "dynamic alpha to coverage enable",
-                        ));
-                    };
-                    set(buffer, vk::Bool32::from(value));
-                }
-                DynamicState::ColorBlendEnable { first, masks } => {
-                    let Some(set) = self.realm().optional.set_color_blend_enable else {
-                        return Err(Error::UnsupportedCommand("dynamic color blend enable"));
-                    };
-                    let enables: Vec<vk::Bool32> = masks
-                        .iter()
-                        .map(|mask| vk::Bool32::from(*mask != 0))
-                        .collect();
-                    set(buffer, first, enables.len() as u32, enables.as_ptr());
-                }
-                DynamicState::ColorBlendEquation { first, equations } => {
-                    let Some(set) = self.realm().optional.set_color_blend_equation else {
-                        return Err(Error::UnsupportedCommand("dynamic color blend equation"));
-                    };
-                    let values: Vec<vk::ColorBlendEquationEXT> = equations
-                        .iter()
-                        .map(|equation| {
-                            vk::ColorBlendEquationEXT::default()
-                                .src_color_blend_factor(vk::BlendFactor::from_raw(
-                                    equation.source_color as i32,
-                                ))
-                                .dst_color_blend_factor(vk::BlendFactor::from_raw(
-                                    equation.destination_color as i32,
-                                ))
-                                .color_blend_op(vk::BlendOp::from_raw(equation.color_op as i32))
-                                .src_alpha_blend_factor(vk::BlendFactor::from_raw(
-                                    equation.source_alpha as i32,
-                                ))
-                                .dst_alpha_blend_factor(vk::BlendFactor::from_raw(
-                                    equation.destination_alpha as i32,
-                                ))
-                                .alpha_blend_op(vk::BlendOp::from_raw(equation.alpha_op as i32))
-                        })
-                        .collect();
-                    set(buffer, first, values.len() as u32, values.as_ptr());
-                }
-                DynamicState::LogicOpEnable(value) => {
-                    let Some(set) = self.realm().optional.set_logic_op_enable else {
-                        return Err(Error::UnsupportedCommand("dynamic logic op enable"));
-                    };
-                    set(buffer, vk::Bool32::from(value));
-                }
-                DynamicState::PatchControlPoints(value) => {
-                    let Some(set) = self.realm().optional.set_patch_control_points else {
-                        return Err(Error::UnsupportedCommand("dynamic patch control points"));
-                    };
-                    set(buffer, value);
-                }
-                DynamicState::TessellationDomainOrigin(value) => {
-                    let Some(set) = self.realm().optional.set_tessellation_domain_origin else {
-                        return Err(Error::UnsupportedCommand(
-                            "dynamic tessellation domain origin",
-                        ));
-                    };
-                    set(buffer, vk::TessellationDomainOrigin::from_raw(value as i32));
-                }
-                DynamicState::DepthClipEnable(value) => {
-                    let Some(set) = self.realm().optional.set_depth_clip_enable else {
-                        return Err(Error::UnsupportedCommand("dynamic depth clip enable"));
-                    };
-                    set(buffer, vk::Bool32::from(value));
-                }
-                DynamicState::DepthClipNegativeOneToOne(value) => {
-                    let Some(set) = self.realm().optional.set_depth_clip_negative_one_to_one else {
-                        return Err(Error::UnsupportedCommand(
-                            "dynamic depth clip negative one to one",
-                        ));
-                    };
-                    set(buffer, vk::Bool32::from(value));
-                }
-                DynamicState::LineStipple { factor, pattern } => {
-                    let Some(set) = self.realm().optional.set_line_stipple else {
-                        return Err(Error::UnsupportedCommand("dynamic line stipple"));
-                    };
-                    set(buffer, factor, pattern);
-                }
-                DynamicState::SampleLocations {
-                    samples,
-                    grid,
-                    locations,
-                } => {
-                    let Some(set) = self.realm().optional.set_sample_locations else {
-                        return Err(Error::UnsupportedCommand("dynamic sample locations"));
-                    };
-                    let entries: Vec<vk::SampleLocationEXT> = locations
-                        .iter()
-                        .map(|location| {
-                            vk::SampleLocationEXT::default().x(location.x).y(location.y)
-                        })
-                        .collect();
-                    let info = vk::SampleLocationsInfoEXT::default()
-                        .sample_locations_per_pixel(vk::SampleCountFlags::from_raw(samples))
-                        .sample_location_grid_size(vk::Extent2D {
-                            width: grid[0],
-                            height: grid[1],
-                        })
-                        .sample_locations(&entries);
-                    set(buffer, &info);
-                }
-                DynamicState::RenderingAttachmentLocations(locations) => {
-                    let Some(set) = self.realm().optional.set_rendering_attachment_locations else {
-                        return Err(Error::UnsupportedCommand(
-                            "dynamic rendering attachment locations",
-                        ));
-                    };
-                    let info = vk::RenderingAttachmentLocationInfoKHR::default()
-                        .color_attachment_locations(locations.as_slice());
-                    set(buffer, &info);
-                }
-                DynamicState::PolygonMode(value) => {
-                    let Some(set) = self.realm().optional.set_polygon_mode else {
-                        return Err(Error::UnsupportedCommand("dynamic polygon mode"));
-                    };
-                    set(buffer, vk::PolygonMode::from_raw(value as i32));
-                }
-                DynamicState::RasterizationSamples(value) => {
-                    let Some(set) = self.realm().optional.set_rasterization_samples else {
-                        return Err(Error::UnsupportedCommand("dynamic rasterization samples"));
-                    };
-                    set(buffer, vk::SampleCountFlags::from_raw(value));
-                }
-                DynamicState::SampleMask { samples, masks } => {
-                    let Some(set) = self.realm().optional.set_sample_mask else {
-                        return Err(Error::UnsupportedCommand("dynamic sample mask"));
-                    };
-                    let needed = samples.div_ceil(32).max(1) as usize;
-                    if masks.len() != needed {
-                        return Err(Error::UnsupportedCommand("dynamic sample mask count"));
+                    DynamicState::StencilCompareMask { faces, mask } => device
+                        .cmd_set_stencil_compare_mask(
+                            buffer,
+                            vk::StencilFaceFlags::from_raw(faces),
+                            mask,
+                        ),
+                    DynamicState::StencilWriteMask { faces, mask } => device
+                        .cmd_set_stencil_write_mask(
+                            buffer,
+                            vk::StencilFaceFlags::from_raw(faces),
+                            mask,
+                        ),
+                    DynamicState::StencilReference { faces, reference } => device
+                        .cmd_set_stencil_reference(
+                            buffer,
+                            vk::StencilFaceFlags::from_raw(faces),
+                            reference,
+                        ),
+                    DynamicState::RasterizerDiscardEnable(value) => {
+                        device.cmd_set_rasterizer_discard_enable(buffer, value)
                     }
-                    set(
-                        buffer,
-                        vk::SampleCountFlags::from_raw(samples),
-                        masks.as_ptr(),
-                    );
-                }
-                DynamicState::ColorWriteMask { first, masks } => {
-                    let Some(set) = self.realm().optional.set_color_write_mask else {
-                        return Err(Error::UnsupportedCommand("dynamic color write mask"));
-                    };
-                    let flags: Vec<vk::ColorComponentFlags> = masks
-                        .iter()
-                        .map(|mask| vk::ColorComponentFlags::from_raw(*mask))
-                        .collect();
-                    set(buffer, first, flags.len() as u32, flags.as_ptr());
-                }
-                DynamicState::AlphaToOneEnable(value) => {
-                    let Some(set) = self.realm().optional.set_alpha_to_one_enable else {
-                        return Err(Error::UnsupportedCommand("dynamic alpha to one enable"));
-                    };
-                    set(buffer, vk::Bool32::from(value));
-                }
-                DynamicState::VertexInput {
-                    bindings,
-                    attributes,
-                } => {
-                    let Some(set) = self.realm().optional.set_vertex_input else {
-                        return Err(Error::UnsupportedCommand("dynamic vertex input"));
-                    };
-                    let binding_values: Vec<vk::VertexInputBindingDescription2EXT> = bindings
-                        .iter()
-                        .map(|binding| {
-                            vk::VertexInputBindingDescription2EXT::default()
-                                .binding(binding.binding)
-                                .stride(binding.stride)
-                                .input_rate(vk::VertexInputRate::from_raw(
-                                    binding.input_rate as i32,
-                                ))
-                                .divisor(binding.divisor)
-                        })
-                        .collect();
-                    let attribute_values: Vec<vk::VertexInputAttributeDescription2EXT> = attributes
-                        .iter()
-                        .map(|attribute| {
-                            vk::VertexInputAttributeDescription2EXT::default()
-                                .location(attribute.location)
-                                .binding(attribute.binding)
-                                .format(vk::Format::from_raw(attribute.format as i32))
-                                .offset(attribute.offset)
-                        })
-                        .collect();
-                    set(
-                        buffer,
-                        binding_values.len() as u32,
-                        binding_values.as_ptr(),
-                        attribute_values.len() as u32,
-                        attribute_values.as_ptr(),
-                    );
-                }
-                DynamicState::ProvokingVertexMode(value) => {
-                    let Some(set) = self.realm().optional.set_provoking_vertex_mode else {
-                        return Err(Error::UnsupportedCommand("dynamic provoking vertex mode"));
-                    };
-                    set(buffer, vk::ProvokingVertexModeEXT::from_raw(value as i32));
-                }
-                DynamicState::LineRasterizationMode(value) => {
-                    let Some(set) = self.realm().optional.set_line_rasterization_mode else {
-                        return Err(Error::UnsupportedCommand("dynamic line rasterization mode"));
-                    };
-                    set(buffer, vk::LineRasterizationModeKHR::from_raw(value as i32));
-                }
-                DynamicState::LineStippleEnable(value) => {
-                    let Some(set) = self.realm().optional.set_line_stipple_enable else {
-                        return Err(Error::UnsupportedCommand("dynamic line stipple enable"));
-                    };
-                    set(buffer, vk::Bool32::from(value));
-                }
-                DynamicState::RenderingInputAttachmentIndices {
-                    color,
-                    depth,
-                    stencil,
-                } => {
-                    let Some(set) = self.realm().optional.set_rendering_input_attachment_indices
-                    else {
-                        return Err(Error::UnsupportedCommand(
-                            "dynamic rendering input attachment indices",
-                        ));
-                    };
-                    let mut info = vk::RenderingInputAttachmentIndexInfoKHR::default()
-                        .color_attachment_input_indices(color.as_slice());
-                    if let Some(depth) = depth.as_ref() {
-                        info = info.depth_input_attachment_index(depth);
+                    DynamicState::BlendConstants(values) => {
+                        device.cmd_set_blend_constants(buffer, &values)
                     }
-                    if let Some(stencil) = stencil.as_ref() {
-                        info = info.stencil_input_attachment_index(stencil);
+                    DynamicState::LogicOp(value) => {
+                        let Some(set) = self.realm().optional.set_logic_op else {
+                            return Err(Error::UnsupportedCommand("dynamic logic op"));
+                        };
+                        set(buffer, vk::LogicOp::from_raw(value as i32))
                     }
-                    set(buffer, &info);
-                }
-                DynamicState::DepthClampEnable(value) => {
-                    let Some(set) = self.realm().optional.set_depth_clamp_enable else {
-                        return Err(Error::UnsupportedCommand("dynamic depth clamp enable"));
-                    };
-                    set(buffer, vk::Bool32::from(value));
-                }
-                DynamicState::RasterizationStream(value) => {
-                    let Some(set) = self.realm().optional.set_rasterization_stream else {
-                        return Err(Error::UnsupportedCommand("dynamic rasterization stream"));
-                    };
-                    set(buffer, value);
-                }
-                DynamicState::ConservativeRasterizationMode(value) => {
-                    let Some(set) = self.realm().optional.set_conservative_rasterization_mode
-                    else {
-                        return Err(Error::UnsupportedCommand(
-                            "dynamic conservative rasterization mode",
-                        ));
-                    };
-                    set(
-                        buffer,
-                        vk::ConservativeRasterizationModeEXT::from_raw(value as i32),
-                    );
-                }
-                DynamicState::ExtraPrimitiveOverestimationSize(value) => {
-                    let Some(set) = self
-                        .realm()
-                        .optional
-                        .set_extra_primitive_overestimation_size
-                    else {
-                        return Err(Error::UnsupportedCommand(
-                            "dynamic extra primitive overestimation size",
-                        ));
-                    };
-                    set(buffer, value);
-                }
-                DynamicState::SampleLocationsEnable(value) => {
-                    let Some(set) = self.realm().optional.set_sample_locations_enable else {
-                        return Err(Error::UnsupportedCommand("dynamic sample locations enable"));
-                    };
-                    set(buffer, vk::Bool32::from(value));
-                }
-                DynamicState::ColorBlendAdvanced { first, states } => {
-                    let Some(set) = self.realm().optional.set_color_blend_advanced else {
-                        return Err(Error::UnsupportedCommand("dynamic color blend advanced"));
-                    };
-                    let values: Vec<vk::ColorBlendAdvancedEXT> = states
-                        .iter()
-                        .map(|state| {
-                            vk::ColorBlendAdvancedEXT::default()
-                                .advanced_blend_op(vk::BlendOp::from_raw(
-                                    state.advanced_blend_op as i32,
-                                ))
-                                .blend_overlap(vk::BlendOverlapEXT::from_raw(
-                                    state.blend_overlap as i32,
-                                ))
-                                .src_premultiplied(state.src_premultiplied)
-                                .dst_premultiplied(state.dst_premultiplied)
-                                .clamp_results(state.clamp_results)
-                        })
-                        .collect();
-                    set(buffer, first, values.len() as u32, values.as_ptr());
-                }
-                DynamicState::FragmentShadingRate {
-                    extent,
-                    combiner_ops,
-                } => {
-                    let Some(set) = self.realm().optional.set_fragment_shading_rate else {
-                        return Err(Error::MissingExtension(
-                            "VK_KHR_fragment_shading_rate, which the capture sets a fragment shading rate with",
-                        ));
-                    };
-                    let size = vk::Extent2D {
-                        width: extent[0],
-                        height: extent[1],
-                    };
-                    let ops = [
-                        vk::FragmentShadingRateCombinerOpKHR::from_raw(combiner_ops[0] as i32),
-                        vk::FragmentShadingRateCombinerOpKHR::from_raw(combiner_ops[1] as i32),
-                    ];
-                    set(buffer, &size, &ops);
-                }
-                DynamicState::DiscardRectangle { first, rectangles } => {
-                    let Some(set) = self.realm().optional.set_discard_rectangle else {
-                        return Err(Error::UnsupportedCommand("dynamic discard rectangle"));
-                    };
-                    let values: Vec<vk::Rect2D> = rectangles.iter().map(scissor).collect();
-                    set(buffer, first, values.len() as u32, values.as_ptr());
-                }
-                DynamicState::DiscardRectangleEnable(value) => {
-                    let Some(set) = self.realm().optional.set_discard_rectangle_enable else {
-                        return Err(Error::UnsupportedCommand(
-                            "dynamic discard rectangle enable",
-                        ));
-                    };
-                    set(buffer, vk::Bool32::from(value));
-                }
-                DynamicState::DiscardRectangleMode(value) => {
-                    let Some(set) = self.realm().optional.set_discard_rectangle_mode else {
-                        return Err(Error::UnsupportedCommand("dynamic discard rectangle mode"));
-                    };
-                    set(buffer, vk::DiscardRectangleModeEXT::from_raw(value as i32));
-                }
-                DynamicState::ExclusiveScissor { first, rectangles } => {
-                    let Some(set) = self.realm().optional.set_exclusive_scissor else {
-                        return Err(Error::UnsupportedCommand("dynamic exclusive scissor"));
-                    };
-                    let values: Vec<vk::Rect2D> = rectangles.iter().map(scissor).collect();
-                    set(buffer, first, values.len() as u32, values.as_ptr());
-                }
-                DynamicState::ExclusiveScissorEnable { first, enables } => {
-                    let Some(set) = self.realm().optional.set_exclusive_scissor_enable else {
-                        return Err(Error::UnsupportedCommand(
-                            "dynamic exclusive scissor enable",
-                        ));
-                    };
-                    let values: Vec<vk::Bool32> = enables
-                        .iter()
-                        .map(|enable| vk::Bool32::from(*enable != 0))
-                        .collect();
-                    set(buffer, first, values.len() as u32, values.as_ptr());
-                }
-                DynamicState::ViewportWScaling { first, scalings } => {
-                    let Some(set) = self.realm().optional.set_viewport_w_scaling else {
-                        return Err(Error::UnsupportedCommand("dynamic viewport w scaling"));
-                    };
-                    let values: Vec<vk::ViewportWScalingNV> = scalings
-                        .iter()
-                        .map(|scaling| vk::ViewportWScalingNV {
-                            xcoeff: scaling.xcoeff,
-                            ycoeff: scaling.ycoeff,
-                        })
-                        .collect();
-                    set(buffer, first, values.len() as u32, values.as_ptr());
-                }
-                DynamicState::ViewportWScalingEnable(value) => {
-                    let Some(set) = self.realm().optional.set_viewport_w_scaling_enable else {
-                        return Err(Error::UnsupportedCommand(
-                            "dynamic viewport w scaling enable",
-                        ));
-                    };
-                    set(buffer, vk::Bool32::from(value));
-                }
-                DynamicState::CoarseSampleOrder {
-                    order_type,
-                    customs,
-                } => {
-                    let Some(set) = self.realm().optional.set_coarse_sample_order else {
-                        return Err(Error::UnsupportedCommand("dynamic coarse sample order"));
-                    };
-                    let locations: Vec<Vec<vk::CoarseSampleLocationNV>> = customs
-                        .iter()
-                        .map(|custom| {
-                            custom
-                                .locations
+                    DynamicState::LineWidth(value) => device.cmd_set_line_width(buffer, value),
+                    DynamicState::ColorWriteEnable { enables } => {
+                        let Some(set) = self.realm().optional.set_color_write_enable else {
+                            return Err(Error::UnsupportedCommand("dynamic color write enable"));
+                        };
+                        let values: Vec<vk::Bool32> = enables
+                            .iter()
+                            .map(|enable| vk::Bool32::from(*enable != 0))
+                            .collect();
+                        set(buffer, values.len() as u32, values.as_ptr())
+                    }
+                    DynamicState::DepthBounds { min, max } => {
+                        device.cmd_set_depth_bounds(buffer, min, max)
+                    }
+                    DynamicState::DepthBias2 {
+                        constant,
+                        clamp,
+                        slope,
+                        representation,
+                        exact,
+                    } => {
+                        let Some(set) = self.realm().optional.set_depth_bias2 else {
+                            return Err(Error::UnsupportedCommand("dynamic depth bias 2"));
+                        };
+                        let mut representation_info = vk::DepthBiasRepresentationInfoEXT::default()
+                            .depth_bias_representation(vk::DepthBiasRepresentationEXT::from_raw(
+                                representation as i32,
+                            ))
+                            .depth_bias_exact(exact);
+                        let info = vk::DepthBiasInfoEXT::default()
+                            .depth_bias_constant_factor(constant)
+                            .depth_bias_clamp(clamp)
+                            .depth_bias_slope_factor(slope)
+                            .push_next(&mut representation_info);
+                        set(buffer, &info);
+                    }
+                    DynamicState::AlphaToCoverageEnable(value) => {
+                        let Some(set) = self.realm().optional.set_alpha_to_coverage_enable else {
+                            return Err(Error::UnsupportedCommand(
+                                "dynamic alpha to coverage enable",
+                            ));
+                        };
+                        set(buffer, vk::Bool32::from(value));
+                    }
+                    DynamicState::ColorBlendEnable { first, masks } => {
+                        let Some(set) = self.realm().optional.set_color_blend_enable else {
+                            return Err(Error::UnsupportedCommand("dynamic color blend enable"));
+                        };
+                        let enables: Vec<vk::Bool32> = masks
+                            .iter()
+                            .map(|mask| vk::Bool32::from(*mask != 0))
+                            .collect();
+                        set(buffer, first, enables.len() as u32, enables.as_ptr());
+                    }
+                    DynamicState::ColorBlendEquation { first, equations } => {
+                        let Some(set) = self.realm().optional.set_color_blend_equation else {
+                            return Err(Error::UnsupportedCommand("dynamic color blend equation"));
+                        };
+                        let values: Vec<vk::ColorBlendEquationEXT> = equations
+                            .iter()
+                            .map(|equation| {
+                                vk::ColorBlendEquationEXT::default()
+                                    .src_color_blend_factor(vk::BlendFactor::from_raw(
+                                        equation.source_color as i32,
+                                    ))
+                                    .dst_color_blend_factor(vk::BlendFactor::from_raw(
+                                        equation.destination_color as i32,
+                                    ))
+                                    .color_blend_op(vk::BlendOp::from_raw(equation.color_op as i32))
+                                    .src_alpha_blend_factor(vk::BlendFactor::from_raw(
+                                        equation.source_alpha as i32,
+                                    ))
+                                    .dst_alpha_blend_factor(vk::BlendFactor::from_raw(
+                                        equation.destination_alpha as i32,
+                                    ))
+                                    .alpha_blend_op(vk::BlendOp::from_raw(equation.alpha_op as i32))
+                            })
+                            .collect();
+                        set(buffer, first, values.len() as u32, values.as_ptr());
+                    }
+                    DynamicState::LogicOpEnable(value) => {
+                        let Some(set) = self.realm().optional.set_logic_op_enable else {
+                            return Err(Error::UnsupportedCommand("dynamic logic op enable"));
+                        };
+                        set(buffer, vk::Bool32::from(value));
+                    }
+                    DynamicState::PatchControlPoints(value) => {
+                        let Some(set) = self.realm().optional.set_patch_control_points else {
+                            return Err(Error::UnsupportedCommand("dynamic patch control points"));
+                        };
+                        set(buffer, value);
+                    }
+                    DynamicState::TessellationDomainOrigin(value) => {
+                        let Some(set) = self.realm().optional.set_tessellation_domain_origin else {
+                            return Err(Error::UnsupportedCommand(
+                                "dynamic tessellation domain origin",
+                            ));
+                        };
+                        set(buffer, vk::TessellationDomainOrigin::from_raw(value as i32));
+                    }
+                    DynamicState::DepthClipEnable(value) => {
+                        let Some(set) = self.realm().optional.set_depth_clip_enable else {
+                            return Err(Error::UnsupportedCommand("dynamic depth clip enable"));
+                        };
+                        set(buffer, vk::Bool32::from(value));
+                    }
+                    DynamicState::DepthClipNegativeOneToOne(value) => {
+                        let Some(set) = self.realm().optional.set_depth_clip_negative_one_to_one
+                        else {
+                            return Err(Error::UnsupportedCommand(
+                                "dynamic depth clip negative one to one",
+                            ));
+                        };
+                        set(buffer, vk::Bool32::from(value));
+                    }
+                    DynamicState::LineStipple { factor, pattern } => {
+                        let Some(set) = self.realm().optional.set_line_stipple else {
+                            return Err(Error::UnsupportedCommand("dynamic line stipple"));
+                        };
+                        set(buffer, factor, pattern);
+                    }
+                    DynamicState::SampleLocations {
+                        samples,
+                        grid,
+                        locations,
+                    } => {
+                        let Some(set) = self.realm().optional.set_sample_locations else {
+                            return Err(Error::UnsupportedCommand("dynamic sample locations"));
+                        };
+                        let entries: Vec<vk::SampleLocationEXT> = locations
+                            .iter()
+                            .map(|location| {
+                                vk::SampleLocationEXT::default().x(location.x).y(location.y)
+                            })
+                            .collect();
+                        let info = vk::SampleLocationsInfoEXT::default()
+                            .sample_locations_per_pixel(vk::SampleCountFlags::from_raw(samples))
+                            .sample_location_grid_size(vk::Extent2D {
+                                width: grid[0],
+                                height: grid[1],
+                            })
+                            .sample_locations(&entries);
+                        set(buffer, &info);
+                    }
+                    DynamicState::RenderingAttachmentLocations(locations) => {
+                        let Some(set) = self.realm().optional.set_rendering_attachment_locations
+                        else {
+                            return Err(Error::UnsupportedCommand(
+                                "dynamic rendering attachment locations",
+                            ));
+                        };
+                        let info = vk::RenderingAttachmentLocationInfoKHR::default()
+                            .color_attachment_locations(locations.as_slice());
+                        set(buffer, &info);
+                    }
+                    DynamicState::PolygonMode(value) => {
+                        let Some(set) = self.realm().optional.set_polygon_mode else {
+                            return Err(Error::UnsupportedCommand("dynamic polygon mode"));
+                        };
+                        set(buffer, vk::PolygonMode::from_raw(value as i32));
+                    }
+                    DynamicState::RasterizationSamples(value) => {
+                        let Some(set) = self.realm().optional.set_rasterization_samples else {
+                            return Err(Error::UnsupportedCommand("dynamic rasterization samples"));
+                        };
+                        set(buffer, vk::SampleCountFlags::from_raw(value));
+                    }
+                    DynamicState::SampleMask { samples, masks } => {
+                        let Some(set) = self.realm().optional.set_sample_mask else {
+                            return Err(Error::UnsupportedCommand("dynamic sample mask"));
+                        };
+                        let needed = samples.div_ceil(32).max(1) as usize;
+                        if masks.len() != needed {
+                            return Err(Error::UnsupportedCommand("dynamic sample mask count"));
+                        }
+                        set(
+                            buffer,
+                            vk::SampleCountFlags::from_raw(samples),
+                            masks.as_ptr(),
+                        );
+                    }
+                    DynamicState::ColorWriteMask { first, masks } => {
+                        let Some(set) = self.realm().optional.set_color_write_mask else {
+                            return Err(Error::UnsupportedCommand("dynamic color write mask"));
+                        };
+                        let flags: Vec<vk::ColorComponentFlags> = masks
+                            .iter()
+                            .map(|mask| vk::ColorComponentFlags::from_raw(*mask))
+                            .collect();
+                        set(buffer, first, flags.len() as u32, flags.as_ptr());
+                    }
+                    DynamicState::AlphaToOneEnable(value) => {
+                        let Some(set) = self.realm().optional.set_alpha_to_one_enable else {
+                            return Err(Error::UnsupportedCommand("dynamic alpha to one enable"));
+                        };
+                        set(buffer, vk::Bool32::from(value));
+                    }
+                    DynamicState::VertexInput {
+                        bindings,
+                        attributes,
+                    } => {
+                        let Some(set) = self.realm().optional.set_vertex_input else {
+                            return Err(Error::UnsupportedCommand("dynamic vertex input"));
+                        };
+                        let binding_values: Vec<vk::VertexInputBindingDescription2EXT> = bindings
+                            .iter()
+                            .map(|binding| {
+                                vk::VertexInputBindingDescription2EXT::default()
+                                    .binding(binding.binding)
+                                    .stride(binding.stride)
+                                    .input_rate(vk::VertexInputRate::from_raw(
+                                        binding.input_rate as i32,
+                                    ))
+                                    .divisor(binding.divisor)
+                            })
+                            .collect();
+                        let attribute_values: Vec<vk::VertexInputAttributeDescription2EXT> =
+                            attributes
                                 .iter()
-                                .map(|location| vk::CoarseSampleLocationNV {
-                                    pixel_x: location.pixel_x,
-                                    pixel_y: location.pixel_y,
-                                    sample: location.sample,
+                                .map(|attribute| {
+                                    vk::VertexInputAttributeDescription2EXT::default()
+                                        .location(attribute.location)
+                                        .binding(attribute.binding)
+                                        .format(vk::Format::from_raw(attribute.format as i32))
+                                        .offset(attribute.offset)
                                 })
-                                .collect()
-                        })
-                        .collect();
-                    let values: Vec<vk::CoarseSampleOrderCustomNV<'_>> = customs
-                        .iter()
-                        .zip(locations.iter())
-                        .map(|(custom, locations)| vk::CoarseSampleOrderCustomNV {
-                            shading_rate: vk::ShadingRatePaletteEntryNV::from_raw(
-                                custom.shading_rate as i32,
-                            ),
-                            sample_count: custom.sample_count,
-                            sample_location_count: locations.len() as u32,
-                            p_sample_locations: locations.as_ptr(),
-                            _marker: std::marker::PhantomData,
-                        })
-                        .collect();
-                    set(
-                        buffer,
-                        vk::CoarseSampleOrderTypeNV::from_raw(order_type as i32),
-                        values.len() as u32,
-                        values.as_ptr(),
-                    );
-                }
-                DynamicState::CoverageModulationTable(table) => {
-                    let Some(set) = self.realm().optional.set_coverage_modulation_table else {
-                        return Err(Error::UnsupportedCommand(
-                            "dynamic coverage modulation table",
-                        ));
-                    };
-                    set(buffer, table.len() as u32, table.as_ptr());
-                }
-                DynamicState::CoverageModulationMode(value) => {
-                    let Some(set) = self.realm().optional.set_coverage_modulation_mode else {
-                        return Err(Error::UnsupportedCommand(
-                            "dynamic coverage modulation mode",
-                        ));
-                    };
-                    set(buffer, vk::CoverageModulationModeNV::from_raw(value as i32));
-                }
-                DynamicState::CoverageModulationTableEnable(value) => {
-                    let Some(set) = self.realm().optional.set_coverage_modulation_table_enable
-                    else {
-                        return Err(Error::UnsupportedCommand(
-                            "dynamic coverage modulation table enable",
-                        ));
-                    };
-                    set(buffer, vk::Bool32::from(value));
-                }
-                DynamicState::CoverageReductionMode(value) => {
-                    let Some(set) = self.realm().optional.set_coverage_reduction_mode else {
-                        return Err(Error::UnsupportedCommand("dynamic coverage reduction mode"));
-                    };
-                    set(buffer, vk::CoverageReductionModeNV::from_raw(value as i32));
-                }
-                DynamicState::DepthClampRange { mode, range } => {
-                    let Some(set) = self.realm().optional.set_depth_clamp_range else {
-                        return Err(Error::MissingExtension(
-                            "VK_EXT_depth_clamp_control, which the capture sets a depth clamp range with",
-                        ));
-                    };
-                    let range = range.map(|range| crate::address::DepthClampRange {
-                        min: range[0],
-                        max: range[1],
-                    });
-                    let pointer = range
-                        .as_ref()
-                        .map_or(std::ptr::null(), |range| range as *const _);
-                    set(buffer, mode as i32, pointer);
-                }
-                DynamicState::ViewportSwizzle { first, swizzles } => {
-                    let Some(set) = self.realm().optional.set_viewport_swizzle else {
-                        return Err(Error::MissingExtension(
-                            "VK_NV_viewport_swizzle, which the capture sets a viewport swizzle with",
-                        ));
-                    };
-                    let values: Vec<vk::ViewportSwizzleNV> = swizzles
-                        .iter()
-                        .map(|swizzle| vk::ViewportSwizzleNV {
-                            x: vk::ViewportCoordinateSwizzleNV::from_raw(swizzle.x as i32),
-                            y: vk::ViewportCoordinateSwizzleNV::from_raw(swizzle.y as i32),
-                            z: vk::ViewportCoordinateSwizzleNV::from_raw(swizzle.z as i32),
-                            w: vk::ViewportCoordinateSwizzleNV::from_raw(swizzle.w as i32),
-                        })
-                        .collect();
-                    set(buffer, first, values.len() as u32, values.as_ptr());
-                }
-                DynamicState::CoverageToColorEnable(value) => {
-                    let Some(set) = self.realm().optional.set_coverage_to_color_enable else {
-                        return Err(Error::MissingExtension(
-                            "VK_NV_fragment_coverage_to_color, which the capture enables coverage to color with",
-                        ));
-                    };
-                    set(buffer, vk::Bool32::from(value));
-                }
-                DynamicState::CoverageToColorLocation(value) => {
-                    let Some(set) = self.realm().optional.set_coverage_to_color_location else {
-                        return Err(Error::MissingExtension(
-                            "VK_NV_fragment_coverage_to_color, which the capture locates coverage to color with",
-                        ));
-                    };
-                    set(buffer, value);
-                }
-                DynamicState::ShadingRateImageEnable(value) => {
-                    let Some(set) = self.realm().optional.set_shading_rate_image_enable else {
-                        return Err(Error::MissingExtension(
-                            "VK_NV_shading_rate_image, which the capture enables a shading rate image with",
-                        ));
-                    };
-                    set(buffer, vk::Bool32::from(value));
-                }
-                DynamicState::ViewportShadingRatePalette { first, palettes } => {
-                    let Some(set) = self.realm().optional.set_viewport_shading_rate_palette else {
-                        return Err(Error::MissingExtension(
-                            "VK_NV_shading_rate_image, which the capture sets a shading rate palette with",
-                        ));
-                    };
-                    let entries: Vec<Vec<vk::ShadingRatePaletteEntryNV>> = palettes
-                        .iter()
-                        .map(|palette| {
-                            palette
-                                .entries
-                                .iter()
-                                .map(|entry| vk::ShadingRatePaletteEntryNV::from_raw(*entry as i32))
-                                .collect()
-                        })
-                        .collect();
-                    let values: Vec<vk::ShadingRatePaletteNV<'_>> = entries
-                        .iter()
-                        .map(|entries| vk::ShadingRatePaletteNV {
-                            shading_rate_palette_entry_count: entries.len() as u32,
-                            p_shading_rate_palette_entries: entries.as_ptr(),
-                            _marker: std::marker::PhantomData,
-                        })
-                        .collect();
-                    set(buffer, first, values.len() as u32, values.as_ptr());
-                }
-                DynamicState::FragmentShadingRateEnum { rate, combiner_ops } => {
-                    let Some(set) = self.realm().optional.set_fragment_shading_rate_enum else {
-                        return Err(Error::MissingExtension(
-                            "VK_NV_fragment_shading_rate_enums, which the capture sets a fragment shading rate enum with",
-                        ));
-                    };
-                    let ops = [
-                        vk::FragmentShadingRateCombinerOpKHR::from_raw(combiner_ops[0] as i32),
-                        vk::FragmentShadingRateCombinerOpKHR::from_raw(combiner_ops[1] as i32),
-                    ];
-                    set(
-                        buffer,
-                        vk::FragmentShadingRateNV::from_raw(rate as i32),
-                        &ops,
-                    );
-                }
-                DynamicState::RepresentativeFragmentTestEnable(value) => {
-                    let Some(set) = self
-                        .realm()
-                        .optional
-                        .set_representative_fragment_test_enable
-                    else {
-                        return Err(Error::MissingExtension(
-                            "VK_NV_representative_fragment_test, which the capture enables a representative fragment test with",
-                        ));
-                    };
-                    set(buffer, vk::Bool32::from(value));
-                }
-                DynamicState::AttachmentFeedbackLoopEnable(value) => {
-                    let Some(set) = self.realm().optional.set_attachment_feedback_loop_enable
-                    else {
-                        return Err(Error::MissingExtension(
-                            "VK_EXT_attachment_feedback_loop_dynamic_state, which the capture sets a feedback loop mask with",
-                        ));
-                    };
-                    set(buffer, value);
-                }
-                DynamicState::ComputeOccupancyPriority {
-                    priority,
-                    throttling,
-                } => {
-                    let Some(set) = self.realm().optional.set_compute_occupancy_priority else {
-                        return Err(Error::MissingExtension(
-                            "VK_NV_compute_occupancy_priority, which the capture sets compute occupancy priority with",
-                        ));
-                    };
-                    let parameters = crate::context::ComputeOccupancyPriorityParameters {
-                        s_type: 1_000_645_000,
-                        p_next: std::ptr::null(),
-                        occupancy_priority: priority,
-                        occupancy_throttling: throttling,
-                    };
-                    set(buffer, &parameters);
-                }
-                DynamicState::DispatchParameters {
-                    work_group_batch_size,
-                    max_queued_work_group_batches,
-                    max_warps_per_shader_core,
-                } => {
-                    let Some(set) = self.realm().optional.set_dispatch_parameters else {
-                        return Err(Error::MissingExtension(
-                            "VK_ARM_scheduling_controls, which the capture sets dispatch parameters with",
-                        ));
-                    };
-                    let parameters = crate::context::DispatchParameters {
-                        s_type: 1_000_417_003,
-                        p_next: std::ptr::null(),
+                                .collect();
+                        set(
+                            buffer,
+                            binding_values.len() as u32,
+                            binding_values.as_ptr(),
+                            attribute_values.len() as u32,
+                            attribute_values.as_ptr(),
+                        );
+                    }
+                    DynamicState::ProvokingVertexMode(value) => {
+                        let Some(set) = self.realm().optional.set_provoking_vertex_mode else {
+                            return Err(Error::UnsupportedCommand("dynamic provoking vertex mode"));
+                        };
+                        set(buffer, vk::ProvokingVertexModeEXT::from_raw(value as i32));
+                    }
+                    DynamicState::LineRasterizationMode(value) => {
+                        let Some(set) = self.realm().optional.set_line_rasterization_mode else {
+                            return Err(Error::UnsupportedCommand(
+                                "dynamic line rasterization mode",
+                            ));
+                        };
+                        set(buffer, vk::LineRasterizationModeKHR::from_raw(value as i32));
+                    }
+                    DynamicState::LineStippleEnable(value) => {
+                        let Some(set) = self.realm().optional.set_line_stipple_enable else {
+                            return Err(Error::UnsupportedCommand("dynamic line stipple enable"));
+                        };
+                        set(buffer, vk::Bool32::from(value));
+                    }
+                    DynamicState::RenderingInputAttachmentIndices {
+                        color,
+                        depth,
+                        stencil,
+                    } => {
+                        let Some(set) =
+                            self.realm().optional.set_rendering_input_attachment_indices
+                        else {
+                            return Err(Error::UnsupportedCommand(
+                                "dynamic rendering input attachment indices",
+                            ));
+                        };
+                        let mut info = vk::RenderingInputAttachmentIndexInfoKHR::default()
+                            .color_attachment_input_indices(color.as_slice());
+                        if let Some(depth) = depth.as_ref() {
+                            info = info.depth_input_attachment_index(depth);
+                        }
+                        if let Some(stencil) = stencil.as_ref() {
+                            info = info.stencil_input_attachment_index(stencil);
+                        }
+                        set(buffer, &info);
+                    }
+                    DynamicState::DepthClampEnable(value) => {
+                        let Some(set) = self.realm().optional.set_depth_clamp_enable else {
+                            return Err(Error::UnsupportedCommand("dynamic depth clamp enable"));
+                        };
+                        set(buffer, vk::Bool32::from(value));
+                    }
+                    DynamicState::RasterizationStream(value) => {
+                        let Some(set) = self.realm().optional.set_rasterization_stream else {
+                            return Err(Error::UnsupportedCommand("dynamic rasterization stream"));
+                        };
+                        set(buffer, value);
+                    }
+                    DynamicState::ConservativeRasterizationMode(value) => {
+                        let Some(set) = self.realm().optional.set_conservative_rasterization_mode
+                        else {
+                            return Err(Error::UnsupportedCommand(
+                                "dynamic conservative rasterization mode",
+                            ));
+                        };
+                        set(
+                            buffer,
+                            vk::ConservativeRasterizationModeEXT::from_raw(value as i32),
+                        );
+                    }
+                    DynamicState::ExtraPrimitiveOverestimationSize(value) => {
+                        let Some(set) = self
+                            .realm()
+                            .optional
+                            .set_extra_primitive_overestimation_size
+                        else {
+                            return Err(Error::UnsupportedCommand(
+                                "dynamic extra primitive overestimation size",
+                            ));
+                        };
+                        set(buffer, value);
+                    }
+                    DynamicState::SampleLocationsEnable(value) => {
+                        let Some(set) = self.realm().optional.set_sample_locations_enable else {
+                            return Err(Error::UnsupportedCommand(
+                                "dynamic sample locations enable",
+                            ));
+                        };
+                        set(buffer, vk::Bool32::from(value));
+                    }
+                    DynamicState::ColorBlendAdvanced { first, states } => {
+                        let Some(set) = self.realm().optional.set_color_blend_advanced else {
+                            return Err(Error::UnsupportedCommand("dynamic color blend advanced"));
+                        };
+                        let values: Vec<vk::ColorBlendAdvancedEXT> = states
+                            .iter()
+                            .map(|state| {
+                                vk::ColorBlendAdvancedEXT::default()
+                                    .advanced_blend_op(vk::BlendOp::from_raw(
+                                        state.advanced_blend_op as i32,
+                                    ))
+                                    .blend_overlap(vk::BlendOverlapEXT::from_raw(
+                                        state.blend_overlap as i32,
+                                    ))
+                                    .src_premultiplied(state.src_premultiplied)
+                                    .dst_premultiplied(state.dst_premultiplied)
+                                    .clamp_results(state.clamp_results)
+                            })
+                            .collect();
+                        set(buffer, first, values.len() as u32, values.as_ptr());
+                    }
+                    DynamicState::FragmentShadingRate {
+                        extent,
+                        combiner_ops,
+                    } => {
+                        let Some(set) = self.realm().optional.set_fragment_shading_rate else {
+                            return Err(Error::MissingExtension(
+                                "VK_KHR_fragment_shading_rate, which the capture sets a fragment shading rate with",
+                            ));
+                        };
+                        let size = vk::Extent2D {
+                            width: extent[0],
+                            height: extent[1],
+                        };
+                        let ops = [
+                            vk::FragmentShadingRateCombinerOpKHR::from_raw(combiner_ops[0] as i32),
+                            vk::FragmentShadingRateCombinerOpKHR::from_raw(combiner_ops[1] as i32),
+                        ];
+                        set(buffer, &size, &ops);
+                    }
+                    DynamicState::DiscardRectangle { first, rectangles } => {
+                        let Some(set) = self.realm().optional.set_discard_rectangle else {
+                            return Err(Error::UnsupportedCommand("dynamic discard rectangle"));
+                        };
+                        let values: Vec<vk::Rect2D> = rectangles.iter().map(scissor).collect();
+                        set(buffer, first, values.len() as u32, values.as_ptr());
+                    }
+                    DynamicState::DiscardRectangleEnable(value) => {
+                        let Some(set) = self.realm().optional.set_discard_rectangle_enable else {
+                            return Err(Error::UnsupportedCommand(
+                                "dynamic discard rectangle enable",
+                            ));
+                        };
+                        set(buffer, vk::Bool32::from(value));
+                    }
+                    DynamicState::DiscardRectangleMode(value) => {
+                        let Some(set) = self.realm().optional.set_discard_rectangle_mode else {
+                            return Err(Error::UnsupportedCommand(
+                                "dynamic discard rectangle mode",
+                            ));
+                        };
+                        set(buffer, vk::DiscardRectangleModeEXT::from_raw(value as i32));
+                    }
+                    DynamicState::ExclusiveScissor { first, rectangles } => {
+                        let Some(set) = self.realm().optional.set_exclusive_scissor else {
+                            return Err(Error::UnsupportedCommand("dynamic exclusive scissor"));
+                        };
+                        let values: Vec<vk::Rect2D> = rectangles.iter().map(scissor).collect();
+                        set(buffer, first, values.len() as u32, values.as_ptr());
+                    }
+                    DynamicState::ExclusiveScissorEnable { first, enables } => {
+                        let Some(set) = self.realm().optional.set_exclusive_scissor_enable else {
+                            return Err(Error::UnsupportedCommand(
+                                "dynamic exclusive scissor enable",
+                            ));
+                        };
+                        let values: Vec<vk::Bool32> = enables
+                            .iter()
+                            .map(|enable| vk::Bool32::from(*enable != 0))
+                            .collect();
+                        set(buffer, first, values.len() as u32, values.as_ptr());
+                    }
+                    DynamicState::ViewportWScaling { first, scalings } => {
+                        let Some(set) = self.realm().optional.set_viewport_w_scaling else {
+                            return Err(Error::UnsupportedCommand("dynamic viewport w scaling"));
+                        };
+                        let values: Vec<vk::ViewportWScalingNV> = scalings
+                            .iter()
+                            .map(|scaling| vk::ViewportWScalingNV {
+                                xcoeff: scaling.xcoeff,
+                                ycoeff: scaling.ycoeff,
+                            })
+                            .collect();
+                        set(buffer, first, values.len() as u32, values.as_ptr());
+                    }
+                    DynamicState::ViewportWScalingEnable(value) => {
+                        let Some(set) = self.realm().optional.set_viewport_w_scaling_enable else {
+                            return Err(Error::UnsupportedCommand(
+                                "dynamic viewport w scaling enable",
+                            ));
+                        };
+                        set(buffer, vk::Bool32::from(value));
+                    }
+                    DynamicState::CoarseSampleOrder {
+                        order_type,
+                        customs,
+                    } => {
+                        let Some(set) = self.realm().optional.set_coarse_sample_order else {
+                            return Err(Error::UnsupportedCommand("dynamic coarse sample order"));
+                        };
+                        let locations: Vec<Vec<vk::CoarseSampleLocationNV>> = customs
+                            .iter()
+                            .map(|custom| {
+                                custom
+                                    .locations
+                                    .iter()
+                                    .map(|location| vk::CoarseSampleLocationNV {
+                                        pixel_x: location.pixel_x,
+                                        pixel_y: location.pixel_y,
+                                        sample: location.sample,
+                                    })
+                                    .collect()
+                            })
+                            .collect();
+                        let values: Vec<vk::CoarseSampleOrderCustomNV<'_>> = customs
+                            .iter()
+                            .zip(locations.iter())
+                            .map(|(custom, locations)| vk::CoarseSampleOrderCustomNV {
+                                shading_rate: vk::ShadingRatePaletteEntryNV::from_raw(
+                                    custom.shading_rate as i32,
+                                ),
+                                sample_count: custom.sample_count,
+                                sample_location_count: locations.len() as u32,
+                                p_sample_locations: locations.as_ptr(),
+                                _marker: std::marker::PhantomData,
+                            })
+                            .collect();
+                        set(
+                            buffer,
+                            vk::CoarseSampleOrderTypeNV::from_raw(order_type as i32),
+                            values.len() as u32,
+                            values.as_ptr(),
+                        );
+                    }
+                    DynamicState::CoverageModulationTable(table) => {
+                        let Some(set) = self.realm().optional.set_coverage_modulation_table else {
+                            return Err(Error::UnsupportedCommand(
+                                "dynamic coverage modulation table",
+                            ));
+                        };
+                        set(buffer, table.len() as u32, table.as_ptr());
+                    }
+                    DynamicState::CoverageModulationMode(value) => {
+                        let Some(set) = self.realm().optional.set_coverage_modulation_mode else {
+                            return Err(Error::UnsupportedCommand(
+                                "dynamic coverage modulation mode",
+                            ));
+                        };
+                        set(buffer, vk::CoverageModulationModeNV::from_raw(value as i32));
+                    }
+                    DynamicState::CoverageModulationTableEnable(value) => {
+                        let Some(set) = self.realm().optional.set_coverage_modulation_table_enable
+                        else {
+                            return Err(Error::UnsupportedCommand(
+                                "dynamic coverage modulation table enable",
+                            ));
+                        };
+                        set(buffer, vk::Bool32::from(value));
+                    }
+                    DynamicState::CoverageReductionMode(value) => {
+                        let Some(set) = self.realm().optional.set_coverage_reduction_mode else {
+                            return Err(Error::UnsupportedCommand(
+                                "dynamic coverage reduction mode",
+                            ));
+                        };
+                        set(buffer, vk::CoverageReductionModeNV::from_raw(value as i32));
+                    }
+                    DynamicState::DepthClampRange { mode, range } => {
+                        let Some(set) = self.realm().optional.set_depth_clamp_range else {
+                            return Err(Error::MissingExtension(
+                                "VK_EXT_depth_clamp_control, which the capture sets a depth clamp range with",
+                            ));
+                        };
+                        let range = range.map(|range| crate::address::DepthClampRange {
+                            min: range[0],
+                            max: range[1],
+                        });
+                        let pointer = range
+                            .as_ref()
+                            .map_or(std::ptr::null(), |range| range as *const _);
+                        set(buffer, mode as i32, pointer);
+                    }
+                    DynamicState::ViewportSwizzle { first, swizzles } => {
+                        let Some(set) = self.realm().optional.set_viewport_swizzle else {
+                            return Err(Error::MissingExtension(
+                                "VK_NV_viewport_swizzle, which the capture sets a viewport swizzle with",
+                            ));
+                        };
+                        let values: Vec<vk::ViewportSwizzleNV> = swizzles
+                            .iter()
+                            .map(|swizzle| vk::ViewportSwizzleNV {
+                                x: vk::ViewportCoordinateSwizzleNV::from_raw(swizzle.x as i32),
+                                y: vk::ViewportCoordinateSwizzleNV::from_raw(swizzle.y as i32),
+                                z: vk::ViewportCoordinateSwizzleNV::from_raw(swizzle.z as i32),
+                                w: vk::ViewportCoordinateSwizzleNV::from_raw(swizzle.w as i32),
+                            })
+                            .collect();
+                        set(buffer, first, values.len() as u32, values.as_ptr());
+                    }
+                    DynamicState::CoverageToColorEnable(value) => {
+                        let Some(set) = self.realm().optional.set_coverage_to_color_enable else {
+                            return Err(Error::MissingExtension(
+                                "VK_NV_fragment_coverage_to_color, which the capture enables coverage to color with",
+                            ));
+                        };
+                        set(buffer, vk::Bool32::from(value));
+                    }
+                    DynamicState::CoverageToColorLocation(value) => {
+                        let Some(set) = self.realm().optional.set_coverage_to_color_location else {
+                            return Err(Error::MissingExtension(
+                                "VK_NV_fragment_coverage_to_color, which the capture locates coverage to color with",
+                            ));
+                        };
+                        set(buffer, value);
+                    }
+                    DynamicState::ShadingRateImageEnable(value) => {
+                        let Some(set) = self.realm().optional.set_shading_rate_image_enable else {
+                            return Err(Error::MissingExtension(
+                                "VK_NV_shading_rate_image, which the capture enables a shading rate image with",
+                            ));
+                        };
+                        set(buffer, vk::Bool32::from(value));
+                    }
+                    DynamicState::ViewportShadingRatePalette { first, palettes } => {
+                        let Some(set) = self.realm().optional.set_viewport_shading_rate_palette
+                        else {
+                            return Err(Error::MissingExtension(
+                                "VK_NV_shading_rate_image, which the capture sets a shading rate palette with",
+                            ));
+                        };
+                        let entries: Vec<Vec<vk::ShadingRatePaletteEntryNV>> = palettes
+                            .iter()
+                            .map(|palette| {
+                                palette
+                                    .entries
+                                    .iter()
+                                    .map(|entry| {
+                                        vk::ShadingRatePaletteEntryNV::from_raw(*entry as i32)
+                                    })
+                                    .collect()
+                            })
+                            .collect();
+                        let values: Vec<vk::ShadingRatePaletteNV<'_>> = entries
+                            .iter()
+                            .map(|entries| vk::ShadingRatePaletteNV {
+                                shading_rate_palette_entry_count: entries.len() as u32,
+                                p_shading_rate_palette_entries: entries.as_ptr(),
+                                _marker: std::marker::PhantomData,
+                            })
+                            .collect();
+                        set(buffer, first, values.len() as u32, values.as_ptr());
+                    }
+                    DynamicState::FragmentShadingRateEnum { rate, combiner_ops } => {
+                        let Some(set) = self.realm().optional.set_fragment_shading_rate_enum else {
+                            return Err(Error::MissingExtension(
+                                "VK_NV_fragment_shading_rate_enums, which the capture sets a fragment shading rate enum with",
+                            ));
+                        };
+                        let ops = [
+                            vk::FragmentShadingRateCombinerOpKHR::from_raw(combiner_ops[0] as i32),
+                            vk::FragmentShadingRateCombinerOpKHR::from_raw(combiner_ops[1] as i32),
+                        ];
+                        set(
+                            buffer,
+                            vk::FragmentShadingRateNV::from_raw(rate as i32),
+                            &ops,
+                        );
+                    }
+                    DynamicState::RepresentativeFragmentTestEnable(value) => {
+                        let Some(set) = self
+                            .realm()
+                            .optional
+                            .set_representative_fragment_test_enable
+                        else {
+                            return Err(Error::MissingExtension(
+                                "VK_NV_representative_fragment_test, which the capture enables a representative fragment test with",
+                            ));
+                        };
+                        set(buffer, vk::Bool32::from(value));
+                    }
+                    DynamicState::AttachmentFeedbackLoopEnable(value) => {
+                        let Some(set) = self.realm().optional.set_attachment_feedback_loop_enable
+                        else {
+                            return Err(Error::MissingExtension(
+                                "VK_EXT_attachment_feedback_loop_dynamic_state, which the capture sets a feedback loop mask with",
+                            ));
+                        };
+                        set(buffer, value);
+                    }
+                    DynamicState::ComputeOccupancyPriority {
+                        priority,
+                        throttling,
+                    } => {
+                        let Some(set) = self.realm().optional.set_compute_occupancy_priority else {
+                            return Err(Error::MissingExtension(
+                                "VK_NV_compute_occupancy_priority, which the capture sets compute occupancy priority with",
+                            ));
+                        };
+                        let parameters = crate::context::ComputeOccupancyPriorityParameters {
+                            s_type: 1_000_645_000,
+                            p_next: std::ptr::null(),
+                            occupancy_priority: priority,
+                            occupancy_throttling: throttling,
+                        };
+                        set(buffer, &parameters);
+                    }
+                    DynamicState::DispatchParameters {
                         work_group_batch_size,
                         max_queued_work_group_batches,
                         max_warps_per_shader_core,
-                    };
-                    set(buffer, &parameters);
+                    } => {
+                        let Some(set) = self.realm().optional.set_dispatch_parameters else {
+                            return Err(Error::MissingExtension(
+                                "VK_ARM_scheduling_controls, which the capture sets dispatch parameters with",
+                            ));
+                        };
+                        let parameters = crate::context::DispatchParameters {
+                            s_type: 1_000_417_003,
+                            p_next: std::ptr::null(),
+                            work_group_batch_size,
+                            max_queued_work_group_batches,
+                            max_warps_per_shader_core,
+                        };
+                        set(buffer, &parameters);
+                    }
                 }
             }
         }

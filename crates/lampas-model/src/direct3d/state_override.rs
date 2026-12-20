@@ -1,22 +1,35 @@
-use crate::state_override::StateOverride;
+use crate::state_override::{StateOverride, StencilFaceOverride};
 
 use super::pipeline::{
-    BlendDesc, DepthStencilDesc, DepthStencilDesc1, DepthStencilDesc2, GraphicsPipeline,
-    PipelineDesc, PipelineSubobject, RasterizerDesc, RasterizerDesc1, RasterizerDesc2,
-    default_blend_state, default_depth_stencil_state, default_rasterizer_state,
+    BlendDesc, DepthStencilDesc, DepthStencilDesc1, DepthStencilDesc2, DepthStencilOp,
+    DepthStencilOp1, GraphicsPipeline, PipelineDesc, PipelineSubobject, RasterizerDesc,
+    RasterizerDesc1, RasterizerDesc2, default_blend_state, default_depth_stencil_state,
+    default_rasterizer_state,
 };
 use super::state_object::{StateObjectDesc, StateSubobject};
 
+fn slot_specific(state: &StateOverride) -> bool {
+    state.blend.has_slot_specific()
+        || state.write_mask.has_slot_specific()
+        || state.blend_src_color.has_slot_specific()
+        || state.blend_dst_color.has_slot_specific()
+        || state.blend_color_op.has_slot_specific()
+        || state.blend_src_alpha.has_slot_specific()
+        || state.blend_dst_alpha.has_slot_specific()
+        || state.blend_alpha_op.has_slot_specific()
+}
+
 fn apply_blend(blend: &mut BlendDesc, state: &StateOverride) {
-    if state.blend.is_empty() && state.write_mask.is_empty() {
+    if !state.has_blend_override() {
         return;
     }
-    if !blend.independent_blend_enable
-        && (state.blend.has_slot_specific() || state.write_mask.has_slot_specific())
-    {
+    if !blend.independent_blend_enable && slot_specific(state) {
         blend.independent_blend_enable = true;
         let base = blend.render_targets[0];
         blend.render_targets = [base; 8];
+    }
+    if let Some(enabled) = state.alpha_to_coverage {
+        blend.alpha_to_coverage_enable = enabled;
     }
     for (index, target) in blend.render_targets.iter_mut().enumerate() {
         let slot = index as u32;
@@ -26,10 +39,28 @@ fn apply_blend(blend: &mut BlendDesc, state: &StateOverride) {
         if let Some(mask) = state.write_mask.resolved(slot) {
             target.render_target_write_mask = mask;
         }
+        if let Some(factor) = state.blend_src_color.resolved(slot) {
+            target.src_blend = factor.direct3d();
+        }
+        if let Some(factor) = state.blend_dst_color.resolved(slot) {
+            target.dest_blend = factor.direct3d();
+        }
+        if let Some(op) = state.blend_color_op.resolved(slot) {
+            target.blend_op = op.direct3d();
+        }
+        if let Some(factor) = state.blend_src_alpha.resolved(slot) {
+            target.src_blend_alpha = factor.direct3d();
+        }
+        if let Some(factor) = state.blend_dst_alpha.resolved(slot) {
+            target.dest_blend_alpha = factor.direct3d();
+        }
+        if let Some(op) = state.blend_alpha_op.resolved(slot) {
+            target.blend_op_alpha = op.direct3d();
+        }
     }
 }
 
-fn apply_depth_stencil(
+fn apply_depth_stencil_common(
     state: &StateOverride,
     depth_enable: &mut bool,
     depth_write_mask: &mut u32,
@@ -50,102 +81,210 @@ fn apply_depth_stencil(
     }
 }
 
-fn apply_rasterizer_cull(state: &StateOverride, cull_mode: &mut u32) {
+fn apply_stencil_face(face: &mut DepthStencilOp, value: StencilFaceOverride) {
+    face.stencil_fail_op = value.fail.direct3d();
+    face.stencil_pass_op = value.pass.direct3d();
+    face.stencil_depth_fail_op = value.zfail.direct3d();
+    face.stencil_func = value.compare.direct3d();
+}
+
+fn apply_stencil_face1(face: &mut DepthStencilOp1, value: StencilFaceOverride) {
+    face.stencil_fail_op = value.fail.direct3d();
+    face.stencil_pass_op = value.pass.direct3d();
+    face.stencil_depth_fail_op = value.zfail.direct3d();
+    face.stencil_func = value.compare.direct3d();
+}
+
+fn apply_depth_stencil(desc: &mut DepthStencilDesc, state: &StateOverride) {
+    apply_depth_stencil_common(
+        state,
+        &mut desc.depth_enable,
+        &mut desc.depth_write_mask,
+        &mut desc.depth_func,
+        &mut desc.stencil_enable,
+    );
+    if let Some(mask) = state.stencil_read_mask {
+        desc.stencil_read_mask = mask;
+    }
+    if let Some(mask) = state.stencil_write_mask {
+        desc.stencil_write_mask = mask;
+    }
+    if let Some(face) = state.stencil_front {
+        apply_stencil_face(&mut desc.front_face, face);
+    }
+    if let Some(face) = state.stencil_back {
+        apply_stencil_face(&mut desc.back_face, face);
+    }
+}
+
+fn apply_depth_stencil1(desc: &mut DepthStencilDesc1, state: &StateOverride) {
+    apply_depth_stencil_common(
+        state,
+        &mut desc.depth_enable,
+        &mut desc.depth_write_mask,
+        &mut desc.depth_func,
+        &mut desc.stencil_enable,
+    );
+    if let Some(mask) = state.stencil_read_mask {
+        desc.stencil_read_mask = mask;
+    }
+    if let Some(mask) = state.stencil_write_mask {
+        desc.stencil_write_mask = mask;
+    }
+    if let Some(face) = state.stencil_front {
+        apply_stencil_face(&mut desc.front_face, face);
+    }
+    if let Some(face) = state.stencil_back {
+        apply_stencil_face(&mut desc.back_face, face);
+    }
+}
+
+fn apply_depth_stencil2(desc: &mut DepthStencilDesc2, state: &StateOverride) {
+    apply_depth_stencil_common(
+        state,
+        &mut desc.depth_enable,
+        &mut desc.depth_write_mask,
+        &mut desc.depth_func,
+        &mut desc.stencil_enable,
+    );
+    if let Some(mask) = state.stencil_read_mask {
+        desc.front_face.stencil_read_mask = mask;
+        desc.back_face.stencil_read_mask = mask;
+    }
+    if let Some(mask) = state.stencil_write_mask {
+        desc.front_face.stencil_write_mask = mask;
+        desc.back_face.stencil_write_mask = mask;
+    }
+    if let Some(face) = state.stencil_front {
+        apply_stencil_face1(&mut desc.front_face, face);
+    }
+    if let Some(face) = state.stencil_back {
+        apply_stencil_face1(&mut desc.back_face, face);
+    }
+}
+
+fn apply_rasterizer(desc: &mut RasterizerDesc, state: &StateOverride) {
     if let Some(cull) = state.cull {
-        *cull_mode = cull.direct3d();
+        desc.cull_mode = cull.direct3d();
+    }
+    if let Some(fill) = state.fill_mode {
+        desc.fill_mode = fill.direct3d();
+    }
+    if let Some(front) = state.front_face {
+        desc.front_counter_clockwise = front.direct3d_ccw();
+    }
+    if let Some(bias) = state.depth_bias {
+        desc.depth_bias = bias.constant.round() as i32;
+        desc.depth_bias_clamp = bias.clamp;
+        desc.slope_scaled_depth_bias = bias.slope;
+    }
+}
+
+fn apply_rasterizer1(desc: &mut RasterizerDesc1, state: &StateOverride) {
+    if let Some(cull) = state.cull {
+        desc.cull_mode = cull.direct3d();
+    }
+    if let Some(fill) = state.fill_mode {
+        desc.fill_mode = fill.direct3d();
+    }
+    if let Some(front) = state.front_face {
+        desc.front_counter_clockwise = front.direct3d_ccw();
+    }
+    if let Some(bias) = state.depth_bias {
+        desc.depth_bias = bias.constant;
+        desc.depth_bias_clamp = bias.clamp;
+        desc.slope_scaled_depth_bias = bias.slope;
+    }
+}
+
+fn apply_rasterizer2(desc: &mut RasterizerDesc2, state: &StateOverride) {
+    if let Some(cull) = state.cull {
+        desc.cull_mode = cull.direct3d();
+    }
+    if let Some(fill) = state.fill_mode {
+        desc.fill_mode = fill.direct3d();
+    }
+    if let Some(front) = state.front_face {
+        desc.front_counter_clockwise = front.direct3d_ccw();
+    }
+    if let Some(bias) = state.depth_bias {
+        desc.depth_bias = bias.constant;
+        desc.depth_bias_clamp = bias.clamp;
+        desc.slope_scaled_depth_bias = bias.slope;
     }
 }
 
 fn apply_subobject(
     subobject: &mut PipelineSubobject,
     state: &StateOverride,
-    found: &mut [bool; 3],
+    found: &mut [bool; 4],
 ) {
     match subobject {
         PipelineSubobject::Rasterizer(rasterizer) => {
-            apply_rasterizer_cull(state, &mut rasterizer.cull_mode);
+            apply_rasterizer(rasterizer, state);
             found[0] = true;
         }
         PipelineSubobject::Rasterizer1(rasterizer) => {
-            apply_rasterizer_cull(state, &mut rasterizer.cull_mode);
+            apply_rasterizer1(rasterizer, state);
             found[0] = true;
         }
         PipelineSubobject::Rasterizer2(rasterizer) => {
-            apply_rasterizer_cull(state, &mut rasterizer.cull_mode);
+            apply_rasterizer2(rasterizer, state);
             found[0] = true;
         }
         PipelineSubobject::DepthStencil(depth) => {
-            apply_depth_stencil(
-                state,
-                &mut depth.depth_enable,
-                &mut depth.depth_write_mask,
-                &mut depth.depth_func,
-                &mut depth.stencil_enable,
-            );
+            apply_depth_stencil(depth, state);
             found[1] = true;
         }
         PipelineSubobject::DepthStencil1(depth) => {
-            apply_depth_stencil(
-                state,
-                &mut depth.depth_enable,
-                &mut depth.depth_write_mask,
-                &mut depth.depth_func,
-                &mut depth.stencil_enable,
-            );
+            apply_depth_stencil1(depth, state);
             found[1] = true;
         }
         PipelineSubobject::DepthStencil2(depth) => {
-            apply_depth_stencil(
-                state,
-                &mut depth.depth_enable,
-                &mut depth.depth_write_mask,
-                &mut depth.depth_func,
-                &mut depth.stencil_enable,
-            );
+            apply_depth_stencil2(depth, state);
             found[1] = true;
         }
         PipelineSubobject::Blend(blend) => {
             apply_blend(blend, state);
             found[2] = true;
         }
+        PipelineSubobject::SampleMask(mask) => {
+            if let Some(value) = state.sample_mask {
+                *mask = value;
+            }
+            found[3] = true;
+        }
         _ => {}
     }
 }
 
-fn has_depth_override(state: &StateOverride) -> bool {
-    state.depth_test.is_some()
-        || state.depth_write.is_some()
-        || state.depth_compare.is_some()
-        || state.stencil_test.is_some()
-}
-
-fn has_blend_override(state: &StateOverride) -> bool {
-    !state.blend.is_empty() || !state.write_mask.is_empty()
+fn wanted_subobjects(state: &StateOverride) -> [bool; 4] {
+    [
+        state.has_rasterizer_override(),
+        state.has_depth_override(),
+        state.has_blend_override(),
+        state.sample_mask.is_some(),
+    ]
 }
 
 fn default_subobject(kind: usize, state: &StateOverride) -> PipelineSubobject {
     match kind {
         0 => {
             let mut desc: RasterizerDesc = default_rasterizer_state();
-            apply_rasterizer_cull(state, &mut desc.cull_mode);
+            apply_rasterizer(&mut desc, state);
             PipelineSubobject::Rasterizer(desc)
         }
         1 => {
             let mut desc: DepthStencilDesc = default_depth_stencil_state();
-            apply_depth_stencil(
-                state,
-                &mut desc.depth_enable,
-                &mut desc.depth_write_mask,
-                &mut desc.depth_func,
-                &mut desc.stencil_enable,
-            );
+            apply_depth_stencil(&mut desc, state);
             PipelineSubobject::DepthStencil(desc)
         }
-        _ => {
+        2 => {
             let mut desc: BlendDesc = default_blend_state();
             apply_blend(&mut desc, state);
             PipelineSubobject::Blend(Box::new(desc))
         }
+        _ => PipelineSubobject::SampleMask(state.sample_mask.unwrap_or(u32::MAX)),
     }
 }
 
@@ -155,14 +294,11 @@ impl GraphicsPipeline {
             return;
         }
         apply_blend(&mut self.blend_state, state);
-        apply_rasterizer_cull(state, &mut self.rasterizer_state.cull_mode);
-        apply_depth_stencil(
-            state,
-            &mut self.depth_stencil_state.depth_enable,
-            &mut self.depth_stencil_state.depth_write_mask,
-            &mut self.depth_stencil_state.depth_func,
-            &mut self.depth_stencil_state.stencil_enable,
-        );
+        apply_rasterizer(&mut self.rasterizer_state, state);
+        apply_depth_stencil(&mut self.depth_stencil_state, state);
+        if let Some(mask) = state.sample_mask {
+            self.sample_mask = mask;
+        }
         self.cached_pso.clear();
     }
 }
@@ -201,16 +337,12 @@ impl PipelineDesc {
                 stream
                     .subobjects
                     .retain(|subobject| !matches!(subobject, PipelineSubobject::CachedPso(_)));
-                let mut found = [false; 3];
+                let mut found = [false; 4];
                 for subobject in &mut stream.subobjects {
                     apply_subobject(subobject, state, &mut found);
                 }
-                let wanted = [
-                    state.cull.is_some(),
-                    has_depth_override(state),
-                    has_blend_override(state),
-                ];
-                for kind in 0..3 {
+                let wanted = wanted_subobjects(state);
+                for kind in 0..4 {
                     if wanted[kind] && !found[kind] {
                         stream.subobjects.push(default_subobject(kind, state));
                     }
@@ -225,7 +357,7 @@ impl StateObjectDesc {
         if state.is_empty() {
             return;
         }
-        let mut found = [false; 3];
+        let mut found = [false; 4];
         for subobject in &mut self.subobjects {
             if let StateSubobject::Graphics(graphics) = subobject {
                 apply_subobject(graphics, state, &mut found);
@@ -234,12 +366,8 @@ impl StateObjectDesc {
         if !self.has_graphics_program() {
             return;
         }
-        let wanted = [
-            state.cull.is_some(),
-            has_depth_override(state),
-            has_blend_override(state),
-        ];
-        for kind in 0..3 {
+        let wanted = wanted_subobjects(state);
+        for kind in 0..4 {
             if wanted[kind] && !found[kind] {
                 let index = self.subobjects.len() as u32;
                 self.subobjects
@@ -262,36 +390,24 @@ impl StateObjectDesc {
 
 impl RasterizerDesc1 {
     pub fn apply_state_override(&mut self, state: &StateOverride) {
-        apply_rasterizer_cull(state, &mut self.cull_mode);
+        apply_rasterizer1(self, state);
     }
 }
 
 impl RasterizerDesc2 {
     pub fn apply_state_override(&mut self, state: &StateOverride) {
-        apply_rasterizer_cull(state, &mut self.cull_mode);
+        apply_rasterizer2(self, state);
     }
 }
 
 impl DepthStencilDesc1 {
     pub fn apply_state_override(&mut self, state: &StateOverride) {
-        apply_depth_stencil(
-            state,
-            &mut self.depth_enable,
-            &mut self.depth_write_mask,
-            &mut self.depth_func,
-            &mut self.stencil_enable,
-        );
+        apply_depth_stencil1(self, state);
     }
 }
 
 impl DepthStencilDesc2 {
     pub fn apply_state_override(&mut self, state: &StateOverride) {
-        apply_depth_stencil(
-            state,
-            &mut self.depth_enable,
-            &mut self.depth_write_mask,
-            &mut self.depth_func,
-            &mut self.stencil_enable,
-        );
+        apply_depth_stencil2(self, state);
     }
 }

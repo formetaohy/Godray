@@ -26,7 +26,9 @@ pub use record::{
     CommandRun, Record,
 };
 pub use state_override::{
-    COLOR_MASK_ALL, COLOR_MASK_ALPHA, COLOR_MASK_BLUE, COLOR_MASK_GREEN, COLOR_MASK_RED, CompareOp,
-    FaceCull, SlotOverride, StateOverride, metal_color_write_mask,
+    BlendFactor, BlendOp, COLOR_MASK_ALL, COLOR_MASK_ALPHA, COLOR_MASK_BLUE, COLOR_MASK_GREEN,
+    COLOR_MASK_RED, CompareOp, DepthBiasOverride, FaceCull, FillMode, FrontFace, ScissorOverride,
+    SlotOverride, StateOverride, StencilFaceOverride, StencilOp, ViewportOverride,
+    metal_color_write_mask,
 };
 pub use vulkan::names;

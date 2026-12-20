@@ -12,6 +12,7 @@ pub mod command;
 pub mod function;
 pub mod indirect;
 pub mod machine_learning;
+pub mod names;
 pub mod pipeline;
 pub mod resource;
 pub mod state_override;

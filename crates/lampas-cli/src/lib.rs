@@ -203,6 +203,10 @@ pub enum Error {
         left: &'static str,
         right: &'static str,
     },
+    #[error(
+        "unknown state-diff category {0:?}; expected state, binding, attachment or root-parameter"
+    )]
+    StateDiffCategory(String),
     #[error("audit found {count} finding(s) at or above {severity}")]
     AuditFailed {
         severity: &'static str,
@@ -981,6 +985,13 @@ enum Command {
         right_capture: Option<PathBuf>,
         #[arg(long, help = "Frame of the right event; defaults to the left frame")]
         right_frame: Option<u32>,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            value_name = "CATEGORY",
+            help = "Only compare these categories; may be repeated or comma separated (state, binding, attachment, root-parameter)"
+        )]
+        category: Vec<String>,
         #[arg(long, help = "Exit with code 3 when the events differ")]
         fail_on_difference: bool,
         #[arg(long, help = "Emit machine readable json")]
@@ -1397,7 +1408,7 @@ enum Command {
         #[arg(
             long,
             value_name = "STATE=VALUE",
-            help = "Override graphics pipeline state during replay: cull=none|front|back, depth-test=on|off, depth-write=on|off, depth-compare=never|less|equal|less-equal|greater|not-equal|greater-equal|always, stencil-test=on|off, blend=on|off or blend[SLOT]=on|off, write-mask=none|rgba|0..15 or write-mask[SLOT]=...; may be repeated"
+            help = "Override graphics pipeline state during replay: cull=none|front|back, front-face=cw|ccw, fill-mode=solid|wireframe, depth-test=on|off, depth-write=on|off, depth-compare=never|less|equal|less-equal|greater|not-equal|greater-equal|always, depth-bias=constant,slope,clamp, viewport=x,y,width,height[,min-depth,max-depth], scissor=left,top,right,bottom, stencil-test=on|off, stencil-reference=N, stencil-read-mask=M, stencil-write-mask=M, stencil-front=fail,pass,zfail,compare, stencil-back=fail,pass,zfail,compare, blend=on|off or blend[SLOT]=on|off, blend-constants=r,g,b,a, blend-src-color=FACTOR, blend-dst-color=FACTOR, blend-color-op=add|subtract|reverse-subtract|min|max (same for blend-src-alpha, blend-dst-alpha, blend-alpha-op, each accepting [SLOT]), alpha-to-coverage=on|off, sample-mask=M, write-mask=none|rgba|0..15 or write-mask[SLOT]=...; may be repeated"
         )]
         state: Vec<String>,
         #[arg(long, help = "Emit machine readable json")]
@@ -3530,6 +3541,26 @@ mod tests {
         assert!(error.contains("cull expects"));
         let error = parse_state_overrides(&["unknown=on".to_owned()]).unwrap_err();
         assert!(error.contains("unknown state override key"));
+        let state = parse_state_overrides(&[
+            "front-face=ccw".to_owned(),
+            "fill-mode=wireframe".to_owned(),
+            "depth-bias=1,0.5,0.25".to_owned(),
+            "viewport=0,0,64,32".to_owned(),
+            "scissor=0,0,64,32".to_owned(),
+            "stencil-reference=7".to_owned(),
+            "stencil-front=keep,replace,zero,less".to_owned(),
+            "blend-constants=1,1,1,1".to_owned(),
+            "blend-src-color=src-alpha".to_owned(),
+            "blend[0]=on".to_owned(),
+            "alpha-to-coverage=on".to_owned(),
+            "sample-mask=0xff".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(state.summary().len(), 12);
+        let error = parse_state_overrides(&["viewport=0,0".to_owned()]).unwrap_err();
+        assert!(error.contains("viewport expects"));
+        let error = parse_state_overrides(&["blend-src-color=sideways".to_owned()]).unwrap_err();
+        assert!(error.contains("blend factor"));
     }
 
     #[test]

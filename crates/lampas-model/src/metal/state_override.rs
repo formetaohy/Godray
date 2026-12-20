@@ -1,4 +1,4 @@
-use crate::state_override::{StateOverride, metal_color_write_mask};
+use crate::state_override::{StateOverride, StencilFaceOverride, metal_color_write_mask};
 
 use super::pipeline::{
     BLEND_STATE_DISABLED, BLEND_STATE_ENABLED, ColorAttachmentDesc, DepthStencilDesc,
@@ -21,6 +21,24 @@ fn apply_color_attachments(attachments: &mut [Option<ColorAttachmentDesc>], stat
         if let Some(mask) = state.write_mask.resolved(slot) {
             attachment.write_mask = metal_color_write_mask(mask);
         }
+        if let Some(factor) = state.blend_src_color.resolved(slot) {
+            attachment.source_rgb_blend_factor = factor.metal();
+        }
+        if let Some(factor) = state.blend_dst_color.resolved(slot) {
+            attachment.destination_rgb_blend_factor = factor.metal();
+        }
+        if let Some(op) = state.blend_color_op.resolved(slot) {
+            attachment.rgb_blend_operation = op.metal();
+        }
+        if let Some(factor) = state.blend_src_alpha.resolved(slot) {
+            attachment.source_alpha_blend_factor = factor.metal();
+        }
+        if let Some(factor) = state.blend_dst_alpha.resolved(slot) {
+            attachment.destination_alpha_blend_factor = factor.metal();
+        }
+        if let Some(op) = state.blend_alpha_op.resolved(slot) {
+            attachment.alpha_blend_operation = op.metal();
+        }
     }
 }
 
@@ -29,9 +47,15 @@ impl RenderPipelineDesc {
         match self {
             Self::Vertex(pipeline) => {
                 apply_color_attachments(&mut pipeline.color_attachments, state);
+                if let Some(enabled) = state.alpha_to_coverage {
+                    pipeline.alpha_to_coverage_enabled = enabled;
+                }
             }
             Self::Mesh(pipeline) => {
                 apply_color_attachments(&mut pipeline.color_attachments, state);
+                if let Some(enabled) = state.alpha_to_coverage {
+                    pipeline.alpha_to_coverage_enabled = enabled;
+                }
             }
             Self::Tile(_) => {}
         }
@@ -60,6 +84,13 @@ impl Default for DepthStencilDesc {
     }
 }
 
+fn apply_stencil(stencil: &mut StencilDesc, face: StencilFaceOverride) {
+    stencil.stencil_compare_function = face.compare.metal();
+    stencil.stencil_failure_operation = face.fail.metal();
+    stencil.depth_stencil_pass_operation = face.pass.metal();
+    stencil.depth_failure_operation = face.zfail.metal();
+}
+
 impl DepthStencilDesc {
     pub fn apply_state_override(&mut self, state: &StateOverride) {
         let compare_always = 7u32;
@@ -81,6 +112,20 @@ impl DepthStencilDesc {
             self.depth_write_enabled = enabled;
         } else if state.depth_test == Some(false) {
             self.depth_write_enabled = false;
+        }
+        if let Some(mask) = state.stencil_read_mask {
+            self.front.read_mask = u32::from(mask);
+            self.back.read_mask = u32::from(mask);
+        }
+        if let Some(mask) = state.stencil_write_mask {
+            self.front.write_mask = u32::from(mask);
+            self.back.write_mask = u32::from(mask);
+        }
+        if let Some(face) = state.stencil_front {
+            apply_stencil(&mut self.front, face);
+        }
+        if let Some(face) = state.stencil_back {
+            apply_stencil(&mut self.back, face);
         }
         if let Some(enabled) = state.stencil_test {
             if enabled {

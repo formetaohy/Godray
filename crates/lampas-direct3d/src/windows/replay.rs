@@ -559,6 +559,7 @@ struct ReplayState {
     info_queue: Option<ID3D12InfoQueue>,
     multisampler: Option<Multisampler>,
     warnings: Vec<String>,
+    state_override: lampas_model::StateOverride,
     _runtime_factory: Option<agility::DeviceFactory>,
 }
 
@@ -1436,6 +1437,7 @@ impl ReplayState {
             info_queue,
             multisampler: None,
             warnings: Vec::new(),
+            state_override: state_override.clone(),
             _runtime_factory: factory,
         };
         let frame_ref = capture.frames.get(&frame);
@@ -4083,6 +4085,45 @@ fn replay_ending_access(
     })
 }
 
+fn apply_initial_state_override(
+    state: &ReplayState,
+    list: &ID3D12GraphicsCommandList,
+) -> Result<(), Error> {
+    if let Some(viewport) = state.state_override.viewport {
+        let converted = [D3D12_VIEWPORT {
+            TopLeftX: viewport.x,
+            TopLeftY: viewport.y,
+            Width: viewport.width,
+            Height: viewport.height,
+            MinDepth: viewport.min_depth,
+            MaxDepth: viewport.max_depth,
+        }];
+        unsafe { list.RSSetViewports(&converted) };
+    }
+    if let Some(scissor) = state.state_override.scissor {
+        let converted = [RECT {
+            left: scissor.left,
+            top: scissor.top,
+            right: scissor.right,
+            bottom: scissor.bottom,
+        }];
+        unsafe { list.RSSetScissorRects(&converted) };
+    }
+    if let Some(factor) = state.state_override.blend_constants {
+        unsafe { list.OMSetBlendFactor(Some(&factor)) };
+    }
+    if let Some(value) = state.state_override.stencil_reference {
+        unsafe { list.OMSetStencilRef(value) };
+    }
+    if let Some(bias) = state.state_override.depth_bias {
+        let list9: ID3D12GraphicsCommandList9 = list.cast().map_err(|error| {
+            Error::Windows(format!("ID3D12GraphicsCommandList9 unavailable: {error}"))
+        })?;
+        unsafe { list9.RSSetDepthBias(bias.constant, bias.clamp, bias.slope) };
+    }
+    Ok(())
+}
+
 fn restore_graphics_state(
     state: &mut ReplayState,
     list: &ID3D12GraphicsCommandList,
@@ -4156,23 +4197,41 @@ fn restore_graphics_state(
             },
         }
     }
-    if !graphics.viewports.is_empty() {
-        let converted: Vec<D3D12_VIEWPORT> = graphics
-            .viewports
-            .iter()
-            .map(|viewport| D3D12_VIEWPORT {
-                TopLeftX: viewport.top_left_x,
-                TopLeftY: viewport.top_left_y,
+    if !graphics.viewports.is_empty() || state.state_override.viewport.is_some() {
+        let converted: Vec<D3D12_VIEWPORT> = match state.state_override.viewport {
+            Some(viewport) => vec![D3D12_VIEWPORT {
+                TopLeftX: viewport.x,
+                TopLeftY: viewport.y,
                 Width: viewport.width,
                 Height: viewport.height,
                 MinDepth: viewport.min_depth,
                 MaxDepth: viewport.max_depth,
-            })
-            .collect();
+            }],
+            None => graphics
+                .viewports
+                .iter()
+                .map(|viewport| D3D12_VIEWPORT {
+                    TopLeftX: viewport.top_left_x,
+                    TopLeftY: viewport.top_left_y,
+                    Width: viewport.width,
+                    Height: viewport.height,
+                    MinDepth: viewport.min_depth,
+                    MaxDepth: viewport.max_depth,
+                })
+                .collect(),
+        };
         unsafe { list.RSSetViewports(&converted) };
     }
-    if !graphics.scissors.is_empty() {
-        let converted = rects_to_windows(&graphics.scissors);
+    if !graphics.scissors.is_empty() || state.state_override.scissor.is_some() {
+        let converted = match state.state_override.scissor {
+            Some(scissor) => vec![RECT {
+                left: scissor.left,
+                top: scissor.top,
+                right: scissor.right,
+                bottom: scissor.bottom,
+            }],
+            None => rects_to_windows(&graphics.scissors),
+        };
         unsafe { list.RSSetScissorRects(&converted) };
     }
     unsafe {
@@ -4198,14 +4257,20 @@ fn restore_graphics_state(
             depth.as_ref().map(std::ptr::from_ref),
         )
     };
-    match graphics.stencil_ref {
-        StencilRef::Single(value) => unsafe { list.OMSetStencilRef(value) },
-        StencilRef::FrontBack(front, back) => {
-            let list8: ID3D12GraphicsCommandList8 = list.cast().map_err(|error| {
-                Error::Windows(format!("ID3D12GraphicsCommandList8 unavailable: {error}"))
-            })?;
-            unsafe { list8.OMSetFrontAndBackStencilRef(front, back) };
-        }
+    match state.state_override.stencil_reference {
+        Some(value) => unsafe { list.OMSetStencilRef(value) },
+        None => match graphics.stencil_ref {
+            StencilRef::Single(value) => unsafe { list.OMSetStencilRef(value) },
+            StencilRef::FrontBack(front, back) => {
+                let list8: ID3D12GraphicsCommandList8 = list.cast().map_err(|error| {
+                    Error::Windows(format!("ID3D12GraphicsCommandList8 unavailable: {error}"))
+                })?;
+                unsafe { list8.OMSetFrontAndBackStencilRef(front, back) };
+            }
+        },
+    }
+    if let Some(factor) = state.state_override.blend_constants {
+        unsafe { list.OMSetBlendFactor(Some(&factor)) };
     }
     Ok(())
 }
@@ -6987,6 +7052,17 @@ fn record_command(
             };
         }
         md::Command::RSSetViewports { viewports } => {
+            let viewports: Vec<md::Viewport> = match state.state_override.viewport {
+                Some(viewport) => vec![md::Viewport {
+                    top_left_x: viewport.x,
+                    top_left_y: viewport.y,
+                    width: viewport.width,
+                    height: viewport.height,
+                    min_depth: viewport.min_depth,
+                    max_depth: viewport.max_depth,
+                }],
+                None => viewports.clone(),
+            };
             let converted: Vec<D3D12_VIEWPORT> = viewports
                 .iter()
                 .map(|viewport| D3D12_VIEWPORT {
@@ -6999,21 +7075,38 @@ fn record_command(
                 })
                 .collect();
             if !converted.is_empty() {
-                state.graphics.viewports = viewports.clone();
+                state.graphics.viewports = viewports;
                 unsafe { list.RSSetViewports(&converted) };
             }
         }
         md::Command::RSSetScissorRects { rects } => {
-            let converted = rects_to_windows(rects);
+            let rects: Vec<md::Rect> = match state.state_override.scissor {
+                Some(scissor) => vec![md::Rect {
+                    left: scissor.left,
+                    top: scissor.top,
+                    right: scissor.right,
+                    bottom: scissor.bottom,
+                }],
+                None => rects.clone(),
+            };
+            let converted = rects_to_windows(&rects);
             if !converted.is_empty() {
-                state.graphics.scissors = rects.clone();
+                state.graphics.scissors = rects;
                 unsafe { list.RSSetScissorRects(&converted) };
             }
         }
-        md::Command::OMSetBlendFactor { factor } => unsafe { list.OMSetBlendFactor(Some(factor)) },
+        md::Command::OMSetBlendFactor { factor } => {
+            let factor = state
+                .state_override
+                .blend_constants
+                .as_ref()
+                .unwrap_or(factor);
+            unsafe { list.OMSetBlendFactor(Some(factor)) }
+        }
         md::Command::OMSetStencilRef { value } => {
-            state.graphics.stencil_ref = StencilRef::Single(*value);
-            unsafe { list.OMSetStencilRef(*value) }
+            let value = state.state_override.stencil_reference.unwrap_or(*value);
+            state.graphics.stencil_ref = StencilRef::Single(value);
+            unsafe { list.OMSetStencilRef(value) }
         }
         md::Command::OMSetRenderTargets {
             render_targets,
@@ -7481,23 +7574,29 @@ fn record_command(
             unsafe { list6.DispatchMesh(*x, *y, *z) };
         }
         md::Command::OMSetFrontAndBackStencilRef { front, back } => {
-            state.graphics.stencil_ref = StencilRef::FrontBack(*front, *back);
+            let (front, back) = match state.state_override.stencil_reference {
+                Some(value) => (value, value),
+                None => (*front, *back),
+            };
+            state.graphics.stencil_ref = StencilRef::FrontBack(front, back);
             let list8: ID3D12GraphicsCommandList8 = list.cast().map_err(|error| {
                 Error::Windows(format!("ID3D12GraphicsCommandList8 unavailable: {error}"))
             })?;
-            unsafe { list8.OMSetFrontAndBackStencilRef(*front, *back) };
+            unsafe { list8.OMSetFrontAndBackStencilRef(front, back) };
         }
         md::Command::RSSetDepthBias {
             depth_bias,
             depth_bias_clamp,
             slope_scaled_depth_bias,
         } => {
+            let (constant, clamp, slope) = match state.state_override.depth_bias {
+                Some(bias) => (bias.constant, bias.clamp, bias.slope),
+                None => (*depth_bias, *depth_bias_clamp, *slope_scaled_depth_bias),
+            };
             let list9: ID3D12GraphicsCommandList9 = list.cast().map_err(|error| {
                 Error::Windows(format!("ID3D12GraphicsCommandList9 unavailable: {error}"))
             })?;
-            unsafe {
-                list9.RSSetDepthBias(*depth_bias, *depth_bias_clamp, *slope_scaled_depth_bias)
-            };
+            unsafe { list9.RSSetDepthBias(constant, clamp, slope) };
         }
         md::Command::IASetIndexBufferStripCutValue { value } => {
             let list9: ID3D12GraphicsCommandList9 = list.cast().map_err(|error| {
@@ -9964,6 +10063,7 @@ fn run_commands_until(
                     )
                 }
                 .map_err(windows_error("CreateCommandList"))?;
+                apply_initial_state_override(state, &list)?;
                 let mut profile_first: Option<u32> = None;
                 let mut profile_end = 0u32;
                 for command in commands.iter().take(allowed) {

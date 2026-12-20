@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    Access, AttachmentReport, DrawParameters, Event, EventKind, Frame as QueryFrame,
-    HistoryRequest, IndexStream, PipelineInfo, PixelInfo, QueryError, ResourceAccess, ResourceInfo,
-    SubmissionInfo, TimingCounter, TimingInfo, TimingSpan, VertexStream,
+    Access, AttachmentReport, BlendStateReport, BlendTargetReport, DepthStencilStateReport,
+    DrawParameters, Event, EventKind, Frame as QueryFrame, HistoryRequest, IndexStream,
+    PipelineInfo, PixelInfo, QueryError, RasterizerStateReport, ResourceAccess, ResourceInfo,
+    ScissorStateReport, StencilFaceReport, SubmissionInfo, TimingCounter, TimingInfo, TimingSpan,
+    VertexStream, ViewportStateReport,
 };
 use lampas_core::ObjectId;
 use lampas_image::{ImageAspect, PixelFormat};
@@ -1314,6 +1316,12 @@ struct MetalState {
     cull_mode: Option<u32>,
     winding: Option<u32>,
     fill_mode: Option<u32>,
+    depth_bias: f32,
+    slope_scale: f32,
+    depth_bias_clamp: f32,
+    depth_clip: bool,
+    stencil_front_reference: u32,
+    stencil_back_reference: u32,
     argument_states: BTreeMap<ObjectId, md::ArgumentTableState>,
     render_arguments: [Option<ObjectId>; 5],
     compute_argument: Option<ObjectId>,
@@ -1450,6 +1458,12 @@ fn metal_state(
         cull_mode: None,
         winding: None,
         fill_mode: None,
+        depth_bias: 0.0,
+        slope_scale: 0.0,
+        depth_bias_clamp: 0.0,
+        depth_clip: true,
+        stencil_front_reference: 0,
+        stencil_back_reference: 0,
         argument_states: BTreeMap::new(),
         render_arguments: [None; 5],
         compute_argument: None,
@@ -1476,6 +1490,7 @@ fn metal_state(
                     .as_ref()
                     .map(|attachment| attachment.texture);
                 state.render_pipeline = None;
+                state.depth_stencil_state = None;
                 state.vertex_buffers.clear();
                 state.fragment_buffers.clear();
                 state.vertex_bytes.clear();
@@ -1486,6 +1501,12 @@ fn metal_state(
                 state.cull_mode = None;
                 state.winding = None;
                 state.fill_mode = None;
+                state.depth_bias = 0.0;
+                state.slope_scale = 0.0;
+                state.depth_bias_clamp = 0.0;
+                state.depth_clip = true;
+                state.stencil_front_reference = 0;
+                state.stencil_back_reference = 0;
                 state.render_arguments = [None; 5];
                 state.compute_argument = None;
                 state.refresh_argument_buffers(capture);
@@ -1589,6 +1610,26 @@ fn metal_state(
             md::Command::SetCullMode(mode) => state.cull_mode = Some(*mode),
             md::Command::SetFrontFacingWinding(winding) => state.winding = Some(*winding),
             md::Command::SetTriangleFillMode(mode) => state.fill_mode = Some(*mode),
+            md::Command::SetDepthBias {
+                depth_bias,
+                slope_scale,
+                clamp,
+            } => {
+                state.depth_bias = *depth_bias;
+                state.slope_scale = *slope_scale;
+                state.depth_bias_clamp = *clamp;
+            }
+            md::Command::SetDepthClipMode(mode) => {
+                state.depth_clip = md::names::depth_clip(*mode);
+            }
+            md::Command::SetStencilReferenceValue(value) => {
+                state.stencil_front_reference = *value;
+                state.stencil_back_reference = *value;
+            }
+            md::Command::SetStencilFrontBackReferenceValue { front, back } => {
+                state.stencil_front_reference = *front;
+                state.stencil_back_reference = *back;
+            }
             _ => {}
         }
     }
@@ -1731,6 +1772,146 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
         report.depth = Some(AttachmentReport {
             label: depth.raw().to_string(),
             resource: Some(depth),
+        });
+    }
+    report.stencil_ref = state.stencil_front_reference;
+    if state.stencil_back_reference != state.stencil_front_reference {
+        report.extra.push(format!(
+            "stencil-back-reference {}",
+            state.stencil_back_reference
+        ));
+    }
+    if let Some(viewport) = state.viewport {
+        report.viewport_rects.push(ViewportStateReport {
+            x: viewport.origin_x,
+            y: viewport.origin_y,
+            width: viewport.width,
+            height: viewport.height,
+            min_depth: viewport.znear,
+            max_depth: viewport.zfar,
+        });
+    }
+    if let Some(rect) = state.scissor {
+        let coordinate = |value: u64| i32::try_from(value).unwrap_or(i32::MAX);
+        report.scissor_rects.push(ScissorStateReport {
+            left: coordinate(rect.x),
+            top: coordinate(rect.y),
+            right: coordinate(rect.x.saturating_add(rect.width)),
+            bottom: coordinate(rect.y.saturating_add(rect.height)),
+        });
+    }
+    if let Some(pipeline_id) = state.render_pipeline
+        && !compute
+        && !machine_learning
+        && let Some(pipeline) = capture.render_pipelines.get(&pipeline_id)
+    {
+        let graphics = match pipeline {
+            md::RenderPipelineDesc::Vertex(pipeline) => Some((
+                pipeline.color_attachments.as_slice(),
+                pipeline.alpha_to_coverage_enabled,
+                pipeline.sample_count,
+            )),
+            md::RenderPipelineDesc::Mesh(pipeline) => Some((
+                pipeline.color_attachments.as_slice(),
+                pipeline.alpha_to_coverage_enabled,
+                pipeline.sample_count,
+            )),
+            md::RenderPipelineDesc::Tile(_) => None,
+        };
+        if let Some((attachments, alpha_to_coverage, sample_count)) = graphics {
+            report.rasterizer = Some(RasterizerStateReport {
+                fill: md::names::triangle_fill_mode(state.fill_mode.unwrap_or(0))
+                    .unwrap_or("?")
+                    .to_owned(),
+                cull: md::names::cull_mode(state.cull_mode.unwrap_or(0))
+                    .unwrap_or("?")
+                    .to_owned(),
+                front_ccw: md::names::front_ccw(state.winding.unwrap_or(0)),
+                depth_bias: f64::from(state.depth_bias),
+                depth_bias_clamp: Some(f64::from(state.depth_bias_clamp)),
+                slope_scaled_depth_bias: Some(f64::from(state.slope_scale)),
+                depth_clip: Some(state.depth_clip),
+                scissor: Some(true),
+                multisample: Some(sample_count > 1),
+                antialiased_line: None,
+                forced_samples: 0,
+                conservative: 0,
+            });
+            report.blend = Some(BlendStateReport {
+                alpha_to_coverage,
+                independent: None,
+                sample_mask: None,
+                targets: attachments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, attachment)| {
+                        let attachment = (*attachment)?;
+                        Some(BlendTargetReport {
+                            index: index as u32,
+                            enabled: md::names::blend_enabled(attachment.blending_state),
+                            logic_op_enabled: false,
+                            src_color: md::names::blend_factor(attachment.source_rgb_blend_factor)
+                                .unwrap_or("?")
+                                .to_owned(),
+                            dst_color: md::names::blend_factor(
+                                attachment.destination_rgb_blend_factor,
+                            )
+                            .unwrap_or("?")
+                            .to_owned(),
+                            color_op: md::names::blend_operation(attachment.rgb_blend_operation)
+                                .unwrap_or("?")
+                                .to_owned(),
+                            src_alpha: md::names::blend_factor(
+                                attachment.source_alpha_blend_factor,
+                            )
+                            .unwrap_or("?")
+                            .to_owned(),
+                            dst_alpha: md::names::blend_factor(
+                                attachment.destination_alpha_blend_factor,
+                            )
+                            .unwrap_or("?")
+                            .to_owned(),
+                            alpha_op: md::names::blend_operation(attachment.alpha_blend_operation)
+                                .unwrap_or("?")
+                                .to_owned(),
+                            write_mask: md::names::color_write_mask(attachment.write_mask),
+                            logic_op: "NO_OP".to_owned(),
+                        })
+                    })
+                    .collect(),
+            });
+        }
+    }
+    if let Some(state_id) = state.depth_stencil_state
+        && let Some(desc) = capture.depth_stencil_states.get(&state_id)
+    {
+        let face = |stencil: &md::StencilDesc| StencilFaceReport {
+            fail: md::names::stencil_operation(stencil.stencil_failure_operation)
+                .unwrap_or("?")
+                .to_owned(),
+            pass: md::names::stencil_operation(stencil.depth_stencil_pass_operation)
+                .unwrap_or("?")
+                .to_owned(),
+            zfail: md::names::stencil_operation(stencil.depth_failure_operation)
+                .unwrap_or("?")
+                .to_owned(),
+            compare: md::names::compare_function(stencil.stencil_compare_function)
+                .unwrap_or("?")
+                .to_owned(),
+        };
+        report.depth_stencil = Some(DepthStencilStateReport {
+            depth_test: desc.depth_compare_function != 7,
+            depth_write: desc.depth_write_enabled,
+            depth_compare: md::names::compare_function(desc.depth_compare_function)
+                .unwrap_or("?")
+                .to_owned(),
+            depth_bounds_test: None,
+            stencil_test: desc.front.stencil_compare_function != 7
+                || desc.back.stencil_compare_function != 7,
+            stencil_read_mask: desc.front.read_mask.min(u32::from(u8::MAX)) as u8,
+            stencil_write_mask: desc.front.write_mask.min(u32::from(u8::MAX)) as u8,
+            front: face(&desc.front),
+            back: face(&desc.back),
         });
     }
     report.topology = match command {

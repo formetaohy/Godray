@@ -3183,6 +3183,29 @@ fn direct3d11_state_diff_reports_state_differences_and_exit_codes() {
         cross.text
     );
 
+    let bad_category = run_command(format!("state-diff {quoted_capture} 2 5 --category bogus"));
+    assert_eq!(bad_category.code, 1, "{}", bad_category.text);
+    assert!(
+        bad_category.text.contains("unknown state-diff category"),
+        "{}",
+        bad_category.text
+    );
+    let binding_only = run_command(format!(
+        "state-diff {quoted_capture} 2 5 --category binding"
+    ));
+    assert_eq!(binding_only.code, 0, "{}", binding_only.text);
+    assert!(
+        binding_only.text.starts_with("state-diff identical=1"),
+        "{}",
+        binding_only.text
+    );
+    let state_only = run_command(format!("state-diff {quoted_capture} 2 5 --category state"));
+    assert_eq!(state_only.code, 0, "{}", state_only.text);
+    assert!(
+        state_only.text.starts_with("state-diff identical=0"),
+        "{}",
+        state_only.text
+    );
     let missing = run_command(format!("state-diff {quoted_capture} 2 99"));
     assert_eq!(missing.code, 1, "{}", missing.text);
     assert!(missing.text.contains("has no event 99"), "{}", missing.text);

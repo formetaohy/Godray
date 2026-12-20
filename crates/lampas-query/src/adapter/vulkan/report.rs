@@ -5,7 +5,7 @@ use std::path::Path;
 use lampas_core::ObjectId;
 use lampas_frame::{Capture, EventKind, Frame, FrameOp};
 use lampas_model::vulkan::names;
-use lampas_model::vulkan::{DynamicState, Object, StencilOpState};
+use lampas_model::vulkan::{DynamicKind, DynamicState, Object, StencilOpState};
 
 use crate::adapter::Error;
 use crate::adapter::format::{access, flag, layout, list, quote, short, span};
@@ -2287,6 +2287,193 @@ fn descriptor_kind_name(kind: lampas_model::vulkan::DescriptorKind) -> &'static 
     }
 }
 
+fn apply_dynamic_graphics_state(
+    pipeline: &mut lampas_model::vulkan::GraphicsPipeline,
+    state: &lampas_frame::DrawState,
+) {
+    use lampas_model::vulkan::GraphicsPipeline;
+    let dynamic =
+        |pipeline: &GraphicsPipeline, kind: DynamicKind| state.dynamic_gated(pipeline, kind);
+    if let Some(DynamicState::CullMode(value)) = dynamic(pipeline, DynamicKind::CullMode) {
+        pipeline.cull_mode = *value;
+    }
+    if let Some(DynamicState::FrontFace(value)) = dynamic(pipeline, DynamicKind::FrontFace) {
+        pipeline.front_face = *value;
+    }
+    if let Some(DynamicState::PolygonMode(value)) = dynamic(pipeline, DynamicKind::PolygonMode) {
+        pipeline.polygon_mode = *value;
+    }
+    if let Some(DynamicState::PrimitiveTopology(value)) =
+        dynamic(pipeline, DynamicKind::PrimitiveTopology)
+    {
+        pipeline.topology = *value;
+    }
+    if let Some(DynamicState::DepthTestEnable(value)) =
+        dynamic(pipeline, DynamicKind::DepthTestEnable)
+    {
+        pipeline.depth_test = *value;
+    }
+    if let Some(DynamicState::DepthWriteEnable(value)) =
+        dynamic(pipeline, DynamicKind::DepthWriteEnable)
+    {
+        pipeline.depth_write = *value;
+    }
+    if let Some(DynamicState::DepthCompareOp(value)) =
+        dynamic(pipeline, DynamicKind::DepthCompareOp)
+    {
+        pipeline.depth_compare = *value;
+    }
+    if let Some(DynamicState::DepthBoundsTestEnable(value)) =
+        dynamic(pipeline, DynamicKind::DepthBoundsTestEnable)
+    {
+        pipeline.depth_bounds_test = *value;
+    }
+    if let Some(DynamicState::DepthBias {
+        constant,
+        clamp,
+        slope,
+    }) = dynamic(pipeline, DynamicKind::DepthBias)
+    {
+        pipeline.depth_bias = [*constant, *clamp, *slope];
+    }
+    if let Some(DynamicState::DepthBias2 {
+        constant,
+        clamp,
+        slope,
+        ..
+    }) = dynamic(pipeline, DynamicKind::DepthBias2)
+    {
+        pipeline.depth_bias = [*constant, *clamp, *slope];
+        pipeline.depth_bias_enable = true;
+    }
+    if let Some(DynamicState::DepthBiasEnable(value)) =
+        dynamic(pipeline, DynamicKind::DepthBiasEnable)
+    {
+        pipeline.depth_bias_enable = *value;
+    }
+    if let Some(DynamicState::StencilTestEnable(value)) =
+        dynamic(pipeline, DynamicKind::StencilTestEnable)
+    {
+        pipeline.stencil_test = *value;
+    }
+    if let Some(DynamicState::StencilOp {
+        faces,
+        fail_op,
+        pass_op,
+        depth_fail_op,
+        compare_op,
+    }) = dynamic(pipeline, DynamicKind::StencilOp)
+    {
+        if faces & 1 != 0 {
+            pipeline.stencil_front.fail_op = *fail_op;
+            pipeline.stencil_front.pass_op = *pass_op;
+            pipeline.stencil_front.depth_fail_op = *depth_fail_op;
+            pipeline.stencil_front.compare_op = *compare_op;
+        }
+        if faces & 2 != 0 {
+            pipeline.stencil_back.fail_op = *fail_op;
+            pipeline.stencil_back.pass_op = *pass_op;
+            pipeline.stencil_back.depth_fail_op = *depth_fail_op;
+            pipeline.stencil_back.compare_op = *compare_op;
+        }
+    }
+    if let Some(DynamicState::StencilCompareMask { faces, mask }) =
+        dynamic(pipeline, DynamicKind::StencilCompareMask)
+    {
+        if faces & 1 != 0 {
+            pipeline.stencil_front.compare_mask = *mask;
+        }
+        if faces & 2 != 0 {
+            pipeline.stencil_back.compare_mask = *mask;
+        }
+    }
+    if let Some(DynamicState::StencilWriteMask { faces, mask }) =
+        dynamic(pipeline, DynamicKind::StencilWriteMask)
+    {
+        if faces & 1 != 0 {
+            pipeline.stencil_front.write_mask = *mask;
+        }
+        if faces & 2 != 0 {
+            pipeline.stencil_back.write_mask = *mask;
+        }
+    }
+    if let Some(DynamicState::StencilReference { faces, reference }) =
+        dynamic(pipeline, DynamicKind::StencilReference)
+    {
+        if faces & 1 != 0 {
+            pipeline.stencil_front.reference = *reference;
+        }
+        if faces & 2 != 0 {
+            pipeline.stencil_back.reference = *reference;
+        }
+    }
+    if let Some(DynamicState::BlendConstants(values)) =
+        dynamic(pipeline, DynamicKind::BlendConstants)
+    {
+        pipeline.blend_constants = *values;
+    }
+    if let Some(DynamicState::AlphaToCoverageEnable(value)) =
+        dynamic(pipeline, DynamicKind::AlphaToCoverageEnable)
+    {
+        pipeline.alpha_to_coverage = *value;
+    }
+    if let Some(DynamicState::LogicOpEnable(value)) = dynamic(pipeline, DynamicKind::LogicOpEnable)
+    {
+        pipeline.logic_op_enable = *value;
+    }
+    if let Some(DynamicState::LogicOp(value)) = dynamic(pipeline, DynamicKind::LogicOp) {
+        pipeline.logic_op = *value;
+    }
+    if let Some(DynamicState::ColorBlendEnable { first, masks }) =
+        dynamic(pipeline, DynamicKind::ColorBlendEnable)
+    {
+        for (index, mask) in masks.iter().enumerate() {
+            if let Some(attachment) = pipeline
+                .color_attachments
+                .get_mut(first.saturating_add(index as u32) as usize)
+            {
+                attachment.blend_enable = *mask != 0;
+            }
+        }
+    }
+    if let Some(DynamicState::ColorBlendEquation { first, equations }) =
+        dynamic(pipeline, DynamicKind::ColorBlendEquation)
+    {
+        for (index, equation) in equations.iter().enumerate() {
+            if let Some(attachment) = pipeline
+                .color_attachments
+                .get_mut(first.saturating_add(index as u32) as usize)
+            {
+                attachment.source_color = equation.source_color;
+                attachment.destination_color = equation.destination_color;
+                attachment.color_op = equation.color_op;
+                attachment.source_alpha = equation.source_alpha;
+                attachment.destination_alpha = equation.destination_alpha;
+                attachment.alpha_op = equation.alpha_op;
+            }
+        }
+    }
+    if let Some(DynamicState::ColorWriteMask { first, masks }) =
+        dynamic(pipeline, DynamicKind::ColorWriteMask)
+    {
+        for (index, mask) in masks.iter().enumerate() {
+            if let Some(attachment) = pipeline
+                .color_attachments
+                .get_mut(first.saturating_add(index as u32) as usize)
+            {
+                attachment.write_mask = *mask;
+            }
+        }
+    }
+    if let Some(DynamicState::SampleMask { masks, .. }) = dynamic(pipeline, DynamicKind::SampleMask)
+    {
+        pipeline.sample_mask = [
+            masks.first().copied().unwrap_or(0),
+            masks.get(1).copied().unwrap_or(0),
+        ];
+    }
+}
+
 pub fn draw_report(capture: &Capture, frame: &Frame, event_id: u32) -> Option<crate::DrawReport> {
     use crate::{
         AttachmentReport, BindingReport, BlendStateReport, BlendTargetReport,
@@ -2414,11 +2601,26 @@ pub fn draw_report(capture: &Capture, frame: &Frame, event_id: u32) -> Option<cr
             format: index.index_type,
         });
     }
-    if let Some(Object::GraphicsPipeline(pipeline)) = event
+    let mut graphics_pipeline = event
         .pipeline
         .and_then(|pipeline| capture.objects.get(pipeline))
-        .map(|entry| &entry.object)
-    {
+        .and_then(|entry| match &entry.object {
+            Object::GraphicsPipeline(pipeline) => Some((**pipeline).clone()),
+            _ => None,
+        });
+    if let (Some(pipeline), Some(state)) = (graphics_pipeline.as_mut(), event.state.as_ref()) {
+        apply_dynamic_graphics_state(pipeline, state);
+    }
+    if let Some(pipeline) = graphics_pipeline.as_ref() {
+        let had_dynamic_blend_constants = event.state.as_ref().is_some_and(|state| {
+            state
+                .dynamic_gated(pipeline, DynamicKind::BlendConstants)
+                .is_some()
+        });
+        if had_dynamic_blend_constants || pipeline.blend_constants != [0.0; 4] {
+            report.blend_factor = Some(pipeline.blend_constants);
+        }
+        report.stencil_ref = pipeline.stencil_front.reference;
         report.topology = Some(pipeline.topology);
         report.rasterizer = Some(RasterizerStateReport {
             fill: names::polygon_mode(pipeline.polygon_mode)

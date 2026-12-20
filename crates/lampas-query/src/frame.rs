@@ -400,6 +400,17 @@ pub struct Usage {
     pub rows: Vec<UsageRow>,
 }
 
+pub fn normalize_resource_kind(kind: &str) -> String {
+    let lower = kind.to_lowercase().replace(' ', "-");
+    if lower == "image" || lower.starts_with("texture") {
+        "texture".to_owned()
+    } else if lower == "image_view" || lower == "image-view" {
+        "texture-view".to_owned()
+    } else {
+        lower
+    }
+}
+
 pub fn usage(frame: &Frame, resource: ObjectId) -> Result<Usage, QueryError> {
     let info = frame
         .resources

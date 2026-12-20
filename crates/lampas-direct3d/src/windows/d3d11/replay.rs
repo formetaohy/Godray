@@ -636,6 +636,7 @@ pub(super) struct Scene {
     override_rasterizer: Option<StateHandle>,
     override_depth_stencil: Option<StateHandle>,
     override_blend: Option<StateHandle>,
+    state_override: lampas_model::StateOverride,
     variant_states: Vec<StateHandle>,
     pub(super) probe: Option<SceneProbe>,
     pub(super) hull_mirror: Option<SceneHullMirror>,
@@ -717,6 +718,7 @@ impl Scene {
             override_rasterizer: None,
             override_depth_stencil: None,
             override_blend: None,
+            state_override: lampas_model::StateOverride::default(),
             variant_states: Vec::new(),
             probe: None,
             hull_mirror: None,
@@ -1384,6 +1386,7 @@ impl Scene {
         if state.is_empty() {
             return Ok(());
         }
+        self.state_override = state.clone();
         for (&id, model) in &capture.states {
             let mut patched = model.clone();
             patched.apply_state_override(state);
@@ -1398,7 +1401,7 @@ impl Scene {
             })?;
             self.states.insert(id, handle);
         }
-        if state.cull.is_some() {
+        if state.has_rasterizer_override() {
             let mut desc = default_rasterizer_desc();
             desc.apply_state_override(state);
             self.override_rasterizer = Some(
@@ -1411,11 +1414,7 @@ impl Scene {
                 )?,
             );
         }
-        if state.depth_test.is_some()
-            || state.depth_write.is_some()
-            || state.depth_compare.is_some()
-            || state.stencil_test.is_some()
-        {
+        if state.has_depth_override() {
             let mut desc = default_depth_stencil_desc();
             desc.apply_state_override(state);
             self.override_depth_stencil = Some(
@@ -1428,7 +1427,7 @@ impl Scene {
                 )?,
             );
         }
-        if !state.blend.is_empty() || !state.write_mask.is_empty() {
+        if state.has_blend_override() {
             let mut desc = default_blend_desc();
             desc.apply_state_override(state);
             self.override_blend = Some(
@@ -4522,8 +4521,10 @@ impl Scene {
                             None => std::ptr::null_mut(),
                         },
                     };
+                    let factor = self.state_override.blend_constants.unwrap_or(*factor);
+                    let sample_mask = self.state_override.sample_mask.unwrap_or(*sample_mask);
                     unsafe {
-                        (vtable.OMSetBlendState)(context_raw, raw, factor.as_ptr(), *sample_mask);
+                        (vtable.OMSetBlendState)(context_raw, raw, factor.as_ptr(), sample_mask);
                     }
                 }
                 md::Command::SetDepthStencilState { state, stencil_ref } => {
@@ -4534,8 +4535,12 @@ impl Scene {
                             None => std::ptr::null_mut(),
                         },
                     };
+                    let stencil_ref = self
+                        .state_override
+                        .stencil_reference
+                        .unwrap_or(*stencil_ref);
                     unsafe {
-                        (vtable.OMSetDepthStencilState)(context_raw, raw, *stencil_ref);
+                        (vtable.OMSetDepthStencilState)(context_raw, raw, stencil_ref);
                     }
                 }
                 md::Command::SetRasterizerState(state) => {
@@ -4549,17 +4554,27 @@ impl Scene {
                     unsafe { (vtable.RSSetState)(context_raw, raw) };
                 }
                 md::Command::SetViewports(viewports) => {
-                    let converted: Vec<D3D11_VIEWPORT> = viewports
-                        .iter()
-                        .map(|viewport| D3D11_VIEWPORT {
-                            TopLeftX: viewport.top_left_x,
-                            TopLeftY: viewport.top_left_y,
+                    let converted: Vec<D3D11_VIEWPORT> = match self.state_override.viewport {
+                        Some(viewport) => vec![D3D11_VIEWPORT {
+                            TopLeftX: viewport.x,
+                            TopLeftY: viewport.y,
                             Width: viewport.width,
                             Height: viewport.height,
                             MinDepth: viewport.min_depth,
                             MaxDepth: viewport.max_depth,
-                        })
-                        .collect();
+                        }],
+                        None => viewports
+                            .iter()
+                            .map(|viewport| D3D11_VIEWPORT {
+                                TopLeftX: viewport.top_left_x,
+                                TopLeftY: viewport.top_left_y,
+                                Width: viewport.width,
+                                Height: viewport.height,
+                                MinDepth: viewport.min_depth,
+                                MaxDepth: viewport.max_depth,
+                            })
+                            .collect(),
+                    };
                     unsafe {
                         (vtable.RSSetViewports)(
                             context_raw,
@@ -4573,15 +4588,23 @@ impl Scene {
                     }
                 }
                 md::Command::SetScissorRects(rects) => {
-                    let converted: Vec<RECT> = rects
-                        .iter()
-                        .map(|rect| RECT {
-                            left: rect.left,
-                            top: rect.top,
-                            right: rect.right,
-                            bottom: rect.bottom,
-                        })
-                        .collect();
+                    let converted: Vec<RECT> = match self.state_override.scissor {
+                        Some(scissor) => vec![RECT {
+                            left: scissor.left,
+                            top: scissor.top,
+                            right: scissor.right,
+                            bottom: scissor.bottom,
+                        }],
+                        None => rects
+                            .iter()
+                            .map(|rect| RECT {
+                                left: rect.left,
+                                top: rect.top,
+                                right: rect.right,
+                                bottom: rect.bottom,
+                            })
+                            .collect(),
+                    };
                     unsafe {
                         (vtable.RSSetScissorRects)(
                             context_raw,
@@ -5071,24 +5094,52 @@ impl Scene {
                     if let Some(handle) = self.override_rasterizer.as_ref() {
                         unsafe { (vtable.RSSetState)(context_raw, state_handle_raw(handle)) };
                     }
-                    if let Some(handle) = self.override_depth_stencil.as_ref() {
+                    if let Some(viewport) = self.state_override.viewport {
+                        let converted = [D3D11_VIEWPORT {
+                            TopLeftX: viewport.x,
+                            TopLeftY: viewport.y,
+                            Width: viewport.width,
+                            Height: viewport.height,
+                            MinDepth: viewport.min_depth,
+                            MaxDepth: viewport.max_depth,
+                        }];
                         unsafe {
-                            (vtable.OMSetDepthStencilState)(
-                                context_raw,
-                                state_handle_raw(handle),
-                                0,
-                            )
-                        };
+                            (vtable.RSSetViewports)(context_raw, 1, converted.as_ptr());
+                        }
                     }
-                    if let Some(handle) = self.override_blend.as_ref() {
-                        let factor = [1.0f32; 4];
+                    if let Some(scissor) = self.state_override.scissor {
+                        let converted = [RECT {
+                            left: scissor.left,
+                            top: scissor.top,
+                            right: scissor.right,
+                            bottom: scissor.bottom,
+                        }];
                         unsafe {
-                            (vtable.OMSetBlendState)(
-                                context_raw,
-                                state_handle_raw(handle),
-                                factor.as_ptr(),
-                                u32::MAX,
-                            )
+                            (vtable.RSSetScissorRects)(context_raw, 1, converted.as_ptr());
+                        }
+                    }
+                    if self.override_depth_stencil.is_some()
+                        || self.state_override.stencil_reference.is_some()
+                    {
+                        let raw = match self.override_depth_stencil.as_ref() {
+                            Some(handle) => state_handle_raw(handle),
+                            None => std::ptr::null_mut(),
+                        };
+                        let stencil_ref = self.state_override.stencil_reference.unwrap_or(0);
+                        unsafe { (vtable.OMSetDepthStencilState)(context_raw, raw, stencil_ref) };
+                    }
+                    if self.override_blend.is_some()
+                        || self.state_override.blend_constants.is_some()
+                        || self.state_override.sample_mask.is_some()
+                    {
+                        let raw = match self.override_blend.as_ref() {
+                            Some(handle) => state_handle_raw(handle),
+                            None => std::ptr::null_mut(),
+                        };
+                        let factor = self.state_override.blend_constants.unwrap_or([1.0; 4]);
+                        let sample_mask = self.state_override.sample_mask.unwrap_or(u32::MAX);
+                        unsafe {
+                            (vtable.OMSetBlendState)(context_raw, raw, factor.as_ptr(), sample_mask)
                         };
                     }
                 }

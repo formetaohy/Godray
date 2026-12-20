@@ -36,7 +36,8 @@ pub use frame::{
     BlendTargetReport, DepthStencilStateReport, DrawParameters, DrawReport, ElementAccess, Event,
     EventKind, Frame, IndexStream, PipelineInfo, PixelInfo, RasterizerStateReport, ResourceAccess,
     ResourceDynamicAccess, ResourceInfo, RootParameterReport, ScissorStateReport,
-    StencilFaceReport, SubmissionInfo, Usage, UsageRow, VertexStream, ViewportStateReport, usage,
+    StencilFaceReport, SubmissionInfo, Usage, UsageRow, VertexStream, ViewportStateReport,
+    normalize_resource_kind, usage,
 };
 pub use history::{
     History, HistoryEntry, HistoryOutcome, HistoryReading, HistoryRequest, HistoryResolution,
@@ -49,8 +50,8 @@ pub use pass_graph::{
     pass_graph_dot, pass_graph_text, unused_targets, unused_text,
 };
 pub use state_diff::{
-    StateDiffCategory, StateDiffCounts, StateDiffReport, StateDifference, state_diff,
-    state_diff_text,
+    StateDiffCategory, StateDiffCounts, StateDiffOptions, StateDiffReport, StateDifference,
+    state_diff, state_diff_text, state_diff_with,
 };
 pub use statistics::{BufferStatistics, Statistics, StatisticsData, buffer_statistics};
 pub use sync::{SyncDiagnostic, SyncFilter, SyncOperation, SyncReport};

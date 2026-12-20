@@ -4038,9 +4038,9 @@ fn direct3d_draw_reports_graphics_state_root_parameters_and_descriptor_timeline(
         state_diff.text
     );
     assert!(
-        state_diff
-            .text
-            .contains("difference category=binding field=bindings[0].resource left=1 right=2"),
+        state_diff.text.contains(
+            "difference category=binding field=bindings[0].resource left=\"buffer:\\\"cbuffer\\\"#0\" right=\"buffer:\\\"cbuffer\\\"#1\""
+        ),
         "{}",
         state_diff.text
     );
@@ -4076,6 +4076,32 @@ fn direct3d_draw_reports_graphics_state_root_parameters_and_descriptor_timeline(
         same.text.starts_with("state-diff identical=1"),
         "{}",
         same.text
+    );
+    let state_only = run_command(format!("state-diff {quoted_capture} 9 11 --category state"));
+    assert_eq!(state_only.code, 0, "{}", state_only.text);
+    assert!(
+        state_only.text.starts_with("state-diff identical=1"),
+        "{}",
+        state_only.text
+    );
+    let state_only_failed = run_command(format!(
+        "state-diff {quoted_capture} 9 11 --category state --fail-on-difference"
+    ));
+    assert_eq!(state_only_failed.code, 0, "{}", state_only_failed.text);
+    let binding_only = run_command(format!(
+        "state-diff {quoted_capture} 9 11 --category binding --json"
+    ));
+    assert_eq!(binding_only.code, 0, "{}", binding_only.text);
+    let parsed: serde_json::Value = serde_json::from_str(&binding_only.text).unwrap();
+    assert_eq!(parsed["identical"], false);
+    assert_eq!(parsed["counts"]["state"], 0);
+    assert_eq!(parsed["counts"]["binding"], 3);
+    let bad_category = run_command(format!("state-diff {quoted_capture} 9 11 --category bogus"));
+    assert_eq!(bad_category.code, 1, "{}", bad_category.text);
+    assert!(
+        bad_category.text.contains("unknown state-diff category"),
+        "{}",
+        bad_category.text
     );
     let differed = run_command(format!(
         "state-diff {quoted_capture} 9 11 --fail-on-difference"

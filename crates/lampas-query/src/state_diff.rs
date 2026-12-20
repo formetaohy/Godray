@@ -1,5 +1,8 @@
-use std::fmt::Write as _;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{Display, Formatter, Write as _};
 
+use lampas_core::ObjectId;
+use lampas_frame::diff::Catalog;
 use serde::Serialize;
 
 use crate::DrawReport;
@@ -19,6 +22,13 @@ pub enum StateDiffCategory {
 }
 
 impl StateDiffCategory {
+    pub const ALL: [Self; 4] = [
+        Self::State,
+        Self::Binding,
+        Self::Attachment,
+        Self::RootParameter,
+    ];
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::State => "state",
@@ -27,6 +37,25 @@ impl StateDiffCategory {
             Self::RootParameter => "root-parameter",
         }
     }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|category| category.name() == name)
+    }
+}
+
+impl Display for StateDiffCategory {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.name())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StateDiffOptions {
+    pub left_catalog: Option<Catalog>,
+    pub right_catalog: Option<Catalog>,
+    pub categories: Option<BTreeSet<StateDiffCategory>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -68,17 +97,49 @@ pub struct StateDiffReport {
     pub differences: Vec<StateDifference>,
 }
 
-struct Differ {
+struct Differ<'a> {
     differences: Vec<StateDifference>,
-    counts: StateDiffCounts,
+    left_catalog: Option<&'a Catalog>,
+    right_catalog: Option<&'a Catalog>,
 }
 
-impl Differ {
-    fn new() -> Self {
+impl<'a> Differ<'a> {
+    fn new(left_catalog: Option<&'a Catalog>, right_catalog: Option<&'a Catalog>) -> Self {
         Self {
             differences: Vec::new(),
-            counts: StateDiffCounts::default(),
+            left_catalog,
+            right_catalog,
         }
+    }
+
+    fn left_optional_resource(&self, id: Option<ObjectId>) -> String {
+        optional_resource_label(self.left_catalog, id)
+    }
+
+    fn right_optional_resource(&self, id: Option<ObjectId>) -> String {
+        optional_resource_label(self.right_catalog, id)
+    }
+
+    fn left_attachment_label(&self, label: &str) -> String {
+        attachment_label(self.left_catalog, label)
+    }
+
+    fn right_attachment_label(&self, label: &str) -> String {
+        attachment_label(self.right_catalog, label)
+    }
+
+    fn left_attachment_summary(&self, value: Option<&AttachmentReport>) -> String {
+        value.map_or_else(
+            || "<absent>".to_owned(),
+            |value| attachment_summary(value, self.left_catalog),
+        )
+    }
+
+    fn right_attachment_summary(&self, value: Option<&AttachmentReport>) -> String {
+        value.map_or_else(
+            || "<absent>".to_owned(),
+            |value| attachment_summary(value, self.right_catalog),
+        )
     }
 
     fn compare(
@@ -93,7 +154,6 @@ impl Differ {
         if left == right {
             return;
         }
-        self.counts.add(category);
         self.differences.push(StateDifference {
             category,
             field: field.into(),
@@ -111,6 +171,42 @@ impl Differ {
     ) {
         self.compare(category, field, left, right);
     }
+}
+
+fn resource_label(catalog: Option<&Catalog>, id: ObjectId) -> String {
+    match catalog {
+        Some(catalog) if catalog.key(id).is_some() => catalog.label(id),
+        _ => id.raw().to_string(),
+    }
+}
+
+fn optional_resource_label(catalog: Option<&Catalog>, id: Option<ObjectId>) -> String {
+    id.map_or_else(|| "none".to_owned(), |id| resource_label(catalog, id))
+}
+
+fn attachment_label(catalog: Option<&Catalog>, label: &str) -> String {
+    if catalog.is_some() {
+        mask_digits(label)
+    } else {
+        label.to_owned()
+    }
+}
+
+fn mask_digits(text: &str) -> String {
+    let mut masked = String::with_capacity(text.len());
+    let mut digits = false;
+    for character in text.chars() {
+        if character.is_ascii_digit() {
+            if !digits {
+                masked.push('#');
+                digits = true;
+            }
+        } else {
+            masked.push(character);
+            digits = false;
+        }
+    }
+    masked
 }
 
 fn toggle(value: bool) -> &'static str {
@@ -686,36 +782,43 @@ fn compare_scissors(
     }
 }
 
-fn vertex_stream_summary(value: Option<&VertexStream>) -> String {
+fn vertex_stream_summary(value: Option<&VertexStream>, catalog: Option<&Catalog>) -> String {
     let Some(value) = value else {
         return "<absent>".to_owned();
     };
     format!(
         "binding={} resource={} offset={} size={} stride={}",
         value.binding,
-        value.resource.raw(),
+        resource_label(catalog, value.resource),
         value.offset,
         optional_u64(value.size),
         value.stride
     )
 }
 
-fn compare_vertex_buffers(differ: &mut Differ, left: &[VertexStream], right: &[VertexStream]) {
-    for index in 0..left.len().max(right.len()) {
+fn compare_vertex_buffers<'a>(
+    differ: &mut Differ<'a>,
+    left: &[VertexStream],
+    right: &[VertexStream],
+) {
+    let mut left_entries: Vec<&VertexStream> = left.iter().collect();
+    let mut right_entries: Vec<&VertexStream> = right.iter().collect();
+    left_entries.sort_by_key(|stream| stream.binding);
+    right_entries.sort_by_key(|stream| stream.binding);
+    let mut left_index = 0usize;
+    let mut right_index = 0usize;
+    let mut index = 0usize;
+    while left_index < left_entries.len() || right_index < right_entries.len() {
         let field = format!("vertex_buffers[{index}]");
-        match (left.get(index), right.get(index)) {
-            (Some(left), Some(right)) => {
-                differ.compare(
-                    StateDiffCategory::Binding,
-                    format!("{field}.binding"),
-                    left.binding.to_string(),
-                    right.binding.to_string(),
-                );
+        match (left_entries.get(left_index), right_entries.get(right_index)) {
+            (Some(left), Some(right)) if left.binding == right.binding => {
+                let left_resource = resource_label(differ.left_catalog, left.resource);
+                let right_resource = resource_label(differ.right_catalog, right.resource);
                 differ.compare(
                     StateDiffCategory::Binding,
                     format!("{field}.resource"),
-                    left.resource.raw().to_string(),
-                    right.resource.raw().to_string(),
+                    left_resource,
+                    right_resource,
                 );
                 differ.compare(
                     StateDiffCategory::Binding,
@@ -735,48 +838,68 @@ fn compare_vertex_buffers(differ: &mut Differ, left: &[VertexStream], right: &[V
                     left.stride.to_string(),
                     right.stride.to_string(),
                 );
+                left_index += 1;
+                right_index += 1;
             }
-            (left, right) => differ.text(
-                StateDiffCategory::Binding,
-                field,
-                &vertex_stream_summary(left),
-                &vertex_stream_summary(right),
-            ),
+            (Some(left), Some(right)) if left.binding < right.binding => {
+                let summary = vertex_stream_summary(Some(left), differ.left_catalog);
+                differ.text(StateDiffCategory::Binding, field, &summary, "<absent>");
+                left_index += 1;
+            }
+            (Some(_), Some(_)) => {
+                let summary = vertex_stream_summary(
+                    right_entries.get(right_index).copied(),
+                    differ.right_catalog,
+                );
+                differ.text(StateDiffCategory::Binding, field, "<absent>", &summary);
+                right_index += 1;
+            }
+            (Some(left), None) => {
+                let summary = vertex_stream_summary(Some(left), differ.left_catalog);
+                differ.text(StateDiffCategory::Binding, field, &summary, "<absent>");
+                left_index += 1;
+            }
+            (None, Some(right)) => {
+                let summary = vertex_stream_summary(Some(right), differ.right_catalog);
+                differ.text(StateDiffCategory::Binding, field, "<absent>", &summary);
+                right_index += 1;
+            }
+            (None, None) => break,
         }
+        index += 1;
     }
 }
 
-fn index_stream_summary(value: Option<&IndexStream>) -> String {
+fn index_stream_summary(value: Option<&IndexStream>, catalog: Option<&Catalog>) -> String {
     let Some(value) = value else {
         return "none".to_owned();
     };
     format!(
         "resource={} offset={} format={}",
-        value.resource.raw(),
+        resource_label(catalog, value.resource),
         value.offset,
         value.format
     )
 }
 
-fn compare_index_buffer(
-    differ: &mut Differ,
+fn compare_index_buffer<'a>(
+    differ: &mut Differ<'a>,
     left: Option<&IndexStream>,
     right: Option<&IndexStream>,
 ) {
     let (Some(left), Some(right)) = (left, right) else {
-        differ.text(
-            StateDiffCategory::Binding,
-            "index_buffer",
-            &index_stream_summary(left),
-            &index_stream_summary(right),
-        );
+        let left = index_stream_summary(left, differ.left_catalog);
+        let right = index_stream_summary(right, differ.right_catalog);
+        differ.text(StateDiffCategory::Binding, "index_buffer", &left, &right);
         return;
     };
+    let left_resource = resource_label(differ.left_catalog, left.resource);
+    let right_resource = resource_label(differ.right_catalog, right.resource);
     differ.compare(
         StateDiffCategory::Binding,
         "index_buffer.resource",
-        left.resource.raw().to_string(),
-        right.resource.raw().to_string(),
+        left_resource,
+        right_resource,
     );
     differ.compare(
         StateDiffCategory::Binding,
@@ -791,7 +914,8 @@ fn compare_index_buffer(
         right.format.to_string(),
     );
 }
-fn binding_summary(value: &BindingReport) -> String {
+
+fn binding_summary(value: &BindingReport, catalog: Option<&Catalog>) -> String {
     format!(
         "stage={} kind={} set={} binding={} name={} resource={} offset={} size={} detail={} access={}",
         value.stage,
@@ -799,7 +923,7 @@ fn binding_summary(value: &BindingReport) -> String {
         value.set,
         value.binding,
         value.name,
-        optional_id(value.resource),
+        optional_resource_label(catalog, value.resource),
         value.offset,
         optional_u64(value.size),
         value.detail.as_deref().unwrap_or("none"),
@@ -807,116 +931,156 @@ fn binding_summary(value: &BindingReport) -> String {
     )
 }
 
-fn compare_bindings(differ: &mut Differ, left: &[BindingReport], right: &[BindingReport]) {
-    for index in 0..left.len().max(right.len()) {
-        let field = format!("bindings[{index}]");
-        match (left.get(index), right.get(index)) {
-            (Some(left), Some(right)) => {
-                differ.text(
-                    StateDiffCategory::Binding,
-                    format!("{field}.stage"),
-                    left.stage,
-                    right.stage,
-                );
-                differ.text(
-                    StateDiffCategory::Binding,
-                    format!("{field}.kind"),
-                    left.kind,
-                    right.kind,
-                );
-                differ.compare(
-                    StateDiffCategory::Binding,
-                    format!("{field}.set"),
-                    left.set.to_string(),
-                    right.set.to_string(),
-                );
-                differ.compare(
-                    StateDiffCategory::Binding,
-                    format!("{field}.binding"),
-                    left.binding.to_string(),
-                    right.binding.to_string(),
-                );
-                differ.text(
-                    StateDiffCategory::Binding,
-                    format!("{field}.name"),
-                    &left.name,
-                    &right.name,
-                );
-                differ.compare(
-                    StateDiffCategory::Binding,
-                    format!("{field}.resource"),
-                    optional_id(left.resource),
-                    optional_id(right.resource),
-                );
-                differ.compare(
-                    StateDiffCategory::Binding,
-                    format!("{field}.offset"),
-                    left.offset.to_string(),
-                    right.offset.to_string(),
-                );
-                differ.compare(
-                    StateDiffCategory::Binding,
-                    format!("{field}.size"),
-                    optional_u64(left.size),
-                    optional_u64(right.size),
-                );
-                differ.text(
-                    StateDiffCategory::Binding,
-                    format!("{field}.detail"),
-                    left.detail.as_deref().unwrap_or("none"),
-                    right.detail.as_deref().unwrap_or("none"),
-                );
-                differ.compare(
-                    StateDiffCategory::Binding,
-                    format!("{field}.access"),
-                    left.access.map_or("none", |access| access.name()),
-                    right.access.map_or("none", |access| access.name()),
-                );
-            }
-            (left, right) => differ.text(
-                StateDiffCategory::Binding,
-                field,
-                &left.map_or_else(|| "<absent>".to_owned(), binding_summary),
-                &right.map_or_else(|| "<absent>".to_owned(), binding_summary),
-            ),
-        }
-    }
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct BindingSlot {
+    stage: &'static str,
+    kind: &'static str,
+    set: u32,
+    binding: u32,
+    occurrence: usize,
 }
 
-fn compare_resources(
-    differ: &mut Differ,
-    left: &[lampas_core::ObjectId],
-    right: &[lampas_core::ObjectId],
+fn sorted_bindings(bindings: &[BindingReport]) -> Vec<(BindingSlot, &BindingReport)> {
+    let mut occurrences: BTreeMap<(&'static str, &'static str, u32, u32), usize> = BTreeMap::new();
+    let mut entries = Vec::with_capacity(bindings.len());
+    for binding in bindings {
+        let count = occurrences
+            .entry((binding.stage, binding.kind, binding.set, binding.binding))
+            .or_insert(0);
+        entries.push((
+            BindingSlot {
+                stage: binding.stage,
+                kind: binding.kind,
+                set: binding.set,
+                binding: binding.binding,
+                occurrence: *count,
+            },
+            binding,
+        ));
+        *count += 1;
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    entries
+}
+
+fn compare_binding_entry<'a>(
+    differ: &mut Differ<'a>,
+    field: &str,
+    left: &BindingReport,
+    right: &BindingReport,
 ) {
-    for index in 0..left.len().max(right.len()) {
-        let field = format!("resources[{index}]");
-        match (left.get(index), right.get(index)) {
-            (Some(left), Some(right)) => differ.compare(
-                StateDiffCategory::Binding,
-                field,
-                left.raw().to_string(),
-                right.raw().to_string(),
-            ),
-            (left, right) => differ.compare(
-                StateDiffCategory::Binding,
-                field,
-                left.map_or_else(|| "<absent>".to_owned(), |id| id.raw().to_string()),
-                right.map_or_else(|| "<absent>".to_owned(), |id| id.raw().to_string()),
-            ),
+    differ.text(
+        StateDiffCategory::Binding,
+        format!("{field}.name"),
+        &left.name,
+        &right.name,
+    );
+    let left_resource = differ.left_optional_resource(left.resource);
+    let right_resource = differ.right_optional_resource(right.resource);
+    differ.compare(
+        StateDiffCategory::Binding,
+        format!("{field}.resource"),
+        left_resource,
+        right_resource,
+    );
+    differ.compare(
+        StateDiffCategory::Binding,
+        format!("{field}.offset"),
+        left.offset.to_string(),
+        right.offset.to_string(),
+    );
+    differ.compare(
+        StateDiffCategory::Binding,
+        format!("{field}.size"),
+        optional_u64(left.size),
+        optional_u64(right.size),
+    );
+    differ.text(
+        StateDiffCategory::Binding,
+        format!("{field}.detail"),
+        left.detail.as_deref().unwrap_or("none"),
+        right.detail.as_deref().unwrap_or("none"),
+    );
+    differ.compare(
+        StateDiffCategory::Binding,
+        format!("{field}.access"),
+        left.access.map_or("none", |access| access.name()),
+        right.access.map_or("none", |access| access.name()),
+    );
+}
+
+fn compare_bindings<'a>(differ: &mut Differ<'a>, left: &[BindingReport], right: &[BindingReport]) {
+    let left_entries = sorted_bindings(left);
+    let right_entries = sorted_bindings(right);
+    let mut left_index = 0usize;
+    let mut right_index = 0usize;
+    let mut index = 0usize;
+    while left_index < left_entries.len() || right_index < right_entries.len() {
+        let field = format!("bindings[{index}]");
+        match (left_entries.get(left_index), right_entries.get(right_index)) {
+            (Some((left_slot, left_binding)), Some((right_slot, right_binding)))
+                if left_slot == right_slot =>
+            {
+                compare_binding_entry(differ, &field, left_binding, right_binding);
+                left_index += 1;
+                right_index += 1;
+            }
+            (Some((left_slot, left_binding)), Some((right_slot, _))) if left_slot < right_slot => {
+                let summary = binding_summary(left_binding, differ.left_catalog);
+                differ.text(StateDiffCategory::Binding, field, &summary, "<absent>");
+                left_index += 1;
+            }
+            (Some(_), Some((_, right_binding))) => {
+                let summary = binding_summary(right_binding, differ.right_catalog);
+                differ.text(StateDiffCategory::Binding, field, "<absent>", &summary);
+                right_index += 1;
+            }
+            (Some((_, left_binding)), None) => {
+                let summary = binding_summary(left_binding, differ.left_catalog);
+                differ.text(StateDiffCategory::Binding, field, &summary, "<absent>");
+                left_index += 1;
+            }
+            (None, Some((_, right_binding))) => {
+                let summary = binding_summary(right_binding, differ.right_catalog);
+                differ.text(StateDiffCategory::Binding, field, "<absent>", &summary);
+                right_index += 1;
+            }
+            (None, None) => break,
         }
+        index += 1;
     }
 }
 
-fn attachment_summary(value: &AttachmentReport) -> String {
+fn compare_resources<'a>(differ: &mut Differ<'a>, left: &[ObjectId], right: &[ObjectId]) {
+    let mut left_labels: Vec<String> = left
+        .iter()
+        .map(|id| resource_label(differ.left_catalog, *id))
+        .collect();
+    let mut right_labels: Vec<String> = right
+        .iter()
+        .map(|id| resource_label(differ.right_catalog, *id))
+        .collect();
+    left_labels.sort();
+    right_labels.sort();
+    compare_text_list(
+        differ,
+        StateDiffCategory::Binding,
+        "resources",
+        &left_labels,
+        &right_labels,
+    );
+}
+
+fn attachment_summary(value: &AttachmentReport, catalog: Option<&Catalog>) -> String {
     format!(
         "label={} resource={}",
-        value.label,
-        optional_id(value.resource)
+        attachment_label(catalog, &value.label),
+        optional_resource_label(catalog, value.resource)
     )
 }
 
-fn compare_attachment_list(
-    differ: &mut Differ,
+fn compare_attachment_list<'a>(
+    differ: &mut Differ<'a>,
     prefix: &str,
     left: &[AttachmentReport],
     right: &[AttachmentReport],
@@ -925,56 +1089,78 @@ fn compare_attachment_list(
         let field = format!("{prefix}[{index}]");
         match (left.get(index), right.get(index)) {
             (Some(left), Some(right)) => {
+                let left_label = differ.left_attachment_label(&left.label);
+                let right_label = differ.right_attachment_label(&right.label);
                 differ.text(
                     StateDiffCategory::Attachment,
                     format!("{field}.label"),
-                    &left.label,
-                    &right.label,
+                    &left_label,
+                    &right_label,
                 );
+                let left_resource = differ.left_optional_resource(left.resource);
+                let right_resource = differ.right_optional_resource(right.resource);
                 differ.compare(
                     StateDiffCategory::Attachment,
                     format!("{field}.resource"),
-                    optional_id(left.resource),
-                    optional_id(right.resource),
+                    left_resource,
+                    right_resource,
                 );
             }
-            (left, right) => differ.text(
-                StateDiffCategory::Attachment,
-                field,
-                &left.map_or_else(|| "<absent>".to_owned(), attachment_summary),
-                &right.map_or_else(|| "<absent>".to_owned(), attachment_summary),
-            ),
+            (left, right) => {
+                let left_summary = differ.left_attachment_summary(left);
+                let right_summary = differ.right_attachment_summary(right);
+                differ.text(
+                    StateDiffCategory::Attachment,
+                    field,
+                    &left_summary,
+                    &right_summary,
+                );
+            }
         }
     }
 }
 
-fn compare_depth_attachment(
-    differ: &mut Differ,
+fn compare_depth_attachment<'a>(
+    differ: &mut Differ<'a>,
     left: Option<&AttachmentReport>,
     right: Option<&AttachmentReport>,
 ) {
     match (left, right) {
         (Some(left), Some(right)) => {
+            let left_label = differ.left_attachment_label(&left.label);
+            let right_label = differ.right_attachment_label(&right.label);
             differ.text(
                 StateDiffCategory::Attachment,
                 "depth.label",
-                &left.label,
-                &right.label,
+                &left_label,
+                &right_label,
             );
+            let left_resource = differ.left_optional_resource(left.resource);
+            let right_resource = differ.right_optional_resource(right.resource);
             differ.compare(
                 StateDiffCategory::Attachment,
                 "depth.resource",
-                optional_id(left.resource),
-                optional_id(right.resource),
+                left_resource,
+                right_resource,
             );
         }
         (None, None) => {}
-        (left, right) => differ.text(
-            StateDiffCategory::Attachment,
-            "depth",
-            &left.map_or_else(|| "none".to_owned(), attachment_summary),
-            &right.map_or_else(|| "none".to_owned(), attachment_summary),
-        ),
+        (left, right) => {
+            let left_summary = left.map_or_else(
+                || "none".to_owned(),
+                |value| attachment_summary(value, differ.left_catalog),
+            );
+            let right_summary = right.map_or_else(
+                || "none".to_owned(),
+                |value| attachment_summary(value, differ.right_catalog),
+            );
+            differ.text(
+                StateDiffCategory::Attachment,
+                "depth",
+                &left_summary,
+                &right_summary,
+            );
+        }
     }
 }
 
@@ -1030,7 +1216,18 @@ fn compare_root_parameters(
 }
 
 pub fn state_diff(left: &DrawReport, right: &DrawReport) -> StateDiffReport {
-    let mut differ = Differ::new();
+    state_diff_with(left, right, &StateDiffOptions::default())
+}
+
+pub fn state_diff_with(
+    left: &DrawReport,
+    right: &DrawReport,
+    options: &StateDiffOptions,
+) -> StateDiffReport {
+    let mut differ = Differ::new(
+        options.left_catalog.as_ref(),
+        options.right_catalog.as_ref(),
+    );
     differ.text(
         StateDiffCategory::State,
         "command",
@@ -1122,7 +1319,15 @@ pub fn state_diff(left: &DrawReport, right: &DrawReport) -> StateDiffReport {
     );
     compare_depth_attachment(&mut differ, left.depth.as_ref(), right.depth.as_ref());
     compare_root_parameters(&mut differ, &left.root_parameters, &right.root_parameters);
-    let total = differ.differences.len();
+    let mut differences = differ.differences;
+    if let Some(categories) = &options.categories {
+        differences.retain(|difference| categories.contains(&difference.category));
+    }
+    let mut counts = StateDiffCounts::default();
+    for difference in &differences {
+        counts.add(difference.category);
+    }
+    let total = differences.len();
     StateDiffReport {
         identical: total == 0,
         left_frame: left.frame,
@@ -1130,8 +1335,8 @@ pub fn state_diff(left: &DrawReport, right: &DrawReport) -> StateDiffReport {
         right_frame: right.frame,
         right_event: right.event,
         total,
-        counts: differ.counts,
-        differences: differ.differences,
+        counts,
+        differences,
     }
 }
 
@@ -1402,7 +1607,7 @@ mod tests {
             StateDiffCategory::Binding,
             "bindings[1]",
             "<absent>",
-            &binding_summary(&right.bindings[0])
+            &binding_summary(&right.bindings[0], None)
         ));
         assert!(has(
             StateDiffCategory::Attachment,
@@ -1489,5 +1694,125 @@ mod tests {
             let difference = field(name);
             assert_eq!(difference.left, "<absent>", "{name}");
         }
+    }
+
+    #[test]
+    fn cross_capture_catalogs_normalize_resource_identity_and_binding_slots() {
+        let mut left = base();
+        left.bindings.push(BindingReport {
+            stage: "vs",
+            kind: "cbuffer",
+            set: 0,
+            binding: 1,
+            name: "Object".to_owned(),
+            resource: Some(ObjectId::from_raw(5)),
+            offset: 0,
+            size: Some(64),
+            detail: None,
+            access: Some(BindingAccess::Read),
+        });
+        let mut right = left.clone();
+        right.render_targets[0].resource = Some(ObjectId::from_raw(102));
+        right.render_targets[0].label = "rtv 1".to_owned();
+        right.depth.as_mut().unwrap().resource = Some(ObjectId::from_raw(103));
+        right.vertex_buffers[0].resource = ObjectId::from_raw(104);
+        right.index_buffer.as_mut().unwrap().resource = ObjectId::from_raw(105);
+        right.bindings.reverse();
+        right.bindings[0].resource = Some(ObjectId::from_raw(105));
+        right.bindings[1].resource = Some(ObjectId::from_raw(104));
+        right.resources = vec![ObjectId::from_raw(104), ObjectId::from_raw(102)];
+        let left_catalog = Catalog::build(
+            vec![
+                (
+                    ObjectId::from_raw(2),
+                    "texture".to_owned(),
+                    "target".to_owned(),
+                ),
+                (
+                    ObjectId::from_raw(3),
+                    "texture".to_owned(),
+                    "depth".to_owned(),
+                ),
+                (
+                    ObjectId::from_raw(4),
+                    "buffer".to_owned(),
+                    "vertex".to_owned(),
+                ),
+                (
+                    ObjectId::from_raw(5),
+                    "buffer".to_owned(),
+                    "index".to_owned(),
+                ),
+            ],
+            None,
+        );
+        let right_catalog = Catalog::build(
+            vec![
+                (
+                    ObjectId::from_raw(102),
+                    "texture".to_owned(),
+                    "target".to_owned(),
+                ),
+                (
+                    ObjectId::from_raw(103),
+                    "texture".to_owned(),
+                    "depth".to_owned(),
+                ),
+                (
+                    ObjectId::from_raw(104),
+                    "buffer".to_owned(),
+                    "vertex".to_owned(),
+                ),
+                (
+                    ObjectId::from_raw(105),
+                    "buffer".to_owned(),
+                    "index".to_owned(),
+                ),
+            ],
+            None,
+        );
+        let options = StateDiffOptions {
+            left_catalog: Some(left_catalog),
+            right_catalog: Some(right_catalog),
+            categories: None,
+        };
+        let report = state_diff_with(&left, &right, &options);
+        assert!(report.identical, "{:?}", report.differences);
+        assert_eq!(
+            resource_label(options.left_catalog.as_ref(), ObjectId::from_raw(4)),
+            "buffer:\"vertex\"#0"
+        );
+        assert!(!state_diff(&left, &right).identical);
+    }
+
+    #[test]
+    fn category_filter_recounts_and_decides_identity() {
+        let left = base();
+        let mut right = left.clone();
+        right.command = "draw indexed".to_owned();
+        right.bindings[0].offset = 96;
+        let binding_only = StateDiffOptions {
+            categories: Some(BTreeSet::from([StateDiffCategory::Binding])),
+            ..StateDiffOptions::default()
+        };
+        let report = state_diff_with(&left, &right, &binding_only);
+        assert!(!report.identical);
+        assert_eq!(report.total, 1);
+        assert_eq!(report.counts.binding, 1);
+        assert_eq!(report.counts.state, 0);
+        assert_eq!(report.differences[0].field, "bindings[0].offset");
+        let attachment_only = StateDiffOptions {
+            categories: Some(BTreeSet::from([StateDiffCategory::Attachment])),
+            ..StateDiffOptions::default()
+        };
+        let report = state_diff_with(&left, &right, &attachment_only);
+        assert!(report.identical);
+        assert_eq!(report.total, 0);
+        assert_eq!(report.counts, StateDiffCounts::default());
+        assert_eq!(
+            StateDiffCategory::parse("root-parameter"),
+            Some(StateDiffCategory::RootParameter)
+        );
+        assert_eq!(StateDiffCategory::parse("bogus"), None);
     }
 }

@@ -3750,9 +3750,9 @@ fn metal_state_diff_compares_draw_events_and_cross_capture_identity() {
         different.text
     );
     assert!(
-        different
-            .text
-            .contains("difference category=binding field=resources[0] left=<absent> right=1"),
+        different.text.contains(
+            "difference category=binding field=resources[0] left=<absent> right=\"buffer:\\\"buffer\\\"#0\""
+        ),
         "{}",
         different.text
     );
@@ -3780,4 +3780,255 @@ fn metal_state_diff_compares_draw_events_and_cross_capture_identity() {
     let missing = run_command(format!("state-diff {quoted_capture} 4 99"));
     assert_eq!(missing.code, 1, "{}", missing.text);
     assert!(missing.text.contains("has no event 99"), "{}", missing.text);
+}
+
+#[test]
+fn metal_draw_reports_viewport_raster_blend_depth_stencil_and_diff() {
+    let dir = TempDir::new("draw-state");
+    let capture = dir.path().join("metal.lcap");
+    let texture = md::TextureDesc {
+        texture_type: layout::TEXTURE_TYPE_2D,
+        pixel_format: 70,
+        width: 64,
+        height: 32,
+        depth: 1,
+        mipmap_level_count: 1,
+        sample_count: 1,
+        array_length: 1,
+        usage: 5,
+        options: 0,
+    };
+    let stencil = md::StencilDesc {
+        stencil_compare_function: 2,
+        stencil_failure_operation: 0,
+        depth_failure_operation: 0,
+        depth_stencil_pass_operation: 2,
+        read_mask: 0xff,
+        write_mask: 0xff,
+    };
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "target".to_owned(),
+                kind: md::ResourceKind::Texture(texture),
+            },
+        },
+        md::Record::Library {
+            id: id(3),
+            library: md::Library {
+                source: true,
+                data: b"source".to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
+            },
+        },
+        md::Record::Function {
+            id: id(4),
+            function: md::Function {
+                library: id(3),
+                name: "main".to_owned(),
+            },
+        },
+        md::Record::RenderPipeline {
+            id: id(5),
+            pipeline: md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
+                vertex_function: id(4),
+                fragment_function: None,
+                vertex_descriptor: None,
+                color_attachments: vec![Some(md::ColorAttachmentDesc {
+                    pixel_format: 70,
+                    blending_state: md::BLEND_STATE_ENABLED,
+                    source_rgb_blend_factor: 4,
+                    destination_rgb_blend_factor: 5,
+                    rgb_blend_operation: 0,
+                    source_alpha_blend_factor: 1,
+                    destination_alpha_blend_factor: 0,
+                    alpha_blend_operation: 0,
+                    write_mask: 0xf,
+                })],
+                depth_attachment_format: Some(252),
+                stencil_attachment_format: Some(252),
+                sample_count: 1,
+                alpha_to_coverage_enabled: true,
+                rasterization_enabled: true,
+                input_primitive_topology: 3,
+                support_indirect_command_buffers: false,
+                color_attachment_mapping_state: 0,
+                tessellation: None,
+            }),
+        },
+        md::Record::DepthStencilState {
+            id: id(6),
+            desc: md::DepthStencilDesc {
+                depth_compare_function: 3,
+                depth_write_enabled: true,
+                front: stencil,
+                back: stencil,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::BeginRenderPass(md::RenderPassDesc {
+                    color_attachments: vec![Some(md::RenderPassAttachment {
+                        texture: id(2),
+                        level: 0,
+                        slice: 0,
+                        depth_plane: 0,
+                        load_action: 2,
+                        store_action: 1,
+                        clear_color: [0.0, 0.0, 0.0, 1.0],
+                        clear_depth: 0.0,
+                        clear_stencil: 0,
+                        resolve_texture: None,
+                        resolve_level: 0,
+                        resolve_slice: 0,
+                        resolve_depth_plane: 0,
+                    })],
+                    depth_attachment: None,
+                    stencil_attachment: None,
+                    render_target_width: 64,
+                    render_target_height: 32,
+                    render_target_array_length: 1,
+                    default_raster_sample_count: 1,
+                    visibility_result_buffer: None,
+                    encoder_options: 0,
+                    support_color_attachment_mapping: false,
+                }),
+                md::Command::SetRenderPipelineState(Some(id(5))),
+                md::Command::SetViewport(md::Viewport {
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    width: 32.0,
+                    height: 16.0,
+                    znear: 0.0,
+                    zfar: 1.0,
+                }),
+                md::Command::SetScissorRect(md::ScissorRect {
+                    x: 1,
+                    y: 2,
+                    width: 30,
+                    height: 16,
+                }),
+                md::Command::SetCullMode(2),
+                md::Command::SetFrontFacingWinding(1),
+                md::Command::SetTriangleFillMode(1),
+                md::Command::SetDepthBias {
+                    depth_bias: 0.25,
+                    slope_scale: 0.5,
+                    clamp: 0.1,
+                },
+                md::Command::SetDepthClipMode(1),
+                md::Command::SetStencilReferenceValue(9),
+                md::Command::SetDepthStencilState(Some(id(6))),
+                md::Command::DrawPrimitives(md::DrawArguments {
+                    primitive_type: 3,
+                    vertex_start: 0,
+                    vertex_count: 3,
+                    instance_count: 1,
+                    base_instance: 0,
+                }),
+                md::Command::SetViewport(md::Viewport {
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    width: 64.0,
+                    height: 32.0,
+                    znear: 0.0,
+                    zfar: 1.0,
+                }),
+                md::Command::SetCullMode(1),
+                md::Command::SetFrontFacingWinding(0),
+                md::Command::SetTriangleFillMode(0),
+                md::Command::SetDepthBias {
+                    depth_bias: 0.5,
+                    slope_scale: 1.0,
+                    clamp: 0.2,
+                },
+                md::Command::SetDepthClipMode(0),
+                md::Command::SetStencilReferenceValue(3),
+                md::Command::DrawPrimitives(md::DrawArguments {
+                    primitive_type: 3,
+                    vertex_start: 0,
+                    vertex_count: 3,
+                    instance_count: 1,
+                    base_instance: 0,
+                }),
+                md::Command::EndEncoding,
+            ],
+        },
+        md::Record::FrameEnd(1),
+    ];
+    metal_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let draw = run_command(format!("draw {quoted_capture} 12 --json"));
+    assert_eq!(draw.code, 0, "{}", draw.text);
+    let parsed: serde_json::Value = serde_json::from_str(&draw.text).unwrap();
+    assert_eq!(parsed["stencil_ref"], 9);
+    assert_eq!(parsed["viewport_rects"][0]["x"], 0.0);
+    assert_eq!(parsed["viewport_rects"][0]["width"], 32.0);
+    assert_eq!(parsed["viewport_rects"][0]["height"], 16.0);
+    assert_eq!(parsed["scissor_rects"][0]["left"], 1);
+    assert_eq!(parsed["scissor_rects"][0]["top"], 2);
+    assert_eq!(parsed["scissor_rects"][0]["right"], 31);
+    assert_eq!(parsed["scissor_rects"][0]["bottom"], 18);
+    assert_eq!(parsed["rasterizer"]["fill"], "WIREFRAME");
+    assert_eq!(parsed["rasterizer"]["cull"], "BACK");
+    assert_eq!(parsed["rasterizer"]["front_ccw"], true);
+    assert_eq!(parsed["rasterizer"]["depth_bias"], 0.25);
+    assert!((parsed["rasterizer"]["depth_bias_clamp"].as_f64().unwrap() - 0.1).abs() < 1e-6);
+    assert_eq!(parsed["rasterizer"]["slope_scaled_depth_bias"], 0.5);
+    assert_eq!(parsed["rasterizer"]["depth_clip"], false);
+    assert_eq!(parsed["blend"]["alpha_to_coverage"], true);
+    assert_eq!(parsed["blend"]["targets"][0]["enabled"], true);
+    assert_eq!(parsed["blend"]["targets"][0]["src_color"], "SRC_ALPHA");
+    assert_eq!(
+        parsed["blend"]["targets"][0]["dst_color"],
+        "ONE_MINUS_SRC_ALPHA"
+    );
+    assert_eq!(parsed["blend"]["targets"][0]["color_op"], "ADD");
+    assert_eq!(parsed["blend"]["targets"][0]["src_alpha"], "ONE");
+    assert_eq!(parsed["blend"]["targets"][0]["dst_alpha"], "ZERO");
+    assert_eq!(parsed["blend"]["targets"][0]["alpha_op"], "ADD");
+    assert_eq!(parsed["blend"]["targets"][0]["write_mask"], 15);
+    assert_eq!(parsed["depth_stencil"]["depth_test"], true);
+    assert_eq!(parsed["depth_stencil"]["depth_write"], true);
+    assert_eq!(parsed["depth_stencil"]["depth_compare"], "LESS_OR_EQUAL");
+    assert_eq!(parsed["depth_stencil"]["stencil_test"], true);
+    assert_eq!(parsed["depth_stencil"]["stencil_read_mask"], 255);
+    assert_eq!(parsed["depth_stencil"]["stencil_write_mask"], 255);
+    assert_eq!(parsed["depth_stencil"]["front"]["compare"], "EQUAL");
+    assert_eq!(parsed["depth_stencil"]["front"]["pass"], "REPLACE");
+
+    let diff = run_command(format!("state-diff {quoted_capture} 12 20 --json"));
+    assert_eq!(diff.code, 0, "{}", diff.text);
+    let parsed: serde_json::Value = serde_json::from_str(&diff.text).unwrap();
+    assert_eq!(parsed["identical"], false);
+    assert_eq!(parsed["counts"]["binding"], 0);
+    assert_eq!(parsed["counts"]["attachment"], 0);
+    let fields: Vec<&str> = parsed["differences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|difference| difference["category"] == "state")
+        .map(|difference| difference["field"].as_str().unwrap())
+        .collect();
+    for field in [
+        "stencil_ref",
+        "viewport_rects[0].width",
+        "rasterizer.fill",
+        "rasterizer.cull",
+        "rasterizer.front_ccw",
+        "rasterizer.depth_bias",
+        "rasterizer.depth_bias_clamp",
+        "rasterizer.slope_scaled_depth_bias",
+        "rasterizer.depth_clip",
+    ] {
+        assert!(fields.contains(&field), "missing {field} in {fields:?}");
+    }
 }

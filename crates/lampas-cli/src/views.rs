@@ -3,10 +3,12 @@ use std::path::Path;
 
 use lampas_core::GraphicsApi;
 use lampas_format::RawFile;
+use lampas_frame::diff::Catalog;
 use lampas_model::ContentStage;
 use lampas_query::view::{EventsView, FramesView, PassesView, ResourcesView, TimingView};
 use lampas_query::{
     DrawReport, Frame as QueryFrame, PipelineInfo, ResourceInfo, SubmissionInfo, SyncReport, Usage,
+    normalize_resource_kind,
 };
 use serde::Serialize;
 
@@ -846,17 +848,6 @@ fn query_frame(
     }
 }
 
-fn normalize_resource_kind(kind: &str) -> String {
-    let lower = kind.to_lowercase().replace(' ', "-");
-    if lower == "image" || lower.starts_with("texture") {
-        "texture".to_owned()
-    } else if lower == "image_view" || lower == "image-view" {
-        "texture-view".to_owned()
-    } else {
-        lower
-    }
-}
-
 fn kind_matches(filter: &str, kind: &str) -> bool {
     let filter = filter.to_lowercase();
     match filter.as_str() {
@@ -1423,6 +1414,26 @@ fn timing_view(
     Ok(TimingView::new(index, timing))
 }
 
+fn resource_catalog(
+    capture: &Path,
+    frame: Option<u32>,
+    session: &mut crate::session::Session,
+) -> Result<Catalog, Error> {
+    let (_, _, query) = query_frame(capture, frame, session)?;
+    let entries = query
+        .resources
+        .values()
+        .map(|resource| {
+            (
+                resource.id,
+                normalize_resource_kind(&resource.kind),
+                resource.name.clone(),
+            )
+        })
+        .collect();
+    Ok(Catalog::build(entries, query.presented))
+}
+
 fn draw_view(
     capture: &Path,
     frame: Option<u32>,
@@ -1711,11 +1722,26 @@ pub(crate) fn dispatch(
             right,
             right_capture,
             right_frame,
+            category,
             fail_on_difference,
             json: emit_json,
             ..
         } => {
+            let categories: Option<BTreeSet<lampas_query::StateDiffCategory>> =
+                if category.is_empty() {
+                    None
+                } else {
+                    let mut parsed = BTreeSet::new();
+                    for name in category {
+                        let trimmed = name.trim();
+                        let selected = lampas_query::StateDiffCategory::parse(trimmed)
+                            .ok_or_else(|| Error::StateDiffCategory(trimmed.to_owned()))?;
+                        parsed.insert(selected);
+                    }
+                    Some(parsed)
+                };
             let left_report = draw_view(capture, frame, *left, session)?;
+            let left_catalog = resource_catalog(capture, Some(left_report.frame), session)?;
             let right_path = right_capture.as_deref().unwrap_or(capture);
             if right_path != capture {
                 let left_api = lampas_format::RawFile::open(capture)?.api;
@@ -1733,7 +1759,13 @@ pub(crate) fn dispatch(
                 *right,
                 session,
             )?;
-            let report = lampas_query::state_diff(&left_report, &right_report);
+            let right_catalog = resource_catalog(right_path, Some(right_report.frame), session)?;
+            let options = lampas_query::StateDiffOptions {
+                left_catalog: Some(left_catalog),
+                right_catalog: Some(right_catalog),
+                categories,
+            };
+            let report = lampas_query::state_diff_with(&left_report, &right_report, &options);
             let text = if *emit_json {
                 json(&report)?
             } else {

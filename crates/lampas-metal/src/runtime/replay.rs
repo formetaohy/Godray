@@ -2168,11 +2168,7 @@ impl Replay {
             })?;
             replay.depth_stencil_states.insert(id, created);
         }
-        if state_override.depth_test.is_some()
-            || state_override.depth_write.is_some()
-            || state_override.depth_compare.is_some()
-            || state_override.stencil_test.is_some()
-        {
+        if state_override.has_depth_override() {
             let mut desc = md::DepthStencilDesc::default();
             desc.apply_state_override(state_override);
             replay.default_depth_stencil_state = Some(
@@ -3565,7 +3561,7 @@ impl Replay {
         color_attachments: &[Option<md::ColorAttachmentDesc>],
         state: &lampas_model::StateOverride,
     ) {
-        if state.blend.is_empty() && state.write_mask.is_empty() {
+        if !state.has_blend_override() {
             return;
         }
         for (index, attachment) in color_attachments.iter().enumerate() {
@@ -3586,6 +3582,29 @@ impl Replay {
                 descriptor_attachment.setWriteMask(MTLColorWriteMask(
                     lampas_model::metal_color_write_mask(mask) as usize,
                 ));
+            }
+            if let Some(factor) = state.blend_src_color.resolved(slot) {
+                descriptor_attachment
+                    .setSourceRGBBlendFactor(MTLBlendFactor(factor.metal() as usize));
+            }
+            if let Some(factor) = state.blend_dst_color.resolved(slot) {
+                descriptor_attachment
+                    .setDestinationRGBBlendFactor(MTLBlendFactor(factor.metal() as usize));
+            }
+            if let Some(op) = state.blend_color_op.resolved(slot) {
+                descriptor_attachment.setRgbBlendOperation(MTLBlendOperation(op.metal() as usize));
+            }
+            if let Some(factor) = state.blend_src_alpha.resolved(slot) {
+                descriptor_attachment
+                    .setSourceAlphaBlendFactor(MTLBlendFactor(factor.metal() as usize));
+            }
+            if let Some(factor) = state.blend_dst_alpha.resolved(slot) {
+                descriptor_attachment
+                    .setDestinationAlphaBlendFactor(MTLBlendFactor(factor.metal() as usize));
+            }
+            if let Some(op) = state.blend_alpha_op.resolved(slot) {
+                descriptor_attachment
+                    .setAlphaBlendOperation(MTLBlendOperation(op.metal() as usize));
             }
         }
     }
@@ -7082,7 +7101,11 @@ impl Replay {
                 slope_scale,
                 clamp,
             } => {
-                command.setDepthBias_slopeScale_clamp(*depth_bias, *slope_scale, *clamp);
+                let (depth_bias, slope_scale, clamp) = match self.state_override.depth_bias {
+                    Some(bias) => (bias.constant, bias.slope, bias.clamp),
+                    None => (*depth_bias, *slope_scale, *clamp),
+                };
+                command.setDepthBias_slopeScale_clamp(depth_bias, slope_scale, clamp);
             }
             md::IndirectRenderCommand::SetDepthClipMode(mode) => {
                 command.setDepthClipMode(MTLDepthClipMode(*mode as usize));
@@ -7092,10 +7115,18 @@ impl Replay {
                 command.setCullMode(MTLCullMode(mode as usize));
             }
             md::IndirectRenderCommand::SetFrontFacingWinding(winding) => {
-                command.setFrontFacingWinding(MTLWinding(*winding as usize));
+                let winding = self
+                    .state_override
+                    .front_face
+                    .map_or(*winding, |front| front.metal());
+                command.setFrontFacingWinding(MTLWinding(winding as usize));
             }
             md::IndirectRenderCommand::SetTriangleFillMode(mode) => {
-                command.setTriangleFillMode(MTLTriangleFillMode(*mode as usize));
+                let mode = self
+                    .state_override
+                    .fill_mode
+                    .map_or(*mode, |fill| fill.metal());
+                command.setTriangleFillMode(MTLTriangleFillMode(mode as usize));
             }
             md::IndirectRenderCommand::Reset => command.reset(),
         }
@@ -8128,22 +8159,42 @@ impl Replay {
                 );
             },
             (ReplayEncoder::Render(encoder), md::Command::SetViewport(viewport)) => {
-                encoder.setViewport(MTLViewport {
-                    originX: viewport.origin_x,
-                    originY: viewport.origin_y,
-                    width: viewport.width,
-                    height: viewport.height,
-                    znear: viewport.znear,
-                    zfar: viewport.zfar,
-                });
+                let viewport = match self.state_override.viewport {
+                    Some(viewport) => MTLViewport {
+                        originX: f64::from(viewport.x),
+                        originY: f64::from(viewport.y),
+                        width: f64::from(viewport.width),
+                        height: f64::from(viewport.height),
+                        znear: f64::from(viewport.min_depth),
+                        zfar: f64::from(viewport.max_depth),
+                    },
+                    None => MTLViewport {
+                        originX: viewport.origin_x,
+                        originY: viewport.origin_y,
+                        width: viewport.width,
+                        height: viewport.height,
+                        znear: viewport.znear,
+                        zfar: viewport.zfar,
+                    },
+                };
+                encoder.setViewport(viewport);
             }
             (ReplayEncoder::Render(encoder), md::Command::SetScissorRect(rect)) => {
-                encoder.setScissorRect(MTLScissorRect {
-                    x: rect.x as usize,
-                    y: rect.y as usize,
-                    width: rect.width as usize,
-                    height: rect.height as usize,
-                });
+                let rect = match self.state_override.scissor {
+                    Some(scissor) => MTLScissorRect {
+                        x: scissor.left.max(0) as usize,
+                        y: scissor.top.max(0) as usize,
+                        width: scissor.width() as usize,
+                        height: scissor.height() as usize,
+                    },
+                    None => MTLScissorRect {
+                        x: rect.x as usize,
+                        y: rect.y as usize,
+                        width: rect.width as usize,
+                        height: rect.height as usize,
+                    },
+                };
+                encoder.setScissorRect(rect);
             }
             (ReplayEncoder::Render(encoder), md::Command::SetDepthStencilState(state)) => {
                 let state = match state {
@@ -8153,6 +8204,7 @@ impl Replay {
                 encoder.setDepthStencilState(state);
             }
             (ReplayEncoder::Render(encoder), md::Command::SetBlendColor(color)) => {
+                let color = self.state_override.blend_constants.unwrap_or(*color);
                 encoder.setBlendColorRed_green_blue_alpha(color[0], color[1], color[2], color[3]);
             }
             (ReplayEncoder::Render(encoder), md::Command::SetCullMode(mode)) => {
@@ -8160,10 +8212,18 @@ impl Replay {
                 encoder.setCullMode(MTLCullMode(mode as usize));
             }
             (ReplayEncoder::Render(encoder), md::Command::SetFrontFacingWinding(winding)) => {
-                encoder.setFrontFacingWinding(MTLWinding(*winding as usize));
+                let winding = self
+                    .state_override
+                    .front_face
+                    .map_or(*winding, |front| front.metal());
+                encoder.setFrontFacingWinding(MTLWinding(winding as usize));
             }
             (ReplayEncoder::Render(encoder), md::Command::SetTriangleFillMode(mode)) => {
-                encoder.setTriangleFillMode(MTLTriangleFillMode(*mode as usize));
+                let mode = self
+                    .state_override
+                    .fill_mode
+                    .map_or(*mode, |fill| fill.metal());
+                encoder.setTriangleFillMode(MTLTriangleFillMode(mode as usize));
             }
             (ReplayEncoder::Render(encoder), md::Command::SetTessellationFactorScale(scale)) => {
                 encoder.setTessellationFactorScale(*scale);
@@ -8175,19 +8235,27 @@ impl Replay {
                     slope_scale,
                     clamp,
                 },
-            ) => encoder.setDepthBias_slopeScale_clamp(*depth_bias, *slope_scale, *clamp),
+            ) => {
+                let (depth_bias, slope_scale, clamp) = match self.state_override.depth_bias {
+                    Some(bias) => (bias.constant, bias.slope, bias.clamp),
+                    None => (*depth_bias, *slope_scale, *clamp),
+                };
+                encoder.setDepthBias_slopeScale_clamp(depth_bias, slope_scale, clamp);
+            }
             (ReplayEncoder::Render(encoder), md::Command::SetDepthClipMode(mode)) => {
                 encoder.setDepthClipMode(MTLDepthClipMode(*mode as usize));
             }
             (ReplayEncoder::Render(encoder), md::Command::SetStencilReferenceValue(value)) => {
-                encoder.setStencilReferenceValue(*value);
+                let value = self.state_override.stencil_reference.unwrap_or(*value);
+                encoder.setStencilReferenceValue(value);
             }
             (
                 ReplayEncoder::Render(encoder),
                 md::Command::SetStencilFrontBackReferenceValue { front, back },
-            ) => {
-                encoder.setStencilFrontReferenceValue_backReferenceValue(*front, *back);
-            }
+            ) => match self.state_override.stencil_reference {
+                Some(value) => encoder.setStencilReferenceValue(value),
+                None => encoder.setStencilFrontReferenceValue_backReferenceValue(*front, *back),
+            },
             (
                 ReplayEncoder::Render(encoder),
                 md::Command::SetVisibilityResultMode { mode, offset },
@@ -9543,22 +9611,42 @@ impl Replay {
                 ));
             }
             md::Command::SetViewport(viewport) => {
-                encoder.setViewport(MTLViewport {
-                    originX: viewport.origin_x,
-                    originY: viewport.origin_y,
-                    width: viewport.width,
-                    height: viewport.height,
-                    znear: viewport.znear,
-                    zfar: viewport.zfar,
-                });
+                let viewport = match self.state_override.viewport {
+                    Some(viewport) => MTLViewport {
+                        originX: f64::from(viewport.x),
+                        originY: f64::from(viewport.y),
+                        width: f64::from(viewport.width),
+                        height: f64::from(viewport.height),
+                        znear: f64::from(viewport.min_depth),
+                        zfar: f64::from(viewport.max_depth),
+                    },
+                    None => MTLViewport {
+                        originX: viewport.origin_x,
+                        originY: viewport.origin_y,
+                        width: viewport.width,
+                        height: viewport.height,
+                        znear: viewport.znear,
+                        zfar: viewport.zfar,
+                    },
+                };
+                encoder.setViewport(viewport);
             }
             md::Command::SetScissorRect(rect) => {
-                encoder.setScissorRect(MTLScissorRect {
-                    x: rect.x as usize,
-                    y: rect.y as usize,
-                    width: rect.width as usize,
-                    height: rect.height as usize,
-                });
+                let rect = match self.state_override.scissor {
+                    Some(scissor) => MTLScissorRect {
+                        x: scissor.left.max(0) as usize,
+                        y: scissor.top.max(0) as usize,
+                        width: scissor.width() as usize,
+                        height: scissor.height() as usize,
+                    },
+                    None => MTLScissorRect {
+                        x: rect.x as usize,
+                        y: rect.y as usize,
+                        width: rect.width as usize,
+                        height: rect.height as usize,
+                    },
+                };
+                encoder.setScissorRect(rect);
             }
             md::Command::SetDepthStencilState(state) => {
                 let state = match state {
@@ -9568,6 +9656,7 @@ impl Replay {
                 encoder.setDepthStencilState(state);
             }
             md::Command::SetBlendColor(color) => {
+                let color = self.state_override.blend_constants.unwrap_or(*color);
                 encoder.setBlendColorRed_green_blue_alpha(color[0], color[1], color[2], color[3]);
             }
             md::Command::SetCullMode(mode) => {
@@ -9575,10 +9664,18 @@ impl Replay {
                 encoder.setCullMode(MTLCullMode(mode as usize));
             }
             md::Command::SetFrontFacingWinding(winding) => {
-                encoder.setFrontFacingWinding(MTLWinding(*winding as usize));
+                let winding = self
+                    .state_override
+                    .front_face
+                    .map_or(*winding, |front| front.metal());
+                encoder.setFrontFacingWinding(MTLWinding(winding as usize));
             }
             md::Command::SetTriangleFillMode(mode) => {
-                encoder.setTriangleFillMode(MTLTriangleFillMode(*mode as usize));
+                let mode = self
+                    .state_override
+                    .fill_mode
+                    .map_or(*mode, |fill| fill.metal());
+                encoder.setTriangleFillMode(MTLTriangleFillMode(mode as usize));
             }
             md::Command::SetDepthClipMode(mode) => {
                 encoder.setDepthClipMode(MTLDepthClipMode(*mode as usize));
@@ -9587,12 +9684,22 @@ impl Replay {
                 depth_bias,
                 slope_scale,
                 clamp,
-            } => encoder.setDepthBias_slopeScale_clamp(*depth_bias, *slope_scale, *clamp),
+            } => {
+                let (depth_bias, slope_scale, clamp) = match self.state_override.depth_bias {
+                    Some(bias) => (bias.constant, bias.slope, bias.clamp),
+                    None => (*depth_bias, *slope_scale, *clamp),
+                };
+                encoder.setDepthBias_slopeScale_clamp(depth_bias, slope_scale, clamp);
+            }
             md::Command::SetStencilReferenceValue(value) => {
-                encoder.setStencilReferenceValue(*value);
+                let value = self.state_override.stencil_reference.unwrap_or(*value);
+                encoder.setStencilReferenceValue(value);
             }
             md::Command::SetStencilFrontBackReferenceValue { front, back } => {
-                encoder.setStencilFrontReferenceValue_backReferenceValue(*front, *back);
+                match self.state_override.stencil_reference {
+                    Some(value) => encoder.setStencilReferenceValue(value),
+                    None => encoder.setStencilFrontReferenceValue_backReferenceValue(*front, *back),
+                }
             }
             md::Command::SetVisibilityResultMode { mode, offset } => unsafe {
                 encoder.setVisibilityResultMode_offset(
@@ -10336,8 +10443,47 @@ impl Replay {
                             .ok_or_else(|| {
                                 metal("Metal replay could not create a Metal 4 render encoder")
                             })?;
+                        if let Some(viewport) = self.state_override.viewport {
+                            encoder.setViewport(MTLViewport {
+                                originX: f64::from(viewport.x),
+                                originY: f64::from(viewport.y),
+                                width: f64::from(viewport.width),
+                                height: f64::from(viewport.height),
+                                znear: f64::from(viewport.min_depth),
+                                zfar: f64::from(viewport.max_depth),
+                            });
+                        }
+                        if let Some(scissor) = self.state_override.scissor {
+                            encoder.setScissorRect(MTLScissorRect {
+                                x: scissor.left.max(0) as usize,
+                                y: scissor.top.max(0) as usize,
+                                width: scissor.width() as usize,
+                                height: scissor.height() as usize,
+                            });
+                        }
+                        if let Some(color) = self.state_override.blend_constants {
+                            encoder.setBlendColorRed_green_blue_alpha(
+                                color[0], color[1], color[2], color[3],
+                            );
+                        }
                         if let Some(cull) = self.state_override.cull {
                             encoder.setCullMode(MTLCullMode(cull.metal() as usize));
+                        }
+                        if let Some(front) = self.state_override.front_face {
+                            encoder.setFrontFacingWinding(MTLWinding(front.metal() as usize));
+                        }
+                        if let Some(fill) = self.state_override.fill_mode {
+                            encoder.setTriangleFillMode(MTLTriangleFillMode(fill.metal() as usize));
+                        }
+                        if let Some(bias) = self.state_override.depth_bias {
+                            encoder.setDepthBias_slopeScale_clamp(
+                                bias.constant,
+                                bias.slope,
+                                bias.clamp,
+                            );
+                        }
+                        if let Some(reference) = self.state_override.stencil_reference {
+                            encoder.setStencilReferenceValue(reference);
                         }
                         if let Some(state) = self.default_depth_stencil_state.as_deref() {
                             encoder.setDepthStencilState(Some(state));
@@ -11098,8 +11244,47 @@ impl Replay {
                     let encoder = command_buffer
                         .renderCommandEncoderWithDescriptor(&descriptor)
                         .ok_or_else(|| metal("Metal replay could not create a render encoder"))?;
+                    if let Some(viewport) = self.state_override.viewport {
+                        encoder.setViewport(MTLViewport {
+                            originX: f64::from(viewport.x),
+                            originY: f64::from(viewport.y),
+                            width: f64::from(viewport.width),
+                            height: f64::from(viewport.height),
+                            znear: f64::from(viewport.min_depth),
+                            zfar: f64::from(viewport.max_depth),
+                        });
+                    }
+                    if let Some(scissor) = self.state_override.scissor {
+                        encoder.setScissorRect(MTLScissorRect {
+                            x: scissor.left.max(0) as usize,
+                            y: scissor.top.max(0) as usize,
+                            width: scissor.width() as usize,
+                            height: scissor.height() as usize,
+                        });
+                    }
+                    if let Some(color) = self.state_override.blend_constants {
+                        encoder.setBlendColorRed_green_blue_alpha(
+                            color[0], color[1], color[2], color[3],
+                        );
+                    }
                     if let Some(cull) = self.state_override.cull {
                         encoder.setCullMode(MTLCullMode(cull.metal() as usize));
+                    }
+                    if let Some(front) = self.state_override.front_face {
+                        encoder.setFrontFacingWinding(MTLWinding(front.metal() as usize));
+                    }
+                    if let Some(fill) = self.state_override.fill_mode {
+                        encoder.setTriangleFillMode(MTLTriangleFillMode(fill.metal() as usize));
+                    }
+                    if let Some(bias) = self.state_override.depth_bias {
+                        encoder.setDepthBias_slopeScale_clamp(
+                            bias.constant,
+                            bias.slope,
+                            bias.clamp,
+                        );
+                    }
+                    if let Some(reference) = self.state_override.stencil_reference {
+                        encoder.setStencilReferenceValue(reference);
                     }
                     if let Some(state) = self.default_depth_stencil_state.as_deref() {
                         encoder.setDepthStencilState(Some(state));
