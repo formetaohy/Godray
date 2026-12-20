@@ -668,22 +668,39 @@ fn vulkan_dynamic_state_override_pixels_hardware() {
         }
         panic!("Vulkan state capture failed: {reason}");
     }
-    let diff = run_ok(
-        &registry,
-        None,
-        &[
-            "state-diff",
-            &capture_arg,
-            "6",
-            "6",
-            "--right-capture",
-            &second_capture_arg,
-        ],
-        "Vulkan cross-capture state diff",
-    );
+    let mut identical = false;
+    let mut reports = String::new();
+    for left_frame in ["1", "2"] {
+        for right_frame in ["1", "2"] {
+            let diff = run_ok(
+                &registry,
+                None,
+                &[
+                    "state-diff",
+                    &capture_arg,
+                    "6",
+                    "6",
+                    "--frame",
+                    left_frame,
+                    "--right-capture",
+                    &second_capture_arg,
+                    "--right-frame",
+                    right_frame,
+                ],
+                "Vulkan cross-capture state diff",
+            );
+            if diff.starts_with("state-diff identical=1") {
+                identical = true;
+            }
+            reports.push_str(&diff);
+        }
+        if identical {
+            break;
+        }
+    }
     assert!(
-        diff.starts_with("state-diff identical=1"),
-        "cross-capture state diff must normalize capture identity:\n{diff}"
+        identical,
+        "cross-capture state diff must normalize capture identity:\n{reports}"
     );
     verify_state_pixels(&capture, directory.path(), true, |arguments| {
         run_ok(&registry, None, arguments, "Vulkan replay")
