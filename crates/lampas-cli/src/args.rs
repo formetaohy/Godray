@@ -1128,6 +1128,48 @@ pub(crate) enum Command {
         #[command(flatten)]
         target: ReplayTargetArgs,
     },
+    #[command(
+        about = "Analyze per-pixel fragment overdraw and depth complexity by replaying the frame"
+    )]
+    Overdraw {
+        #[command(flatten)]
+        frame: FrameArg,
+        capture: PathBuf,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            value_name = "EVENT",
+            help = "Only analyze this draw event; repeatable or comma separated; defaults to every draw"
+        )]
+        event: Vec<u32>,
+        #[arg(long, help = "Enable the validation layer during replay")]
+        validate: bool,
+        #[arg(
+            long,
+            value_name = "FILE",
+            conflicts_with = "dir",
+            help = "Write the overdraw heatmap PNG for the single analyzed event"
+        )]
+        out: Option<PathBuf>,
+        #[arg(
+            long,
+            value_name = "DIR",
+            conflicts_with = "out",
+            help = "Write per-event and per-pass overdraw heatmap PNGs into this directory"
+        )]
+        dir: Option<PathBuf>,
+        #[arg(
+            long,
+            value_name = "FILE",
+            requires = "out",
+            help = "Compare the heatmap against a screenshot PNG side by side into --out"
+        )]
+        screenshot: Option<PathBuf>,
+        #[arg(long, help = "Overwrite existing heatmap files")]
+        force: bool,
+        #[command(flatten)]
+        target: ReplayTargetArgs,
+    },
     #[command(about = "Decode the indices and vertices one draw consumed")]
     Geometry {
         #[command(flatten)]
@@ -1695,6 +1737,7 @@ impl Command {
             | Self::Texel { frame, .. }
             | Self::Replay { frame, .. }
             | Self::Profile { frame, .. }
+            | Self::Overdraw { frame, .. }
             | Self::Geometry { frame, .. }
             | Self::Acceleration { frame, .. }
             | Self::Overlap { frame, .. }

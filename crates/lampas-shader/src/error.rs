@@ -74,6 +74,8 @@ pub enum Error {
     UnsupportedAnnotation { value: u32 },
     #[error("shader counter buffer holds {bytes} bytes, but {needed} are required")]
     CounterBuffer { bytes: usize, needed: usize },
+    #[error("overdraw buffer holds {bytes} bytes, but {needed} are required")]
+    OverdrawBuffer { bytes: usize, needed: usize },
     #[error("trace capacity {capacity} is outside 1..={max}")]
     TraceCapacity { capacity: u32, max: u32 },
     #[error("trace output buffer holds {bytes} bytes, but capacity {capacity} needs {needed}")]

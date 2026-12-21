@@ -1,0 +1,68 @@
+#![cfg(target_os = "windows")]
+
+mod support;
+
+fn assert_probe_overdraw(api: &str, probe: &str, expect_reflection_io: bool) {
+    let directory = support::TempDir::new(&format!("overdraw-{probe}"));
+    let registry = directory.path().join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    let target = match support::launch_env(&registry, api, probe, probe, &[], &[]) {
+        Ok(target) => target,
+        Err(support::LaunchFailure::Unsupported(reason)) => {
+            eprintln!("skipping {probe} overdraw hardware test: {reason}");
+            return;
+        }
+        Err(support::LaunchFailure::Failed(reason)) => {
+            panic!("{probe} probe launch failed: {reason}")
+        }
+    };
+    let capture_path = directory.path().join(format!("{probe}.lcap"));
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if let Err(failure) = target.try_capture(&capture_path, 1, 30) {
+        match failure {
+            support::LaunchFailure::Unsupported(reason) => {
+                eprintln!("skipping {probe} overdraw hardware test: {reason}");
+                return;
+            }
+            support::LaunchFailure::Failed(message) => {
+                panic!("{probe} capture failed: {message}");
+            }
+        }
+    }
+    drop(target);
+    let overdraw = support::run_ok(&registry, &["overdraw", &capture_arg], "overdraw");
+    assert!(
+        overdraw.contains("events=6 passes=1 diagnostics=0"),
+        "{probe} overdraw summary:\n{overdraw}"
+    );
+    assert!(
+        overdraw.contains("width=64 height=64 fragments=5120 covered=4096 max=2 average=1.25"),
+        "{probe} overdraw totals:\n{overdraw}"
+    );
+    assert!(
+        overdraw.lines().any(|line| {
+            line.starts_with("overdrawEvent event=")
+                && line.contains("fragments=0 covered=0 max=0 average=0")
+        }),
+        "{probe} overdraw includes the culled draw:\n{overdraw}"
+    );
+    if expect_reflection_io {
+        let reflection = support::run_ok(&registry, &["reflection", &capture_arg], "reflection");
+        assert!(
+            reflection.lines().any(|line| line.starts_with("io ")),
+            "{probe} reflection lacks stage io:\n{reflection}"
+        );
+    }
+    let audit = support::run_ok(&registry, &["audit", &capture_arg], "audit");
+    assert!(
+        !audit.contains("category=shader-interface"),
+        "{probe} matching interfaces raised audit findings:\n{audit}"
+    );
+}
+
+#[test]
+fn overdraw_reports_fragment_coverage_across_hardware_apis() {
+    assert_probe_overdraw("vulkan", "vk_state", true);
+    assert_probe_overdraw("direct3d", "d3d11_state", true);
+    assert_probe_overdraw("direct3d", "d3d12_state", false);
+}

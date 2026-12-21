@@ -6,8 +6,8 @@ use lampas_model::vulkan::ContentStage;
 use crate::args::*;
 use crate::{
     Error, android, annotations, buffer, content, diff, direct3d, direct3d11, init, metal, note,
-    replay_image, replay_target, report, search, select_frame, session, shader, shader_source,
-    target, texel, views, vulkan,
+    overdraw, replay_image, replay_target, report, search, select_frame, session, shader,
+    shader_source, target, texel, views, vulkan,
 };
 fn replay_minimize_oracle(
     property: lampas_minimize::Property,
@@ -59,6 +59,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         return Ok(text);
     }
     if let Some(text) = views::dispatch(&command, frame, session)? {
+        return Ok(text);
+    }
+    if let Some(text) = overdraw::dispatch(&command, frame, session)? {
         return Ok(text);
     }
     if let Some(text) = texel::dispatch(&command, frame, session)? {
@@ -812,6 +815,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         }
         Command::Memory { .. } => {
             unreachable!("memory dispatch before backend adapters")
+        }
+        Command::Overdraw { .. } => {
+            unreachable!("overdraw dispatch before backend adapters")
         }
         Command::Databases { capture, .. } => {
             let api = lampas_format::RawFile::open(&capture)?.api;

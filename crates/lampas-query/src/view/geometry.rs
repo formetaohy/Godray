@@ -26,6 +26,14 @@ pub struct GeometryStageColumnView {
     pub per_primitive: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub flat: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub no_perspective: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub centroid: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub sample: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub interpolation_known: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -46,6 +54,10 @@ impl GeometryStageColumnView {
             patch: column.patch,
             per_primitive: column.per_primitive,
             flat: column.flat,
+            no_perspective: column.no_perspective,
+            centroid: column.centroid,
+            sample: column.sample,
+            interpolation_known: column.interpolation_known,
         }
     }
 }

@@ -1169,7 +1169,8 @@ pub(crate) fn dispatch(
         | Command::Unused { .. }
         | Command::Audit { .. }
         | Command::Texel { .. }
-        | Command::StateDiff { .. } => Ok(None),
+        | Command::StateDiff { .. }
+        | Command::Overdraw { .. } => Ok(None),
     }
 }
 

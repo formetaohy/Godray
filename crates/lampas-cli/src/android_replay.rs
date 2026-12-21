@@ -334,6 +334,39 @@ impl Plan {
                 builder.flag(*validate, "--validate");
                 builder.flag(*counters, "--counters");
             }
+            crate::Command::Overdraw {
+                event,
+                validate,
+                out,
+                dir,
+                screenshot,
+                force,
+                ..
+            } => {
+                builder.arg("overdraw");
+                builder.arg(capture_remote);
+                builder.frame(frame);
+                for id in event {
+                    builder.value("--event", Some(*id));
+                }
+                builder.flag(*validate, "--validate");
+                builder.flag(*force, "--force");
+                if let Some(screenshot) = screenshot {
+                    let remote = builder.input(screenshot);
+                    builder.arg("--screenshot");
+                    builder.arg(remote);
+                }
+                if let Some(out) = out {
+                    let remote = builder.output(out, *force);
+                    builder.arg("--out");
+                    builder.arg(remote);
+                }
+                if let Some(directory) = dir {
+                    let remote = builder.directory(directory, *force);
+                    builder.arg("--dir");
+                    builder.arg(remote);
+                }
+            }
             crate::Command::Geometry {
                 event,
                 validate,

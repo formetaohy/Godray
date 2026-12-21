@@ -47,6 +47,28 @@ impl Runtime for Backend {
         crate::windows::replay::instrumentation(capture, frame, validate)
     }
 
+    fn overdraw(
+        capture: &Capture,
+        frame: u32,
+        event: u32,
+        width: u32,
+        height: u32,
+        validate: bool,
+    ) -> Result<lampas_model::OverdrawCoverage, Error> {
+        crate::windows::replay::shader_overdraw(capture, frame, event, width, height, validate)
+    }
+
+    fn overdraw_d3d11(
+        capture: &D3d11Capture,
+        frame: u32,
+        event: u32,
+        width: u32,
+        height: u32,
+        validate: bool,
+    ) -> Result<lampas_model::OverdrawCoverage, Error> {
+        crate::windows::d3d11::overdraw(capture, frame, event, width, height, validate)
+    }
+
     fn profile(
         capture: &Capture,
         frame: u32,

@@ -2105,6 +2105,39 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
     Ok(crate::adapter::query_report::draw_text(&report))
 }
 
+pub fn interface_stages(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+) -> Vec<crate::view::GeometryStageView> {
+    let Ok((state, _)) = d3d11_state(capture, frame, event) else {
+        return Vec::new();
+    };
+    let stages = [
+        (md::ShaderStage::Vertex, QueryShaderStage::Vertex),
+        (md::ShaderStage::Hull, QueryShaderStage::TessellationControl),
+        (
+            md::ShaderStage::Domain,
+            QueryShaderStage::TessellationEvaluation,
+        ),
+        (md::ShaderStage::Geometry, QueryShaderStage::Geometry),
+        (md::ShaderStage::Pixel, QueryShaderStage::Fragment),
+    ];
+    let mut views = Vec::new();
+    for (stage, shader_stage) in stages {
+        let Some(shader_id) = state.shaders[stage_index(stage)] else {
+            continue;
+        };
+        let Some(shader) = capture.shaders.get(&shader_id) else {
+            continue;
+        };
+        let io =
+            lampas_shader::stageio::shader_io(&shader.bytecode, shader_stage).unwrap_or_default();
+        views.push(crate::view::GeometryStageView::of(shader_stage, None, io));
+    }
+    views
+}
+
 fn geometry_stages(
     capture: &Capture,
     frame: u32,

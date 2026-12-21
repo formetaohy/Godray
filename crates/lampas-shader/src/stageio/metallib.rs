@@ -1,4 +1,4 @@
-use super::{StageColumn, StageIo, layout_format};
+﻿use super::{StageColumn, StageIo, layout_format};
 use crate::error::Result;
 use crate::metallib::air;
 use crate::metallib::air::interface::{ArgumentDescriptor, LayoutInfo, MeshInfo, OutputDescriptor};
@@ -67,6 +67,10 @@ fn output_columns(
                 patch: false,
                 per_primitive,
                 flat: false,
+                no_perspective: false,
+                centroid: false,
+                sample: false,
+                interpolation_known: false,
             },
         )?;
     }
@@ -111,6 +115,10 @@ fn layout_columns(
                 patch: false,
                 per_primitive,
                 flat: false,
+                no_perspective: false,
+                centroid: false,
+                sample: false,
+                interpolation_known: false,
             },
         )?;
     }
@@ -178,6 +186,10 @@ fn argument_columns(argument: &ArgumentDescriptor, target: &mut Vec<StageColumn>
                 patch: false,
                 per_primitive: false,
                 flat: false,
+                no_perspective: false,
+                centroid: false,
+                sample: false,
+                interpolation_known: false,
             },
         );
     }

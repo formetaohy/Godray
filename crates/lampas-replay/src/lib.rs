@@ -25,6 +25,7 @@ pub mod mesh;
 pub mod message;
 pub mod multisample;
 pub mod object;
+pub mod overdraw;
 pub mod overrides;
 pub mod patch;
 pub mod pipeline;

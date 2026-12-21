@@ -8,6 +8,7 @@ pub(crate) fn capture_path(command: &Command) -> Option<&Path> {
     match command {
         Command::Replay { capture, .. }
         | Command::Profile { capture, .. }
+        | Command::Overdraw { capture, .. }
         | Command::Geometry { capture, .. }
         | Command::Acceleration { capture, .. }
         | Command::History { capture, .. }
@@ -54,6 +55,7 @@ fn target_args(command: &Command) -> Option<&ReplayTargetArgs> {
     match command {
         Command::Replay { target, .. }
         | Command::Profile { target, .. }
+        | Command::Overdraw { target, .. }
         | Command::Geometry { target, .. }
         | Command::Acceleration { target, .. }
         | Command::History { target, .. }

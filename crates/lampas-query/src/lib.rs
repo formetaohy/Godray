@@ -11,11 +11,13 @@ pub mod frame;
 pub mod geometry;
 pub mod history;
 pub mod memory;
+pub mod overdraw;
 pub mod overlap;
 pub mod pass_graph;
 pub mod reflection;
 pub mod sbt;
 mod serde_support;
+pub mod shader_interface;
 pub mod state_diff;
 pub mod statistics;
 pub mod sync;
@@ -47,10 +49,14 @@ pub use history::{
     QueryError, history,
 };
 pub use memory::{MemoryAllocation, MemoryPlacement, MemoryReport, MemoryResource, MemoryTotals};
+pub use overdraw::{
+    OverdrawDiagnostic, OverdrawEventReport, OverdrawPassReport, OverdrawReport, OverdrawView,
+};
 pub use pass_graph::{
     PassGraph, PassGraphEdge, PassGraphNode, UnusedTarget, UnusedTargets, pass_graph,
     pass_graph_dot, pass_graph_text, unused_targets, unused_text,
 };
+pub use shader_interface::{InterfaceFinding, dedupe_interface_findings, interface_findings};
 pub use state_diff::{
     StateDiffCategory, StateDiffCounts, StateDiffOptions, StateDiffReport, StateDifference,
     state_diff, state_diff_text, state_diff_with,

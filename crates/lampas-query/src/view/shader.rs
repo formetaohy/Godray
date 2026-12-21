@@ -50,6 +50,61 @@ pub struct EntryReflectionView {
     pub group_shared_limit: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_shared_bytes: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<StageIoColumnReflectionView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<StageIoColumnReflectionView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StageIoColumnReflectionView {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub component: Option<u32>,
+    #[serde(rename = "type")]
+    pub format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builtin: Option<String>,
+    pub components: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub array: Option<u32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub patch: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub per_primitive: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub flat: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_perspective: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub centroid: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sample: bool,
+}
+
+impl From<&crate::reflection::StageIoColumnReflection> for StageIoColumnReflectionView {
+    fn from(column: &crate::reflection::StageIoColumnReflection) -> Self {
+        Self {
+            name: column.name.clone(),
+            semantic: column.semantic.clone(),
+            location: column.location,
+            component: column.component,
+            format: column.format.clone(),
+            builtin: column.builtin.clone(),
+            components: column.components,
+            array: column.array,
+            patch: column.patch,
+            per_primitive: column.per_primitive,
+            flat: column.flat,
+            no_perspective: column.no_perspective,
+            centroid: column.centroid,
+            sample: column.sample,
+        }
+    }
 }
 
 impl From<&EntryReflection> for EntryReflectionView {
@@ -60,6 +115,8 @@ impl From<&EntryReflection> for EntryReflectionView {
             workgroup: entry.workgroup,
             group_shared_limit: entry.group_shared_limit,
             group_shared_bytes: entry.group_shared_bytes,
+            inputs: entry.inputs.iter().map(Into::into).collect(),
+            outputs: entry.outputs.iter().map(Into::into).collect(),
         }
     }
 }

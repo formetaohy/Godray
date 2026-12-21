@@ -34,6 +34,9 @@ pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<Sha
         let stage = mapped.name().to_owned();
         match search.reflect(&shader.bytecode, mapped) {
             Ok(Some(reflection)) => {
+                let io =
+                    lampas_shader::stageio::shader_io(&shader.bytecode, mapped).unwrap_or_default();
+                let (inputs, outputs) = crate::reflection::stage_io_columns(&io);
                 let mut bindings = Vec::new();
                 let mut used_buffers = std::collections::BTreeSet::new();
                 for binding in &reflection.bindings {
@@ -96,6 +99,8 @@ pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<Sha
                         workgroup: None,
                         group_shared_limit: None,
                         group_shared_bytes: None,
+                        inputs,
+                        outputs,
                     }],
                     bindings,
                     heap_bindings: Vec::new(),

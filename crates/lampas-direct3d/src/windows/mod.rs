@@ -97,6 +97,28 @@ pub fn instrumentation(
     backend::Backend::instrumentation(capture, frame, validate)
 }
 
+pub fn overdraw(
+    capture: &crate::file::Capture,
+    frame: u32,
+    event: u32,
+    width: u32,
+    height: u32,
+    validate: bool,
+) -> Result<lampas_model::OverdrawCoverage, crate::file::Error> {
+    backend::Backend::overdraw(capture, frame, event, width, height, validate)
+}
+
+pub fn overdraw_d3d11(
+    capture: &crate::d3d11::Capture,
+    frame: u32,
+    event: u32,
+    width: u32,
+    height: u32,
+    validate: bool,
+) -> Result<lampas_model::OverdrawCoverage, crate::file::Error> {
+    backend::Backend::overdraw_d3d11(capture, frame, event, width, height, validate)
+}
+
 pub fn profile(
     capture: &crate::file::Capture,
     frame: u32,

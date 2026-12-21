@@ -11,14 +11,16 @@ fn rank(stage: ShaderStage) -> Option<u8> {
         ShaderStage::Geometry => 3,
         ShaderStage::Task => 4,
         ShaderStage::Mesh => 5,
+        ShaderStage::Fragment => 6,
         _ => return None,
     })
 }
 
-pub(super) fn event_stages(
+fn collect_stages(
     capture: &lampas_frame::Capture,
     frame: &lampas_frame::Frame,
     event: u32,
+    fragment: bool,
 ) -> Vec<GeometryStageView> {
     let Some(entry) = frame
         .events
@@ -32,6 +34,9 @@ pub(super) fn event_stages(
         let Some(rank) = rank(active.stage) else {
             continue;
         };
+        if !fragment && rank > 5 {
+            continue;
+        }
         if stages.iter().any(|(existing, _)| *existing == rank) {
             continue;
         }
@@ -66,4 +71,20 @@ pub(super) fn event_stages(
     }
     stages.sort_by_key(|(rank, _)| *rank);
     stages.into_iter().map(|(_, view)| view).collect()
+}
+
+pub(super) fn event_stages(
+    capture: &lampas_frame::Capture,
+    frame: &lampas_frame::Frame,
+    event: u32,
+) -> Vec<GeometryStageView> {
+    collect_stages(capture, frame, event, false)
+}
+
+pub fn interface_stages(
+    capture: &lampas_frame::Capture,
+    frame: &lampas_frame::Frame,
+    event: u32,
+) -> Vec<GeometryStageView> {
+    collect_stages(capture, frame, event, true)
 }

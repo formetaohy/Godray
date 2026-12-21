@@ -23,6 +23,7 @@ mod init;
 mod launcher;
 mod metal;
 mod output;
+mod overdraw;
 mod replay_compare;
 mod replay_image;
 mod replay_target;

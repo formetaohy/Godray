@@ -53,6 +53,32 @@ impl Runtime for Backend {
         ))
     }
 
+    fn overdraw(
+        _capture: &Capture,
+        _frame: u32,
+        _event: u32,
+        _width: u32,
+        _height: u32,
+        _validate: bool,
+    ) -> Result<lampas_model::OverdrawCoverage, Error> {
+        Err(unavailable(
+            "Direct3D 12 overdraw is only available on Windows",
+        ))
+    }
+
+    fn overdraw_d3d11(
+        _capture: &D3d11Capture,
+        _frame: u32,
+        _event: u32,
+        _width: u32,
+        _height: u32,
+        _validate: bool,
+    ) -> Result<lampas_model::OverdrawCoverage, Error> {
+        Err(unavailable(
+            "Direct3D 11 overdraw is only available on Windows",
+        ))
+    }
+
     fn profile(
         _capture: &Capture,
         _frame: u32,

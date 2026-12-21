@@ -12,6 +12,7 @@ pub mod interface;
 pub mod ir;
 pub mod mesh;
 pub mod message;
+pub mod overdraw;
 mod print;
 pub mod tess;
 

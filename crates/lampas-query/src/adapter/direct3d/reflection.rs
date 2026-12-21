@@ -94,6 +94,7 @@ fn linalg_type(matrix: lampas_shader::dxil::linalg::MatrixType) -> TypeReflectio
 fn convert(
     label: String,
     stage: ShaderStage,
+    bytecode: &[u8],
     result: Result<Option<Reflection>, String>,
 ) -> ShaderReflection {
     let stage_name = stage.name();
@@ -106,6 +107,8 @@ fn convert(
                 .copied()
                 .map(linalg_type)
                 .collect();
+            let io = lampas_shader::stageio::shader_io(bytecode, stage).unwrap_or_default();
+            let (io_inputs, io_outputs) = crate::reflection::stage_io_columns(&io);
             let entries = if reflection.entries.is_empty() {
                 vec![EntryReflection {
                     stage: stage_name.to_owned(),
@@ -113,17 +116,28 @@ fn convert(
                     workgroup: None,
                     group_shared_limit: None,
                     group_shared_bytes: None,
+                    inputs: io_inputs,
+                    outputs: io_outputs,
                 }]
             } else {
                 reflection
                     .entries
                     .iter()
-                    .map(|entry| EntryReflection {
-                        stage: stage_name.to_owned(),
-                        name: entry.name.clone(),
-                        workgroup: entry.num_threads,
-                        group_shared_limit: entry.group_shared_limit,
-                        group_shared_bytes: entry.group_shared_bytes,
+                    .map(|entry| {
+                        let entry_name = (!entry.name.is_empty()).then_some(entry.name.as_str());
+                        let io =
+                            lampas_shader::stageio::shader_io_entry(bytecode, stage, entry_name)
+                                .unwrap_or_default();
+                        let (inputs, outputs) = crate::reflection::stage_io_columns(&io);
+                        EntryReflection {
+                            stage: stage_name.to_owned(),
+                            name: entry.name.clone(),
+                            workgroup: entry.num_threads,
+                            group_shared_limit: entry.group_shared_limit,
+                            group_shared_bytes: entry.group_shared_bytes,
+                            inputs,
+                            outputs,
+                        }
                     })
                     .collect()
             };
@@ -199,7 +213,12 @@ fn push_shader(
         return;
     }
     let label = format!("{owner}:{stage_name}");
-    let mut shader = convert(label, stage, reflect_bytecode(bytecode, stage, search));
+    let mut shader = convert(
+        label,
+        stage,
+        bytecode,
+        reflect_bytecode(bytecode, stage, search),
+    );
     shader.heap_bindings = heap_bindings(bytecode);
     shaders.push(shader);
 }
@@ -368,10 +387,10 @@ pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<Sha
 
 fn library_shader_reflection(
     label: String,
-    library: &[u8],
+    library_bytes: &[u8],
     search: &DebugSearch,
 ) -> ShaderReflection {
-    if library.is_empty() {
+    if library_bytes.is_empty() {
         return ShaderReflection {
             label,
             stage: Some("library".to_owned()),
@@ -386,7 +405,7 @@ fn library_shader_reflection(
             issue: Some("DXIL library is empty".to_owned()),
         };
     }
-    let result = search.library_reflection(library, ShaderStage::Compute);
+    let result = search.library_reflection(library_bytes, ShaderStage::Compute);
     match result {
         Ok(Some(library)) => {
             let entries = library
@@ -395,6 +414,7 @@ fn library_shader_reflection(
                 .filter(|function| function.shader_kind < 16)
                 .map(|function| {
                     let stage = function_stage_name(function.shader_kind);
+                    let shader_stage = function_stage(function.shader_kind);
                     let workgroup = match &function.extension {
                         Some(lampas_shader::dxil::rdat::StageExtension::Node(node)) => {
                             Some(node.num_threads())
@@ -436,12 +456,34 @@ fn library_shader_reflection(
                         .iter()
                         .find(|entry| entry.name == name || entry.name == function.name)
                         .and_then(|entry| entry.group_shared_limit);
+                    let (inputs, outputs) = match shader_stage {
+                        Some(stage) => {
+                            let mut io = lampas_shader::stageio::shader_io_entry(
+                                library_bytes,
+                                stage,
+                                Some(function.name.as_str()),
+                            )
+                            .unwrap_or_default();
+                            if io.inputs.is_empty() && io.outputs.is_empty() {
+                                io = lampas_shader::stageio::shader_io_entry(
+                                    library_bytes,
+                                    stage,
+                                    Some(name.as_str()),
+                                )
+                                .unwrap_or_default();
+                            }
+                            crate::reflection::stage_io_columns(&io)
+                        }
+                        None => (Vec::new(), Vec::new()),
+                    };
                     EntryReflection {
                         stage: stage.to_owned(),
                         name,
                         workgroup,
                         group_shared_limit,
                         group_shared_bytes,
+                        inputs,
+                        outputs,
                     }
                 })
                 .collect();
@@ -497,6 +539,27 @@ fn library_shader_reflection(
             issue: Some(error),
         },
     }
+}
+
+fn function_stage(kind: u32) -> Option<ShaderStage> {
+    Some(match kind {
+        0 => ShaderStage::Fragment,
+        1 => ShaderStage::Vertex,
+        2 => ShaderStage::Geometry,
+        3 => ShaderStage::TessellationControl,
+        4 => ShaderStage::TessellationEvaluation,
+        5 => ShaderStage::Compute,
+        7 => ShaderStage::RayGeneration,
+        8 => ShaderStage::Intersection,
+        9 => ShaderStage::AnyHit,
+        10 => ShaderStage::ClosestHit,
+        11 => ShaderStage::Miss,
+        12 => ShaderStage::Callable,
+        13 => ShaderStage::Mesh,
+        14 => ShaderStage::Task,
+        15 => ShaderStage::Node,
+        _ => return None,
+    })
 }
 
 fn function_stage_name(kind: u32) -> &'static str {

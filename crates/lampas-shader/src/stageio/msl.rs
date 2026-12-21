@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+﻿use std::collections::BTreeMap;
 
 use super::{StageColumn, StageIo, layout_format};
 use crate::error::{Error, Result};
@@ -21,6 +21,8 @@ fn builtin_of(name: &str) -> Option<String> {
             "clip_distance" => "ClipDistance",
             "cull_distance" => "CullDistance",
             "primitive_id" => "PrimitiveId",
+            "front_facing" => "FrontFacing",
+            "depth" | "depth(any)" => "Depth",
             "primitive_culled" => "CullPrimitive",
             "render_target_array_index" => "Layer",
             "viewport_array_index" => "ViewportIndex",
@@ -135,6 +137,30 @@ fn struct_columns(
         };
         let flat = attribute(&field.attributes, "flat").is_some()
             || field.type_tokens.iter().any(|token| token == "flat");
+        let no_perspective = field
+            .attributes
+            .iter()
+            .any(|attribute| attribute.name.contains("no_perspective"));
+        let centroid = field
+            .attributes
+            .iter()
+            .any(|attribute| attribute.name.contains("centroid"));
+        let sample = field.attributes.iter().any(|attribute| {
+            matches!(
+                attribute.name.as_str(),
+                "sample_perspective" | "sample_no_perspective"
+            )
+        });
+        let interpolation_known = flat
+            || no_perspective
+            || centroid
+            || sample
+            || field.attributes.iter().any(|attribute| {
+                matches!(
+                    attribute.name.as_str(),
+                    "center_perspective" | "center_no_perspective"
+                )
+            });
         columns.push(StageColumn {
             name: field.name.clone(),
             semantic: None,
@@ -147,6 +173,10 @@ fn struct_columns(
             patch: false,
             per_primitive: false,
             flat,
+            no_perspective,
+            centroid,
+            sample,
+            interpolation_known,
         });
     }
     columns
@@ -292,6 +322,10 @@ fn parameter_columns(source: &str, tokens: &[Token], param: &Param) -> Vec<Stage
         patch: false,
         per_primitive: false,
         flat: false,
+        no_perspective: false,
+        centroid: false,
+        sample: false,
+        interpolation_known: false,
     }]
 }
 
@@ -364,6 +398,10 @@ fn build_io(
                     patch: false,
                     per_primitive: false,
                     flat: false,
+                    no_perspective: false,
+                    centroid: false,
+                    sample: false,
+                    interpolation_known: false,
                 },
             )?;
         }

@@ -11,7 +11,7 @@ pub mod model;
 pub mod reflection;
 pub mod report;
 pub mod sbt;
-pub(crate) mod stageio;
+pub mod stageio;
 pub mod sync;
 pub mod texel;
 pub mod timing;
@@ -36,6 +36,7 @@ pub use report::{
     submissions_text, usage_dynamic, usage_text, usage_text_dynamic,
 };
 pub use sbt::sbt_text;
+pub use stageio::interface_stages;
 pub use sync::sync_report;
 pub use texel::texel_data;
 pub use timing::timing_text;

@@ -3,6 +3,7 @@ pub mod access_trace;
 pub mod counts;
 pub mod meshshading;
 pub mod message;
+pub mod overdraw;
 pub(crate) mod preprocess;
 mod ty;
 
@@ -1067,6 +1068,43 @@ pub(crate) fn param_has<'a>(param: &'a Param, name: &str) -> Option<&'a Attribut
 
 pub(crate) fn param_expression(param: &Param) -> String {
     param.name.clone()
+}
+
+pub(crate) fn fragment_position(
+    source: &str,
+    tokens: &[Token],
+    params: &[Param],
+    structs: &BTreeMap<String, StructDef>,
+) -> Option<String> {
+    for param in params {
+        if param_has(param, "position").is_some() {
+            return Some(param.name.clone());
+        }
+        if param_has(param, "stage_in").is_some() {
+            let type_name = param
+                .type_indices
+                .iter()
+                .rev()
+                .filter_map(|index| {
+                    let token = tokens[*index];
+                    (token.kind == TokenKind::Ident && !is_qualifier(token.text(source)))
+                        .then(|| token.text(source))
+                })
+                .find(|name| *name != "metal");
+            if let Some(type_name) = type_name
+                && let Some(definition) = structs.get(type_name)
+                && let Some(field) = definition.fields.iter().find(|entry| {
+                    entry
+                        .attributes
+                        .iter()
+                        .any(|attribute| attribute.name == "position")
+                })
+            {
+                return Some(format!("{}.{}", param.name, field.name));
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn parse_builtin_components(source: &str, tokens: &[Token], param: &Param) -> u32 {

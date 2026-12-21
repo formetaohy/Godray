@@ -5466,7 +5466,7 @@ impl Replay {
         capture: &file::Capture,
         plan: &crate::instrumentation::InstrumentationPlan,
     ) -> Result<(), file::Error> {
-        let length = usize::try_from(plan.layout.buffer_bytes()).map_err(|_| {
+        let length = usize::try_from(plan.buffer_bytes).map_err(|_| {
             metal("Metal shader instrumentation buffer size exceeds addressable memory")
         })?;
         self.prepare_probe(

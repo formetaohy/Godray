@@ -1,4 +1,4 @@
-use super::{StageColumn, StageIo, vector_format};
+﻿use super::{StageColumn, StageIo, vector_format};
 use crate::dxil::rdat::{RuntimeData, SignatureElement, StageExtension};
 use crate::dxil::reflect::parse_runtime_data;
 use crate::error::Result;
@@ -83,6 +83,10 @@ fn push_elements(
                     patch,
                     per_primitive,
                     flat: false,
+                    no_perspective: false,
+                    centroid: false,
+                    sample: false,
+                    interpolation_known: false,
                 },
             )?;
         }

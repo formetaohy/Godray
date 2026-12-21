@@ -11196,6 +11196,37 @@ pub fn shader_trace_scope(
     d3d_trace::conclude_trace(&plan, &bytes)
 }
 
+pub fn shader_overdraw(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    width: u32,
+    height: u32,
+    validate: bool,
+) -> Result<lampas_model::OverdrawCoverage, Error> {
+    let plan = d3d_trace::plan_overdraw(capture, frame, event, width, height)?;
+    let frame_ref = capture.check_replayable(frame)?;
+    let mut state = ReplayState::create(capture, frame, validate)?;
+    initialize_frame_state(&mut state, capture, frame)?;
+    prepare_trace(&mut state, capture, &plan)?;
+    upload_start(&mut state, capture, frame)?;
+    run_commands_until(&mut state, capture, frame, frame_ref, Some(event), None)?;
+    let bytes = read_trace(&mut state)?;
+    if let Some(info) = &state.info_queue {
+        let report = collect_validation(info)?;
+        if report.errors > 0 {
+            return Err(Error::Windows(format!(
+                "Direct3D 12 overdraw raised {} validation error(s): {}",
+                report.errors,
+                report.messages.join("\n")
+            )));
+        }
+    }
+    let counts = lampas_shader::overdraw::decode(width, height, &bytes)
+        .map_err(|error| Error::Windows(format!("Direct3D 12 overdraw decoding: {error}")))?;
+    Ok(lampas_model::OverdrawCoverage::new(width, height, counts))
+}
+
 pub fn shader_instrumentation(
     capture: &Capture,
     frame: u32,

@@ -36,6 +36,24 @@ pub trait Runtime {
         validate: bool,
     ) -> Result<InstrumentationReport, Error>;
 
+    fn overdraw(
+        capture: &Capture,
+        frame: u32,
+        event: u32,
+        width: u32,
+        height: u32,
+        validate: bool,
+    ) -> Result<lampas_model::OverdrawCoverage, Error>;
+
+    fn overdraw_d3d11(
+        capture: &D3d11Capture,
+        frame: u32,
+        event: u32,
+        width: u32,
+        height: u32,
+        validate: bool,
+    ) -> Result<lampas_model::OverdrawCoverage, Error>;
+
     fn profile(
         capture: &Capture,
         frame: u32,

@@ -98,6 +98,23 @@ fn convert(
             bindings.sort_by(|left, right| {
                 (left.set, left.binding, &left.name).cmp(&(right.set, right.binding, &right.name))
             });
+            let io = if library.source {
+                std::str::from_utf8(&library.data)
+                    .ok()
+                    .and_then(|source| {
+                        let options = lampas_metal::msl_compile_options(library);
+                        lampas_shader::stageio::msl(source, &function.name, &options)
+                            .ok()
+                            .flatten()
+                    })
+                    .unwrap_or_default()
+            } else {
+                lampas_shader::stageio::metallib(&library.data, &function.name)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+            };
+            let (inputs, outputs) = crate::reflection::stage_io_columns(&io);
             ShaderReflection {
                 label,
                 stage: Some(stage.clone()),
@@ -108,6 +125,8 @@ fn convert(
                     workgroup: None,
                     group_shared_limit: None,
                     group_shared_bytes: None,
+                    inputs,
+                    outputs,
                 }],
                 bindings,
                 heap_bindings: Vec::new(),

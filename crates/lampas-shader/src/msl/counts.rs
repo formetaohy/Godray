@@ -241,7 +241,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn reserved_buffers(params: &[Param]) -> BTreeSet<u32> {
+pub(super) fn reserved_buffers(params: &[Param]) -> BTreeSet<u32> {
     let mut used = BTreeSet::new();
     for param in params {
         for attribute in &param.attributes {

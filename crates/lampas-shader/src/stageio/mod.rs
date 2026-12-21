@@ -28,6 +28,10 @@ pub struct StageColumn {
     pub patch: bool,
     pub per_primitive: bool,
     pub flat: bool,
+    pub no_perspective: bool,
+    pub centroid: bool,
+    pub sample: bool,
+    pub interpolation_known: bool,
 }
 
 impl StageColumn {

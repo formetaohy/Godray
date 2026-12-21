@@ -1,4 +1,4 @@
-use super::{StageColumn, StageIo, vector_format};
+﻿use super::{StageColumn, StageIo, vector_format};
 use crate::error::Result;
 use crate::interface::ScalarKind;
 use crate::reflect::ShaderStage;
@@ -14,7 +14,16 @@ fn parameter_builtin(system_value: u32) -> Option<String> {
             6 => "VertexId",
             7 => "PrimitiveId",
             8 => "InstanceId",
-            9 => "Depth",
+            9 => "IsFrontFace",
+            10 => "SampleIndex",
+            11 => "FinalQuadEdgeTessFactor",
+            12 => "FinalQuadInteriorTessFactor",
+            13 => "FinalTriangleEdgeTessFactor",
+            14 => "FinalTriangleInteriorTessFactor",
+            65 => "Depth",
+            66 => "Coverage",
+            67 => "DepthGreaterEqual",
+            68 => "DepthLessEqual",
             _ => return None,
         }
         .to_owned(),
@@ -80,6 +89,10 @@ pub(crate) fn columns(
                 patch: false,
                 per_primitive: false,
                 flat: false,
+                no_perspective: false,
+                centroid: false,
+                sample: false,
+                interpolation_known: false,
             },
         )?;
     }

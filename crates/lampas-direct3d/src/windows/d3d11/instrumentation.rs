@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use lampas_model::OverdrawCoverage;
 use lampas_model::direct3d11 as md;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_QUERY_DATA_PIPELINE_STATISTICS, D3D11_QUERY_PIPELINE_STATISTICS, ID3D11Device,
@@ -105,6 +106,77 @@ pub fn instrumentation(
         events,
         validation,
     })
+}
+
+pub fn overdraw(
+    capture: &crate::d3d11::Capture,
+    frame: u32,
+    event: u32,
+    width: u32,
+    height: u32,
+    validate: bool,
+) -> Result<OverdrawCoverage, Error> {
+    let frame_entry = capture.check_replayable(frame)?;
+    let (shader_id, shader) = resolve_stage_shader(
+        capture,
+        frame,
+        event,
+        md::ShaderStage::Pixel,
+        "Direct3D 11 overdraw",
+    )?;
+    let instrumented =
+        lampas_shader::dxbc::overdraw::instrument(&shader.bytecode, width, height, 0).map_err(
+            |error| windows_error(format!("Direct3D 11 overdraw instrumentation: {error}")),
+        )?;
+    let buffer_bytes = usize::try_from(instrumented.buffer_bytes)
+        .map_err(|_| windows_error("Direct3D 11 overdraw buffer size exceeds this host"))?;
+    let mut scene = Scene::new(capture, validate)?;
+    scene.apply_initial_tile_mappings(capture, frame)?;
+    scene.upload_start(capture, frame)?;
+    let linkage = match shader.class_linkage {
+        Some(id) => Some(scene.class_linkage(id)?),
+        None => None,
+    };
+    let alternate = create_instrumented_shader(
+        &scene.device,
+        shader,
+        &instrumented.bytecode,
+        linkage.as_ref(),
+    )?;
+    let initial = vec![0u8; buffer_bytes];
+    let buffer = create_probe_buffer(&scene.device, &initial)?;
+    scene.probe = Some(SceneProbe {
+        stage: md::ShaderStage::Pixel,
+        shader: shader_id,
+        alternate: alternate.raw(),
+        uav: buffer.uav.clone(),
+        slot: instrumented.uav_slot,
+        event: event as usize,
+    });
+    let context = scene.context.clone();
+    scene.execute_commands(
+        capture,
+        &context,
+        &frame_entry.commands,
+        None,
+        Some(event as usize),
+        None,
+    )?;
+    flush_context(&context);
+    let bytes = read_probe_buffer(&context, &buffer)?;
+    drop(alternate);
+    if let Some(report) = scene.validation()
+        && report.errors > 0
+    {
+        return Err(windows_error(format!(
+            "Direct3D 11 overdraw raised {} validation error(s): {}",
+            report.errors,
+            report.messages.join("\n")
+        )));
+    }
+    let counts = lampas_shader::overdraw::decode(width, height, &bytes)
+        .map_err(|error| windows_error(format!("Direct3D 11 overdraw decoding: {error}")))?;
+    Ok(OverdrawCoverage::new(width, height, counts))
 }
 
 pub fn shader_instrumentation(

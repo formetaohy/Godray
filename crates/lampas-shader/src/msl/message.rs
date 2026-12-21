@@ -10,7 +10,7 @@ use crate::trace::{ScalarKind, TraceStage};
 
 use super::{
     Token, TokenKind, choose_buffer_index, collect_structs, find_function, find_matching,
-    is_qualifier, lex, param_has, parse_builtin_components,
+    fragment_position, lex, param_has, parse_builtin_components,
 };
 
 const METHOD_NAMES: [&str; 6] = [
@@ -746,38 +746,7 @@ pub fn instrument(
             InvocationCode::Vertex { vertex, instance }
         }
         TraceStage::Fragment => {
-            let mut position = None;
-            for param in &found.params {
-                if param_has(param, "position").is_some() {
-                    position = Some(param.name.clone());
-                    break;
-                }
-                if param_has(param, "stage_in").is_some() {
-                    let type_name = param
-                        .type_indices
-                        .iter()
-                        .rev()
-                        .filter_map(|index| {
-                            let token = tokens[*index];
-                            (token.kind == TokenKind::Ident && !is_qualifier(token.text(source)))
-                                .then(|| token.text(source))
-                        })
-                        .find(|name| *name != "metal");
-                    if let Some(type_name) = type_name
-                        && let Some(definition) = structs.get(type_name)
-                        && let Some(field) = definition.fields.iter().find(|entry| {
-                            entry
-                                .attributes
-                                .iter()
-                                .any(|attribute| attribute.name == "position")
-                        })
-                    {
-                        position = Some(format!("{}.{}", param.name, field.name));
-                        break;
-                    }
-                }
-            }
-            let position = match position {
+            let position = match fragment_position(source, &tokens, &found.params, &structs) {
                 Some(position) => position,
                 None => {
                     let name = "__lampas_message_position".to_owned();

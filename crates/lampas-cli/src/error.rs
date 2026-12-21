@@ -28,6 +28,8 @@ pub enum Error {
     Direct3D11Unsupported { command: &'static str },
     #[error("replay raised {count} Metal validation error(s):\n{messages}")]
     MetalValidation { count: usize, messages: String },
+    #[error("overdraw: {0}")]
+    Overdraw(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]

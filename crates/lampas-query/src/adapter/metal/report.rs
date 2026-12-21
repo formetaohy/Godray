@@ -2773,6 +2773,61 @@ fn geometry_stages(
     stages
 }
 
+pub fn interface_stages(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+) -> Vec<crate::view::GeometryStageView> {
+    let Ok((state, _)) = metal_state(capture, frame, event) else {
+        return Vec::new();
+    };
+    let Some(pipeline_id) = state.render_pipeline else {
+        return Vec::new();
+    };
+    let Some(pipeline) = capture.render_pipelines.get(&pipeline_id) else {
+        return Vec::new();
+    };
+    let mut stages = Vec::new();
+    let fragment = match pipeline {
+        md::RenderPipelineDesc::Vertex(desc) => desc.fragment_function,
+        md::RenderPipelineDesc::Mesh(desc) => desc.fragment_function,
+        md::RenderPipelineDesc::Tile(_) => None,
+    };
+    if let md::RenderPipelineDesc::Vertex(desc) = pipeline
+        && let Some(view) = function_stage_io(
+            capture,
+            desc.vertex_function,
+            lampas_shader::reflect::ShaderStage::Vertex,
+        )
+    {
+        stages.push(view);
+    }
+    if let md::RenderPipelineDesc::Mesh(desc) = pipeline {
+        if let Some(object) = desc.object_function
+            && let Some(view) =
+                function_stage_io(capture, object, lampas_shader::reflect::ShaderStage::Object)
+        {
+            stages.push(view);
+        }
+        if let Some(mesh) = desc.mesh_function
+            && let Some(view) =
+                function_stage_io(capture, mesh, lampas_shader::reflect::ShaderStage::Mesh)
+        {
+            stages.push(view);
+        }
+    }
+    if let Some(fragment) = fragment
+        && let Some(view) = function_stage_io(
+            capture,
+            fragment,
+            lampas_shader::reflect::ShaderStage::Fragment,
+        )
+    {
+        stages.push(view);
+    }
+    stages
+}
+
 fn export_tess_obj_text(
     capture: &Capture,
     frame: u32,

@@ -174,16 +174,27 @@ fn convert_type(ty: &lampas_shader::ReflectedType) -> TypeReflection {
     }
 }
 
-pub(crate) fn convert_reflection(label: String, reflection: Reflection) -> ShaderReflection {
+pub(crate) fn convert_reflection(
+    label: String,
+    reflection: Reflection,
+    words: &[u32],
+) -> ShaderReflection {
     let entries: Vec<EntryReflection> = reflection
         .entry_points
         .iter()
-        .map(|entry| EntryReflection {
-            stage: entry.stage.name().to_owned(),
-            name: entry.name.clone(),
-            workgroup: (entry.workgroup_size != [0, 0, 0]).then_some(entry.workgroup_size),
-            group_shared_limit: None,
-            group_shared_bytes: None,
+        .map(|entry| {
+            let io = lampas_shader::stageio::spirv(words, entry.stage, Some(&entry.name))
+                .unwrap_or_default();
+            let (inputs, outputs) = crate::reflection::stage_io_columns(&io);
+            EntryReflection {
+                stage: entry.stage.name().to_owned(),
+                name: entry.name.clone(),
+                workgroup: (entry.workgroup_size != [0, 0, 0]).then_some(entry.workgroup_size),
+                group_shared_limit: None,
+                group_shared_bytes: None,
+                inputs,
+                outputs,
+            }
         })
         .collect();
     let stage = (entries.len() == 1).then(|| entries[0].stage.clone());
@@ -259,15 +270,16 @@ pub(crate) fn convert_reflection(label: String, reflection: Reflection) -> Shade
 pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
     let mut shaders = Vec::new();
     for entry in capture.objects.iter() {
-        let (label, result) = match &entry.object {
+        let (label, words, result) = match &entry.object {
             Object::Shader(shader) => (
                 format!("shader:{}", entry.id.raw()),
+                (!shader.code.is_empty()).then(|| shader.code.clone()),
                 Reflection::parse(&shader.code),
             ),
             Object::ShaderObject(object) => {
                 let label = format!("shaderObject:{}", entry.id.raw());
                 match words_of_object(object) {
-                    Some(words) => (label, Reflection::parse(&words)),
+                    Some(words) => (label, Some(words.clone()), Reflection::parse(&words)),
                     None => {
                         shaders.push(ShaderReflection {
                             label,
@@ -289,7 +301,10 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
             _ => continue,
         };
         match result {
-            Ok(reflection) => shaders.push(convert_reflection(label, reflection)),
+            Ok(reflection) => {
+                let words = words.unwrap_or_default();
+                shaders.push(convert_reflection(label, reflection, &words));
+            }
             Err(error) => shaders.push(ShaderReflection {
                 label,
                 stage: None,

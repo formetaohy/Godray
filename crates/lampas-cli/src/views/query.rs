@@ -253,6 +253,21 @@ pub(crate) fn audit_report(
             let query = lampas_query::adapter::vulkan::query_frame(&data, &model);
             let graph = lampas_query::pass_graph(&query, &passes);
             let capabilities = lampas_query::adapter::vulkan::capability_risks(&data);
+            let interfaces = lampas_query::dedupe_interface_findings(
+                query
+                    .events
+                    .iter()
+                    .filter(|event| event.kind == lampas_query::EventKind::Draw)
+                    .flat_map(|event| {
+                        lampas_query::interface_findings(
+                            event.id,
+                            &lampas_query::adapter::vulkan::interface_stages(
+                                &data, &model, event.id,
+                            ),
+                        )
+                    })
+                    .collect(),
+            );
 
             Ok(lampas_query::audit_report(
                 index,
@@ -264,6 +279,7 @@ pub(crate) fn audit_report(
                     blockers: &data.blockers,
                     frame_warnings: &model.warnings,
                     capabilities: &capabilities,
+                    interfaces: &interfaces,
                 },
             ))
         }
@@ -277,6 +293,21 @@ pub(crate) fn audit_report(
             let query = lampas_query::adapter::direct3d::query_frame(&data, index);
             let graph = lampas_query::pass_graph(&query, &passes);
             let capabilities = lampas_query::adapter::direct3d::capability_risks(&data);
+            let interfaces = lampas_query::dedupe_interface_findings(
+                query
+                    .events
+                    .iter()
+                    .filter(|event| event.kind == lampas_query::EventKind::Draw)
+                    .flat_map(|event| {
+                        lampas_query::interface_findings(
+                            event.id,
+                            &lampas_query::adapter::direct3d::interface_stages(
+                                &data, index, event.id,
+                            ),
+                        )
+                    })
+                    .collect(),
+            );
             Ok(lampas_query::audit_report(
                 index,
                 lampas_query::AuditInput {
@@ -287,6 +318,7 @@ pub(crate) fn audit_report(
                     blockers: &data.blockers,
                     frame_warnings: &[],
                     capabilities: &capabilities,
+                    interfaces: &interfaces,
                 },
             ))
         }
@@ -300,6 +332,21 @@ pub(crate) fn audit_report(
             let query = lampas_query::adapter::direct3d11::query_frame(&data, index);
             let graph = lampas_query::pass_graph(&query, &passes);
             let capabilities = lampas_query::adapter::direct3d11::capability_risks(&data);
+            let interfaces = lampas_query::dedupe_interface_findings(
+                query
+                    .events
+                    .iter()
+                    .filter(|event| event.kind == lampas_query::EventKind::Draw)
+                    .flat_map(|event| {
+                        lampas_query::interface_findings(
+                            event.id,
+                            &lampas_query::adapter::direct3d11::interface_stages(
+                                &data, index, event.id,
+                            ),
+                        )
+                    })
+                    .collect(),
+            );
             Ok(lampas_query::audit_report(
                 index,
                 lampas_query::AuditInput {
@@ -310,6 +357,7 @@ pub(crate) fn audit_report(
                     blockers: &data.blockers,
                     frame_warnings: &[],
                     capabilities: &capabilities,
+                    interfaces: &interfaces,
                 },
             ))
         }
@@ -323,6 +371,19 @@ pub(crate) fn audit_report(
             let query = lampas_query::adapter::metal::query_frame(&data, index);
             let graph = lampas_query::pass_graph(&query, &passes);
             let capabilities = lampas_query::adapter::metal::capability_risks(&data);
+            let interfaces = lampas_query::dedupe_interface_findings(
+                query
+                    .events
+                    .iter()
+                    .filter(|event| event.kind == lampas_query::EventKind::Draw)
+                    .flat_map(|event| {
+                        lampas_query::interface_findings(
+                            event.id,
+                            &lampas_query::adapter::metal::interface_stages(&data, index, event.id),
+                        )
+                    })
+                    .collect(),
+            );
             Ok(lampas_query::audit_report(
                 index,
                 lampas_query::AuditInput {
@@ -333,6 +394,7 @@ pub(crate) fn audit_report(
                     blockers: &data.blockers,
                     frame_warnings: &[],
                     capabilities: &capabilities,
+                    interfaces: &interfaces,
                 },
             ))
         }

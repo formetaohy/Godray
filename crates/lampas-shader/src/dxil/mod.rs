@@ -9,6 +9,7 @@ pub mod message;
 pub mod metadata;
 pub mod module;
 pub mod msout;
+pub mod overdraw;
 pub mod pdb;
 pub mod psv;
 pub mod rdat;

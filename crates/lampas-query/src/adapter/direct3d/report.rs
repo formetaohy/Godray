@@ -1531,15 +1531,16 @@ fn geometry_stage_rank(stage: lampas_shader::reflect::ShaderStage) -> Option<u8>
         lampas_shader::reflect::ShaderStage::Geometry => 3,
         lampas_shader::reflect::ShaderStage::Task => 4,
         lampas_shader::reflect::ShaderStage::Mesh => 5,
+        lampas_shader::reflect::ShaderStage::Fragment => 6,
         _ => return None,
     })
 }
 
-fn geometry_stages(
+fn stages(
     capture: &Capture,
     frame: u32,
     event: u32,
-) -> Vec<crate::view::GeometryStageView> {
+) -> Vec<(u8, lampas_shader::reflect::ShaderStage, String, Vec<u8>)> {
     let Ok(state) = d3d12_state(capture, frame, event) else {
         return Vec::new();
     };
@@ -1575,6 +1576,12 @@ fn geometry_stages(
     }
     stages.sort_by_key(|(rank, _, _, _)| *rank);
     stages
+}
+
+fn stage_views(
+    stages: Vec<(u8, lampas_shader::reflect::ShaderStage, String, Vec<u8>)>,
+) -> Vec<crate::view::GeometryStageView> {
+    stages
         .into_iter()
         .map(|(_, stage, entry, code)| {
             let io = lampas_shader::stageio::shader_io_entry(
@@ -1586,6 +1593,24 @@ fn geometry_stages(
             crate::view::GeometryStageView::of(stage, (!entry.is_empty()).then_some(entry), io)
         })
         .collect()
+}
+
+fn geometry_stages(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+) -> Vec<crate::view::GeometryStageView> {
+    let mut collected = stages(capture, frame, event);
+    collected.retain(|(rank, _, _, _)| *rank <= 5);
+    stage_views(collected)
+}
+
+pub fn interface_stages(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+) -> Vec<crate::view::GeometryStageView> {
+    stage_views(stages(capture, frame, event))
 }
 
 #[cfg(windows)]

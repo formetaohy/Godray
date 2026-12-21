@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+﻿use std::collections::{HashMap, HashSet};
 
 use rspirv::dr::Operand;
 use rspirv::spirv::{BuiltIn, Decoration, ExecutionModel, Op, StorageClass};
@@ -14,6 +14,9 @@ struct Flags {
     patch: bool,
     per_primitive: bool,
     flat: bool,
+    no_perspective: bool,
+    centroid: bool,
+    sample: bool,
 }
 
 struct Context<'a> {
@@ -126,6 +129,24 @@ fn emit_columns(
                         || context
                             .decorations
                             .member_has(type_id, member_index, Decoration::Flat),
+                    no_perspective: flags.no_perspective
+                        || context.decorations.member_has(
+                            type_id,
+                            member_index,
+                            Decoration::NoPerspective,
+                        ),
+                    centroid: flags.centroid
+                        || context.decorations.member_has(
+                            type_id,
+                            member_index,
+                            Decoration::Centroid,
+                        ),
+                    sample: flags.sample
+                        || context.decorations.member_has(
+                            type_id,
+                            member_index,
+                            Decoration::Sample,
+                        ),
                 };
                 emit_columns(
                     columns,
@@ -190,6 +211,10 @@ fn emit_columns(
                     patch: flags.patch,
                     per_primitive: flags.per_primitive,
                     flat: flags.flat,
+                    no_perspective: flags.no_perspective,
+                    centroid: flags.centroid,
+                    sample: flags.sample,
+                    interpolation_known: true,
                 },
             )
         }
@@ -331,6 +356,9 @@ pub fn spirv(words: &[u32], stage: ShaderStage, entry_point: Option<&str>) -> Re
             patch: decorations.has(result_id, Decoration::Patch),
             per_primitive: decorations.has(result_id, Decoration::PerPrimitiveEXT),
             flat: decorations.has(result_id, Decoration::Flat),
+            no_perspective: decorations.has(result_id, Decoration::NoPerspective),
+            centroid: decorations.has(result_id, Decoration::Centroid),
+            sample: decorations.has(result_id, Decoration::Sample),
         };
         let base_name = if is_payload {
             names

@@ -7,6 +7,7 @@ use serde::Serialize;
 use crate::adapter::format::quote;
 use crate::diagnostics::DiagnosticsView;
 use crate::pass_graph::UnusedTarget;
+use crate::shader_interface::InterfaceFinding;
 use crate::sync::SyncReport;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -147,6 +148,7 @@ pub struct AuditInput<'a> {
     pub blockers: &'a [String],
     pub frame_warnings: &'a [String],
     pub capabilities: &'a [CapabilityDiagnostic],
+    pub interfaces: &'a [InterfaceFinding],
 }
 
 fn diagnostic_severity(name: &str) -> AuditSeverity {
@@ -284,6 +286,20 @@ pub fn audit_report(frame: u32, input: AuditInput<'_>) -> AuditReport {
                 (!target.name.is_empty()).then(|| target.name.clone()),
             ),
         );
+    }
+    for finding in input.interfaces {
+        let severity = match finding.code {
+            "type-mismatch" | "interpolation-mismatch" => AuditSeverity::Error,
+            "missing-output" => AuditSeverity::Warning,
+            _ => AuditSeverity::Info,
+        };
+        findings.push(AuditFinding::new(
+            severity,
+            "shader-interface",
+            Some(finding.event),
+            finding.code,
+            format!("{}: {}", finding.key, finding.message),
+        ));
     }
     findings.sort_by(finding_order);
     let mut counts = AuditCounts::default();

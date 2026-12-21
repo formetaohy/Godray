@@ -733,6 +733,10 @@ enum PlanMode {
     Access {
         capacity: u32,
     },
+    Overdraw {
+        width: u32,
+        height: u32,
+    },
 }
 
 impl PlanMode {
@@ -742,13 +746,14 @@ impl PlanMode {
             Self::Counts => "shader instrumentation",
             Self::Messages { .. } => "shader messages",
             Self::Access { .. } => "dynamic access trace",
+            Self::Overdraw { .. } => "overdraw",
         }
     }
 
     fn parameters(self) -> (Option<TraceScope>, u32) {
         match self {
             Self::Trace { scope, capacity } => (Some(scope), capacity),
-            Self::Counts => (None, 0),
+            Self::Counts | Self::Overdraw { .. } => (None, 0),
             Self::Messages { capacity, .. } | Self::Access { capacity } => (None, capacity),
         }
     }
@@ -759,6 +764,7 @@ impl PlanMode {
             Self::Counts => "Direct3D 12 shader instrumentation",
             Self::Messages { .. } => "Direct3D 12 shader messages instrumentation",
             Self::Access { .. } => "Direct3D 12 dynamic access instrumentation",
+            Self::Overdraw { .. } => "Direct3D 12 overdraw instrumentation",
         }
     }
 }
@@ -1502,6 +1508,33 @@ fn prepare_state_object_data(
                 },
             )
         }
+        PlanMode::Overdraw { width, height } => {
+            let instrumented = lampas_shader::dxil::overdraw::instrument_library(
+                &ir,
+                &context.candidate.original_name,
+                stage,
+                width,
+                height,
+                context.occupied_uav_slots,
+            )
+            .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
+            (
+                instrumented.ir,
+                instrumented.uav_slot,
+                TracedShader {
+                    bytecode: Vec::new(),
+                    points: Vec::new(),
+                    message_sites: Vec::new(),
+                    uav_slot: instrumented.uav_slot,
+                    buffer_bytes: instrumented.buffer_bytes,
+                    counter_offset: None,
+                    counts: None,
+                    access_sites: 0,
+                    access_unresolved: false,
+                    zero_initialized: true,
+                },
+            )
+        }
     };
     let assembled = super::dxc::assemble_container(&instrumented_ir).map_err(windows_error)?;
     let finalized = finalize_state_object_patches(&context, assembled, uav_slot)?;
@@ -1823,6 +1856,33 @@ fn instrument_pipeline_shader(
                     zero_initialized: true,
                 })
             }
+            PlanMode::Overdraw { width, height } => {
+                if stage != TraceStage::Fragment {
+                    return Err(windows_error(format!(
+                        "{}: overdraw requires a pixel shader",
+                        mode.error_prefix()
+                    )));
+                }
+                let instrumented =
+                    lampas_shader::dxil::overdraw::instrument(&ir, width, height, occupied)
+                        .map_err(|error| {
+                            windows_error(format!("{}: {error}", mode.error_prefix()))
+                        })?;
+                let assembled =
+                    super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
+                Ok(TracedShader {
+                    bytecode: assembled,
+                    points: Vec::new(),
+                    message_sites: Vec::new(),
+                    uav_slot: instrumented.uav_slot,
+                    buffer_bytes: instrumented.buffer_bytes,
+                    counter_offset: None,
+                    counts: None,
+                    access_sites: 0,
+                    access_unresolved: false,
+                    zero_initialized: true,
+                })
+            }
             PlanMode::Access { capacity } => {
                 let instrumented = lampas_shader::dxil::access_trace::instrument(
                     &ir, stage, capacity, occupied,
@@ -1939,6 +1999,31 @@ fn instrument_pipeline_shader(
                     zero_initialized: true,
                 })
             }
+            PlanMode::Overdraw { width, height } => {
+                if stage != TraceStage::Fragment {
+                    return Err(windows_error(format!(
+                        "{}: overdraw requires a pixel shader",
+                        mode.error_prefix()
+                    )));
+                }
+                let instrumented =
+                    lampas_shader::dxbc::overdraw::instrument(bytecode, width, height, occupied)
+                        .map_err(|error| {
+                            windows_error(format!("{}: {error}", mode.error_prefix()))
+                        })?;
+                Ok(TracedShader {
+                    bytecode: instrumented.bytecode,
+                    points: Vec::new(),
+                    message_sites: Vec::new(),
+                    uav_slot: instrumented.uav_slot,
+                    buffer_bytes: instrumented.buffer_bytes,
+                    counter_offset: None,
+                    counts: None,
+                    access_sites: 0,
+                    access_unresolved: false,
+                    zero_initialized: true,
+                })
+            }
             PlanMode::Access { .. } => Err(windows_error(
                 "Direct3D 12 dynamic access tracing requires DXIL shader bytecode",
             )),
@@ -1973,6 +2058,30 @@ pub(super) fn plan_counts(
     export: Option<&str>,
 ) -> Result<TracePlan, Error> {
     plan_instrumented(capture, frame, event, stage, export, PlanMode::Counts)
+}
+
+pub(super) fn plan_overdraw(
+    capture: &crate::file::Capture,
+    frame: u32,
+    event: u32,
+    width: u32,
+    height: u32,
+) -> Result<TracePlan, Error> {
+    validate_overdraw_buffer(width, height)?;
+    plan_instrumented(
+        capture,
+        frame,
+        event,
+        TraceStage::Fragment,
+        None,
+        PlanMode::Overdraw { width, height },
+    )
+}
+
+fn validate_overdraw_buffer(width: u32, height: u32) -> Result<(), Error> {
+    lampas_shader::overdraw::buffer_bytes(width, height)
+        .map(|_| ())
+        .map_err(|error| windows_error(format!("Direct3D 12 overdraw buffer: {error}")))
 }
 
 pub(super) struct AccessTarget {

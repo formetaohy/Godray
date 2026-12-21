@@ -5,12 +5,68 @@ use lampas_shader::LayoutType;
 use crate::adapter::format::quote;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageIoColumnReflection {
+    pub name: String,
+    pub semantic: Option<String>,
+    pub location: Option<u32>,
+    pub component: Option<u32>,
+    pub format: String,
+    pub builtin: Option<String>,
+    pub components: u8,
+    pub array: Option<u32>,
+    pub patch: bool,
+    pub per_primitive: bool,
+    pub flat: bool,
+    pub no_perspective: bool,
+    pub centroid: bool,
+    pub sample: bool,
+}
+
+impl From<&lampas_shader::stageio::StageColumn> for StageIoColumnReflection {
+    fn from(column: &lampas_shader::stageio::StageColumn) -> Self {
+        Self {
+            name: column.name.clone(),
+            semantic: column.semantic.clone(),
+            location: column.location,
+            component: column.component,
+            format: column.format.clone(),
+            builtin: column.builtin.clone(),
+            components: column.components,
+            array: column.array,
+            patch: column.patch,
+            per_primitive: column.per_primitive,
+            flat: column.flat,
+            no_perspective: column.no_perspective,
+            centroid: column.centroid,
+            sample: column.sample,
+        }
+    }
+}
+
+pub fn stage_io_columns(
+    io: &lampas_shader::stageio::StageIo,
+) -> (Vec<StageIoColumnReflection>, Vec<StageIoColumnReflection>) {
+    (
+        io.inputs
+            .iter()
+            .map(StageIoColumnReflection::from)
+            .collect(),
+        io.outputs
+            .iter()
+            .map(StageIoColumnReflection::from)
+            .collect(),
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntryReflection {
     pub stage: String,
     pub name: String,
     pub workgroup: Option<[u32; 3]>,
     pub group_shared_limit: Option<u32>,
     pub group_shared_bytes: Option<u32>,
+    pub inputs: Vec<StageIoColumnReflection>,
+    pub outputs: Vec<StageIoColumnReflection>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -168,6 +224,59 @@ pub fn reflection_text(shaders: &[ShaderReflection]) -> String {
                 let _ = write!(out, " groupSharedBytes={bytes}");
             }
             out.push('\n');
+            for (direction, columns) in [("input", &entry.inputs), ("output", &entry.outputs)] {
+                for column in columns {
+                    let _ = write!(
+                        out,
+                        "io {} stage={} entry={} dir={} name={}",
+                        shader.label,
+                        quote(&entry.stage),
+                        quote(&entry.name),
+                        direction,
+                        quote(&column.name)
+                    );
+                    if let Some(location) = column.location {
+                        let _ = write!(out, " location={location}");
+                    }
+                    if let Some(semantic) = &column.semantic {
+                        let _ = write!(out, " semantic={}", quote(semantic));
+                    }
+                    if let Some(component) = column.component {
+                        let _ = write!(out, " component={component}");
+                    }
+                    let _ = write!(
+                        out,
+                        " type={} components={}",
+                        quote(&column.format),
+                        column.components
+                    );
+                    if let Some(builtin) = &column.builtin {
+                        let _ = write!(out, " builtin={}", quote(builtin));
+                    }
+                    if let Some(array) = column.array {
+                        let _ = write!(out, " array={array}");
+                    }
+                    if column.patch {
+                        out.push_str(" patch=1");
+                    }
+                    if column.per_primitive {
+                        out.push_str(" perPrimitive=1");
+                    }
+                    if column.flat {
+                        out.push_str(" flat=1");
+                    }
+                    if column.no_perspective {
+                        out.push_str(" noPerspective=1");
+                    }
+                    if column.centroid {
+                        out.push_str(" centroid=1");
+                    }
+                    if column.sample {
+                        out.push_str(" sample=1");
+                    }
+                    out.push('\n');
+                }
+            }
         }
         for binding in &shader.bindings {
             let _ = write!(
