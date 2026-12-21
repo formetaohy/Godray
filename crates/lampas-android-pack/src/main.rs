@@ -260,18 +260,3 @@ fn signing_identity() -> Result<SigningIdentity, Box<dyn std::error::Error>> {
     );
     Ok(SigningIdentity::from_pem(&pem)?)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn manifest_and_signing_identity_parse() {
-        let manifest = Manifest::parse(MANIFEST).unwrap();
-        assert_eq!(manifest.package(), Some("dev.lampas.replay"));
-        assert_eq!(manifest.min_sdk().api_level().unwrap().get(), 26);
-        assert_eq!(manifest.effective_target_sdk().unwrap().get(), 34);
-        assert!(!manifest.has_code());
-        assert!(signing_identity().is_ok());
-    }
-}

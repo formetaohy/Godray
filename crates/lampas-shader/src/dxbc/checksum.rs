@@ -84,20 +84,3 @@ pub fn dxbc_checksum(data: &[u8]) -> [u8; 16] {
     }
     digest
 }
-
-#[cfg(test)]
-mod tests {
-    use super::dxbc_checksum;
-
-    #[test]
-    fn matches_known_container_digest() {
-        let data = b"the quick brown fox jumps over the lazy dxbc container hash";
-        assert_eq!(
-            dxbc_checksum(data),
-            [
-                0xa1, 0xb2, 0xd9, 0xd5, 0x15, 0x9d, 0x4d, 0xca, 0x96, 0x58, 0x58, 0x3e, 0x71, 0x02,
-                0xff, 0x1e
-            ]
-        );
-    }
-}

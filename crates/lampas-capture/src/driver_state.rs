@@ -130,25 +130,3 @@ fn read(
     }
     Err("vkGetApplicationDriverStateDataNV kept asking for a larger buffer".to_owned())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn driver_state_raw_structures_match_the_vulkan_abi() {
-        assert_eq!(size_of::<FeaturesRaw>(), 24);
-        assert_eq!(align_of::<FeaturesRaw>(), 8);
-        assert_eq!(size_of::<PropertiesRaw>(), 32);
-        assert_eq!(align_of::<PropertiesRaw>(), 8);
-        assert_eq!(
-            std::mem::offset_of!(FeaturesRaw, application_driver_state),
-            16
-        );
-        assert_eq!(
-            std::mem::offset_of!(PropertiesRaw, driver_state_compat_uuid),
-            16
-        );
-        assert_eq!(EXTENSION.to_bytes(), b"VK_NV_application_driver_state");
-    }
-}

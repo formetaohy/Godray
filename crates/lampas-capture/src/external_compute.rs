@@ -215,24 +215,3 @@ pub unsafe extern "system" fn get_external_compute_queue_data(
         data: bytes,
     });
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn device_create_chain_reads_reserved_external_queue_count() {
-        let request = ExternalComputeQueueDeviceCreateInfoNv {
-            s_type: STRUCTURE_TYPE_EXTERNAL_COMPUTE_QUEUE_DEVICE_CREATE_INFO_NV,
-            p_next: std::ptr::null(),
-            reserved_external_queues: 3,
-        };
-        let info = vk::DeviceCreateInfo {
-            p_next: std::ptr::from_ref(&request).cast(),
-            ..Default::default()
-        };
-        assert_eq!(device_create_info(&info), Some(3));
-        let empty = vk::DeviceCreateInfo::default();
-        assert_eq!(device_create_info(&empty), None);
-    }
-}

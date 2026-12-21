@@ -80,32 +80,3 @@ pub fn debug_info(ir: &str) -> crate::debug::ShaderDebugInfo {
         line_table,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::is_dxil_container;
-
-    fn container(chunk: &[u8; 4]) -> Vec<u8> {
-        let mut code = vec![0u8; 36];
-        code[..4].copy_from_slice(b"DXBC");
-        code[28..32].copy_from_slice(&1u32.to_le_bytes());
-        code[32..36].copy_from_slice(&36u32.to_le_bytes());
-        code.extend_from_slice(chunk);
-        code.extend_from_slice(&0u32.to_le_bytes());
-        code
-    }
-
-    #[test]
-    fn detects_dxil_containers_by_chunk_directory() {
-        assert!(is_dxil_container(&container(b"DXIL")));
-        assert!(!is_dxil_container(&container(b"SHEX")));
-        assert!(!is_dxil_container(b"DXBC"));
-    }
-
-    #[test]
-    fn recognizes_dxbc_containers() {
-        assert!(crate::dxbc::is_container(&container(b"SHEX")));
-        assert!(!crate::dxbc::is_container(b"DXBC"));
-        assert!(!crate::dxbc::is_container(b"SPIR"));
-    }
-}

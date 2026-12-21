@@ -8,5 +8,7 @@ pub mod version;
 pub use api::GraphicsApi;
 pub use environment::{Architecture, CaptureEnvironment, DeviceIdentity, OperatingSystem};
 pub use id::{EventId, ObjectAllocator, ObjectId, ObjectKind};
-pub use stack::{CallStack, StackFrame, capture};
+pub use stack::{
+    CallStack, StackAddresses, StackFrame, capture, capture_addresses, resolve_addresses,
+};
 pub use version::VERSION;

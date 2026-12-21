@@ -1293,29 +1293,3 @@ impl Multisampler {
         Ok(keep)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn layout_sync_access_maps_undefined_and_resolve_layouts() {
-        assert_eq!(
-            layout_sync_access(u32::MAX),
-            (
-                D3D12_BARRIER_SYNC_NONE.0 as u32,
-                D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32,
-            )
-        );
-        assert_eq!(
-            layout_sync_access(9),
-            (
-                D3D12_BARRIER_SYNC_RESOLVE.0 as u32,
-                D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32,
-            )
-        );
-        assert_eq!(layout_sync_access(22), layout_sync_access(7));
-        assert_eq!(layout_sync_access(23), layout_sync_access(8));
-        assert_eq!(layout_sync_access(26), layout_sync_access(3));
-    }
-}

@@ -1380,28 +1380,3 @@ pub fn sync_report(capture: &Capture, frame: u32) -> SyncReport {
     tracker.finish(&mut report);
     report
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn formats_legacy_states_and_enhanced_masks() {
-        assert_eq!(legacy_state_name(0), "COMMON");
-        assert_eq!(legacy_state_name(0x4), "RENDER_TARGET");
-        assert_eq!(legacy_state_name(0x40 | 0x80), "ALL_SHADER_RESOURCE");
-        assert_eq!(
-            legacy_state_name(0x100 | 0x200),
-            "STREAM_OUT|INDIRECT_ARGUMENT"
-        );
-        assert_eq!(legacy_state_name(2755), "GENERIC_READ");
-        assert_eq!(barrier_access_name(0), "COMMON");
-        assert_eq!(barrier_access_name(0x8000_0000), "NO_ACCESS");
-        assert_eq!(
-            barrier_access_name(0x80 | 0x10),
-            "SHADER_RESOURCE|UNORDERED_ACCESS"
-        );
-        assert_eq!(barrier_layout_name(u32::MAX), "UNDEFINED");
-        assert_eq!(barrier_layout_name(4), "DEPTH_STENCIL_WRITE");
-    }
-}

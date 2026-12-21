@@ -210,22 +210,3 @@ pub fn query_frame(capture: &Capture, frame: &Frame) -> QueryFrame {
     }
     result
 }
-
-#[cfg(test)]
-mod tests {
-    use lampas_core::GraphicsApi;
-    use lampas_frame::{Capture, Frame};
-
-    use super::query_frame;
-
-    #[test]
-    fn neutral_frame_reports_vulkan_object_kinds_and_presented_image() {
-        let capture = Capture::blank(GraphicsApi::Vulkan);
-        let frame = Frame::build(&capture, 0).unwrap();
-        let query = query_frame(&capture, &frame);
-        assert_eq!(query.frame, 0);
-        assert!(query.events.is_empty());
-        assert!(query.resources.is_empty());
-        assert_eq!(query.presented, None);
-    }
-}

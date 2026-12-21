@@ -41,16 +41,7 @@ pub(crate) struct AdbOutput {
     pub stderr: Vec<u8>,
 }
 
-impl AdbOutput {
-    #[cfg(test)]
-    pub(crate) fn ok() -> Self {
-        Self {
-            status: 0,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        }
-    }
-}
+impl AdbOutput {}
 
 pub(crate) trait AdbTransport {
     fn run(&mut self, args: &[OsString]) -> Result<AdbOutput, Error>;

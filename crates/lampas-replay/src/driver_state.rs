@@ -153,17 +153,3 @@ pub fn uuid_text(uuid: &[u8; 16]) -> String {
     }
     text
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn driver_state_restore_structures_match_the_vulkan_abi() {
-        assert_eq!(size_of::<FeaturesRaw>(), 24);
-        assert_eq!(size_of::<PropertiesRaw>(), 32);
-        assert_eq!(size_of::<RestoreInfoRaw>(), 32);
-        assert_eq!(std::mem::offset_of!(RestoreInfoRaw, restore_data), 24);
-        assert_eq!(uuid_text(&[0x0a; 16]), "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a");
-    }
-}

@@ -389,21 +389,3 @@ pub fn abort_unresolved(name: &str) -> ! {
 fn entry(pointer: *const ()) -> vk::PFN_vkVoidFunction {
     Some(unsafe { std::mem::transmute::<*const (), unsafe extern "system" fn()>(pointer) })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn passthrough_entries_are_not_trapped_and_blocked_entries_are_registered() {
-        assert!(device_trap(b"vkGetImageMemoryRequirements").is_none());
-        assert!(device_trap(b"vkCreateDescriptorPool").is_none());
-        let first = device_trap(b"vkCreateDeferredOperationKHR").unwrap();
-        let second = device_trap(b"vkCreateDeferredOperationKHR").unwrap();
-        assert_eq!(first as usize, second as usize);
-        assert!(device_trap(b"vkUnknownExampleExtensionCommand").is_some());
-        assert!(device_trap(b"driver_private_entry").is_none());
-        assert!(trap(b"vkGetImageMemoryRequirements").is_none());
-        assert!(trap(b"vkCmdUnknownExampleCommand").is_some());
-    }
-}

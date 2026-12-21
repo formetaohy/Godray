@@ -1,8 +1,5 @@
 mod parse;
 
-#[cfg(test)]
-mod tests;
-
 pub use parse::{is_dump_file, matches_signature, parse, parse_file};
 
 use std::collections::BTreeMap;

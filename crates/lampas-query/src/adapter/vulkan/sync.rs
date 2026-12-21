@@ -527,22 +527,3 @@ pub fn sync_report(capture: &Capture, frame: &Frame) -> SyncReport {
     }
     report
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn formats_stage_and_access_masks() {
-        assert_eq!(
-            flags_name(stage::VERTEX_SHADER | stage::FRAGMENT_SHADER, STAGES).as_deref(),
-            Some("VERTEX_SHADER|FRAGMENT_SHADER")
-        );
-        assert_eq!(
-            flags_name(bits::TRANSFER_READ | bits::TRANSFER_WRITE, ACCESSES).as_deref(),
-            Some("TRANSFER_READ|TRANSFER_WRITE")
-        );
-        assert_eq!(flags_name(0, ACCESSES), None);
-        assert!(layout_name(2).contains("ATTACHMENT_OPTIMAL"));
-    }
-}

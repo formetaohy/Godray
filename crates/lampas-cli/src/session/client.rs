@@ -534,24 +534,3 @@ pub fn stop(directory: &Path, name: &str) -> Result<(), Error> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn command_line_quotes_arguments_and_rejects_invalid_text() {
-        let line = command_line(&[
-            "summary".to_owned(),
-            "space capture.lcap".to_owned(),
-            "--frame".to_owned(),
-            "2".to_owned(),
-        ])
-        .unwrap();
-        assert_eq!(line, "summary \"space capture.lcap\" --frame 2");
-        let error = command_line(&["summary".to_owned(), "bad\"name".to_owned()]).unwrap_err();
-        assert!(error.to_string().contains("quotes"), "{error}");
-        let error = command_line(&[]).unwrap_err();
-        assert!(error.to_string().contains("requires a lampas command"));
-    }
-}

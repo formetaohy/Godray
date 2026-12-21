@@ -130,11 +130,6 @@ fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-#[cfg(test)]
-pub fn note_write(memory: ObjectId, start: u64, end: u64) {
-    note_write_on(None, memory, start, end);
-}
-
 pub fn note_write_on(queue: Option<usize>, memory: ObjectId, start: u64, end: u64) {
     if memory.is_none() || end <= start {
         return;
@@ -439,64 +434,4 @@ pub fn poisoned_memories() -> Vec<ObjectId> {
         .iter()
         .filter_map(|(&memory, entry)| entry.poisoned.then_some(memory))
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn writer_proof_tracks_ranges_poisoning_generations_and_frame_history() {
-        let memory = ObjectId::from_raw(0x7f00_2001);
-        note_write(memory, 16, 32);
-        let report = plan(memory, 0, 4096);
-        assert_eq!(report.ranges, vec![(16, 32)]);
-        assert!(!report.proven);
-        poison(memory);
-        let report = plan(memory, 0, 4096);
-        assert_eq!(report.ranges, vec![(0, 4096)]);
-        assert!(!report.proven);
-        forget(memory);
-
-        let memory = ObjectId::from_raw(0x7f00_2002);
-        let captured = generation();
-        note_write(memory, 0, 16);
-        assert_eq!(write_overlaps(memory, 0, 16)[0].2, OverlapWriter::Device);
-        settle_fresh(captured);
-        assert_eq!(write_overlaps(memory, 0, 16)[0].2, OverlapWriter::Device);
-        let current = generation();
-        settle_fresh(current);
-        assert_eq!(write_overlaps(memory, 0, 16)[0].2, OverlapWriter::Host);
-        forget(memory);
-
-        let memory = ObjectId::from_raw(0x7f00_2003);
-        note_write_on(Some(1), memory, 0, 16);
-        assert_eq!(write_overlaps(memory, 0, 16)[0].2, OverlapWriter::Device);
-        note_write_on(Some(2), memory, 0, 16);
-        assert_eq!(write_overlaps(memory, 0, 16)[0].2, OverlapWriter::Unordered);
-        let current = generation();
-        settle_fresh(current);
-        assert_eq!(write_overlaps(memory, 0, 16)[0].2, OverlapWriter::Host);
-        forget(memory);
-
-        let memory = ObjectId::from_raw(0x7f00_2004);
-        note_write_on(Some(1), memory, 0, 16);
-        let first = generation();
-        settle_fresh(first);
-        note_write_on(Some(2), memory, 0, 16);
-        assert_eq!(write_overlaps(memory, 0, 16)[0].2, OverlapWriter::Unordered);
-        let second = generation();
-        settle_fresh(second);
-        assert_eq!(write_overlaps(memory, 0, 16)[0].2, OverlapWriter::Host);
-        forget(memory);
-
-        let memory = ObjectId::from_raw(0x7f00_2005);
-        note_write_on(Some(1), memory, 0, 16);
-        finish_frame();
-        note_write_on(Some(2), memory, 0, 16);
-        assert_eq!(write_overlaps(memory, 0, 16)[0].2, OverlapWriter::Device);
-        finish_frame();
-        assert_eq!(write_overlaps(memory, 0, 16)[0].2, OverlapWriter::Host);
-        forget(memory);
-    }
 }

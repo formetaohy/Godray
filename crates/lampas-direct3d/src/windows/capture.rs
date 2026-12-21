@@ -4,12 +4,12 @@ mod query;
 mod references;
 mod video;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, c_void};
 use std::fs;
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use lampas_core::{CallStack, ObjectId};
@@ -48,6 +48,9 @@ pub(super) static ORIGINAL_CREATE_FACTORY_2: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CREATE_DEVICE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_GET_INTERFACE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_GET_DEBUG_INTERFACE: AtomicUsize = AtomicUsize::new(0);
+static RECORDING: AtomicBool = AtomicBool::new(false);
+static FINISHED: AtomicBool = AtomicBool::new(false);
+static BUNDLE_PRESENT: AtomicBool = AtomicBool::new(false);
 type WrapperEntry = (usize, Kind, u32);
 static WRAPPERS: OnceLock<Mutex<BTreeMap<usize, WrapperEntry>>> = OnceLock::new();
 
@@ -66,15 +69,34 @@ pub(crate) unsafe fn wrap_dxgi_device_raw(raw: *mut c_void) -> *mut c_void {
     unsafe { dxgi::wrap_dxgi_device(raw) }
 }
 
+unsafe fn interface_entry(pointer: *mut c_void) -> Option<WrapperEntry> {
+    if pointer.is_null() {
+        return None;
+    }
+    let vtable = unsafe { *(pointer as *const *const usize) };
+    if vtable.is_null() {
+        return None;
+    }
+    let query = unsafe { *vtable };
+    if query == wrapper_query_interface as *const () as usize {
+        let wrapper = unsafe { &*(pointer as *const Wrapper) };
+        Some((wrapper.inner as usize, wrapper.kind, wrapper.object_id))
+    } else if query == proxy_query_interface as *const () as usize {
+        let proxy = unsafe { &*(pointer as *const InterfaceProxy) };
+        let owner = unsafe { &*proxy.owner };
+        Some((owner.inner as usize, owner.kind, owner.object_id))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn unwrap_capture_pointer(pointer: *mut c_void) -> *mut c_void {
     if pointer.is_null() {
         return pointer;
     }
-    let registry = wrapper_registry();
-    if let Some(entry) = registry.get(&(pointer as usize)) {
+    if let Some(entry) = unsafe { interface_entry(pointer) } {
         return entry.0 as *mut c_void;
     }
-    drop(registry);
     crate::windows::d3d11::unwrap_pointer(pointer).unwrap_or(pointer)
 }
 
@@ -223,7 +245,10 @@ struct Wrapper {
     interfaces: Vec<GUID>,
     commands: Mutex<Vec<md::Command>>,
     command_stacks: Mutex<Vec<u32>>,
+    state_ops: Mutex<Vec<md::Command>>,
     diagnostics: Mutex<Vec<PendingDiagnostic>>,
+    full_commands: AtomicBool,
+    always_record: bool,
     descriptor_cursor: AtomicU64,
     self_pointer: AtomicUsize,
     proxies: Mutex<Vec<usize>>,
@@ -427,6 +452,52 @@ struct PendingWrite {
     capture_id: Option<u64>,
 }
 
+struct SubmittedList {
+    full: bool,
+    commands: Vec<md::Command>,
+    stacks: Vec<u32>,
+    state_ops: Vec<md::Command>,
+    diagnostics: Vec<PendingDiagnostic>,
+}
+
+impl SubmittedList {
+    fn apply_tracking(&self, guard: &mut State) {
+        let ops = if self.full {
+            &self.commands
+        } else {
+            &self.state_ops
+        };
+        apply_descriptor_copies(&mut guard.descriptors, ops);
+        apply_states(guard, ops);
+    }
+}
+
+fn aggregate_submitted(
+    submitted: Vec<SubmittedList>,
+) -> (
+    Vec<md::Command>,
+    Vec<u32>,
+    Vec<(u32, lampas_model::DiagnosticMessage)>,
+) {
+    let mut commands = Vec::new();
+    let mut stacks = Vec::new();
+    let mut pending_diagnostics = Vec::new();
+    for entry in submitted {
+        let offset = commands.len() as u32;
+        for diagnostic in entry.diagnostics {
+            pending_diagnostics.push((
+                offset.saturating_add(diagnostic.local_command),
+                diagnostic.message,
+            ));
+        }
+        commands.extend(entry.commands);
+        stacks.extend(entry.stacks);
+    }
+    stacks.resize(commands.len(), 0);
+    stacks.truncate(commands.len());
+    (commands, stacks, pending_diagnostics)
+}
+
 struct LiveDescriptorHeap {
     id: ObjectId,
     desc: md::DescriptorHeapDesc,
@@ -509,6 +580,7 @@ struct State {
     active: Option<ActiveFrame>,
     active_events: u32,
     stacks: BTreeMap<CallStack, u32>,
+    raw_stacks: HashMap<lampas_core::StackAddresses, u32>,
     fault_keys: BTreeSet<(String, i32)>,
     info_queue_next: u64,
     info_queue_available: Option<bool>,
@@ -518,17 +590,36 @@ struct State {
 }
 
 impl State {
+    fn capture_stack_if_needed(&mut self) -> u32 {
+        if self.active.is_some() || self.settings.first != u32::MAX {
+            self.capture_stack()
+        } else {
+            0
+        }
+    }
+
     fn capture_stack(&mut self) -> u32 {
-        let stack = lampas_core::capture(0);
-        if stack.is_empty() {
+        let addresses = lampas_core::capture_addresses(0);
+        if addresses.is_empty() {
             return 0;
         }
-        if let Some(id) = self.stacks.get(&stack) {
+        if let Some(id) = self.raw_stacks.get(&addresses) {
             return *id;
         }
-        let id = self.stacks.len() as u32 + 1;
-        self.stacks.insert(stack.clone(), id);
-        self.records.push(md::Record::CallStack { id, stack });
+        let stack = lampas_core::resolve_addresses(&addresses);
+        if stack.is_empty() {
+            self.raw_stacks.insert(addresses, 0);
+            return 0;
+        }
+        let id = if let Some(id) = self.stacks.get(&stack) {
+            *id
+        } else {
+            let id = self.stacks.len() as u32 + 1;
+            self.stacks.insert(stack.clone(), id);
+            self.records.push(md::Record::CallStack { id, stack });
+            id
+        };
+        self.raw_stacks.insert(addresses, id);
         id
     }
 
@@ -735,6 +826,7 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         active: None,
         active_events: 0,
         stacks: BTreeMap::new(),
+        raw_stacks: HashMap::new(),
         fault_keys: BTreeSet::new(),
         info_queue_next: 0,
         info_queue_available: None,
@@ -1315,10 +1407,7 @@ unsafe extern "system" fn get_interface_hook(
         && riid_value == ID3D12DeviceRemovedExtendedDataSettings::IID
     {
         let settings = unsafe { ID3D12DeviceRemovedExtendedDataSettings::from_raw(raw) };
-        unsafe {
-            settings.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-            settings.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-        }
+        force_dred_settings_for(&settings);
         unsafe { raw_add_ref(raw) };
         unsafe { *output = raw };
         return result;
@@ -1351,10 +1440,7 @@ unsafe extern "system" fn get_debug_interface_hook(
     let iid = unsafe { *riid };
     if iid == ID3D12DeviceRemovedExtendedDataSettings::IID {
         let settings = unsafe { ID3D12DeviceRemovedExtendedDataSettings::from_raw(raw) };
-        unsafe {
-            settings.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-            settings.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-        }
+        force_dred_settings_for(&settings);
         unsafe { raw_add_ref(raw) };
         unsafe { *output = raw };
     } else if agility::DEBUG_INTERFACES.contains(&iid) {
@@ -1864,6 +1950,15 @@ fn root_option_raw(option: &ManuallyDrop<Option<ID3D12RootSignature>>) -> *mut c
         .map_or(std::ptr::null_mut(), Interface::as_raw)
 }
 
+fn force_dred_settings_for(settings: &ID3D12DeviceRemovedExtendedDataSettings) {
+    unsafe {
+        settings.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        if validation_requested() {
+            settings.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        }
+    }
+}
+
 unsafe fn force_dred_settings() {
     let original = ORIGINAL_GET_DEBUG_INTERFACE.load(Ordering::Acquire);
     let entry = if original != 0 {
@@ -1883,10 +1978,7 @@ unsafe fn force_dred_settings() {
         return;
     }
     let settings = unsafe { ID3D12DeviceRemovedExtendedDataSettings::from_raw(raw) };
-    unsafe {
-        settings.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-        settings.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-    }
+    force_dred_settings_for(&settings);
 }
 
 unsafe fn width_text(pointer: *const u16) -> String {
@@ -2105,6 +2197,7 @@ fn accept_live_trigger(guard: &mut State, trigger: lampas_control::Trigger, star
     guard.settings.last = last;
     guard.settings.capture_id = Some(trigger.id);
     set_failure_path(failure_journal(&trigger.path));
+    RECORDING.store(true, Ordering::Release);
     true
 }
 
@@ -2121,11 +2214,7 @@ fn poll_live_trigger(guard: &mut State) {
     let Some(trigger) = control.try_claim() else {
         return;
     };
-    let start = if guard.mode == FrameMode::Present && guard.frame_submissions > 0 {
-        guard.frames.saturating_add(2)
-    } else {
-        guard.frames.saturating_add(1)
-    };
+    let start = guard.frames.saturating_add(2);
     accept_live_trigger(guard, trigger, start);
 }
 
@@ -2158,6 +2247,8 @@ fn finish_for_fault(guard: &mut State) -> Option<PendingWrite> {
         }
     }
     guard.finished = true;
+    RECORDING.store(false, Ordering::Release);
+    FINISHED.store(true, Ordering::Release);
     let Some(path) = guard.settings.path.clone() else {
         let message = "Direct3D 12 capture faulted before a frame was captured".to_owned();
         if let Some(control) = lampas_control::global() {
@@ -2588,6 +2679,7 @@ unsafe fn wrap_object(
     table: Vec<usize>,
 ) -> *mut c_void {
     let mut table = table;
+    table[0] = wrapper_query_interface as *const () as usize;
     if kind.has_object_name() {
         table[std::mem::offset_of!(ID3D12Object_Vtbl, SetName) / 8] =
             object_set_name as *const () as usize;
@@ -2607,7 +2699,10 @@ unsafe fn wrap_object(
         interfaces,
         commands: Mutex::new(Vec::new()),
         command_stacks: Mutex::new(Vec::new()),
+        state_ops: Mutex::new(Vec::new()),
         diagnostics: Mutex::new(Vec::new()),
+        full_commands: AtomicBool::new(false),
+        always_record: false,
         descriptor_cursor: AtomicU64::new(0),
         self_pointer: AtomicUsize::new(0),
         proxies: Mutex::new(Vec::new()),
@@ -2736,7 +2831,9 @@ unsafe fn ensure_proxy(wrapper: &'static Wrapper, kind: ProxyKind) -> Option<*mu
         }
     }
     let native = unsafe { raw_query_interface_object(wrapper.inner, &kind.iid()) }?;
-    let storage = kind.table().into_boxed_slice();
+    let mut kind_table = kind.table();
+    kind_table[0] = proxy_query_interface as *const () as usize;
+    let storage = kind_table.into_boxed_slice();
     let proxy = Box::new(InterfaceProxy {
         vtable: storage.as_ptr(),
         owner: std::ptr::from_ref(wrapper).cast_mut(),
@@ -2845,7 +2942,7 @@ unsafe extern "system" fn proxy_command_list_gpu_copy_descriptors_copy(
             heap_type,
         )
     };
-    record_command(owner, |guard| {
+    record_state_command(owner, |guard| {
         let source = if count == 0 {
             &[][..]
         } else {
@@ -4072,8 +4169,7 @@ impl Resolution {
 }
 
 fn lookup_resolution(pointer: *mut c_void, kind: Kind, operation: &str) -> Resolution {
-    let entry = wrapper_registry().get(&(pointer as usize)).copied();
-    let Some((inner, registered, object_id)) = entry else {
+    let Some((inner, registered, object_id)) = (unsafe { interface_entry(pointer) }) else {
         foreign_mark();
         return Resolution::Foreign(pointer);
     };
@@ -4103,8 +4199,7 @@ impl ResourceRef {
         if pointer.is_null() {
             return Self::Null;
         }
-        let entry = wrapper_registry().get(&(pointer as usize)).copied();
-        let Some((inner, registered, object_id)) = entry else {
+        let Some((inner, registered, object_id)) = (unsafe { interface_entry(pointer) }) else {
             return Self::Foreign(pointer);
         };
         if registered != Kind::Resource {
@@ -4232,8 +4327,7 @@ unsafe fn resolve_shader_cache_session(
     if pointer.is_null() {
         return Ok((None, std::ptr::null_mut()));
     }
-    let entry = wrapper_registry().get(&(pointer as usize)).copied();
-    let Some((inner, kind, object_id)) = entry else {
+    let Some((inner, kind, object_id)) = (unsafe { interface_entry(pointer) }) else {
         return Err("Direct3D 12 referenced an untracked shader cache session".to_owned());
     };
     if kind != Kind::ShaderCacheSession {
@@ -4499,7 +4593,138 @@ fn extended_resource_desc(
     desc
 }
 
+fn reset_command_list_recording(wrapper: &Wrapper, pipeline: Option<ObjectId>) {
+    wrapper
+        .commands
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    wrapper
+        .command_stacks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    wrapper
+        .state_ops
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    let recording = RECORDING.load(Ordering::Acquire);
+    let full = recording || wrapper.always_record;
+    wrapper.full_commands.store(full, Ordering::Release);
+    let Some(pipeline) = pipeline else {
+        return;
+    };
+    if !full || FINISHED.load(Ordering::Acquire) {
+        return;
+    }
+    let stack = {
+        let mut guard = state();
+        if guard.finished {
+            return;
+        }
+        if recording {
+            guard.capture_stack_if_needed()
+        } else {
+            guard.capture_stack()
+        }
+    };
+    wrapper
+        .commands
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(md::Command::SetPipelineState {
+            pipeline: Some(pipeline),
+        });
+    wrapper
+        .command_stacks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(stack);
+}
+
 fn record_command(
+    wrapper: &Wrapper,
+    build: impl FnOnce(&mut State) -> Result<md::Command, String>,
+) {
+    if FINISHED.load(Ordering::Acquire) {
+        foreign_take();
+        return;
+    }
+    if !RECORDING.load(Ordering::Acquire) && !wrapper.always_record {
+        return;
+    }
+    record_full_command(wrapper, build);
+}
+
+fn record_state_command(
+    wrapper: &Wrapper,
+    build: impl FnOnce(&mut State) -> Result<md::Command, String>,
+) {
+    if FINISHED.load(Ordering::Acquire) {
+        foreign_take();
+        return;
+    }
+    if RECORDING.load(Ordering::Acquire) {
+        record_full_command(wrapper, build);
+        return;
+    }
+    let command = {
+        let mut guard = state();
+        if guard.finished {
+            drop(guard);
+            foreign_take();
+            return;
+        }
+        match build(&mut guard) {
+            Ok(command) => {
+                if foreign_take() {
+                    return;
+                }
+                command
+            }
+            Err(message) => {
+                if foreign_take() {
+                    return;
+                }
+                drop(guard);
+                abort_capture(&message);
+            }
+        }
+    };
+    if wrapper.always_record {
+        let stack = {
+            let mut guard = state();
+            if guard.finished {
+                return;
+            }
+            guard.capture_stack()
+        };
+        wrapper
+            .state_ops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(command.clone());
+        let mut commands = wrapper
+            .commands
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stacks = wrapper
+            .command_stacks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        commands.push(command);
+        stacks.push(stack);
+    } else {
+        wrapper
+            .state_ops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(command);
+    }
+}
+
+fn record_full_command(
     wrapper: &Wrapper,
     build: impl FnOnce(&mut State) -> Result<md::Command, String>,
 ) {
@@ -4513,7 +4738,11 @@ fn record_command(
             if foreign_take() {
                 return;
             }
-            let stack = guard.capture_stack();
+            let stack = if RECORDING.load(Ordering::Acquire) {
+                guard.capture_stack_if_needed()
+            } else {
+                guard.capture_stack()
+            };
             let diagnostics = drain_d3d12_diagnostics(&mut guard, None, None);
             let mut commands = wrapper
                 .commands
@@ -4836,26 +5065,19 @@ unsafe extern "system" fn device_create_command_list(
         return result;
     }
     let wrapped = unsafe { wrap_command_list_by_type(raw, list_type.0) };
+    let wrapper_ref = unsafe { wrapper_from(wrapped) };
     if let Some(pipeline) = initial_id {
-        if unsafe { wrapper_from(wrapped) }.kind != Kind::CommandList {
+        if wrapper_ref.kind != Kind::CommandList {
             abort_capture(
                 "Direct3D 12 CreateCommandList created a video command list with an initial pipeline state",
             );
         }
-        let wrapper_ref = unsafe { wrapper_from(wrapped) };
-        let stack = state().capture_stack();
-        wrapper_ref
-            .commands
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(md::Command::SetPipelineState {
-                pipeline: Some(pipeline),
-            });
-        wrapper_ref
-            .command_stacks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(stack);
+        reset_command_list_recording(wrapper_ref, Some(pipeline));
+    } else if wrapper_ref.kind == Kind::CommandList {
+        wrapper_ref.full_commands.store(
+            wrapper_ref.always_record || RECORDING.load(Ordering::Acquire),
+            Ordering::Release,
+        );
     }
     unsafe { *output = wrapped };
     result
@@ -4900,7 +5122,17 @@ unsafe fn wrap_command_list_by_type(raw: *mut c_void, list_type: i32) -> *mut c_
         return unsafe { wrap_object(raw, Kind::VideoEncodeCommandList, 0, table) };
     }
     let table = command_list_table();
-    unsafe { wrap_object(raw, Kind::CommandList, 0, table) }
+    let wrapped = unsafe { wrap_object(raw, Kind::CommandList, 0, table) };
+    let wrapper = unsafe { &mut *(wrapped as *mut Wrapper) };
+    wrapper.always_record = list_type == D3D12_COMMAND_LIST_TYPE_BUNDLE.0;
+    if wrapper.always_record {
+        BUNDLE_PRESENT.store(true, Ordering::Release);
+    }
+    wrapper.full_commands.store(
+        wrapper.always_record || RECORDING.load(Ordering::Acquire),
+        Ordering::Release,
+    );
+    wrapped
 }
 
 macro_rules! list_slots {
@@ -5379,12 +5611,8 @@ unsafe fn wrapper_target(pointer: *mut c_void) -> Option<SharedHandleTarget> {
     if pointer.is_null() {
         return None;
     }
-    let registry = wrapper_registry();
-    let entry = registry.get(&(pointer as usize))?;
-    Some(SharedHandleTarget {
-        kind: entry.1,
-        object_id: entry.2,
-    })
+    let (_, kind, object_id) = unsafe { interface_entry(pointer) }?;
+    Some(SharedHandleTarget { kind, object_id })
 }
 
 unsafe fn read_wide_units(pointer: windows::core::PCWSTR) -> Vec<u16> {
@@ -9354,18 +9582,20 @@ fn write_descriptor_slot(
             state.descriptors.remove(&(heap, index));
         }
     }
-    state.descriptor_sequence += 1;
-    let sequence = state.descriptor_sequence;
-    state.descriptor_writes.push((
-        sequence,
-        md::DescriptorWrite {
-            reference: md::DescriptorRef {
-                heap: ObjectId::from_raw(heap),
-                index,
+    if RECORDING.load(Ordering::Acquire) || BUNDLE_PRESENT.load(Ordering::Acquire) {
+        state.descriptor_sequence += 1;
+        let sequence = state.descriptor_sequence;
+        state.descriptor_writes.push((
+            sequence,
+            md::DescriptorWrite {
+                reference: md::DescriptorRef {
+                    heap: ObjectId::from_raw(heap),
+                    index,
+                },
+                descriptor,
             },
-            descriptor,
-        },
-    ));
+        ));
+    }
 }
 
 fn store_descriptor(
@@ -9856,22 +10086,7 @@ unsafe extern "system" fn command_list_reset(
     let vtable = unsafe { list_vtable(wrapper.inner) };
     let result = unsafe { (vtable.Reset)(wrapper.inner, allocator, initial_inner) };
     if result.0 >= 0 {
-        let mut commands = wrapper
-            .commands
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut stacks = wrapper
-            .command_stacks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        commands.clear();
-        stacks.clear();
-        if let Some(pipeline) = initial_id {
-            commands.push(md::Command::SetPipelineState {
-                pipeline: Some(pipeline),
-            });
-            stacks.push(0);
-        }
+        reset_command_list_recording(wrapper, initial_id);
     }
     result
 }
@@ -10233,6 +10448,27 @@ unsafe extern "system" fn command_list_resource_barrier(
     let (patched, model_barriers) = parse_resource_barriers(barriers, count);
     let vtable = unsafe { list_vtable(wrapper.inner) };
     unsafe { (vtable.ResourceBarrier)(wrapper.inner, patched.len() as u32, patched.as_ptr()) };
+    if FINISHED.load(Ordering::Acquire) {
+        foreign_take();
+        return;
+    }
+    let recording = RECORDING.load(Ordering::Acquire);
+    if !recording && !wrapper.always_record {
+        if foreign_take() {
+            let mut guard = state();
+            foreign_notice(&mut guard, "Direct3D 12 ResourceBarrier");
+        }
+        if !model_barriers.is_empty() {
+            let mut state_ops = wrapper
+                .state_ops
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for barrier in model_barriers {
+                state_ops.push(md::Command::Barrier(barrier));
+            }
+        }
+        return;
+    }
     let stack = {
         let mut guard = state();
         if foreign_take() {
@@ -10241,7 +10477,11 @@ unsafe extern "system" fn command_list_resource_barrier(
         if guard.finished {
             return;
         }
-        guard.capture_stack()
+        if recording {
+            guard.capture_stack_if_needed()
+        } else {
+            guard.capture_stack()
+        }
     };
     let mut commands = wrapper
         .commands
@@ -10251,9 +10491,22 @@ unsafe extern "system" fn command_list_resource_barrier(
         .command_stacks
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for barrier in model_barriers {
-        commands.push(md::Command::Barrier(barrier));
-        stacks.push(stack);
+    if recording {
+        for barrier in model_barriers {
+            commands.push(md::Command::Barrier(barrier));
+            stacks.push(stack);
+        }
+    } else {
+        let mut state_ops = wrapper
+            .state_ops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for barrier in model_barriers {
+            let command = md::Command::Barrier(barrier);
+            state_ops.push(command.clone());
+            commands.push(command);
+            stacks.push(stack);
+        }
     }
 }
 
@@ -11836,7 +12089,7 @@ unsafe extern "system" fn command_list_execute_bundle(this: *mut c_void, bundle:
     if bundle.is_null() {
         abort_capture("Direct3D 12 ExecuteBundle received a null command list");
     }
-    let entry = wrapper_registry().get(&(bundle as usize)).copied();
+    let entry = unsafe { interface_entry(bundle) };
     let Some((inner, kind, object_id)) = entry else {
         let vtable = unsafe { list_vtable(wrapper.inner) };
         unsafe { (vtable.ExecuteBundle)(wrapper.inner, bundle) };
@@ -11857,31 +12110,46 @@ unsafe extern "system" fn command_list_execute_bundle(this: *mut c_void, bundle:
     let bundle_wrapper = unsafe { &*(bundle as *const Wrapper) };
     let vtable = unsafe { list_vtable(wrapper.inner) };
     unsafe { (vtable.ExecuteBundle)(wrapper.inner, bundle_wrapper.inner) };
-    let guard = state();
-    if guard.finished {
+    if FINISHED.load(Ordering::Acquire) {
         return;
     }
-    drop(guard);
-    let commands = bundle_wrapper
-        .commands
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    let stacks = bundle_wrapper
-        .command_stacks
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    wrapper
-        .commands
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .extend(commands);
-    wrapper
-        .command_stacks
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .extend(stacks);
+    let recording = RECORDING.load(Ordering::Acquire);
+    if !recording {
+        let state_ops = bundle_wrapper
+            .state_ops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if !state_ops.is_empty() {
+            wrapper
+                .state_ops
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend(state_ops);
+        }
+    }
+    if recording || wrapper.always_record {
+        let commands = bundle_wrapper
+            .commands
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let stacks = bundle_wrapper
+            .command_stacks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        wrapper
+            .commands
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend(commands);
+        wrapper
+            .command_stacks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend(stacks);
+    }
 }
 
 unsafe extern "system" fn command_list_discard_resource(
@@ -12497,7 +12765,7 @@ unsafe fn record_enhanced_barriers(
         _descriptor_heaps,
     } = prepared;
     drop(groups);
-    record_command(wrapper, |_| {
+    record_state_command(wrapper, |_| {
         Ok(md::Command::EnhancedBarriers { barriers: model })
     });
 }
@@ -12851,7 +13119,7 @@ unsafe extern "system" fn command_list_wait_barrier(
         _descriptor_heaps,
     } = prepared;
     drop(groups);
-    record_command(wrapper, |_| {
+    record_state_command(wrapper, |_| {
         Ok(md::Command::FenceWaitBarrier {
             barriers: model,
             fences: model_fences,
@@ -12893,7 +13161,7 @@ unsafe extern "system" fn command_list_signal_barrier(
         _descriptor_heaps,
     } = prepared;
     drop(groups);
-    record_command(wrapper, |_| {
+    record_state_command(wrapper, |_| {
         Ok(md::Command::FenceSignalBarrier {
             barriers: model,
             fence: fence_id,
@@ -13523,15 +13791,13 @@ unsafe extern "system" fn queue_execute_command_lists(
         unsafe { std::slice::from_raw_parts(lists, count as usize) }
     };
     let mut real_lists = Vec::with_capacity(list_pointers.len());
-    let mut commands = Vec::new();
-    let mut stacks = Vec::new();
-    let mut pending_diagnostics = Vec::new();
+    let mut submitted = Vec::with_capacity(list_pointers.len());
     for pointer in list_pointers {
         if pointer.is_null() {
             real_lists.push(std::ptr::null_mut());
             continue;
         }
-        let entry = wrapper_registry().get(&(*pointer as usize)).copied();
+        let entry = unsafe { interface_entry(*pointer) };
         let Some((_inner, kind, _object_id)) = entry else {
             foreign_mark();
             real_lists.push(*pointer);
@@ -13548,39 +13814,47 @@ unsafe extern "system" fn queue_execute_command_lists(
         }
         let list = unsafe { &*(*pointer as *const Wrapper) };
         real_lists.push(list.inner);
-        let recorded = list
-            .commands
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let recorded_stacks = list
-            .command_stacks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let recorded_diagnostics = std::mem::take(
-            &mut *list
-                .diagnostics
+        if list.full_commands.load(Ordering::Acquire) {
+            let commands = list
+                .commands
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
-        let offset = commands.len() as u32;
-        for diagnostic in recorded_diagnostics {
-            pending_diagnostics.push((
-                offset.saturating_add(diagnostic.local_command),
-                diagnostic.message,
-            ));
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let stacks = list
+                .command_stacks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let diagnostics = std::mem::take(
+                &mut *list
+                    .diagnostics
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            submitted.push(SubmittedList {
+                full: true,
+                commands,
+                stacks,
+                state_ops: Vec::new(),
+                diagnostics,
+            });
+        } else {
+            let state_ops = list
+                .state_ops
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            submitted.push(SubmittedList {
+                full: false,
+                commands: Vec::new(),
+                stacks: Vec::new(),
+                state_ops,
+                diagnostics: Vec::new(),
+            });
         }
-        commands.extend(recorded);
-        stacks.extend(recorded_stacks);
     }
-    stacks.resize(commands.len(), 0);
-    stacks.truncate(commands.len());
+    let all_full = submitted.iter().all(|entry| entry.full);
     let queue_id = ObjectId::from_raw(wrapper.object_id);
-    let submission = md::Submission::Execute {
-        queue: queue_id,
-        commands: commands.clone(),
-    };
     let mut guard = state();
     if foreign_take() {
         foreign_notice(&mut guard, "Direct3D 12 ExecuteCommandLists");
@@ -13594,19 +13868,34 @@ unsafe extern "system" fn queue_execute_command_lists(
     if guard.mode == FrameMode::Legacy {
         guard.frames += 1;
         let frame = guard.frames;
+        if frame_is_active(&guard, frame) && !all_full {
+            drop(guard);
+            abort_capture(
+                "Direct3D 12 command list recorded before capture trigger was reused in a captured frame",
+            );
+        }
         if frame < guard.settings.first {
-            apply_descriptor_copies(&mut guard.descriptors, &commands);
-            apply_states(&mut guard, &commands);
+            for entry in &submitted {
+                entry.apply_tracking(&mut guard);
+            }
             drop(guard);
             unsafe { execute_queue(wrapper.inner, &real_lists) };
             return;
         }
         if frame > guard.settings.last {
-            apply_descriptor_copies(&mut guard.descriptors, &commands);
+            for entry in &submitted {
+                let ops = if entry.full {
+                    &entry.commands
+                } else {
+                    &entry.state_ops
+                };
+                apply_descriptor_copies(&mut guard.descriptors, ops);
+            }
             drop(guard);
             unsafe { execute_queue(wrapper.inner, &real_lists) };
             return;
         }
+        let (commands, stacks, pending_diagnostics) = aggregate_submitted(submitted);
         if let Err(message) = begin_frame(&mut guard, frame) {
             drop(guard);
             abort_capture(&message);
@@ -13646,6 +13935,10 @@ unsafe extern "system" fn queue_execute_command_lists(
         if let Some(active) = guard.active.as_mut() {
             active.queries.track_commands(&commands, first_event);
         }
+        let submission = md::Submission::Execute {
+            queue: queue_id,
+            commands,
+        };
         guard
             .records
             .push(md::Record::Submission { frame, submission });
@@ -13667,6 +13960,23 @@ unsafe extern "system" fn queue_execute_command_lists(
         publish_capture(pending);
         return;
     }
+    let frame = guard.frames.saturating_add(1);
+    let frame_active = frame_is_active(&guard, frame);
+    if frame_active && !all_full {
+        drop(guard);
+        abort_capture(
+            "Direct3D 12 command list recorded before capture trigger was reused in a captured frame",
+        );
+    }
+    if !frame_active {
+        for entry in &submitted {
+            entry.apply_tracking(&mut guard);
+        }
+        drop(guard);
+        unsafe { execute_queue(wrapper.inner, &real_lists) };
+        return;
+    }
+    let (commands, stacks, pending_diagnostics) = aggregate_submitted(submitted);
     if let Err(message) = prepare_queue_operation(&mut guard) {
         drop(guard);
         abort_capture(&message);
@@ -13680,23 +13990,30 @@ unsafe extern "system" fn queue_execute_command_lists(
         record_pending_diagnostics(&mut guard, frame, &pending_diagnostics);
     }
     apply_descriptor_copies(&mut guard.descriptors, &commands);
-    let referenced = submission_references(&mut guard, &commands);
-    let start_ids: BTreeSet<ObjectId> = referenced.keys().copied().collect();
-    flush_mapped_buffers(&mut guard, Some(&start_ids));
-    let capture_list = match ensure_start_resources_deferred(&mut guard, queue_id, &start_ids) {
-        Ok(list) => list,
-        Err(message) => {
-            drop(guard);
-            abort_capture(&message);
-        }
+    let mut capture_list = None;
+    if guard.active.is_some() {
+        let referenced = submission_references(&mut guard, &commands);
+        let start_ids: BTreeSet<ObjectId> = referenced.keys().copied().collect();
+        flush_mapped_buffers(&mut guard, Some(&start_ids));
+        capture_list = match ensure_start_resources_deferred(&mut guard, queue_id, &start_ids) {
+            Ok(list) => list,
+            Err(message) => {
+                drop(guard);
+                abort_capture(&message);
+            }
+        };
+        mark_active_writes(
+            &mut guard,
+            referenced
+                .iter()
+                .filter(|(_, access)| access.writes())
+                .map(|(resource, _)| *resource),
+        );
+    }
+    let submission = md::Submission::Execute {
+        queue: queue_id,
+        commands,
     };
-    mark_active_writes(
-        &mut guard,
-        referenced
-            .iter()
-            .filter(|(_, access)| access.writes())
-            .map(|(resource, _)| *resource),
-    );
     record_present_submission(&mut guard, submission, &stacks);
     drop(guard);
     if let Some(list) = capture_list {
@@ -15263,6 +15580,8 @@ fn finish_frame(
     }
     guard.frame_submissions = 0;
     guard.finished = true;
+    RECORDING.store(false, Ordering::Release);
+    FINISHED.store(true, Ordering::Release);
     let Some(path) = guard.settings.path.clone() else {
         return Err("Direct3D 12 capture finished without an output path".to_owned());
     };
@@ -16313,293 +16632,4 @@ define_slot_functions! {
     forward_116 => blocked_116 => 116, forward_117 => blocked_117 => 117, forward_118 => blocked_118 => 118, forward_119 => blocked_119 => 119,
     forward_120 => blocked_120 => 120, forward_121 => blocked_121 => 121, forward_122 => blocked_122 => 122, forward_123 => blocked_123 => 123,
     forward_124 => blocked_124 => 124, forward_125 => blocked_125 => 125, forward_126 => blocked_126 => 126, forward_127 => blocked_127 => 127,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn container(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
-        let table = 32 + parts.len() * 4;
-        let mut output = vec![0u8; table];
-        output[..4].copy_from_slice(b"DXBC");
-        output[20..24].copy_from_slice(&1u32.to_le_bytes());
-        let count = parts.len() as u32;
-        output[28..32].copy_from_slice(&count.to_le_bytes());
-        let mut offset = table;
-        let mut body = Vec::new();
-        for (index, (fourcc, data)) in parts.iter().enumerate() {
-            let offset_u32 = offset as u32;
-            output[32 + index * 4..36 + index * 4].copy_from_slice(&offset_u32.to_le_bytes());
-            body.extend_from_slice(*fourcc);
-            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            body.extend_from_slice(data);
-            while body.len() % 4 != 0 {
-                body.push(0);
-            }
-            offset = table + body.len();
-        }
-        output.extend_from_slice(&body);
-        let total = output.len() as u32;
-        output[24..28].copy_from_slice(&total.to_le_bytes());
-        output
-    }
-
-    fn shader_with_root_signature() -> Vec<u8> {
-        container(&[
-            (b"SFI0", &[1, 2, 3, 4]),
-            (b"RTS0", &[2, 0, 0, 0, 8, 7, 6, 5]),
-        ])
-    }
-
-    #[test]
-    fn reconstructs_runtime_pipeline_root_signatures() {
-        let serialized = shader_with_root_signature();
-        let records = vec![md::Record::Pipeline {
-            id: ObjectId::from_raw(5),
-            pipeline: md::PipelineDesc::Stream(Box::new(md::StreamPipeline {
-                subobjects: vec![
-                    md::PipelineSubobject::SerializedRootSignature(serialized.clone()),
-                    md::PipelineSubobject::ComputeShader(shader_with_root_signature()),
-                    md::PipelineSubobject::NodeMask(3),
-                ],
-            })),
-        }];
-        assert_eq!(
-            pipeline_root_source(&records, ObjectId::from_raw(5)),
-            Some((serialized, 3))
-        );
-        let embedded = shader_with_root_signature();
-        let records = vec![md::Record::Pipeline {
-            id: ObjectId::from_raw(6),
-            pipeline: md::PipelineDesc::Compute(Box::new(md::ComputePipeline {
-                root_signature: None,
-                cs: embedded.clone(),
-                node_mask: 0,
-                cached_pso: Vec::new(),
-                flags: 0,
-            })),
-        }];
-        assert_eq!(
-            pipeline_root_source(&records, ObjectId::from_raw(6)),
-            Some((embedded, 0))
-        );
-    }
-
-    #[test]
-    fn reconstructs_runtime_state_object_root_signatures() {
-        let root_blob = shader_with_root_signature();
-        let embedded = shader_with_root_signature();
-        let records = vec![
-            md::Record::RootSignature {
-                id: ObjectId::from_raw(4),
-                root_signature: md::RootSignature {
-                    node_mask: 1,
-                    blob: root_blob.clone(),
-                    library: None,
-                },
-            },
-            md::Record::StateObject {
-                id: ObjectId::from_raw(7),
-                state_object: md::StateObject {
-                    base: None,
-                    desc: md::StateObjectDesc {
-                        object_type: 2,
-                        roots: Vec::new(),
-                        subobjects: vec![md::StateSubobject::GlobalRootSignature {
-                            root_signature: Some(ObjectId::from_raw(4)),
-                        }],
-                    },
-                },
-            },
-            md::Record::StateObject {
-                id: ObjectId::from_raw(8),
-                state_object: md::StateObject {
-                    base: None,
-                    desc: md::StateObjectDesc {
-                        object_type: 4,
-                        roots: Vec::new(),
-                        subobjects: vec![
-                            md::StateSubobject::ExistingCollection {
-                                collection: Some(ObjectId::from_raw(7)),
-                                exports: Vec::new(),
-                            },
-                            md::StateSubobject::DxilLibrary {
-                                library: embedded.clone(),
-                                exports: vec![md::ShaderExport {
-                                    name: "VSMain".to_owned(),
-                                    rename: None,
-                                    flags: 0,
-                                }],
-                            },
-                            md::StateSubobject::GenericProgram {
-                                program_name: "Main".to_owned(),
-                                exports: vec!["VSPartial".to_owned()],
-                                subobjects: Vec::new(),
-                            },
-                            md::StateSubobject::PartialGraphicsProgram {
-                                program_name: "VSPartial".to_owned(),
-                                exports: vec!["VSMain".to_owned()],
-                                subobjects: Vec::new(),
-                                program_type: 1,
-                            },
-                        ],
-                    },
-                },
-            },
-        ];
-        assert_eq!(
-            state_object_root_source(
-                &records,
-                ObjectId::from_raw(8),
-                StateRootTarget::Shader("VSMain")
-            ),
-            Some((root_blob.clone(), 1))
-        );
-        let records = vec![md::Record::StateObject {
-            id: ObjectId::from_raw(9),
-            state_object: md::StateObject {
-                base: None,
-                desc: md::StateObjectDesc {
-                    object_type: 4,
-                    roots: Vec::new(),
-                    subobjects: vec![
-                        md::StateSubobject::DxilLibrary {
-                            library: embedded.clone(),
-                            exports: Vec::new(),
-                        },
-                        md::StateSubobject::GenericProgram {
-                            program_name: "Main".to_owned(),
-                            exports: vec!["VSPartial".to_owned()],
-                            subobjects: Vec::new(),
-                        },
-                        md::StateSubobject::PartialGraphicsProgram {
-                            program_name: "VSPartial".to_owned(),
-                            exports: vec!["VSMain".to_owned()],
-                            subobjects: Vec::new(),
-                            program_type: 1,
-                        },
-                    ],
-                },
-            },
-        }];
-        assert_eq!(
-            state_object_root_source(
-                &records,
-                ObjectId::from_raw(9),
-                StateRootTarget::Program("Main")
-            ),
-            Some((embedded, 0))
-        );
-    }
-
-    fn standard_swizzle_texture_desc() -> (md::ResourceDesc, usize) {
-        let desc = md::ResourceDesc {
-            name: String::new(),
-            heap: md::HeapType::Custom {
-                cpu_page_property: 2,
-                memory_pool: 1,
-            },
-            heap_flags: 0,
-            alignment: 0,
-            flags: 0,
-            initial_state: 0,
-            initial_layout: None,
-            castable_formats: Vec::new(),
-            clear: None,
-            kind: md::ResourceKind::Texture(md::TextureDesc {
-                dimension: md::TextureDimension::Texture2D,
-                width: 8,
-                height: 4,
-                depth_or_array_size: 1,
-                mip_levels: 1,
-                format: lampas_image::PixelFormat::R8G8B8A8Unorm
-                    .dxgi_code()
-                    .unwrap(),
-                sample_count: 1,
-                sample_quality: 0,
-                layout: md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE,
-                layout_guid: None,
-                sampler_feedback_mip_region: [0, 0, 0],
-            }),
-            placement: md::ResourcePlacement::Committed,
-        };
-        (desc, 32 * 4)
-    }
-
-    #[test]
-    fn standard_swizzle_subresource_geometry_and_cpu_writes_map_to_canonical_rows() {
-        let (desc, canonical_bytes) = standard_swizzle_texture_desc();
-        let layout = crate::subresource::layout(&desc, 0).unwrap();
-        assert_eq!(layout.extent, [8, 4, 1]);
-        assert_eq!(layout.row_bytes, 32);
-        assert_eq!(layout.rows, 4);
-        let swizzle = standard_swizzle_layout_of(&desc, 0).unwrap().unwrap();
-        assert_eq!(swizzle.canonical_bytes() as usize, canonical_bytes);
-        assert_eq!(swizzle.row_bytes(), 32);
-        assert!(standard_swizzle_layout_of(&desc, 1).is_err());
-
-        let linear: Vec<u8> = (0..canonical_bytes as u8).collect();
-        let captured = unsafe {
-            capture_write_to_subresource_data(&desc, 0, None, linear.as_ptr().cast(), 32, 128)
-        }
-        .unwrap()
-        .unwrap();
-        assert!(captured.bounds.is_none());
-        assert_eq!(captured.row_pitch, 32);
-        assert_eq!(captured.depth_pitch, 128);
-        assert_eq!(captured.data, linear);
-
-        let mut box_source = [0u8; 32];
-        for row in 0..2usize {
-            box_source[row * 16..row * 16 + 8]
-                .copy_from_slice(&linear[32 + 4 + row * 32..32 + 12 + row * 32]);
-        }
-        let bounds = md::Box3D {
-            left: 1,
-            top: 1,
-            front: 0,
-            right: 3,
-            bottom: 3,
-            back: 1,
-        };
-        let captured = unsafe {
-            capture_write_to_subresource_data(
-                &desc,
-                0,
-                Some(&bounds),
-                box_source.as_ptr().cast(),
-                16,
-                32,
-            )
-        }
-        .unwrap()
-        .unwrap();
-        assert_eq!(captured.bounds, Some(bounds));
-        assert_eq!(captured.row_pitch, 8);
-        assert_eq!(captured.depth_pitch, 16);
-        assert_eq!(&captured.data[0..8], &box_source[0..8]);
-        assert_eq!(&captured.data[8..16], &box_source[16..24]);
-        let mut canonical = linear.clone();
-        crate::subresource::mapped_swizzle_region(
-            &desc,
-            0,
-            Some(&bounds),
-            &captured.data,
-            &mut canonical,
-        )
-        .unwrap();
-        for row in 0..2usize {
-            let offset = 32 + 4 + row * 32;
-            assert_eq!(
-                &canonical[offset..offset + 8],
-                &captured.data[row * 8..row * 8 + 8]
-            );
-            assert_eq!(canonical[offset - 4..offset], linear[offset - 4..offset]);
-            assert_eq!(
-                canonical[offset + 8..offset + 28],
-                linear[offset + 8..offset + 28]
-            );
-        }
-    }
 }

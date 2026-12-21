@@ -9,7 +9,7 @@
   <a href="https://github.com/formetaohy/Lampas/actions"><img src="https://github.com/formetaohy/Lampas/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
 </p>
 
-**Frame-capture graphics debugging for AI agents**: capture a frame, inspect it, and replay it from the shell.
+Frame-capture graphics debugging for AI agents: capture a frame, inspect it, and replay it — all from the command line.
 
 ## Features
 

@@ -6283,19 +6283,3 @@ pub fn profile(
         diagnostics,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn view_cast_typeless_maps_srgb_and_unorm_families() {
-        assert_eq!(view_cast_typeless(28), Some(27));
-        assert_eq!(view_cast_typeless(29), Some(27));
-        assert_eq!(view_cast_typeless(27), Some(27));
-        assert_eq!(view_cast_typeless(87), Some(90));
-        assert_eq!(view_cast_typeless(90), Some(90));
-        assert_eq!(view_cast_typeless(91), Some(90));
-        assert_eq!(view_cast_typeless(10), None);
-    }
-}

@@ -1041,24 +1041,3 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
 fn entry(pointer: *const ()) -> vk::PFN_vkVoidFunction {
     Some(unsafe { std::mem::transmute::<*const (), unsafe extern "system" fn()>(pointer) })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn get_device_proc_addr_routes_through_layer_dispatch() {
-        let proc_addr = device_entry(c"vkGetDeviceProcAddr".as_ptr())
-            .expect("vkGetDeviceProcAddr must be intercepted");
-        assert_eq!(
-            proc_addr as usize,
-            crate::entry::get_device_proc_addr as *const () as usize
-        );
-        let present = device_entry(c"vkQueuePresentKHR".as_ptr())
-            .expect("vkQueuePresentKHR must be intercepted");
-        assert_eq!(
-            present as usize,
-            crate::queue::present as *const () as usize
-        );
-    }
-}

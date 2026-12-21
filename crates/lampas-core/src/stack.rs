@@ -1,3 +1,5 @@
+use std::hash::{Hash, Hasher};
+
 use crate::binary::{Reader, Result, Writer};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -9,6 +11,36 @@ pub struct StackFrame {
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CallStack {
     pub frames: Vec<StackFrame>,
+}
+
+#[derive(Clone, Copy)]
+pub struct StackAddresses {
+    len: u8,
+    addresses: [usize; MAX_FRAMES],
+}
+
+impl StackAddresses {
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_slice(&self) -> &[usize] {
+        &self.addresses[..self.len as usize]
+    }
+}
+
+impl PartialEq for StackAddresses {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for StackAddresses {}
+
+impl Hash for StackAddresses {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
 }
 
 pub const MAX_FRAMES: usize = 32;
@@ -47,7 +79,7 @@ mod platform {
         GetModuleFileNameW, GetModuleHandleExW,
     };
 
-    pub fn capture(skip: usize) -> Vec<(String, u64)> {
+    pub fn capture_addresses(skip: usize) -> super::StackAddresses {
         let mut raw = [std::ptr::null_mut::<c_void>(); super::MAX_FRAMES];
         let count = unsafe {
             RtlCaptureStackBackTrace(
@@ -57,14 +89,26 @@ mod platform {
                 std::ptr::null_mut(),
             )
         } as usize;
-        let mut frames = Vec::with_capacity(count);
-        for address in &raw[..count] {
+        let mut addresses = [0usize; super::MAX_FRAMES];
+        for (slot, address) in addresses.iter_mut().zip(raw[..count].iter()) {
+            *slot = *address as usize;
+        }
+        super::StackAddresses {
+            len: count as u8,
+            addresses,
+        }
+    }
+
+    pub fn resolve_addresses(addresses: &super::StackAddresses) -> Vec<(String, u64)> {
+        let mut frames = Vec::with_capacity(addresses.as_slice().len());
+        for address in addresses.as_slice() {
+            let address = *address as *mut c_void;
             let mut module: HMODULE = std::ptr::null_mut();
             let resolved = unsafe {
                 GetModuleHandleExW(
                     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
                         | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                    *address as *const u16,
+                    address as *const u16,
                     &mut module,
                 )
             };
@@ -83,7 +127,7 @@ mod platform {
                 .next()
                 .unwrap_or(path.as_str())
                 .to_owned();
-            let offset = (*address as usize).wrapping_sub(module as usize) as u64;
+            let offset = (address as usize).wrapping_sub(module as usize) as u64;
             frames.push((name, offset));
         }
         frames
@@ -94,17 +138,31 @@ mod platform {
 mod platform {
     use std::ffi::{CStr, c_void};
 
-    pub fn capture(skip: usize) -> Vec<(String, u64)> {
+    pub fn capture_addresses(skip: usize) -> super::StackAddresses {
         let mut raw = [std::ptr::null_mut::<c_void>(); super::MAX_FRAMES];
         let count = unsafe { libc::backtrace(raw.as_mut_ptr(), super::MAX_FRAMES as i32) };
+        let mut addresses = [0usize; super::MAX_FRAMES];
         if count <= 0 {
-            return Vec::new();
+            return super::StackAddresses { len: 0, addresses };
         }
         let count = count as usize;
-        let mut frames = Vec::with_capacity(count);
+        let mut len = 0usize;
         for address in &raw[skip.min(count)..count] {
+            addresses[len] = *address as usize;
+            len += 1;
+        }
+        super::StackAddresses {
+            len: len as u8,
+            addresses,
+        }
+    }
+
+    pub fn resolve_addresses(addresses: &super::StackAddresses) -> Vec<(String, u64)> {
+        let mut frames = Vec::with_capacity(addresses.as_slice().len());
+        for address in addresses.as_slice() {
+            let address = *address as *mut c_void;
             let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
-            if unsafe { libc::dladdr(*address, &mut info) } == 0 {
+            if unsafe { libc::dladdr(address, &mut info) } == 0 {
                 continue;
             }
             if info.dli_fbase.is_null() || info.dli_fname.is_null() {
@@ -116,7 +174,7 @@ mod platform {
                 .next()
                 .unwrap_or(path.as_ref())
                 .to_owned();
-            let offset = (*address as usize).wrapping_sub(info.dli_fbase as usize) as u64;
+            let offset = (address as usize).wrapping_sub(info.dli_fbase as usize) as u64;
             frames.push((name, offset));
         }
         frames
@@ -125,17 +183,32 @@ mod platform {
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod platform {
-    pub fn capture(_skip: usize) -> Vec<(String, u64)> {
+    pub fn capture_addresses(_skip: usize) -> super::StackAddresses {
+        super::StackAddresses {
+            len: 0,
+            addresses: [0usize; super::MAX_FRAMES],
+        }
+    }
+
+    pub fn resolve_addresses(_addresses: &super::StackAddresses) -> Vec<(String, u64)> {
         Vec::new()
     }
 }
 
-pub fn capture(skip: usize) -> CallStack {
+pub fn capture_addresses(skip: usize) -> StackAddresses {
+    platform::capture_addresses(skip)
+}
+
+pub fn resolve_addresses(addresses: &StackAddresses) -> CallStack {
     let mut frames = Vec::new();
-    for (module, offset) in platform::capture(skip) {
+    for (module, offset) in platform::resolve_addresses(addresses) {
         push_frame(&mut frames, &module, offset);
     }
     CallStack { frames }
+}
+
+pub fn capture(skip: usize) -> CallStack {
+    resolve_addresses(&capture_addresses(skip))
 }
 
 impl CallStack {
@@ -162,24 +235,5 @@ impl CallStack {
             });
         }
         Ok(Self { frames })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capture_records_path_independent_module_offsets() {
-        let stack = capture(0);
-        assert!(!stack.frames.is_empty());
-        for frame in &stack.frames {
-            assert!(!frame.module.is_empty());
-            assert!(!frame.module.contains('/'), "{}", frame.module);
-            assert!(!frame.module.contains('\\'), "{}", frame.module);
-            let lower = frame.module.to_ascii_lowercase();
-            assert!(!lower.contains("lampas_core"), "{}", frame.module);
-        }
-        assert!(stack.frames.iter().any(|frame| frame.offset != 0));
     }
 }

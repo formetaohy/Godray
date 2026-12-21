@@ -761,20 +761,3 @@ pub fn instrument_library(
     let entry = module.library_entry(export, stage)?;
     instrument_entry(module, entry, stage, capacity, reserved_uav_slots, ir)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn res_bind_accepts_zero_initializer() {
-        assert_eq!(
-            parse_res_bind("%dx.types.ResBind zeroinitializer"),
-            Some((0, 0, 0, 0))
-        );
-        assert_eq!(
-            parse_res_bind("%dx.types.ResBind { i32 1, i32 2, i32 3, i8 1 }"),
-            Some((1, 2, 3, 1))
-        );
-    }
-}

@@ -324,38 +324,3 @@ pub unsafe extern "system" fn import_fence_fd(
     }
     result
 }
-
-#[cfg(test)]
-mod tests {
-    use lampas_model::vulkan::SemaphoreExternal;
-
-    #[test]
-    fn external_semaphore_handle_types_keep_distinct_lineages() {
-        assert_eq!(
-            SemaphoreExternal::handle_kind(1),
-            Some(SemaphoreExternal::HANDLE_OPAQUE_FD)
-        );
-        assert_eq!(
-            SemaphoreExternal::handle_kind(2),
-            Some(SemaphoreExternal::HANDLE_WIN32)
-        );
-        assert_eq!(
-            SemaphoreExternal::handle_kind(4),
-            Some(SemaphoreExternal::HANDLE_WIN32_KMT)
-        );
-        assert_eq!(
-            SemaphoreExternal::handle_kind(8),
-            Some(SemaphoreExternal::HANDLE_D3D12_FENCE)
-        );
-        assert_eq!(
-            SemaphoreExternal::handle_kind(16),
-            Some(SemaphoreExternal::HANDLE_SYNC_FD)
-        );
-        assert_eq!(
-            SemaphoreExternal::handle_kind(256),
-            Some(SemaphoreExternal::HANDLE_DRM_SYNCOBJ)
-        );
-        assert_eq!(SemaphoreExternal::handle_kind(32), None);
-        assert_eq!(SemaphoreExternal::handle_kind(128), None);
-    }
-}

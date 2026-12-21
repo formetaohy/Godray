@@ -1635,12 +1635,7 @@ pub(crate) enum Command {
     Update,
 }
 
-impl Arguments {
-    #[cfg(test)]
-    pub(crate) fn into_command(self) -> Command {
-        self.command
-    }
-}
+impl Arguments {}
 
 impl Command {
     pub(crate) fn frame(&self) -> Option<u32> {

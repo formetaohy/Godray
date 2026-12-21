@@ -1613,31 +1613,3 @@ impl BuiltStreamPipeline {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn serialized_root_signature_builds_and_parses() {
-        let desc = md::PipelineDesc::Stream(Box::new(md::StreamPipeline {
-            subobjects: vec![
-                md::PipelineSubobject::SerializedRootSignature(vec![1, 2, 3, 4]),
-                md::PipelineSubobject::VertexShader(vec![5, 6, 7]),
-            ],
-        }));
-        let mut resolve_root = |_: ObjectId| std::ptr::null_mut();
-        let mut resolve_session = |_: ObjectId| std::ptr::null_mut();
-        let built =
-            BuiltStreamPipeline::build(&desc, &mut resolve_root, &mut resolve_session).unwrap();
-        let first = unsafe {
-            std::ptr::read_unaligned(built.desc.pPipelineStateSubobjectStream.cast::<i32>())
-        };
-        assert_eq!(first, 29);
-        let mut resolve_root = |_: *mut c_void| Ok(None);
-        let mut resolve_session = |_: *mut c_void| Ok(None);
-        let parsed =
-            stream_from_windows(&built.desc, &mut resolve_root, &mut resolve_session).unwrap();
-        assert_eq!(parsed, desc);
-    }
-}

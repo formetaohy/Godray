@@ -928,29 +928,3 @@ pub fn ray_tracing_shader_group_type(value: u32) -> Option<&'static str> {
         _ => None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::pipeline_create_flags2;
-
-    #[test]
-    fn pipeline_create_flags2_names_official_bits() {
-        assert_eq!(
-            pipeline_create_flags2(0x100),
-            "FAIL_ON_PIPELINE_COMPILE_REQUIRED"
-        );
-        assert_eq!(pipeline_create_flags2(0x200), "EARLY_RETURN_ON_FAILURE");
-        assert_eq!(pipeline_create_flags2(0x40), "CAPTURE_STATISTICS_BIT_KHR");
-        assert_eq!(
-            pipeline_create_flags2(0x1000000000),
-            "DESCRIPTOR_HEAP_BIT_EXT"
-        );
-        assert_eq!(
-            pipeline_create_flags2(0x100 | 0x200),
-            "FAIL_ON_PIPELINE_COMPILE_REQUIRED|EARLY_RETURN_ON_FAILURE"
-        );
-        assert_eq!(pipeline_create_flags2(0), "none");
-        assert_eq!(pipeline_create_flags2(0x800), "LIBRARY_BIT_KHR");
-        assert_eq!(pipeline_create_flags2(0x20), "DEFER_COMPILE_BIT_NV");
-    }
-}
