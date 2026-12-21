@@ -1,7 +1,7 @@
+use crate::shader;
 use crate::support::{Window, pump_messages, running, wide};
 use std::ffi::{CString, c_char, c_void};
 use std::mem::ManuallyDrop;
-use std::path::PathBuf;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
@@ -107,14 +107,6 @@ fn create_runtime_device() -> Result<ID3D12Device, String> {
         ));
     }
     Ok(unsafe { ID3D12Device::from_raw(raw) })
-}
-
-fn load_shader(name: &str) -> Result<Vec<u8>, String> {
-    let directory = std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
-        .map(PathBuf::from)
-        .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?;
-    let path = directory.join(name);
-    std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))
 }
 
 fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
@@ -757,11 +749,11 @@ fn run_msaa_mrt(
 
 fn run() -> Result<(), String> {
     let scenario = std::env::var("LAMPAS_PROBE_SCENARIO").unwrap_or_default();
-    let vs = load_shader("state_vs.cso")?;
-    let ps = load_shader(if scenario == "msaa-mrt" {
-        "state_mrt_ps.cso"
+    let vs = shader::bytecode("d3d12_state_vs")?;
+    let ps = shader::bytecode(if scenario == "msaa-mrt" {
+        "d3d12_state_mrt_ps"
     } else {
-        "state_ps.cso"
+        "d3d12_state_ps"
     })?;
     let window = Window::create()?;
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }

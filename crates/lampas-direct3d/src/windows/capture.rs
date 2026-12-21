@@ -5109,23 +5109,26 @@ unsafe extern "system" fn device_create_command_list1(
 }
 
 unsafe fn wrap_command_list_by_type(raw: *mut c_void, list_type: i32) -> *mut c_void {
-    if let Some(kind) = crate::windows::video::command_list_type_for_kind(list_type) {
-        let model_kind = match kind {
-            crate::windows::video::VideoListKind::Decode => Kind::VideoDecodeCommandList,
-            crate::windows::video::VideoListKind::Process => Kind::VideoProcessCommandList,
+    let (kind, table, video) =
+        if let Some(kind) = crate::windows::video::command_list_type_for_kind(list_type) {
+            let model_kind = match kind {
+                crate::windows::video::VideoListKind::Decode => Kind::VideoDecodeCommandList,
+                crate::windows::video::VideoListKind::Process => Kind::VideoProcessCommandList,
+            };
+            (model_kind, video::command_list_table(model_kind), true)
+        } else if list_type == D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE.0 {
+            (
+                Kind::VideoEncodeCommandList,
+                video::command_list_table(Kind::VideoEncodeCommandList),
+                true,
+            )
+        } else {
+            (Kind::CommandList, command_list_table(), false)
         };
-        let table = video::command_list_table(model_kind);
-        return unsafe { wrap_object(raw, model_kind, 0, table) };
-    }
-    if list_type == D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE.0 {
-        let table = video::command_list_table(Kind::VideoEncodeCommandList);
-        return unsafe { wrap_object(raw, Kind::VideoEncodeCommandList, 0, table) };
-    }
-    let table = command_list_table();
-    let wrapped = unsafe { wrap_object(raw, Kind::CommandList, 0, table) };
+    let wrapped = unsafe { wrap_object(raw, kind, 0, table) };
     let wrapper = unsafe { &mut *(wrapped as *mut Wrapper) };
-    wrapper.always_record = list_type == D3D12_COMMAND_LIST_TYPE_BUNDLE.0;
-    if wrapper.always_record {
+    wrapper.always_record = video || list_type == D3D12_COMMAND_LIST_TYPE_BUNDLE.0;
+    if list_type == D3D12_COMMAND_LIST_TYPE_BUNDLE.0 {
         BUNDLE_PRESENT.store(true, Ordering::Release);
     }
     wrapper.full_commands.store(
@@ -13875,6 +13878,10 @@ unsafe extern "system" fn queue_execute_command_lists(
             );
         }
         if frame < guard.settings.first {
+            if let Err(message) = record_video_prestate(&mut guard, queue_id, &submitted) {
+                drop(guard);
+                abort_capture(&message);
+            }
             for entry in &submitted {
                 entry.apply_tracking(&mut guard);
             }
@@ -13969,6 +13976,12 @@ unsafe extern "system" fn queue_execute_command_lists(
         );
     }
     if !frame_active {
+        if frame < guard.settings.first
+            && let Err(message) = record_video_prestate(&mut guard, queue_id, &submitted)
+        {
+            drop(guard);
+            abort_capture(&message);
+        }
         for entry in &submitted {
             entry.apply_tracking(&mut guard);
         }
@@ -14674,6 +14687,100 @@ fn record_event_stacks(guard: &mut State, frame: u32, stacks: &[u32]) {
     }
 }
 
+fn is_video_queue(guard: &State, queue_id: ObjectId) -> bool {
+    guard.queues.get(&queue_id.raw()).is_some_and(|queue| {
+        crate::windows::video::command_list_type_for_kind(queue.queue_type as i32).is_some()
+            || queue.queue_type == D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE.0 as u32
+    })
+}
+
+fn record_video_prestate(
+    guard: &mut State,
+    queue_id: ObjectId,
+    submitted: &[SubmittedList],
+) -> Result<(), String> {
+    if !is_video_queue(guard, queue_id) {
+        return Ok(());
+    }
+    if submitted.iter().any(|entry| !entry.full) {
+        return Err(
+            "Direct3D 12 video command list recorded before the capture window is incomplete"
+                .to_owned(),
+        );
+    }
+    let commands: Vec<md::Command> = submitted
+        .iter()
+        .flat_map(|entry| entry.commands.iter().cloned())
+        .collect();
+    if commands.is_empty() {
+        return Ok(());
+    }
+    let mut references = md::CommandReferences::default();
+    for command in &commands {
+        md::collect_command_references(command, &mut references);
+    }
+    let mut read_ids = BTreeSet::new();
+    for (reference, access) in references.into_accesses() {
+        if access.reads()
+            && let md::CommandReference::Resource(resource) = reference
+            && !resource.is_none()
+        {
+            read_ids.insert(resource);
+        }
+    }
+    const REFERENCE_FLAGS: u32 = (D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY.0
+        | D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY.0)
+        as u32;
+    let requests: Vec<ReadRequest> = read_ids
+        .into_iter()
+        .filter_map(|resource| {
+            let live = guard.resources.get(&resource.raw())?;
+            if live.protected
+                || live.desc.is_acceleration_structure_buffer()
+                || live.desc.flags & REFERENCE_FLAGS != 0
+            {
+                return None;
+            }
+            Some(ReadRequest {
+                id: live.id.raw(),
+                inner: live.inner,
+                desc: live.desc.clone(),
+                device_inner: live.device_inner,
+                states: live.states.clone(),
+                layouts: live.layouts.clone(),
+                protected: live.protected,
+            })
+        })
+        .collect();
+    let needs_gpu_read = requests
+        .iter()
+        .any(|request| !request.desc.is_buffer() || !request.desc.heap.is_cpu_accessible());
+    if needs_gpu_read {
+        wait_all_queues_idle(guard)?;
+    }
+    let contents = if requests.is_empty() {
+        Vec::new()
+    } else {
+        read_live(guard, &requests)?
+            .into_iter()
+            .map(|(resource, data)| md::VideoPrestateContent {
+                resource: ObjectId::from_raw(resource),
+                data,
+            })
+            .collect()
+    };
+    guard
+        .records
+        .push(md::Record::VideoPrestate(md::VideoPrestate {
+            submission: md::Submission::Execute {
+                queue: queue_id,
+                commands,
+            },
+            contents,
+        }));
+    Ok(())
+}
+
 fn record_present_submission(guard: &mut State, submission: md::Submission, stacks: &[u32]) {
     if guard.finished || guard.mode != FrameMode::Present {
         return;
@@ -14779,6 +14886,22 @@ fn compact_records(guard: &mut State) {
     live_ids.extend(guard.meta_commands.keys().copied());
     live_ids.extend(guard.shader_cache_sessions.keys().copied());
     live_ids.extend(guard.dxgi.swapchains.keys().copied());
+    for record in &guard.records {
+        let md::Record::VideoPrestate(prestate) = record else {
+            continue;
+        };
+        for command in prestate.submission.commands() {
+            let mut references = md::CommandReferences::default();
+            md::collect_command_references(command, &mut references);
+            for (reference, _) in references.into_accesses() {
+                if let md::CommandReference::Resource(resource) = reference
+                    && !resource.is_none()
+                {
+                    live_ids.insert(resource.raw());
+                }
+            }
+        }
+    }
     let dropped_databases: BTreeSet<u32> = guard
         .records
         .iter()

@@ -1,5 +1,5 @@
+use crate::shader;
 use crate::support::{Window, pump_messages, running};
-use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
@@ -9,11 +9,6 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;
-
-fn load_shader(directory: &Path, name: &str) -> Result<Vec<u8>, String> {
-    let path = directory.join(name);
-    std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))
-}
 
 fn constant_buffer(device: &ID3D11Device, draw: &Draw) -> Result<ID3D11Buffer, String> {
     let params: [u32; 8] = [
@@ -117,18 +112,13 @@ struct Draw {
 }
 
 fn run() -> Result<(), String> {
-    let shader_directory = PathBuf::from(
-        std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
-            .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?,
-    );
     let scenario = std::env::var("LAMPAS_PROBE_SCENARIO").unwrap_or_default();
-    let vs_bytes = load_shader(&shader_directory, "d3d11_state_probe_vs.dxbc")?;
-    let ps_name = if scenario == "msaa-mrt" {
-        "d3d11_state_probe_mrt_ps.dxbc"
+    let vs_bytes = shader::bytecode("d3d11_state_vs")?;
+    let ps_bytes = if scenario == "msaa-mrt" {
+        shader::bytecode("d3d11_state_mrt_ps")?
     } else {
-        "d3d11_state_probe_ps.dxbc"
+        shader::bytecode("d3d11_state_ps")?
     };
-    let ps_bytes = load_shader(&shader_directory, ps_name)?;
     let window = Window::create()?;
     let swap_desc = DXGI_SWAP_CHAIN_DESC {
         BufferDesc: DXGI_MODE_DESC {

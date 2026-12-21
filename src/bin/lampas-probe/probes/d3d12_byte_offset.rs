@@ -1,3 +1,4 @@
+use crate::shader;
 use crate::support::{Window, pump_messages, running, wide};
 use std::ffi::{CString, c_char, c_void};
 use windows::Win32::Foundation::CloseHandle;
@@ -148,14 +149,6 @@ struct ByteOffsetUavDesc {
 fn set_name(resource: &ID3D12Resource, name: &str) {
     let name = wide(name);
     let _ = unsafe { resource.SetName(PCWSTR(name.as_ptr())) };
-}
-
-fn load_shader(name: &str) -> Result<Vec<u8>, String> {
-    let directory = std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
-        .map(std::path::PathBuf::from)
-        .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?;
-    let path = directory.join(name);
-    std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))
 }
 
 fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
@@ -329,7 +322,7 @@ fn run() -> Result<(), String> {
     if result.0 < 0 || device15.is_null() {
         return Err("byte offset views unsupported: ID3D12Device15 unavailable".to_owned());
     }
-    let shader = load_shader("byte_offset.dxil")?;
+    let shader = shader::bytecode("d3d12_byte_offset")?;
     let root = root_signature(&device)?;
     let pipeline = pipeline(&device, &root, &shader)
         .map_err(|error| format!("byte offset pipeline unsupported: {error}"))?;

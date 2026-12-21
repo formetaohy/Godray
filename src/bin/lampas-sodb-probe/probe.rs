@@ -1,3 +1,4 @@
+use crate::shader;
 use std::ffi::c_void;
 use std::mem::{align_of, size_of};
 use std::path::PathBuf;
@@ -175,14 +176,6 @@ fn pump_messages() {
             DispatchMessageW(&message);
         }
     }
-}
-
-fn load_shader(name: &str) -> Result<Vec<u8>, String> {
-    let directory = std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
-        .map(PathBuf::from)
-        .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?;
-    let path = directory.join(name);
-    std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))
 }
 
 fn probe_directory() -> Result<PathBuf, String> {
@@ -856,9 +849,9 @@ fn barrier(
 }
 
 fn run() -> Result<(), String> {
-    let compute_shader = load_shader("sodb_cs.cso")?;
-    let vs = load_shader("state_vs.cso")?;
-    let ps = load_shader("state_ps.cso")?;
+    let compute_shader = shader::bytecode("sodb_compute")?;
+    let vs = shader::bytecode("d3d12_state_vs")?;
+    let ps = shader::bytecode("d3d12_state_ps")?;
     let window = Window::create()?;
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
         .map_err(|error| format!("dxgi factory: {error}"))?;

@@ -217,6 +217,47 @@ impl DebugFile {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoPrestateContent {
+    pub resource: ObjectId,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoPrestate {
+    pub submission: Submission,
+    pub contents: Vec<VideoPrestateContent>,
+}
+
+impl VideoPrestate {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        self.submission.encode(writer)?;
+        writer.count(self.contents.len())?;
+        for content in &self.contents {
+            writer.u32(content.resource.raw());
+            writer.count(content.data.len())?;
+            writer.bytes(&content.data);
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let submission = Submission::decode(reader)?;
+        let count = reader.count()?;
+        let mut contents = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            contents.push(VideoPrestateContent {
+                resource: ObjectId::from_raw(reader.u32()?),
+                data: reader.bytes()?,
+            });
+        }
+        Ok(Self {
+            submission,
+            contents,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Record {
     CaptureInfo(CaptureInfo),
@@ -368,6 +409,7 @@ pub enum Record {
         id: ObjectId,
         object: VideoObject,
     },
+    VideoPrestate(VideoPrestate),
     PsdbBinding {
         object: ObjectId,
         binding: Option<PsdbBinding>,
@@ -457,6 +499,7 @@ impl Record {
             Self::ProtectedObject { .. } => ids::D3D_PROTECTED_OBJECT,
             Self::ShaderCacheSession { .. } => ids::D3D_SHADER_CACHE_SESSION,
             Self::Video { .. } => ids::D3D_VIDEO,
+            Self::VideoPrestate(_) => ids::D3D_VIDEO_PRESTATE,
             Self::PsdbBinding { .. } => ids::D3D_PSDB_BINDING,
             Self::ApplicationIdentity(_) => ids::D3D_APPLICATION_IDENTITY,
             Self::Runtime(_) => ids::D3D_RUNTIME,
@@ -776,6 +819,7 @@ impl Record {
             Self::Fault(report) => report.encode(&mut writer)?,
             Self::Diagnostic(message) => message.encode(&mut writer)?,
             Self::DebugFile(file) => file.encode(&mut writer)?,
+            Self::VideoPrestate(prestate) => prestate.encode(&mut writer)?,
         }
         Ok(writer.finish())
     }
@@ -1090,6 +1134,8 @@ impl Record {
             Self::Diagnostic(crate::DiagnosticMessage::decode(&mut reader)?)
         } else if id == ids::SHADER_DEBUG_FILE {
             Self::DebugFile(DebugFile::decode(&mut reader)?)
+        } else if id == ids::D3D_VIDEO_PRESTATE {
+            Self::VideoPrestate(VideoPrestate::decode(&mut reader)?)
         } else {
             return Err(Error::UnknownChunk(id));
         };

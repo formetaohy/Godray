@@ -3665,6 +3665,19 @@ fn record_resource_transition(
 }
 
 fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Result<(), Error> {
+    let ids: Vec<ObjectId> = state.resources.keys().copied().collect();
+    let contents: Vec<(ObjectId, &[u8])> = ids
+        .into_iter()
+        .filter_map(|id| {
+            capture
+                .content(frame, id, ContentStage::Start)
+                .map(|data| (id, data))
+        })
+        .collect();
+    upload_contents(state, &contents)
+}
+
+fn upload_contents(state: &mut ReplayState, contents: &[(ObjectId, &[u8])]) -> Result<(), Error> {
     enum Job {
         Buffer {
             id: ObjectId,
@@ -3682,12 +3695,8 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
             plan: MsaaPlan,
         },
     }
-    let ids: Vec<ObjectId> = state.resources.keys().copied().collect();
     let mut jobs = Vec::new();
-    for id in ids {
-        let Some(data) = capture.content(frame, id, ContentStage::Start) else {
-            continue;
-        };
+    for &(id, data) in contents {
         let entry = state
             .resources
             .get(&id)
@@ -10061,6 +10070,41 @@ fn apply_host_texture_write(
     })
 }
 
+fn apply_video_execute(
+    state: &mut ReplayState,
+    queue: ObjectId,
+    commands: &[md::Command],
+) -> Result<(), Error> {
+    if commands.is_empty() {
+        return Ok(());
+    }
+    let Some(queue_entry) = state.queues.get(&queue) else {
+        return Err(Error::MissingQueue { queue: queue.raw() });
+    };
+    let list_type = queue_entry.list_type;
+    if video::list_kind(list_type).is_none() {
+        return Ok(());
+    }
+    let queue_object = queue_entry.queue.clone();
+    let allocator: ID3D12CommandAllocator =
+        unsafe { state.device.CreateCommandAllocator(list_type) }
+            .map_err(windows_error("CreateCommandAllocator"))?;
+    let list = video::VideoList::create(&state.device, list_type, Interface::as_raw(&allocator))?;
+    for command in commands {
+        if matches!(command, md::Command::DescriptorWrites { .. }) {
+            continue;
+        }
+        video::apply_command(state, &list, command)?;
+    }
+    list.close()?;
+    let raw = list.raw();
+    unsafe { execute_lists(&queue_object, &[raw]) };
+    state
+        .in_flight
+        .push((allocator, ReplayCommandList::Video(list)));
+    Ok(())
+}
+
 fn run_video_prefix_commands(state: &mut ReplayState, frame_entry: &Frame) -> Result<(), Error> {
     for submission in &frame_entry.submissions {
         match submission {
@@ -10086,37 +10130,7 @@ fn run_video_prefix_commands(state: &mut ReplayState, frame_entry: &Frame) -> Re
                 data,
             )?,
             md::Submission::Execute { queue, commands } => {
-                if commands.is_empty() {
-                    continue;
-                }
-                let Some(queue_entry) = state.queues.get(queue) else {
-                    return Err(Error::MissingQueue { queue: queue.raw() });
-                };
-                let list_type = queue_entry.list_type;
-                if video::list_kind(list_type).is_none() {
-                    continue;
-                }
-                let queue_object = queue_entry.queue.clone();
-                let allocator: ID3D12CommandAllocator =
-                    unsafe { state.device.CreateCommandAllocator(list_type) }
-                        .map_err(windows_error("CreateCommandAllocator"))?;
-                let list = video::VideoList::create(
-                    &state.device,
-                    list_type,
-                    Interface::as_raw(&allocator),
-                )?;
-                for command in commands {
-                    if matches!(command, md::Command::DescriptorWrites { .. }) {
-                        continue;
-                    }
-                    video::apply_command(state, &list, command)?;
-                }
-                list.close()?;
-                let raw = list.raw();
-                unsafe { execute_lists(&queue_object, &[raw]) };
-                state
-                    .in_flight
-                    .push((allocator, ReplayCommandList::Video(list)));
+                apply_video_execute(state, *queue, commands)?;
             }
             _ => {}
         }
@@ -10170,6 +10184,18 @@ fn seed_video_reference_frames(
         .any(|submission| is_video_submission(state, submission))
     {
         return Ok(());
+    }
+    for prestate in &capture.video_prestate {
+        let contents: Vec<(ObjectId, &[u8])> = prestate
+            .contents
+            .iter()
+            .map(|content| (content.resource, content.data.as_slice()))
+            .collect();
+        upload_contents(state, &contents)?;
+        if let md::Submission::Execute { queue, commands } = &prestate.submission {
+            apply_video_execute(state, *queue, commands)?;
+            state.wait_queues_idle()?;
+        }
     }
     for (&prior, entry) in capture.frames.range(..frame) {
         if !entry

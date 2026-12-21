@@ -1,18 +1,8 @@
+use crate::shader;
 use crate::support::{Window, pump_messages, running};
-use std::path::{Path, PathBuf};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 use ash::vk;
-fn read_spirv(directory: &Path, name: &str) -> Result<Vec<u8>, String> {
-    let path = directory.join(name);
-    let bytes =
-        std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))?;
-    if bytes.len() % 4 != 0 || bytes.is_empty() {
-        return Err(format!("{} is not aligned spirv", path.display()));
-    }
-    Ok(bytes)
-}
-
 struct Found {
     physical: vk::PhysicalDevice,
     queue_family: u32,
@@ -486,19 +476,15 @@ struct Buffers {
 }
 
 fn run() -> Result<(), String> {
-    let shader_directory = PathBuf::from(
-        std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
-            .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?,
-    );
-    let vert = read_spirv(&shader_directory, "vert.spv")?;
-    let frag = read_spirv(&shader_directory, "frag.spv")?;
-    let solid = read_spirv(&shader_directory, "solid.spv")?;
-    let geom_vert = read_spirv(&shader_directory, "geom_vert.spv")?;
-    let geom = read_spirv(&shader_directory, "geom.spv")?;
-    let tess_vert = read_spirv(&shader_directory, "tess_vert.spv")?;
-    let tess_tesc = read_spirv(&shader_directory, "tess_tesc.spv")?;
-    let tess_tese = read_spirv(&shader_directory, "tess_tese.spv")?;
-    let mesh_shader = read_spirv(&shader_directory, "mesh.spv")?;
+    let vert = shader::bytecode("vk_shader_object_vert")?;
+    let frag = shader::bytecode("vk_shader_object_frag")?;
+    let solid = shader::bytecode("vk_shader_object_solid")?;
+    let geom_vert = shader::bytecode("vk_shader_object_geom_vert")?;
+    let geom = shader::bytecode("vk_shader_object_geom")?;
+    let tess_vert = shader::bytecode("vk_shader_object_tess_vert")?;
+    let tess_tesc = shader::bytecode("vk_shader_object_tess_tesc")?;
+    let tess_tese = shader::bytecode("vk_shader_object_tess_tese")?;
+    let mesh_shader = shader::bytecode("vk_shader_object_mesh")?;
 
     let window = Window::create()?;
     let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;

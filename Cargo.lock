@@ -1231,6 +1231,7 @@ version = "0.2.0"
 dependencies = [
  "ash",
  "lampas-cli",
+ "lampas-compile",
  "lampas-control",
  "lampas-core",
  "lampas-direct3d",

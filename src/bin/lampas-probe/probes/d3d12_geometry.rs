@@ -1,8 +1,7 @@
+use crate::shader;
 use crate::support::{Window, pump_messages, running, wide};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::path::Path;
-use std::path::PathBuf;
 use windows::Win32::Foundation::{CloseHandle, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
@@ -17,10 +16,6 @@ use windows::core::{Interface, PCWSTR};
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;
 const FRAMES: u32 = 2;
-
-fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|error| format!("reading {}: {error}", path.display()))
-}
 
 fn upload_buffer(device: &ID3D12Device, bytes: &[u8]) -> Result<ID3D12Resource, String> {
     let heap = D3D12_HEAP_PROPERTIES {
@@ -87,25 +82,39 @@ struct Shaders {
     libraries: Vec<Vec<u8>>,
 }
 
-fn load_shaders(directory: &Path, mode: &str) -> Result<Shaders, String> {
+fn load_shaders(mode: &str) -> Result<Shaders, String> {
     let optional = |name: &str, required: bool| -> Result<Vec<u8>, String> {
         if !required {
             return Ok(Vec::new());
         }
-        let path = directory.join(name);
-        read_bytes(&path)
+        shader::bytecode(name)
     };
     if mode.starts_with("generic_") {
         let names: &[&str] = match mode {
-            "generic_vertex" => &["vs.cso", "ps.cso"],
-            "generic_geometry" => &["vs.cso", "gs.cso", "ps.cso"],
-            "generic_tess" | "generic_cage" => &["vs.cso", "hs.cso", "ds.cso", "ps.cso"],
-            "generic_tess_geometry" => &["vs.cso", "hs.cso", "ds.cso", "gs.cso", "ps.cso"],
+            "generic_vertex" => &["d3d12_geometry_vs_68", "d3d12_geometry_ps_68"],
+            "generic_geometry" => &[
+                "d3d12_geometry_vs_68",
+                "d3d12_geometry_gs_68",
+                "d3d12_geometry_ps_68",
+            ],
+            "generic_tess" | "generic_cage" => &[
+                "d3d12_geometry_vs_68",
+                "d3d12_geometry_hs_68",
+                "d3d12_geometry_ds_68",
+                "d3d12_geometry_ps_68",
+            ],
+            "generic_tess_geometry" => &[
+                "d3d12_geometry_vs_68",
+                "d3d12_geometry_hs_68",
+                "d3d12_geometry_ds_68",
+                "d3d12_geometry_gs_68",
+                "d3d12_geometry_ps_68",
+            ],
             other => return Err(format!("unknown generic probe mode {other}")),
         };
         let libraries = names
             .iter()
-            .map(|name| read_bytes(&directory.join(name)))
+            .map(|name| shader::bytecode(name))
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(Shaders {
             vs: Vec::new(),
@@ -121,12 +130,12 @@ fn load_shaders(directory: &Path, mode: &str) -> Result<Shaders, String> {
     let tessellation = mode == "tess" || mode == "tess_geometry";
     let compute = mode == "compute";
     Ok(Shaders {
-        vs: optional("vs.cso", !compute)?,
-        ps: optional("ps.cso", !compute)?,
-        gs: optional("gs.cso", geometry)?,
-        hs: optional("hs.cso", tessellation)?,
-        ds: optional("ds.cso", tessellation)?,
-        cs: optional("cs.cso", compute)?,
+        vs: optional("d3d12_geometry_vs_60", !compute)?,
+        ps: optional("d3d12_geometry_ps_60", !compute)?,
+        gs: optional("d3d12_geometry_gs_60", geometry)?,
+        hs: optional("d3d12_geometry_hs_60", tessellation)?,
+        ds: optional("d3d12_geometry_ds_60", tessellation)?,
+        cs: optional("d3d12_geometry_cs_60", compute)?,
         libraries: Vec::new(),
     })
 }
@@ -446,7 +455,7 @@ fn read_debug_messages(device: &ID3D12Device) {
     }
 }
 
-fn run(mode: &str, directory: &Path) -> Result<(), String> {
+fn run(mode: &str) -> Result<(), String> {
     let trace_env = std::env::var_os("LAMPAS_PROBE_TRACE").is_some();
     if trace_env {
         eprintln!("start");
@@ -456,7 +465,7 @@ fn run(mode: &str, directory: &Path) -> Result<(), String> {
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(3);
     let window = Window::create()?;
-    let shaders = load_shaders(directory, mode)?;
+    let shaders = load_shaders(mode)?;
     if std::env::var_os("LAMPAS_PROBE_DEBUG_LAYER").is_some() {
         let mut debug: Option<ID3D12Debug1> = None;
         if unsafe { D3D12GetDebugInterface(&mut debug) }.is_ok()
@@ -838,8 +847,5 @@ fn run(mode: &str, directory: &Path) -> Result<(), String> {
 
 pub(super) fn main() -> std::process::ExitCode {
     let mode = std::env::var("LAMPAS_PROBE_MODE").unwrap_or_else(|_| "vertex".to_owned());
-    let directory = std::env::var("LAMPAS_PROBE_SHADER_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    crate::support::run(|| run(&mode, &directory))
+    crate::support::run(|| run(&mode))
 }

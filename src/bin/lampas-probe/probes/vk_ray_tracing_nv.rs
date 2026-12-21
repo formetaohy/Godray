@@ -1,6 +1,6 @@
+use crate::spirv;
 use crate::support::{Window, pump_messages, running};
 use std::mem::size_of;
-use std::path::PathBuf;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 use ash::vk;
@@ -146,21 +146,6 @@ fn write_mapped(
         device.unmap_memory(memory);
     }
     Ok(())
-}
-
-fn read_spirv(directory: &std::path::Path, name: &str) -> Result<Vec<u32>, String> {
-    let path = directory.join(format!("{name}.spv"));
-    let bytes =
-        std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))?;
-    if bytes.len() % 4 != 0 || bytes.is_empty() {
-        return Err(format!("{} is not aligned spirv", path.display()));
-    }
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| u32::from_le_bytes(*chunk))
-        .collect())
 }
 
 struct BoundAcceleration {
@@ -598,20 +583,25 @@ fn create_sbt(
 }
 
 fn run() -> Result<(), String> {
-    let directory = PathBuf::from(
-        std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
-            .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?,
-    );
     let codes = [
-        ("raygen", vk::ShaderStageFlags::RAYGEN_KHR),
-        ("miss_a", vk::ShaderStageFlags::MISS_KHR),
-        ("miss_b", vk::ShaderStageFlags::MISS_KHR),
-        ("ahit", vk::ShaderStageFlags::ANY_HIT_KHR),
-        ("chit", vk::ShaderStageFlags::CLOSEST_HIT_KHR),
-        ("call", vk::ShaderStageFlags::CALLABLE_KHR),
+        ("vk_ray_tracing_nv_raygen", vk::ShaderStageFlags::RAYGEN_KHR),
+        ("vk_ray_tracing_nv_miss_a", vk::ShaderStageFlags::MISS_KHR),
+        ("vk_ray_tracing_nv_miss_b", vk::ShaderStageFlags::MISS_KHR),
+        (
+            "vk_ray_tracing_nv_any_hit",
+            vk::ShaderStageFlags::ANY_HIT_KHR,
+        ),
+        (
+            "vk_ray_tracing_nv_closest_hit",
+            vk::ShaderStageFlags::CLOSEST_HIT_KHR,
+        ),
+        (
+            "vk_ray_tracing_nv_callable",
+            vk::ShaderStageFlags::CALLABLE_KHR,
+        ),
     ]
     .into_iter()
-    .map(|(name, stage)| Ok((read_spirv(&directory, name)?, stage)))
+    .map(|(name, stage)| Ok((spirv::spirv(name)?, stage)))
     .collect::<Result<Vec<_>, String>>()?;
     let window = Window::create()?;
     let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;

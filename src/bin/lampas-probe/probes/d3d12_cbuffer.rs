@@ -1,7 +1,7 @@
+use crate::shader;
 use crate::support::{Window, pump_messages, running, wide};
 use std::ffi::{CString, c_char, c_void};
 use std::mem::ManuallyDrop;
-use std::path::PathBuf;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -350,18 +350,13 @@ fn create_pipeline(
 }
 
 fn load_shader(mode: &str) -> Result<Vec<u8>, String> {
-    let directory = std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
-        .map(PathBuf::from)
-        .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?;
-    let file = match mode {
-        "fixed" => "cbuffer_fixed_cs68.dxil",
-        "unbounded" => "cbuffer_unbounded_cs68.dxil",
-        "readonly" => "readonly_uav_cs68.dxil",
-        "linalg" => "linalg_cs610.dxil",
-        other => return Err(format!("unknown cbuffer array mode {other}")),
-    };
-    let path = directory.join(file);
-    std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))
+    match mode {
+        "fixed" => shader::bytecode("d3d12_cbuffer_fixed"),
+        "unbounded" => shader::bytecode("d3d12_cbuffer_unbounded"),
+        "readonly" => shader::bytecode("d3d12_readonly_uav"),
+        "linalg" => shader::bytecode("d3d12_linalg"),
+        other => Err(format!("unknown cbuffer array mode {other}")),
+    }
 }
 
 fn constant_data(value: f32, count: u32) -> Vec<u8> {

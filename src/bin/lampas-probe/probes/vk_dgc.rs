@@ -1,6 +1,6 @@
+use crate::spirv;
 use crate::support::{Window, pump_messages, running};
 use std::ffi::{CStr, c_void};
-use std::path::{Path, PathBuf};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 use ash::vk::{self, Handle};
@@ -15,21 +15,6 @@ const MEMORY_REQUIREMENTS_2: i32 = 1_000_146_003;
 const PREPROCESS_BUFFER_USAGE: u32 = 0x8000_0000;
 const COMMAND_PREPROCESS_STAGE: u32 = 0x0002_0000;
 const COMMAND_PREPROCESS_WRITE: u32 = 0x0004_0000;
-
-fn read_spirv(directory: &Path, name: &str) -> Result<Vec<u32>, String> {
-    let path = directory.join(name);
-    let bytes =
-        std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))?;
-    if bytes.len() % 4 != 0 || bytes.is_empty() {
-        return Err(format!("{} is not aligned spirv", path.display()));
-    }
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| u32::from_le_bytes(*chunk))
-        .collect())
-}
 
 #[repr(C)]
 struct ExtFeatures {
@@ -388,12 +373,8 @@ fn write_u32(data: &mut [u8], offset: usize, value: u32) {
 }
 
 fn run() -> Result<(), String> {
-    let shader_directory = PathBuf::from(
-        std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
-            .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?,
-    );
-    let vert = read_spirv(&shader_directory, "vert.spv")?;
-    let frag = read_spirv(&shader_directory, "frag.spv")?;
+    let vert = spirv::spirv("vk_dgc_vert")?;
+    let frag = spirv::spirv("vk_dgc_frag")?;
     let window = Window::create()?;
     let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;
     let application = vk::ApplicationInfo::default()

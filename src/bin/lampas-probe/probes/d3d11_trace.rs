@@ -1,5 +1,5 @@
+use crate::shader;
 use crate::support::{Window, pump_messages, running};
-use std::path::PathBuf;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -7,16 +7,8 @@ use windows::Win32::Graphics::Dxgi::*;
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;
 
-fn load_shader() -> Result<Vec<u8>, String> {
-    let directory = std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
-        .map(PathBuf::from)
-        .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?;
-    let path = directory.join("workgroup_trace_cs50.dxbc");
-    std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))
-}
-
 fn run() -> Result<(), String> {
-    let bytecode = load_shader()?;
+    let bytecode = shader::bytecode("d3d11_trace")?;
     let window = Window::create()?;
     let swap_desc = DXGI_SWAP_CHAIN_DESC {
         BufferDesc: DXGI_MODE_DESC {

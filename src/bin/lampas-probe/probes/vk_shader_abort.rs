@@ -198,22 +198,7 @@ fn run() -> Result<(), String> {
     let device = unsafe { instance.create_device(found.physical, &device_create, None) }
         .map_err(|error| format!("vkCreateDevice: {error}"))?;
     let queue = unsafe { device.get_device_queue(found.queue_family, 0) };
-    let shader_directory = PathBuf::from(
-        std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
-            .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?,
-    );
-    let shader_path = shader_directory.join("shader_abort.comp.spv");
-    let shader_bytes = std::fs::read(&shader_path)
-        .map_err(|error| format!("read {}: {error}", shader_path.display()))?;
-    if !shader_bytes.len().is_multiple_of(4) {
-        return Err("shader length is not a multiple of four".to_owned());
-    }
-    let shader_words: Vec<u32> = shader_bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| u32::from_le_bytes(*chunk))
-        .collect();
+    let shader_words = crate::vk_raw::shader_abort();
     let shader_module = unsafe {
         device.create_shader_module(
             &vk::ShaderModuleCreateInfo::default().code(&shader_words),

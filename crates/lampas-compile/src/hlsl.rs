@@ -74,16 +74,22 @@ fn compile(
                     }
                     Ok(bytes)
                 }
-                None => Err(Error::CompilerMissing(format!(
-                    "HLSL compilation requires dxcompiler.dll ({reason}); run lampas init --component dxc or place dxc on PATH"
-                ))),
+                None => {
+                    let locations = crate::tool::searched_tool_locations();
+                    Err(Error::CompilerMissing(format!(
+                        "HLSL compilation requires DXC (dxcompiler.dll or dxc): {reason}; searched configured environment, loader directory, Windows SDK, {locations}; run `lampas init --component dxc` or install DXC"
+                    )))
+                }
             },
         }
     }
     #[cfg(not(windows))]
     {
         let executable = find_dxc().ok_or_else(|| {
-            Error::CompilerMissing("HLSL compilation requires dxc on PATH or VULKAN_SDK".to_owned())
+            let locations = crate::tool::searched_tool_locations();
+            Error::CompilerMissing(format!(
+                "HLSL compilation requires dxc; searched configured environment, loader directory, {locations}; install DXC or place dxc on PATH"
+            ))
         })?;
         let bytes = run_dxc(
             &executable,
@@ -108,14 +114,18 @@ fn find_dxc() -> Option<PathBuf> {
             return Some(path);
         }
         if let Some(directory) = path.parent() {
-            let candidate = if cfg!(windows) {
-                directory.join("dxc.exe")
-            } else {
-                directory.join("dxc")
-            };
+            let candidate = directory.join(crate::tool::tool_file_name("dxc"));
             if candidate.is_file() {
                 return Some(candidate);
             }
+        }
+    }
+    if let Ok(loader) = std::env::current_exe()
+        && let Some(directory) = loader.parent()
+    {
+        let candidate = directory.join(crate::tool::tool_file_name("dxc"));
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
     crate::tool::find_tool("dxc")

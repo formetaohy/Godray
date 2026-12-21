@@ -1,8 +1,7 @@
+use crate::shader;
 use crate::support::{Window, pump_messages, running, wide};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::path::Path;
-use std::path::PathBuf;
 use windows::Win32::Foundation::{CloseHandle, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -15,10 +14,6 @@ const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;
 const FRAMES: u32 = 2;
 const IDENTIFIER_BYTES: usize = 32;
-
-fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|error| format!("reading {}: {error}", path.display()))
-}
 
 fn set_name(resource: &ID3D12Resource, name: &str) {
     let name = wide(name);
@@ -452,8 +447,8 @@ fn create_acceleration(device: &ID3D12Device) -> Result<Acceleration, String> {
     })
 }
 
-fn run(directory: &Path) -> Result<(), String> {
-    let library = read_bytes(&directory.join("rt.dxil"))?;
+fn run() -> Result<(), String> {
+    let library = shader::bytecode("d3d12_ray_tracing_library")?;
     let window = Window::create()?;
     if std::env::var_os("LAMPAS_PROBE_DEBUG_LAYER").is_some() {
         let mut debug: Option<ID3D12Debug1> = None;
@@ -783,8 +778,5 @@ fn run(directory: &Path) -> Result<(), String> {
 }
 
 pub(super) fn main() -> std::process::ExitCode {
-    let directory = std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    crate::support::run(|| run(&directory))
+    crate::support::run(run)
 }

@@ -1,6 +1,6 @@
+use crate::shader;
 use crate::support::{Window, pump_messages, running, wide};
 use std::mem::ManuallyDrop;
-use std::path::PathBuf;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -111,16 +111,8 @@ fn create_pipeline(
         .map_err(|error| format!("compute pipeline: {error}"))
 }
 
-fn load_shader() -> Result<Vec<u8>, String> {
-    let directory = std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
-        .map(PathBuf::from)
-        .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?;
-    let path = directory.join("workgroup_trace_cs60.dxil");
-    std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))
-}
-
 fn run() -> Result<(), String> {
-    let bytecode = load_shader()?;
+    let bytecode = shader::bytecode("d3d12_trace")?;
     let window = Window::create()?;
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
         .map_err(|error| format!("dxgi factory: {error}"))?;

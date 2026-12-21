@@ -1,7 +1,7 @@
+use crate::shader;
 use crate::support::{Window, pump_messages, running, wide};
 use std::ffi::{CString, c_char, c_void};
 use std::mem::ManuallyDrop;
-use std::path::PathBuf;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -112,14 +112,6 @@ fn create_runtime_device() -> Result<ID3D12Device, String> {
 fn set_name(resource: &ID3D12Resource, name: &str) {
     let name = wide(name);
     let _ = unsafe { resource.SetName(PCWSTR(name.as_ptr())) };
-}
-
-fn load_shader(name: &str) -> Result<Vec<u8>, String> {
-    let directory = std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
-        .map(PathBuf::from)
-        .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?;
-    let path = directory.join(name);
-    std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))
 }
 
 #[repr(C)]
@@ -276,7 +268,7 @@ fn run() -> Result<(), String> {
         "debug-break support halt={} live={} cpu={}",
         support.halt_supported, support.live_debugging_supported, support.cpu_supported
     );
-    let shader = load_shader("debug_break.dxil")?;
+    let shader = shader::bytecode("d3d12_debug_break")?;
     let root = root_signature(&device)?;
     let default_pipeline = create_pipeline(
         &device,

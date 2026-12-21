@@ -1752,6 +1752,9 @@ fn video_list_slot(kind: Kind, common: usize, encode: usize) -> usize {
 }
 
 unsafe fn push_commands(wrapper: &Wrapper, commands: Vec<md::Command>) {
+    if !RECORDING.load(Ordering::Acquire) && !wrapper.always_record {
+        return;
+    }
     let stack = {
         let mut guard = state();
         if guard.finished {

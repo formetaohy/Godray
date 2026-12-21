@@ -1,6 +1,6 @@
+use crate::spirv;
 use crate::support::{Window, pump_messages, running};
 use std::ffi::{CStr, CString, c_void};
-use std::path::PathBuf;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 use ash::vk;
@@ -239,20 +239,7 @@ fn load<T: Copy>(instance: &ash::Instance, device: vk::Device, name: &CStr) -> R
 }
 
 fn read_shader() -> Result<Vec<u32>, String> {
-    let path = std::env::var_os("LAMPAS_PROBE_SHADER")
-        .map(PathBuf::from)
-        .ok_or_else(|| "presentation unsupported: LAMPAS_PROBE_SHADER is not set".to_owned())?;
-    let bytes =
-        std::fs::read(&path).map_err(|error| format!("read shader {}: {error}", path.display()))?;
-    if bytes.len() % 4 != 0 {
-        return Err("shader length is not a multiple of four bytes".to_owned());
-    }
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| u32::from_le_bytes(*chunk))
-        .collect())
+    spirv::spirv("vk_presentation")
 }
 
 fn run() -> Result<(), String> {

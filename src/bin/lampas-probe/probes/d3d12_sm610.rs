@@ -1,7 +1,7 @@
+use crate::shader;
 use crate::support::{Window, pump_messages, running, wide};
 use std::ffi::{CString, c_char, c_void};
 use std::mem::ManuallyDrop;
-use std::path::PathBuf;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -110,14 +110,6 @@ fn create_runtime_device() -> Result<ID3D12Device, String> {
 fn set_name(resource: &ID3D12Resource, name: &str) {
     let name = wide(name);
     let _ = unsafe { resource.SetName(PCWSTR(name.as_ptr())) };
-}
-
-fn load_shader(name: &str) -> Result<Vec<u8>, String> {
-    let directory = std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
-        .map(PathBuf::from)
-        .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?;
-    let path = directory.join(name);
-    std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))
 }
 
 const D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS: D3D12_FEATURE = D3D12_FEATURE(72);
@@ -415,8 +407,8 @@ fn run() -> Result<(), String> {
     );
     let (clusters, compressed) = raytracing2_support(&device);
     println!("raytracing2 clusters={clusters} compressed={compressed}");
-    let shader = load_shader("sm610_compute.dxil")?;
-    let library = load_shader("sm610_library.dxil")?;
+    let shader = shader::bytecode("d3d12_sm610_compute")?;
+    let library = shader::bytecode("d3d12_sm610_library")?;
     let root = root_signature(&device)?;
     let pipeline = create_pipeline(&device, &root, &shader, "sm610-compute")
         .map_err(|error| format!("sm610 compute pipeline unsupported: {error}"))?;

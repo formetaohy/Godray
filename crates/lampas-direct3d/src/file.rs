@@ -427,6 +427,7 @@ pub struct Capture {
     pub protected_objects: BTreeMap<ObjectId, ObjectId>,
     pub shader_cache_sessions: BTreeMap<ObjectId, md::ShaderCacheSessionDesc>,
     pub video_objects: BTreeMap<ObjectId, md::VideoObject>,
+    pub video_prestate: Vec<md::VideoPrestate>,
     pub psdb_bindings: BTreeMap<ObjectId, Option<md::PsdbBinding>>,
     pub state_object_identifiers: BTreeMap<(ObjectId, md::IdentifierKind, String), Vec<u8>>,
     pub buffer_addresses: BTreeMap<ObjectId, u64>,
@@ -495,6 +496,7 @@ impl Capture {
             protected_objects: BTreeMap::new(),
             shader_cache_sessions: BTreeMap::new(),
             video_objects: BTreeMap::new(),
+            video_prestate: Vec::new(),
             psdb_bindings: BTreeMap::new(),
             state_object_identifiers: BTreeMap::new(),
             buffer_addresses: BTreeMap::new(),
@@ -782,6 +784,7 @@ impl Capture {
                         return Err(Error::DuplicateVideoObject { object: id.raw() });
                     }
                 }
+                md::Record::VideoPrestate(prestate) => capture.video_prestate.push(prestate),
                 md::Record::PsdbBinding { object, binding } => {
                     if capture.psdb_bindings.insert(object, binding).is_some() {
                         return Err(Error::DuplicatePsdbBinding {

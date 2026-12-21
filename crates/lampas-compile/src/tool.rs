@@ -32,22 +32,59 @@ impl Drop for Scratch {
     }
 }
 
+pub(crate) fn tool_file_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn sdk_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for variable in ["VULKAN_SDK", "VK_SDK_PATH"] {
+        if let Ok(root) = std::env::var(variable)
+            && !root.is_empty()
+        {
+            roots.push(PathBuf::from(root));
+        }
+    }
+    roots
+}
+
 pub(crate) fn find_tool(name: &str) -> Option<PathBuf> {
     if let Some(found) = lampas_environment::find_executable(name) {
         return Some(found);
     }
-    let file_name = if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_owned()
-    };
-    for variable in ["VULKAN_SDK", "VK_SDK_PATH"] {
-        if let Ok(root) = std::env::var(variable) {
-            let candidate = PathBuf::from(root).join("Bin").join(&file_name);
+    let file_name = tool_file_name(name);
+    for root in sdk_roots() {
+        for directory in ["bin", "Bin"] {
+            let candidate = root.join(directory).join(&file_name);
             if candidate.is_file() {
                 return Some(candidate);
             }
         }
     }
     None
+}
+
+pub(crate) fn searched_tool_locations() -> String {
+    let mut locations = vec!["PATH".to_owned()];
+    for variable in ["VULKAN_SDK", "VK_SDK_PATH"] {
+        let root = std::env::var(variable)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        match root {
+            Some(root) => {
+                for directory in ["bin", "Bin"] {
+                    locations.push(root.join(directory).display().to_string());
+                }
+            }
+            None => {
+                locations.push(format!("{variable}/bin"));
+            }
+        }
+    }
+    locations.join(", ")
 }

@@ -148,10 +148,14 @@ pub fn compile(
         None => None,
     };
     let Some(glslang) = find_tool("glslangValidator") else {
+        let locations = crate::tool::searched_tool_locations();
         return Err(match naga_failure {
-            Some(message) => Error::Compile(message),
+            Some(message) => Error::CompilerMissing(format!(
+                "GLSL {} compilation failed in naga ({message}) and requires glslangValidator; searched {locations}",
+                stage.name()
+            )),
             None => Error::CompilerMissing(format!(
-                "GLSL {} compilation requires glslangValidator on PATH or VULKAN_SDK",
+                "GLSL {} compilation requires glslangValidator; searched {locations}",
                 stage.name()
             )),
         });

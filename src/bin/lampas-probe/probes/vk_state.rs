@@ -1,21 +1,11 @@
+use crate::shader;
 use crate::support::{Window, pump_messages, running};
 use std::ffi::CStr;
-use std::path::{Path, PathBuf};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 use ash::vk;
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;
-
-fn read_spirv(directory: &Path, name: &str) -> Result<Vec<u8>, String> {
-    let path = directory.join(name);
-    let bytes =
-        std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))?;
-    if bytes.len() % 4 != 0 || bytes.is_empty() {
-        return Err(format!("{} is not aligned spirv", path.display()));
-    }
-    Ok(bytes)
-}
 
 fn has_extension(
     instance: &ash::Instance,
@@ -815,15 +805,11 @@ fn run_msaa_mrt(
 }
 
 fn run() -> Result<(), String> {
-    let shader_directory = PathBuf::from(
-        std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
-            .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?,
-    );
     let scenario = std::env::var("LAMPAS_PROBE_SCENARIO").unwrap_or_default();
-    let vertex_code = read_spirv(&shader_directory, "state_vert.spv")?;
-    let fragment_code = read_spirv(&shader_directory, "state_frag.spv")?;
+    let vertex_code = shader::bytecode("vk_state_vert")?;
+    let fragment_code = shader::bytecode("vk_state_frag")?;
     let mrt_fragment_code = if scenario == "msaa-mrt" {
-        Some(read_spirv(&shader_directory, "state_frag_mrt.spv")?)
+        Some(shader::bytecode("vk_state_mrt_frag")?)
     } else {
         None
     };

@@ -1,28 +1,12 @@
+use crate::spirv;
 use crate::support::{Window, pump_messages, running};
 use ash::vk;
 use std::ffi::c_void;
-use std::path::PathBuf;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-fn read_spirv(path: &std::path::Path) -> Result<Vec<u32>, String> {
-    let bytes =
-        std::fs::read(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
-    if bytes.len() % 4 != 0 || bytes.len() < 4 {
-        return Err(format!("{} is not aligned spirv", path.display()));
-    }
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| u32::from_le_bytes(*chunk))
-        .collect())
-}
 
 pub(super) fn main() -> std::process::ExitCode {
     let mode = std::env::var("LAMPAS_PROBE_MODE").unwrap_or_else(|_| "direct".to_owned());
-    let shader = std::env::var("LAMPAS_PROBE_SHADER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("mesh.spv"));
-    crate::support::run(|| run(&mode, &shader))
+    crate::support::run(|| run(&mode))
 }
 
 struct Found {
@@ -30,7 +14,7 @@ struct Found {
     queue_family: u32,
 }
 
-fn run(mode: &str, shader_path: &std::path::Path) -> Result<(), String> {
+fn run(mode: &str) -> Result<(), String> {
     let window = Window::create()?;
     let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;
     let application = vk::ApplicationInfo::default()
@@ -165,7 +149,7 @@ fn run(mode: &str, shader_path: &std::path::Path) -> Result<(), String> {
     let mesh_module = match tessellation {
         true => None,
         false => {
-            let spirv = read_spirv(shader_path)?;
+            let spirv = spirv::spirv("vk_shader_object_mesh")?;
             let module_create = vk::ShaderModuleCreateInfo::default().code(&spirv);
             Some(
                 unsafe { device.create_shader_module(&module_create, None) }
@@ -175,14 +159,14 @@ fn run(mode: &str, shader_path: &std::path::Path) -> Result<(), String> {
     };
     let tess_modules = match tessellation {
         true => {
-            let names = ["vert", "tesc", "tese"];
+            let shaders = [
+                ("vert", "vk_shader_object_tess_vert"),
+                ("tesc", "vk_shader_object_tess_tesc"),
+                ("tese", "vk_shader_object_tess_tese"),
+            ];
             let mut modules = Vec::new();
-            for name in names {
-                let path = shader_path
-                    .parent()
-                    .map(|parent| parent.join(format!("{name}.spv")))
-                    .unwrap_or_else(|| PathBuf::from(format!("{name}.spv")));
-                let code = read_spirv(&path)?;
+            for (name, shader) in shaders {
+                let code = spirv::spirv(shader)?;
                 let create = vk::ShaderModuleCreateInfo::default().code(&code);
                 modules.push(
                     unsafe { device.create_shader_module(&create, None) }

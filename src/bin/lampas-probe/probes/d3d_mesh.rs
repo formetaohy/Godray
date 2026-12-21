@@ -1,5 +1,5 @@
+use crate::shader;
 use crate::support::{Window, pump_messages, running, wide};
-use std::path::PathBuf;
 use windows::Win32::Foundation::{CloseHandle, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -352,9 +352,6 @@ fn create_stream_pipeline(
         SizeInBytes: stream.bytes.len(),
         pPipelineStateSubobjectStream: stream.bytes.as_ptr().cast::<std::ffi::c_void>() as *mut _,
     };
-    if let Ok(dir) = std::env::var("LAMPAS_PROBE_SHADER_DIR") {
-        std::fs::write(std::path::Path::new(&dir).join("stream.bin"), &stream.bytes).ok();
-    }
     unsafe { device.CreatePipelineState(&desc) }.map_err(|error| format!("pipeline: {error}"))
 }
 
@@ -448,10 +445,7 @@ pub(super) fn main() -> std::process::ExitCode {
         };
     }
     let mode = std::env::var("LAMPAS_PROBE_MODE").unwrap_or_else(|_| "direct".to_owned());
-    let directory = std::env::var("LAMPAS_PROBE_SHADER_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    crate::support::run(|| run(&mode, &directory))
+    crate::support::run(|| run(&mode))
 }
 
 fn wait_gpu(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
@@ -488,13 +482,21 @@ fn barrier(
     }
 }
 
-fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
+fn run(mode: &str) -> Result<(), String> {
     let window = Window::create()?;
     let history = mode == "generic_history";
     let generic = mode == "generic" || mode == "generic_task" || history;
-    let mesh_bytes = read_bytes(&directory.join("mesh.cso"))?;
+    let mesh_shader = match (generic, history) {
+        (_, true) => "d3d_mesh_generic_history",
+        (true, false) if mode == "generic_task" => "d3d_mesh_generic_task",
+        (true, false) => "d3d_mesh_generic",
+        (false, false) if matches!(mode, "task" | "indirect_task") => "d3d_mesh_task",
+        (false, false) => "d3d_mesh_direct",
+    };
+    let mesh_bytes = shader::bytecode(mesh_shader)?;
     let task_bytes = match mode {
-        "task" | "indirect_task" | "generic_task" => Some(read_bytes(&directory.join("task.cso"))?),
+        "task" | "indirect_task" => Some(shader::bytecode("d3d_mesh_task_shader_direct")?),
+        "generic_task" => Some(shader::bytecode("d3d_mesh_task_shader_generic")?),
         _ => None,
     };
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
@@ -612,7 +614,7 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, blob_bytes) }
         .map_err(|error| format!("root signature: {error}"))?;
     let pixel_bytes = if history {
-        Some(read_bytes(&directory.join("ps.cso"))?)
+        Some(shader::bytecode("d3d_mesh_history_pixel")?)
     } else {
         None
     };

@@ -1,6 +1,5 @@
+use crate::shader;
 use crate::support::{Window, pump_messages, running, wide};
-use std::path::Path;
-use std::path::PathBuf;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY,
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
@@ -10,10 +9,6 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;
-
-fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|error| format!("reading {}: {error}", path.display()))
-}
 
 fn create_buffer(
     device: &ID3D11Device,
@@ -54,9 +49,9 @@ struct Shaders {
     auto_layout: Option<ID3D11InputLayout>,
 }
 
-fn create_shaders(device: &ID3D11Device, directory: &Path, mode: &str) -> Result<Shaders, String> {
-    let vs_bytes = read_bytes(&directory.join("vs.cso"))?;
-    let ps_bytes = read_bytes(&directory.join("ps.cso"))?;
+fn create_shaders(device: &ID3D11Device, mode: &str) -> Result<Shaders, String> {
+    let vs_bytes = shader::bytecode("d3d11_geometry_vs")?;
+    let ps_bytes = shader::bytecode("d3d11_geometry_ps")?;
     let mut vs: Option<ID3D11VertexShader> = None;
     unsafe { device.CreateVertexShader(&vs_bytes, None, Some(&mut vs)) }
         .map_err(|error| format!("vertex shader: {error}"))?;
@@ -64,7 +59,7 @@ fn create_shaders(device: &ID3D11Device, directory: &Path, mode: &str) -> Result
     unsafe { device.CreatePixelShader(&ps_bytes, None, Some(&mut ps)) }
         .map_err(|error| format!("pixel shader: {error}"))?;
     let cs = if mode == "compute" {
-        let bytes = read_bytes(&directory.join("cs.cso"))?;
+        let bytes = shader::bytecode("d3d11_geometry_cs")?;
         let mut shader: Option<ID3D11ComputeShader> = None;
         unsafe { device.CreateComputeShader(&bytes, None, Some(&mut shader)) }
             .map_err(|error| format!("compute shader: {error}"))?;
@@ -73,7 +68,7 @@ fn create_shaders(device: &ID3D11Device, directory: &Path, mode: &str) -> Result
         None
     };
     let gs = if mode == "geometry" || mode == "tess_geometry" {
-        let bytes = read_bytes(&directory.join("gs.cso"))?;
+        let bytes = shader::bytecode("d3d11_geometry_gs")?;
         let mut shader: Option<ID3D11GeometryShader> = None;
         unsafe { device.CreateGeometryShader(&bytes, None, Some(&mut shader)) }
             .map_err(|error| format!("geometry shader: {error}"))?;
@@ -82,8 +77,8 @@ fn create_shaders(device: &ID3D11Device, directory: &Path, mode: &str) -> Result
         None
     };
     let (hs, ds) = if mode == "tess" || mode == "tess_geometry" || mode == "command_list_tess" {
-        let hs_bytes = read_bytes(&directory.join("hs.cso"))?;
-        let ds_bytes = read_bytes(&directory.join("ds.cso"))?;
+        let hs_bytes = shader::bytecode("d3d11_geometry_hs")?;
+        let ds_bytes = shader::bytecode("d3d11_geometry_ds")?;
         let mut hs: Option<ID3D11HullShader> = None;
         unsafe { device.CreateHullShader(&hs_bytes, None, Some(&mut hs)) }
             .map_err(|error| format!("hull shader: {error}"))?;
@@ -103,10 +98,10 @@ fn create_shaders(device: &ID3D11Device, directory: &Path, mode: &str) -> Result
     let mut auto_gs_so = None;
     let mut auto_layout = None;
     if mode == "draw_auto" {
-        let vs_bytes = read_bytes(&directory.join("auto_vs.cso"))?;
-        let draw_vs_bytes = read_bytes(&directory.join("auto_draw_vs.cso"))?;
-        let ps_bytes = read_bytes(&directory.join("auto_ps.cso"))?;
-        let gs_bytes = read_bytes(&directory.join("auto_gs.cso"))?;
+        let vs_bytes = shader::bytecode("d3d11_geometry_auto_vs")?;
+        let draw_vs_bytes = shader::bytecode("d3d11_geometry_auto_draw_vs")?;
+        let ps_bytes = shader::bytecode("d3d11_geometry_auto_ps")?;
+        let gs_bytes = shader::bytecode("d3d11_geometry_auto_gs")?;
         let position = std::ffi::CString::new("POSITION").unwrap();
         let color = std::ffi::CString::new("COLOR").unwrap();
         let input_elements = [
@@ -195,7 +190,7 @@ fn create_shaders(device: &ID3D11Device, directory: &Path, mode: &str) -> Result
     })
 }
 
-fn run(mode: &str, directory: &Path) -> Result<(), String> {
+fn run(mode: &str) -> Result<(), String> {
     let instances = std::env::var("LAMPAS_PROBE_INSTANCES")
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
@@ -260,7 +255,7 @@ fn run(mode: &str, directory: &Path) -> Result<(), String> {
     unsafe { device.CreateRenderTargetView(&back, None, Some(&mut rtv)) }
         .map_err(|error| format!("render target view: {error}"))?;
     let rtv = rtv.ok_or_else(|| "render target view creation returned no view".to_owned())?;
-    let shaders = create_shaders(&device, directory, mode)?;
+    let shaders = create_shaders(&device, mode)?;
     let index_buffer = if mode == "strip" || mode == "indirect" {
         let indices: Vec<u16> = match mode {
             "strip" => vec![0, 1, 2, 3, 0xffff, 2, 3, 4, 5, 6, 0xffff, 1, 3, 5, 2, 4],
@@ -464,8 +459,5 @@ fn run(mode: &str, directory: &Path) -> Result<(), String> {
 
 pub(super) fn main() -> std::process::ExitCode {
     let mode = std::env::var("LAMPAS_PROBE_MODE").unwrap_or_else(|_| "vertex".to_owned());
-    let directory = std::env::var("LAMPAS_PROBE_SHADER_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    crate::support::run(|| run(&mode, &directory))
+    crate::support::run(|| run(&mode))
 }

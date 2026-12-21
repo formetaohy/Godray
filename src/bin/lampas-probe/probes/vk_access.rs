@@ -1,6 +1,6 @@
+use crate::spirv;
 use crate::support::{Window, pump_messages, running};
 use std::ffi::CStr;
-use std::path::PathBuf;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 use ash::vk;
@@ -8,21 +8,6 @@ use ash::vk::Handle;
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;
 const PUSH_BYTES: usize = 24;
-
-fn read_spirv(directory: &std::path::Path, name: &str) -> Result<Vec<u32>, String> {
-    let path = directory.join(name);
-    let bytes =
-        std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))?;
-    if bytes.len() % 4 != 0 || bytes.is_empty() {
-        return Err(format!("{} is not aligned spirv", path.display()));
-    }
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| u32::from_le_bytes(*chunk))
-        .collect())
-}
 
 fn has_extension(
     instance: &ash::Instance,
@@ -241,11 +226,7 @@ fn push_constant(index: u32, read_address: u64, write_address: u64) -> [u8; PUSH
 }
 
 fn run() -> Result<(), String> {
-    let shader_directory = PathBuf::from(
-        std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
-            .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?,
-    );
-    let shader = read_spirv(&shader_directory, "access_comp.spv")?;
+    let shader = spirv::spirv("vk_access")?;
     let window = Window::create()?;
     let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;
     let application = vk::ApplicationInfo::default()

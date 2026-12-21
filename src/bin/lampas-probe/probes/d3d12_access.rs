@@ -1,7 +1,7 @@
+use crate::shader;
 use crate::support::{Window, pump_messages, running, wide};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::path::PathBuf;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -200,14 +200,6 @@ fn create_pipeline(
         .map_err(|error| format!("compute pipeline: {error}"))
 }
 
-fn load_shader(name: &str) -> Result<Vec<u8>, String> {
-    let directory = std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
-        .map(PathBuf::from)
-        .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?;
-    let path = directory.join(name);
-    std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))
-}
-
 fn constant_data(value: f32, count: u32) -> Vec<u8> {
     let mut bytes = vec![0u8; BUFFER_BYTES as usize];
     bytes[0..4].copy_from_slice(&value.to_le_bytes());
@@ -282,8 +274,8 @@ fn add_gpu(
 }
 
 fn run() -> Result<(), String> {
-    let bytecode = load_shader("d3d_access_probe.dxil")?;
-    let heap_bytecode = load_shader("d3d_access_heap_probe.dxil")?;
+    let bytecode = shader::bytecode("d3d12_access")?;
+    let heap_bytecode = shader::bytecode("d3d12_access_heap")?;
     let window = Window::create()?;
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
         .map_err(|error| format!("dxgi factory: {error}"))?;

@@ -1,5 +1,8 @@
 #[cfg(windows)]
 mod probe;
+#[cfg(windows)]
+#[path = "../shared/shader.rs"]
+mod shader;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {

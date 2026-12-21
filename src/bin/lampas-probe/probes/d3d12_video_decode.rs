@@ -893,7 +893,7 @@ fn run() -> Result<(), String> {
     let mut frames_presented = 0u32;
     while running() {
         pump_messages();
-        let frame_slot = (frames_presented % 2) as usize;
+        let frame_slot = usize::from(frames_presented != 0);
         let frame = &used_frames[frame_slot];
         let output_slot = frame_slot;
         let mut barriers = Vec::new();

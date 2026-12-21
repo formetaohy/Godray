@@ -1,3 +1,4 @@
+use crate::spirv;
 use crate::support::{Window, pump_messages, running};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
@@ -238,6 +239,13 @@ fn run() -> Result<(), String> {
     let constant_data_enabled = constant_data_available && constant_data.flags[0] != 0;
     let shader_abort_enabled = shader_abort_available && shader_abort.flags[0] != 0;
     let spirv_types = std::env::var("LAMPAS_PROBE_MODE").as_deref() == Ok("spirv-types");
+    let shader_words = if spirv_types {
+        crate::vk_raw::spirv_types()
+    } else if std::env::var("LAMPAS_PROBE_MODE").as_deref() == Ok("extensions") {
+        crate::vk_raw::spirv_extensions()
+    } else {
+        spirv::spirv("vk_trace_workgroup")?
+    };
     if spirv_types {
         let requirements = [
             (
@@ -457,24 +465,6 @@ fn run() -> Result<(), String> {
                 .map_err(|error| format!("framebuffer: {error}"))?,
         );
     }
-    let shader_directory = std::path::PathBuf::from(
-        std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
-            .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?,
-    );
-    let shader_name = std::env::var("LAMPAS_PROBE_SHADER")
-        .unwrap_or_else(|_| "workgroup_trace.comp.spv".to_owned());
-    let shader_path = shader_directory.join(shader_name);
-    let shader_bytes = std::fs::read(&shader_path)
-        .map_err(|error| format!("read {}: {error}", shader_path.display()))?;
-    if !shader_bytes.len().is_multiple_of(4) {
-        return Err("compute shader length is not a multiple of four".to_owned());
-    }
-    let shader_words: Vec<u32> = shader_bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| u32::from_le_bytes(*chunk))
-        .collect();
     let shader_module = unsafe {
         device.create_shader_module(
             &vk::ShaderModuleCreateInfo::default().code(&shader_words),
