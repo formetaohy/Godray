@@ -683,9 +683,9 @@ fn run() -> Result<(), String> {
     } else {
         D3D12_TEXTURE_LAYOUT_UNKNOWN
     };
-    let video_device: ID3D12VideoDevice = device
-        .cast()
-        .map_err(|error| format!("video device: {error}"))?;
+    let video_device: ID3D12VideoDevice = device.cast().map_err(|error| {
+        format!("video decode unsupported: ID3D12VideoDevice is unavailable ({error})")
+    })?;
     let configuration = D3D12_VIDEO_DECODE_CONFIGURATION {
         DecodeProfile: D3D12_VIDEO_DECODE_PROFILE_H264,
         BitstreamEncryption: D3D12_BITSTREAM_ENCRYPTION_TYPE_NONE,
@@ -711,7 +711,9 @@ fn run() -> Result<(), String> {
             size_of::<D3D12_FEATURE_DATA_VIDEO_DECODE_SUPPORT>() as u32,
         )
     }
-    .map_err(|error| format!("video decode feature support: {error}"))?;
+    .map_err(|error| {
+        format!("video decode unsupported: video decode feature query failed ({error})")
+    })?;
     if !support
         .SupportFlags
         .contains(D3D12_VIDEO_DECODE_SUPPORT_FLAG_SUPPORTED)

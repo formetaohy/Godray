@@ -227,6 +227,8 @@ fn launch_lists_armed_target_and_stop_terminates_it() {
         "launch",
         "--name",
         "sleeper",
+        "--apis",
+        "vulkan",
         "--log",
         log.to_str().unwrap(),
         "--",

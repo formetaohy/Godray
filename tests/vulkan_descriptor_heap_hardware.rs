@@ -1,4 +1,4 @@
-#![cfg(target_os = "windows")]
+﻿#![cfg(target_os = "windows")]
 
 mod support;
 
@@ -7,11 +7,12 @@ fn descriptor_heap_host_writes_survive_multi_frame_replay_hardware() {
     let directory = support::TempDir::new("vulkan-descriptor-heap-hardware");
     let registry = directory.path().join("registry");
     std::fs::create_dir_all(&registry).unwrap();
-    let target = match support::launch(
+    let target = match support::launch_env(
         &registry,
         "vulkan",
         "descriptor-heap-probe",
         "vk_descriptor_heap",
+        &[],
         &[],
     ) {
         Ok(target) => target,
@@ -25,7 +26,17 @@ fn descriptor_heap_host_writes_survive_multi_frame_replay_hardware() {
     };
     let capture_path = directory.path().join("descriptor-heap.lcap");
     let capture_arg = capture_path.to_string_lossy().into_owned();
-    target.capture(&capture_path, 2, 30);
+    if let Err(failure) = target.try_capture(&capture_path, 2, 30) {
+        match failure {
+            support::LaunchFailure::Unsupported(reason) => {
+                eprintln!("skipping Vulkan descriptor heap hardware test: {reason}");
+                return;
+            }
+            support::LaunchFailure::Failed(message) => {
+                panic!("descriptor heap capture failed: {message}");
+            }
+        }
+    }
     drop(target);
     support::run_ok(
         &registry,

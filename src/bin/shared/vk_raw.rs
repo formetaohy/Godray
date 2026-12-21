@@ -56,6 +56,7 @@ pub fn spirv_extensions() -> Vec<u32> {
     const STORAGE_CLASS_STORAGE_BUFFER: u32 = 12;
     let mut words = HEADER.to_vec();
     words.extend(inst(OP_CAPABILITY, &[1]));
+    words.extend(inst(OP_CAPABILITY, &[39]));
     words.extend(inst(OP_CAPABILITY, &[6141]));
     words.extend(inst(OP_CAPABILITY, &[5146]));
     for name in ["SPV_EXT_split_barrier", "SPV_KHR_constant_data"] {
@@ -68,6 +69,9 @@ pub fn spirv_extensions() -> Vec<u32> {
     entry.extend_from_slice(&[41, 42]);
     words.extend(inst(OP_ENTRY_POINT, &entry));
     words.extend(inst(OP_EXECUTION_MODE, &[1, 17, 4, 1, 1]));
+    let mut name = vec![10];
+    name.extend(pack_name("greeting"));
+    words.extend(inst(OP_NAME, &name));
     words.extend(inst(OP_DECORATE, &[8, DECORATION_UTF_ENCODED_KHR]));
     words.extend(inst(OP_DECORATE, &[15, DECORATION_UTF_ENCODED_KHR]));
     words.extend(inst(OP_DECORATE, &[14, DECORATION_SPEC_ID, 0]));
@@ -75,9 +79,6 @@ pub fn spirv_extensions() -> Vec<u32> {
     words.extend(inst(OP_MEMBER_DECORATE, &[40, 0, DECORATION_OFFSET, 0]));
     words.extend(inst(OP_DECORATE, &[41, DECORATION_DESCRIPTOR_SET, 0]));
     words.extend(inst(OP_DECORATE, &[41, DECORATION_BINDING, 0]));
-    let mut name = vec![10];
-    name.extend(pack_name("greeting"));
-    words.extend(inst(OP_NAME, &name));
     words.extend(inst(OP_TYPE_VOID, &[2]));
     words.extend(inst(OP_TYPE_INT, &[4, 32, 0]));
     words.extend(inst(OP_TYPE_INT, &[5, 8, 0]));
@@ -85,7 +86,8 @@ pub fn spirv_extensions() -> Vec<u32> {
     words.extend(inst(OP_CONSTANT, &[4, 7, 2]));
     words.extend(inst(OP_CONSTANT, &[4, 9, 0]));
     words.extend(inst(OP_CONSTANT, &[4, 12, 2]));
-    words.extend(inst(OP_CONSTANT, &[4, 13, 0x108]));
+    words.extend(inst(OP_CONSTANT, &[4, 13, 0x104]));
+    words.extend(inst(OP_CONSTANT, &[4, 46, 0x102]));
     words.extend(inst(OP_TYPE_ARRAY, &[8, 5, 6]));
     words.extend(inst(OP_TYPE_ARRAY, &[15, 5, 7]));
     words.extend(inst(OP_CONSTANT_DATA, &[8, 10, 0x6c6c_6568, 0x0000_006f]));
@@ -110,7 +112,7 @@ pub fn spirv_extensions() -> Vec<u32> {
     words.extend(inst(OP_STORE, &[43, 44]));
     words.extend(inst(OP_STORE, &[42, 44]));
     words.extend(inst(OP_ARRIVE, &[12, 12, 13]));
-    words.extend(inst(OP_WAIT, &[12, 12, 13]));
+    words.extend(inst(OP_WAIT, &[12, 12, 46]));
     words.extend(inst(OP_LOAD, &[4, 45, 42]));
     words.extend(inst(OP_STORE, &[43, 45]));
     words.extend(inst(OP_RETURN, &[]));
@@ -149,10 +151,69 @@ pub fn shader_abort() -> Vec<u32> {
     words
 }
 
+pub fn spirv_cooperative(
+    maintenance1: bool,
+    cooperative_matrix2: bool,
+    decode_vector: bool,
+    layouts_arm: bool,
+) -> Vec<u32> {
+    const OP_CAPABILITY: u32 = 17;
+    const OP_EXTENSION: u32 = 10;
+    const OP_MEMORY_MODEL: u32 = 14;
+    const OP_ENTRY_POINT: u32 = 15;
+    const OP_EXECUTION_MODE: u32 = 16;
+    const OP_TYPE_VOID: u32 = 19;
+    const OP_TYPE_FUNCTION: u32 = 33;
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_END: u32 = 56;
+    const OP_LABEL: u32 = 248;
+    const OP_RETURN: u32 = 253;
+    let mut words = HEADER.to_vec();
+    let mut capabilities = vec![1u32, 5345, 6022];
+    let mut extensions = vec!["SPV_KHR_cooperative_matrix"];
+    if maintenance1 {
+        capabilities.extend([5429, 5430, 5432, 5438]);
+        extensions.push("SPV_EXT_cooperative_matrix_maintenance1");
+    }
+    if cooperative_matrix2 {
+        capabilities.extend([5431, 5433, 5434, 5439]);
+        extensions.extend(["SPV_NV_cooperative_matrix2", "SPV_NV_tensor_addressing"]);
+    }
+    if decode_vector {
+        capabilities.extend([5434, 5447]);
+        extensions.push("SPV_NV_cooperative_matrix_decode_vector");
+    }
+    if layouts_arm {
+        capabilities.push(4201);
+        extensions.push("SPV_ARM_cooperative_matrix_layouts");
+    }
+    capabilities.sort_unstable();
+    capabilities.dedup();
+    for capability in capabilities {
+        words.extend(inst(OP_CAPABILITY, &[capability]));
+    }
+    for name in extensions {
+        let operands = pack_name(name);
+        words.extend(inst(OP_EXTENSION, &operands));
+    }
+    words.extend(inst(OP_MEMORY_MODEL, &[0, 3]));
+    let mut entry = vec![5u32, 1];
+    entry.extend(pack_name("main"));
+    words.extend(inst(OP_ENTRY_POINT, &entry));
+    words.extend(inst(OP_EXECUTION_MODE, &[1, 17, 1, 1, 1]));
+    words.extend(inst(OP_TYPE_VOID, &[2]));
+    words.extend(inst(OP_TYPE_FUNCTION, &[3, 2]));
+    words.extend(inst(OP_FUNCTION, &[2, 1, 0, 3]));
+    words.extend(inst(OP_LABEL, &[4]));
+    words.extend(inst(OP_RETURN, &[]));
+    words.extend(inst(OP_FUNCTION_END, &[]));
+    words
+}
+
 pub fn spirv_types() -> Vec<u32> {
     let mut words = HEADER.to_vec();
     for capability in [
-        1u32, 5116, 4212, 4228, 4229, 4230, 4231, 4232, 6024, 6030, 5426, 5414,
+        1u32, 9, 11, 5116, 4212, 4228, 4229, 4230, 4231, 4232, 6024, 6030, 5426, 5414,
     ] {
         words.extend(inst(17, &[capability]));
     }

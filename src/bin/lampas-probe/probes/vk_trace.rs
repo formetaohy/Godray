@@ -1,5 +1,6 @@
 use crate::spirv;
 use crate::support::{Window, pump_messages, running};
+use std::ffi::{CStr, c_void};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 use ash::vk;
@@ -11,14 +12,30 @@ struct Found {
     queue_family: u32,
 }
 
+fn supports_extension(instance: &ash::Instance, physical: vk::PhysicalDevice, name: &CStr) -> bool {
+    unsafe { instance.enumerate_device_extension_properties(physical) }
+        .map(|extensions| {
+            extensions
+                .iter()
+                .any(|extension| extension.extension_name_as_c_str() == Ok(name))
+        })
+        .unwrap_or(false)
+}
+
 fn find_physical(
     instance: &ash::Instance,
     surface_instance: &ash::khr::surface::Instance,
     surface: vk::SurfaceKHR,
+    required_extension: Option<&CStr>,
 ) -> Result<Found, String> {
     let physicals = unsafe { instance.enumerate_physical_devices() }
         .map_err(|error| format!("enumerate physical devices: {error}"))?;
     for physical in physicals {
+        if let Some(extension) = required_extension
+            && !supports_extension(instance, physical, extension)
+        {
+            continue;
+        }
         let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
         for (index, family) in families.iter().enumerate() {
             let present = unsafe {
@@ -40,7 +57,15 @@ fn find_physical(
             }
         }
     }
-    Err("trace unsupported: no physical device exposes graphics presentation".to_owned())
+    match required_extension {
+        Some(extension) => Err(format!(
+            "trace unsupported: no physical device exposes graphics presentation with {}",
+            extension.to_string_lossy()
+        )),
+        None => {
+            Err("trace unsupported: no physical device exposes graphics presentation".to_owned())
+        }
+    }
 }
 
 #[repr(C)]
@@ -57,7 +82,114 @@ impl<const N: usize> FeatureBlock<N> {
     }
 }
 
+#[repr(C)]
+struct GpaSessionCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    secondary_copy_source: u64,
+}
+
+#[repr(C)]
+struct GpaPerfCounter {
+    block_type: i32,
+    block_instance: u32,
+    event_id: u32,
+}
+
+#[repr(C)]
+struct GpaSampleBeginInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    sample_type: i32,
+    sample_internal_operations: u32,
+    cache_flush_on_counter_collection: u32,
+    sq_shader_mask_enable: u32,
+    sq_shader_mask: u32,
+    perf_counter_count: u32,
+    p_perf_counters: *const GpaPerfCounter,
+    streaming_perf_trace_sample_interval: u32,
+    perf_counter_device_memory_limit: u64,
+    sq_thread_trace_enable: u32,
+    sq_thread_trace_suppress_instruction_tokens: u32,
+    sq_thread_trace_device_memory_limit: u64,
+    timing_pre_sample: u32,
+    timing_post_sample: u32,
+}
+
+type FnCreateGpaSession = unsafe extern "system" fn(
+    vk::Device,
+    *const GpaSessionCreateInfo,
+    *const vk::AllocationCallbacks<'_>,
+    *mut u64,
+) -> vk::Result;
+type FnDestroyGpaSession =
+    unsafe extern "system" fn(vk::Device, u64, *const vk::AllocationCallbacks<'_>);
+type FnCmdBeginGpaSession = unsafe extern "system" fn(vk::CommandBuffer, u64) -> vk::Result;
+type FnCmdBeginGpaSample = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u64,
+    *const GpaSampleBeginInfo,
+    *mut u32,
+) -> vk::Result;
+type FnCmdEndGpaSample = unsafe extern "system" fn(vk::CommandBuffer, u64, u32);
+type FnGetGpaSessionStatus = unsafe extern "system" fn(vk::Device, u64) -> vk::Result;
+type FnGetGpaSessionResults =
+    unsafe extern "system" fn(vk::Device, u64, u32, *mut usize, *mut c_void) -> vk::Result;
+type FnResetGpaSession = unsafe extern "system" fn(vk::Device, u64) -> vk::Result;
+
+struct GpaApi {
+    create_session: FnCreateGpaSession,
+    destroy_session: FnDestroyGpaSession,
+    cmd_begin_session: FnCmdBeginGpaSession,
+    cmd_end_session: FnCmdBeginGpaSession,
+    cmd_begin_sample: FnCmdBeginGpaSample,
+    cmd_end_sample: FnCmdEndGpaSample,
+    get_status: FnGetGpaSessionStatus,
+    get_results: FnGetGpaSessionResults,
+    reset_session: FnResetGpaSession,
+}
+
+fn load_gpa(instance: &ash::Instance, device: vk::Device) -> Result<GpaApi, String> {
+    let load = |name: &CStr| -> Result<*const c_void, String> {
+        unsafe { instance.get_device_proc_addr(device, name.as_ptr()) }
+            .map(|pointer| pointer as *const () as *const c_void)
+            .ok_or_else(|| format!("{} is unavailable", name.to_string_lossy()))
+    };
+    unsafe {
+        Ok(GpaApi {
+            create_session: std::mem::transmute::<*const c_void, FnCreateGpaSession>(load(
+                c"vkCreateGpaSessionAMD",
+            )?),
+            destroy_session: std::mem::transmute::<*const c_void, FnDestroyGpaSession>(load(
+                c"vkDestroyGpaSessionAMD",
+            )?),
+            cmd_begin_session: std::mem::transmute::<*const c_void, FnCmdBeginGpaSession>(load(
+                c"vkCmdBeginGpaSessionAMD",
+            )?),
+            cmd_end_session: std::mem::transmute::<*const c_void, FnCmdBeginGpaSession>(load(
+                c"vkCmdEndGpaSessionAMD",
+            )?),
+            cmd_begin_sample: std::mem::transmute::<*const c_void, FnCmdBeginGpaSample>(load(
+                c"vkCmdBeginGpaSampleAMD",
+            )?),
+            cmd_end_sample: std::mem::transmute::<*const c_void, FnCmdEndGpaSample>(load(
+                c"vkCmdEndGpaSampleAMD",
+            )?),
+            get_status: std::mem::transmute::<*const c_void, FnGetGpaSessionStatus>(load(
+                c"vkGetGpaSessionStatusAMD",
+            )?),
+            get_results: std::mem::transmute::<*const c_void, FnGetGpaSessionResults>(load(
+                c"vkGetGpaSessionResultsAMD",
+            )?),
+            reset_session: std::mem::transmute::<*const c_void, FnResetGpaSession>(load(
+                c"vkResetGpaSessionAMD",
+            )?),
+        })
+    }
+}
+
 fn run() -> Result<(), String> {
+    let mode = std::env::var("LAMPAS_PROBE_MODE").unwrap_or_default();
     let window = Window::create()?;
     let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;
     let application = vk::ApplicationInfo::default()
@@ -80,7 +212,12 @@ fn run() -> Result<(), String> {
         .hwnd(window.handle as _);
     let surface = unsafe { win32.create_win32_surface(&surface_create, None) }
         .map_err(|error| format!("vkCreateWin32SurfaceKHR: {error}"))?;
-    let found = find_physical(&instance, &surface_instance, surface)?;
+    let found = find_physical(
+        &instance,
+        &surface_instance,
+        surface,
+        (mode == "gpa").then_some(c"VK_AMD_gpa_interface"),
+    )?;
     let priorities = [1.0f32];
     let queue_create = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(found.queue_family)
@@ -109,10 +246,17 @@ fn run() -> Result<(), String> {
         has_extension(c"VK_EXT_cooperative_matrix_maintenance1");
     let cooperative2_available = has_extension(c"VK_NV_cooperative_matrix2");
     let decode_vector_available = has_extension(c"VK_NV_cooperative_matrix_decode_vector");
+    let cooperative_layouts_available = has_extension(c"VK_ARM_cooperative_matrix_layouts");
+    let gpa_available = has_extension(c"VK_AMD_gpa_interface");
     let mut split_barrier = FeatureBlock::<1> {
         s_type: 1_000_305_000,
         p_next: std::ptr::null_mut(),
         flags: [0],
+    };
+    let mut float16_int8 = FeatureBlock::<2> {
+        s_type: 1_000_082_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0; 2],
     };
     let mut constant_data = FeatureBlock::<1> {
         s_type: 1_000_231_000,
@@ -184,7 +328,33 @@ fn run() -> Result<(), String> {
         p_next: std::ptr::null_mut(),
         flags: [0],
     };
+    let mut cooperative_layouts = FeatureBlock::<1> {
+        s_type: 1_000_670_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0],
+    };
+    let mut ycbcr_conversion = FeatureBlock::<1> {
+        s_type: 1_000_156_004,
+        p_next: std::ptr::null_mut(),
+        flags: [0],
+    };
+    let mut memory_model = FeatureBlock::<3> {
+        s_type: 1_000_211_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0; 3],
+    };
+    let mut gpa_features = FeatureBlock::<4> {
+        s_type: 1_000_133_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0; 4],
+    };
     let mut query_tail: *mut std::ffi::c_void = std::ptr::null_mut();
+    query_tail = float16_int8.link(query_tail);
+    query_tail = ycbcr_conversion.link(query_tail);
+    query_tail = memory_model.link(query_tail);
+    if gpa_available {
+        query_tail = gpa_features.link(query_tail);
+    }
     if split_barrier_available {
         query_tail = split_barrier.link(query_tail);
     }
@@ -230,6 +400,9 @@ fn run() -> Result<(), String> {
     if decode_vector_available {
         query_tail = decode_vector.link(query_tail);
     }
+    if cooperative_layouts_available {
+        query_tail = cooperative_layouts.link(query_tail);
+    }
     let mut features2 = vk::PhysicalDeviceFeatures2 {
         p_next: query_tail,
         ..Default::default()
@@ -238,14 +411,102 @@ fn run() -> Result<(), String> {
     let split_barrier_enabled = split_barrier_available && split_barrier.flags[0] != 0;
     let constant_data_enabled = constant_data_available && constant_data.flags[0] != 0;
     let shader_abort_enabled = shader_abort_available && shader_abort.flags[0] != 0;
-    let spirv_types = std::env::var("LAMPAS_PROBE_MODE").as_deref() == Ok("spirv-types");
+    let ycbcr_conversion_enabled = ycbcr_conversion.flags[0] != 0;
+    let cooperative_layouts_enabled =
+        cooperative_layouts_available && cooperative_layouts.flags[0] != 0;
+    let gpa_mode = mode == "gpa";
+    let spirv_types = mode == "spirv-types";
+    let extensions_mode = mode == "extensions";
+    let cooperative = mode == "cooperative";
+    let cooperative_layouts_mode = mode == "cooperative-layouts";
+    let ycbcr_mode = mode == "ycbcr";
+    if gpa_mode && (!gpa_available || gpa_features.flags[0] == 0) {
+        return Err(
+            "trace unsupported: missing VK_AMD_gpa_interface perfCounters feature".to_owned(),
+        );
+    }
     let shader_words = if spirv_types {
         crate::vk_raw::spirv_types()
-    } else if std::env::var("LAMPAS_PROBE_MODE").as_deref() == Ok("extensions") {
+    } else if extensions_mode {
         crate::vk_raw::spirv_extensions()
+    } else if cooperative {
+        crate::vk_raw::spirv_cooperative(true, true, true, false)
+    } else if cooperative_layouts_mode {
+        crate::vk_raw::spirv_cooperative(false, false, false, true)
+    } else if gpa_mode || ycbcr_mode {
+        spirv::spirv("vk_presentation")?
     } else {
         spirv::spirv("vk_trace_workgroup")?
     };
+    if extensions_mode && float16_int8.flags[1] == 0 {
+        return Err(
+            "trace unsupported: missing VkPhysicalDeviceShaderFloat16Int8Features::shaderInt8"
+                .to_owned(),
+        );
+    }
+    if spirv_types {
+        if float16_int8.flags[0] == 0 {
+            return Err(
+                "trace unsupported: missing VkPhysicalDeviceShaderFloat16Int8Features::shaderFloat16"
+                    .to_owned(),
+            );
+        }
+        if features2.features.shader_int64 == 0 {
+            return Err(
+                "trace unsupported: missing VkPhysicalDeviceFeatures::shaderInt64".to_owned(),
+            );
+        }
+    }
+    if ycbcr_mode && !ycbcr_conversion_enabled {
+        return Err(
+            "trace unsupported: missing VkPhysicalDeviceSamplerYcbcrConversionFeatures::samplerYcbcrConversion"
+                .to_owned(),
+        );
+    }
+    if cooperative {
+        let missing = [
+            (
+                memory_model.flags[0] == 0,
+                "VkPhysicalDeviceVulkanMemoryModelFeatures::vulkanMemoryModel",
+            ),
+            (
+                !cooperative_matrix_available || cooperative_matrix.flags[0] == 0,
+                "VK_KHR_cooperative_matrix cooperativeMatrix",
+            ),
+            (
+                !cooperative_maintenance_available
+                    || cooperative_maintenance.flags[1..].contains(&0),
+                "VK_EXT_cooperative_matrix_maintenance1 features",
+            ),
+            (
+                !cooperative2_available
+                    || [3usize, 5, 6]
+                        .iter()
+                        .any(|index| cooperative2.flags[*index] == 0),
+                "VK_NV_cooperative_matrix2 features",
+            ),
+            (
+                !decode_vector_available || decode_vector.flags[0] == 0,
+                "VK_NV_cooperative_matrix_decode_vector feature",
+            ),
+        ]
+        .into_iter()
+        .find_map(|(missing, name)| missing.then_some(name));
+        if let Some(name) = missing {
+            return Err(format!("trace unsupported: missing {name}"));
+        }
+    }
+    if cooperative_layouts_mode
+        && (!cooperative_matrix_available
+            || cooperative_matrix.flags[0] == 0
+            || memory_model.flags[0] == 0
+            || !cooperative_layouts_enabled)
+    {
+        return Err(
+            "trace unsupported: missing VK_ARM_cooperative_matrix_layouts cooperativeMatrixArmLayouts"
+                .to_owned(),
+        );
+    }
     if spirv_types {
         let requirements = [
             (
@@ -282,7 +543,7 @@ fn run() -> Result<(), String> {
                 return Err(format!("trace unsupported: missing {name}"));
             }
         }
-    } else if !split_barrier_enabled || !constant_data_enabled {
+    } else if extensions_mode && (!split_barrier_enabled || !constant_data_enabled) {
         return Err(
             "trace unsupported: missing VK_EXT_shader_split_barrier or VK_KHR_shader_constant_data features"
                 .to_owned(),
@@ -290,6 +551,11 @@ fn run() -> Result<(), String> {
     }
     let mut device_extensions = vec![ash::khr::swapchain::NAME.as_ptr()];
     let mut feature_tail: *mut std::ffi::c_void = std::ptr::null_mut();
+    feature_tail = float16_int8.link(feature_tail);
+    feature_tail = memory_model.link(feature_tail);
+    if ycbcr_conversion_enabled {
+        feature_tail = ycbcr_conversion.link(feature_tail);
+    }
     if split_barrier_available {
         feature_tail = split_barrier.link(feature_tail);
         device_extensions.push(c"VK_EXT_shader_split_barrier".as_ptr());
@@ -352,16 +618,128 @@ fn run() -> Result<(), String> {
         feature_tail = decode_vector.link(feature_tail);
         device_extensions.push(c"VK_NV_cooperative_matrix_decode_vector".as_ptr());
     }
+    if cooperative_layouts_available {
+        feature_tail = cooperative_layouts.link(feature_tail);
+        device_extensions.push(c"VK_ARM_cooperative_matrix_layouts".as_ptr());
+    }
+    if gpa_available {
+        feature_tail = gpa_features.link(feature_tail);
+        device_extensions.push(c"VK_AMD_gpa_interface".as_ptr());
+    }
     let device_create = vk::DeviceCreateInfo {
         p_next: feature_tail,
         ..Default::default()
     }
+    .enabled_features(&features2.features)
     .queue_create_infos(&queue_create)
     .enabled_extension_names(&device_extensions);
     let device = unsafe { instance.create_device(found.physical, &device_create, None) }
         .map_err(|error| format!("vkCreateDevice: {error}"))?;
     let queue = unsafe { device.get_device_queue(found.queue_family, 0) };
+    let gpa = if gpa_mode {
+        let api = load_gpa(&instance, device.handle())?;
+        let create_info = GpaSessionCreateInfo {
+            s_type: 1_000_133_003,
+            p_next: std::ptr::null(),
+            secondary_copy_source: 0,
+        };
+        let mut session = 0u64;
+        let result = unsafe {
+            (api.create_session)(
+                device.handle(),
+                &create_info,
+                std::ptr::null(),
+                &mut session,
+            )
+        };
+        if result != vk::Result::SUCCESS || session == 0 {
+            return Err(format!("vkCreateGpaSessionAMD: {result:?}"));
+        }
+        Some((api, session))
+    } else {
+        None
+    };
     let mem_properties = unsafe { instance.get_physical_device_memory_properties(found.physical) };
+    let _ycbcr_resources = if ycbcr_mode {
+        let format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+        let format_properties =
+            unsafe { instance.get_physical_device_format_properties(found.physical, format) };
+        if !format_properties
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_SRC)
+        {
+            return Err(
+                "trace unsupported: YCbCr 420 format lacks optimal tiling sampled or transfer support"
+                    .to_owned(),
+            );
+        }
+        let conversion_create = vk::SamplerYcbcrConversionCreateInfo::default()
+            .format(format)
+            .ycbcr_model(vk::SamplerYcbcrModelConversion::YCBCR_601)
+            .ycbcr_range(vk::SamplerYcbcrRange::ITU_FULL);
+        let conversion =
+            unsafe { device.create_sampler_ycbcr_conversion(&conversion_create, None) }
+                .map_err(|error| format!("ycbcr conversion: {error}"))?;
+        let image_create = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: 32,
+                height: 32,
+                depth: 1,
+            })
+            .mip_levels(2)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = unsafe { device.create_image(&image_create, None) }
+            .map_err(|error| format!("ycbcr image: {error}"))?;
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let memory_type = (0..mem_properties.memory_type_count)
+            .find(|index| {
+                requirements.memory_type_bits & (1 << index) != 0
+                    && mem_properties.memory_types[*index as usize]
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .or_else(|| {
+                (0..mem_properties.memory_type_count)
+                    .find(|index| requirements.memory_type_bits & (1 << index) != 0)
+            })
+            .ok_or_else(|| "trace unsupported: no memory type for the ycbcr image".to_owned())?;
+        let memory = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(memory_type),
+                None,
+            )
+        }
+        .map_err(|error| format!("ycbcr image memory: {error}"))?;
+        unsafe { device.bind_image_memory(image, memory, 0) }
+            .map_err(|error| format!("bind ycbcr image memory: {error}"))?;
+        let mut conversion_info = vk::SamplerYcbcrConversionInfo::default().conversion(conversion);
+        let view_create = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 2,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .push_next(&mut conversion_info);
+        let view = unsafe { device.create_image_view(&view_create, None) }
+            .map_err(|error| format!("ycbcr image view: {error}"))?;
+        Some((conversion, image, memory, view))
+    } else {
+        None
+    };
     let swapchain_device = ash::khr::swapchain::Device::new(&instance, &device);
     let formats =
         unsafe { surface_instance.get_physical_device_surface_formats(found.physical, surface) }
@@ -634,6 +1012,45 @@ fn run() -> Result<(), String> {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|error| format!("begin command buffer: {error}"))?;
+            let mut gpa_sample_id = 0u32;
+            if let Some((api, session)) = &gpa {
+                let result = (api.cmd_begin_session)(command_buffer, *session);
+                if result != vk::Result::SUCCESS {
+                    return Err(format!("vkCmdBeginGpaSessionAMD: {result:?}"));
+                }
+                let counter = GpaPerfCounter {
+                    block_type: 22,
+                    block_instance: 0,
+                    event_id: 0,
+                };
+                let sample_info = GpaSampleBeginInfo {
+                    s_type: 1_000_133_002,
+                    p_next: std::ptr::null(),
+                    sample_type: 0,
+                    sample_internal_operations: 0,
+                    cache_flush_on_counter_collection: 1,
+                    sq_shader_mask_enable: 0,
+                    sq_shader_mask: 0,
+                    perf_counter_count: 1,
+                    p_perf_counters: &counter,
+                    streaming_perf_trace_sample_interval: 0,
+                    perf_counter_device_memory_limit: 0,
+                    sq_thread_trace_enable: 0,
+                    sq_thread_trace_suppress_instruction_tokens: 0,
+                    sq_thread_trace_device_memory_limit: 0,
+                    timing_pre_sample: 0,
+                    timing_post_sample: 0,
+                };
+                let result = (api.cmd_begin_sample)(
+                    command_buffer,
+                    *session,
+                    &sample_info,
+                    &mut gpa_sample_id,
+                );
+                if result != vk::Result::SUCCESS {
+                    return Err(format!("vkCmdBeginGpaSampleAMD: {result:?}"));
+                }
+            }
             device.cmd_bind_pipeline(
                 command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -666,6 +1083,13 @@ fn run() -> Result<(), String> {
                 .clear_values(std::slice::from_ref(&clear));
             device.cmd_begin_render_pass(command_buffer, &pass_begin, vk::SubpassContents::INLINE);
             device.cmd_end_render_pass(command_buffer);
+            if let Some((api, session)) = &gpa {
+                (api.cmd_end_sample)(command_buffer, *session, gpa_sample_id);
+                let result = (api.cmd_end_session)(command_buffer, *session);
+                if result != vk::Result::SUCCESS {
+                    return Err(format!("vkCmdEndGpaSessionAMD: {result:?}"));
+                }
+            }
             device
                 .end_command_buffer(command_buffer)
                 .map_err(|error| format!("end command buffer: {error}"))?;
@@ -678,6 +1102,51 @@ fn run() -> Result<(), String> {
             device
                 .queue_submit(queue, &[submit], vk::Fence::null())
                 .map_err(|error| format!("submit: {error}"))?;
+            if let Some((api, session)) = &gpa {
+                device
+                    .queue_wait_idle(queue)
+                    .map_err(|error| format!("queue idle: {error}"))?;
+                let mut polls = 0u32;
+                loop {
+                    let status = (api.get_status)(device.handle(), *session);
+                    if status == vk::Result::SUCCESS {
+                        break;
+                    }
+                    if status != vk::Result::NOT_READY || polls >= 10_000 {
+                        return Err(format!("vkGetGpaSessionStatusAMD: {status:?}"));
+                    }
+                    polls += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let mut size = 0usize;
+                let result = (api.get_results)(
+                    device.handle(),
+                    *session,
+                    gpa_sample_id,
+                    &mut size,
+                    std::ptr::null_mut(),
+                );
+                if result != vk::Result::SUCCESS {
+                    return Err(format!("vkGetGpaSessionResultsAMD size: {result:?}"));
+                }
+                let mut data = vec![0u8; size];
+                if size != 0 {
+                    let result = (api.get_results)(
+                        device.handle(),
+                        *session,
+                        gpa_sample_id,
+                        &mut size,
+                        data.as_mut_ptr().cast(),
+                    );
+                    if result != vk::Result::SUCCESS {
+                        return Err(format!("vkGetGpaSessionResultsAMD data: {result:?}"));
+                    }
+                }
+                let result = (api.reset_session)(device.handle(), *session);
+                if result != vk::Result::SUCCESS {
+                    return Err(format!("vkResetGpaSessionAMD: {result:?}"));
+                }
+            }
             let present = vk::PresentInfoKHR::default()
                 .wait_semaphores(std::slice::from_ref(&render_semaphore))
                 .swapchains(std::slice::from_ref(&swapchain))
@@ -697,6 +1166,9 @@ fn run() -> Result<(), String> {
         }
     }
     unsafe {
+        if let Some((api, session)) = &gpa {
+            (api.destroy_session)(device.handle(), *session, std::ptr::null());
+        }
         device.device_wait_idle().ok();
     }
     Ok(())

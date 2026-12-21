@@ -18,6 +18,7 @@ pub fn run_ok(registry: &Path, arguments: &[&str], label: &str) -> String {
     stdout
 }
 
+#[derive(Debug)]
 pub enum LaunchFailure {
     Unsupported(String),
     Failed(String),
@@ -67,18 +68,20 @@ fn probe_failure(log: Option<&str>) -> Option<LaunchFailure> {
     })
 }
 
-pub fn launch(
+pub fn launch_env(
     registry: &Path,
     api: &str,
     name: &str,
     probe: &str,
     arguments: &[&str],
+    environment: &[(&str, &str)],
 ) -> Result<Target, LaunchFailure> {
     let output = Command::new(env!("CARGO_BIN_EXE_lampas"))
         .args(["launch", "--name", name, "--apis", api, "--"])
         .arg(env!("CARGO_BIN_EXE_lampas-probe"))
         .arg(probe)
         .args(arguments)
+        .envs(environment.iter().copied())
         .env("LAMPAS_TARGET_DIR", registry)
         .output()
         .unwrap();
@@ -95,13 +98,32 @@ pub fn launch(
     };
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let output = lampas(registry, &["targets"]);
-        if text(&output.stdout).contains(&format!("target {name} pid ")) {
-            return Ok(target);
-        }
         let log = output_log(registry, name);
         if let Some(failure) = probe_failure(log.as_deref()) {
             return Err(failure);
+        }
+        let output = lampas(registry, &["targets"]);
+        if text(&output.stdout).contains(&format!("target {name} pid ")) {
+            let settle = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < settle {
+                let log = output_log(registry, name);
+                if let Some(failure) = probe_failure(log.as_deref()) {
+                    return Err(failure);
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let output = lampas(registry, &["targets"]);
+            if text(&output.stdout).contains(&format!("target {name} pid ")) {
+                return Ok(target);
+            }
+            if let Some(failure) = probe_failure(output_log(registry, name).as_deref()) {
+                return Err(failure);
+            }
+            let log = output_log(registry, name).unwrap_or_default();
+            return Err(LaunchFailure::Failed(format!(
+                "target {name} exited before capture:\n{}",
+                log_tail(&log)
+            )));
         }
         if Instant::now() >= deadline {
             let log = log.unwrap_or_default();
@@ -115,7 +137,12 @@ pub fn launch(
 }
 
 impl Target {
-    pub fn capture(&self, path: &Path, frames: u32, timeout: u32) -> String {
+    pub fn try_capture(
+        &self,
+        path: &Path,
+        frames: u32,
+        timeout: u32,
+    ) -> Result<String, LaunchFailure> {
         let path = path.to_string_lossy().into_owned();
         let frames = frames.to_string();
         let timeout = timeout.to_string();
@@ -135,14 +162,22 @@ impl Target {
         );
         let stdout = text(&output.stdout);
         let stderr = text(&output.stderr);
-        if !output.status.success() {
-            let log = output_log(&self.registry, &self.name).unwrap_or_default();
-            panic!(
-                "capture failed:\nstdout:{stdout}\nstderr:{stderr}\n{}",
-                log_tail(&log)
-            );
+        if output.status.success() {
+            return Ok(stdout);
         }
-        stdout
+        let log = output_log(&self.registry, &self.name).unwrap_or_default();
+        if let Some(failure) = probe_failure(Some(&log)) {
+            return Err(match failure {
+                LaunchFailure::Unsupported(reason) => LaunchFailure::Unsupported(reason),
+                LaunchFailure::Failed(message) => LaunchFailure::Failed(format!(
+                    "{message}\ncapture stdout:{stdout}\nstderr:{stderr}"
+                )),
+            });
+        }
+        Err(LaunchFailure::Failed(format!(
+            "capture failed:\nstdout:{stdout}\nstderr:{stderr}\n{}",
+            log_tail(&log)
+        )))
     }
 }
 

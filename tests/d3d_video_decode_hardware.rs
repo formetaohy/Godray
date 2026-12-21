@@ -1,4 +1,4 @@
-#![cfg(target_os = "windows")]
+﻿#![cfg(target_os = "windows")]
 
 mod support;
 
@@ -19,11 +19,12 @@ fn video_decode_p_frame_capture_start_replays_identically_hardware() {
     let directory = support::TempDir::new("d3d-video-decode-prestate");
     let registry = directory.path().join("registry");
     std::fs::create_dir_all(&registry).unwrap();
-    let target = match support::launch(
+    let target = match support::launch_env(
         &registry,
         "direct3d",
         "video-decode",
         "d3d12_video_decode",
+        &[],
         &[],
     ) {
         Ok(target) => target,
@@ -37,7 +38,17 @@ fn video_decode_p_frame_capture_start_replays_identically_hardware() {
     };
     let capture_path = directory.path().join("video.lcap");
     let capture_arg = capture_path.to_string_lossy().into_owned();
-    target.capture(&capture_path, 4, 30);
+    if let Err(failure) = target.try_capture(&capture_path, 4, 30) {
+        match failure {
+            support::LaunchFailure::Unsupported(reason) => {
+                eprintln!("skipping Direct3D 12 video decode hardware test: {reason}");
+                return;
+            }
+            support::LaunchFailure::Failed(message) => {
+                panic!("video decode capture failed: {message}");
+            }
+        }
+    }
     drop(target);
 
     let capture =

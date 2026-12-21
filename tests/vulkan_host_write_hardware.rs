@@ -1,4 +1,4 @@
-#![cfg(target_os = "windows")]
+﻿#![cfg(target_os = "windows")]
 
 mod support;
 
@@ -37,11 +37,12 @@ fn vulkan_host_write_between_frames_capture_replay_hardware() {
     let directory = support::TempDir::new("vulkan-host-write-hardware-between");
     let registry = directory.path().join("registry");
     std::fs::create_dir_all(&registry).unwrap();
-    let target = match support::launch(
+    let target = match support::launch_env(
         &registry,
         "vulkan",
         "host-write-probe",
         "vk_host_write",
+        &[],
         &[],
     ) {
         Ok(target) => target,
@@ -55,7 +56,17 @@ fn vulkan_host_write_between_frames_capture_replay_hardware() {
     };
     let capture_path = directory.path().join("host-write.lcap");
     let capture_arg = capture_path.to_string_lossy().into_owned();
-    target.capture(&capture_path, 2, 30);
+    if let Err(failure) = target.try_capture(&capture_path, 2, 30) {
+        match failure {
+            support::LaunchFailure::Unsupported(reason) => {
+                eprintln!("skipping Vulkan host write hardware test: {reason}");
+                return;
+            }
+            support::LaunchFailure::Failed(message) => {
+                panic!("host write capture failed: {message}");
+            }
+        }
+    }
     drop(target);
 
     support::run_ok(&registry, &["validate", &capture_arg], "capture validation");

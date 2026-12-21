@@ -9,7 +9,14 @@ fn persistent_mapped_buffer_changes_between_frames_replay_identically_hardware()
     let directory = support::TempDir::new("d3d-mapped-hardware-persistent");
     let registry = directory.path().join("registry");
     std::fs::create_dir_all(&registry).unwrap();
-    let target = match support::launch(&registry, "direct3d", "mapped-probe", "d3d12_mapped", &[]) {
+    let target = match support::launch_env(
+        &registry,
+        "direct3d",
+        "mapped-probe",
+        "d3d12_mapped",
+        &[],
+        &[],
+    ) {
         Ok(target) => target,
         Err(support::LaunchFailure::Unsupported(reason)) => {
             eprintln!("skipping Direct3D 12 mapped buffer hardware test: {reason}");
@@ -21,7 +28,17 @@ fn persistent_mapped_buffer_changes_between_frames_replay_identically_hardware()
     };
     let capture_path = directory.path().join("mapped.lcap");
     let capture_arg = capture_path.to_string_lossy().into_owned();
-    target.capture(&capture_path, 2, 30);
+    if let Err(failure) = target.try_capture(&capture_path, 2, 30) {
+        match failure {
+            support::LaunchFailure::Unsupported(reason) => {
+                eprintln!("skipping Direct3D 12 mapped buffer hardware test: {reason}");
+                return;
+            }
+            support::LaunchFailure::Failed(message) => {
+                panic!("mapped buffer capture failed: {message}");
+            }
+        }
+    }
     drop(target);
     let capture =
         lampas_direct3d::file::Capture::load(&capture_path, lampas_format::Verification::Complete)

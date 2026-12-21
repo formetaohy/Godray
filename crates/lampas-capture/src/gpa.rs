@@ -290,15 +290,19 @@ pub unsafe extern "system" fn get_gpa_session_results(
     };
     let requested = if size.is_null() { 0 } else { unsafe { *size } };
     let result = unsafe { get(device, session, sample_id, size, data) };
-    if result != vk::Result::SUCCESS || size.is_null() || !state::tables().capturing() {
+    if result != vk::Result::SUCCESS
+        || size.is_null()
+        || data.is_null()
+        || !state::tables().capturing()
+    {
         return result;
     }
     let Some(id) = session_of(session, "vkGetGpaSessionResultsAMD") else {
         return result;
     };
     let reported = unsafe { *size };
-    let length = request_length(requested, reported, data.is_null());
-    let data = if data.is_null() || length == 0 {
+    let length = request_length(requested, reported);
+    let data = if length == 0 {
         Vec::new()
     } else if length > MAX_GPA_RESULT_BYTES {
         state::warning_now(format!(
@@ -318,12 +322,8 @@ pub unsafe extern "system" fn get_gpa_session_results(
     result
 }
 
-pub(crate) fn request_length(requested: usize, reported: usize, size_query: bool) -> usize {
-    if size_query {
-        0
-    } else {
-        requested.min(reported)
-    }
+pub(crate) fn request_length(requested: usize, reported: usize) -> usize {
+    requested.min(reported)
 }
 
 pub unsafe extern "system" fn reset_gpa_session(

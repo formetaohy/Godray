@@ -229,10 +229,10 @@ pub fn border_color(value: u32) -> Option<&'static str> {
 pub fn sampler_ycbcr_model(value: u32) -> &'static str {
     match value {
         0 => "RGB_IDENTITY",
-        1000156004 => "YCBCR_IDENTITY",
-        1000156005 => "YCBCR_709",
-        1000156006 => "YCBCR_601",
-        1000156007 => "YCBCR_2020",
+        1 => "YCBCR_IDENTITY",
+        2 => "YCBCR_709",
+        3 => "YCBCR_601",
+        4 => "YCBCR_2020",
         _ => "unknown",
     }
 }
