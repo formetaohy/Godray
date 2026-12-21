@@ -14,6 +14,7 @@ pub mod model;
 pub mod reflection;
 pub mod report;
 pub mod sampling;
+pub mod sbt;
 pub(crate) mod scope;
 pub mod state;
 pub mod stateobject;
@@ -21,7 +22,7 @@ pub mod sync;
 pub mod view;
 
 pub use crate::adapter::direct3d::fault::debug_message_line;
-pub use acceleration::{acceleration_json, acceleration_text};
+pub use acceleration::{acceleration_json, acceleration_text, overlap_text};
 pub use capability::capability_risks;
 pub use constants::{constants_report, constants_report_with_dynamic, constants_text};
 pub use database::{databases_text, databases_view};
@@ -38,6 +39,7 @@ pub use model::{
 pub use reflection::reflection_text;
 pub use report::shader_disassembly;
 pub use report::*;
+pub use sbt::sbt_text;
 pub use sync::sync_report;
 
 pub(crate) fn reflect_bytecode(

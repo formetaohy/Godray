@@ -1437,3 +1437,18 @@ pub fn acceleration_json(
     let scene = scene(capture, frame)?;
     crate::adapter::acceleration::finish_json(&scene, Selection { event, id }, out, force)
 }
+
+pub fn overlap_text(
+    capture: &mut Capture,
+    path: &Path,
+    frame: &Frame,
+    event: Option<u32>,
+    resource: Option<u32>,
+    limit: usize,
+) -> Result<String, Error> {
+    capture.attach_content(path, |candidate, _, _| candidate == frame.frame)?;
+    let scene = scene(capture, frame)?;
+    Ok(crate::overlap::text(&crate::overlap::analyze(
+        &scene, event, resource, limit,
+    )))
+}

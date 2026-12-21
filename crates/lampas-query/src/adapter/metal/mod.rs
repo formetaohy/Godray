@@ -10,7 +10,7 @@ pub mod reflection;
 pub mod report;
 pub mod sync;
 
-pub use acceleration::{acceleration_json, acceleration_text};
+pub use acceleration::{acceleration_json, acceleration_text, overlap_text};
 pub use access::{probe_event, probe_frame};
 pub use capability::capability_risks;
 pub use constants::{

@@ -614,6 +614,8 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         | Command::Messages { .. }
         | Command::Geometry { .. }
         | Command::Acceleration { .. }
+        | Command::Overlap { .. }
+        | Command::Sbt { .. }
         | Command::History { .. }
         | Command::Pipelines { .. }
         | Command::Instrumentation { .. }

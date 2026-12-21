@@ -1055,6 +1055,24 @@ pub(crate) fn dispatch(
                 command: "acceleration",
             })
         }
+        Command::Overlap { capture, .. } => {
+            if !is_direct3d11(capture)? {
+                return Ok(None);
+            }
+            Err(Error::UnsupportedCommand {
+                command: "overlap",
+                api: "Direct3D 11",
+            })
+        }
+        Command::Sbt { capture, .. } => {
+            if !is_direct3d11(capture)? {
+                return Ok(None);
+            }
+            Err(Error::UnsupportedCommand {
+                command: "sbt",
+                api: "Direct3D 11",
+            })
+        }
         Command::Minimize { .. } => Ok(None),
         Command::Trace {
             capture,

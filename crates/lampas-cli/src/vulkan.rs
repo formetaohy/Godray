@@ -363,6 +363,41 @@ pub(crate) fn dispatch(
                 *force,
             )?))
         }
+        Command::Overlap {
+            capture,
+            event,
+            resource,
+            limit,
+            ..
+        } => {
+            if !is_vulkan(capture)? {
+                return Ok(None);
+            }
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, frame)?;
+            let model = session.frame(capture, index)?;
+            let mut data = entry.borrow_mut();
+            Ok(Some(lampas_query::adapter::vulkan::overlap_text(
+                &mut data, capture, &model, *event, *resource, *limit,
+            )?))
+        }
+        Command::Sbt {
+            capture,
+            event,
+            limit,
+            ..
+        } => {
+            if !is_vulkan(capture)? {
+                return Ok(None);
+            }
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, frame)?;
+            let model = session.frame(capture, index)?;
+            let mut data = entry.borrow_mut();
+            Ok(Some(lampas_query::adapter::vulkan::sbt_text(
+                &mut data, capture, &model, *event, *limit,
+            )?))
+        }
         Command::History {
             capture,
             x,

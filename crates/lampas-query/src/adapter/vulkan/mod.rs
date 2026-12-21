@@ -10,13 +10,14 @@ pub mod memory;
 pub mod model;
 pub mod reflection;
 pub mod report;
+pub mod sbt;
 pub(crate) mod stageio;
 pub mod sync;
 pub mod texel;
 pub mod timing;
 pub mod view;
 
-pub use acceleration::{acceleration_json, acceleration_text};
+pub use acceleration::{acceleration_json, acceleration_text, overlap_text};
 pub use capability::capability_risks;
 pub use constants::{
     constants_report, constants_report_with_dynamic, constants_text, constants_text_with_dynamic,
@@ -34,6 +35,7 @@ pub use report::{
     pipelines_info, pipelines_text, shader_instrumentation_text, submissions_info,
     submissions_text, usage_dynamic, usage_text, usage_text_dynamic,
 };
+pub use sbt::sbt_text;
 pub use sync::sync_report;
 pub use texel::texel_data;
 pub use timing::timing_text;

@@ -1190,6 +1190,38 @@ pub(crate) enum Command {
         #[command(flatten)]
         target: ReplayTargetArgs,
     },
+    #[command(
+        about = "Report overlapping top-level acceleration structure instances by world-space bounds"
+    )]
+    Overlap {
+        #[command(flatten)]
+        frame: FrameArg,
+        capture: PathBuf,
+        #[arg(long, help = "Only analyze top-level structures built by this event")]
+        event: Option<u32>,
+        #[arg(long, help = "Only analyze the acceleration structure with this id")]
+        resource: Option<u32>,
+        #[arg(
+            long,
+            default_value_t = 64,
+            help = "Keep at most this many overlapping instance pairs"
+        )]
+        limit: usize,
+    },
+    #[command(about = "Trace ray tracing shader binding table records to shader groups")]
+    Sbt {
+        #[command(flatten)]
+        frame: FrameArg,
+        capture: PathBuf,
+        #[arg(long, help = "Only show the ray tracing dispatch with this event id")]
+        event: Option<u32>,
+        #[arg(
+            long,
+            default_value_t = 256,
+            help = "Keep at most this many records per shader binding table region"
+        )]
+        limit: usize,
+    },
     #[command(about = "Trace every event that wrote one pixel")]
     History {
         #[command(flatten)]
@@ -1665,6 +1697,8 @@ impl Command {
             | Self::Profile { frame, .. }
             | Self::Geometry { frame, .. }
             | Self::Acceleration { frame, .. }
+            | Self::Overlap { frame, .. }
+            | Self::Sbt { frame, .. }
             | Self::History { frame, .. }
             | Self::Trace { frame, .. }
             | Self::Messages { frame, .. }

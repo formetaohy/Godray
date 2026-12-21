@@ -1104,6 +1104,37 @@ pub(crate) fn dispatch(
                 *force,
             )?))
         }
+        Command::Overlap {
+            capture,
+            event,
+            resource,
+            limit,
+            ..
+        } => {
+            if !is_direct3d(capture)? {
+                return Ok(None);
+            }
+            let data = session.direct3d(capture)?;
+            let index = data.select_frame(frame)?;
+            Ok(Some(lampas_query::adapter::direct3d::overlap_text(
+                &data, index, *event, *resource, *limit,
+            )?))
+        }
+        Command::Sbt {
+            capture,
+            event,
+            limit,
+            ..
+        } => {
+            if !is_direct3d(capture)? {
+                return Ok(None);
+            }
+            let data = session.direct3d(capture)?;
+            let index = data.select_frame(frame)?;
+            Ok(Some(lampas_query::adapter::direct3d::sbt_text(
+                &data, index, *event, *limit,
+            )?))
+        }
         Command::History {
             capture,
             x,

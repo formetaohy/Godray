@@ -1061,6 +1061,31 @@ pub(crate) fn dispatch(
                 *force,
             )?))
         }
+        Command::Overlap {
+            capture,
+            event,
+            resource,
+            limit,
+            ..
+        } => {
+            if !is_metal(capture)? {
+                return Ok(None);
+            }
+            let data = session.metal(capture)?;
+            let index = data.select_frame(frame)?;
+            Ok(Some(lampas_query::adapter::metal::overlap_text(
+                &data, index, *event, *resource, *limit,
+            )?))
+        }
+        Command::Sbt { capture, .. } => {
+            if !is_metal(capture)? {
+                return Ok(None);
+            }
+            Err(Error::UnsupportedCommand {
+                command: "sbt",
+                api: "Metal",
+            })
+        }
         Command::Messages {
             capture,
             event,
