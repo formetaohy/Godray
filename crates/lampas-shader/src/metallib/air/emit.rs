@@ -443,6 +443,13 @@ pub fn llvm_scalar(module: &Module, ty: u32) -> Option<(ScalarType, u32)> {
             },
             1,
         )),
+        Type::BFloat => Some((
+            ScalarType {
+                kind: InterfaceScalarKind::BFloat16,
+                width: 16,
+            },
+            1,
+        )),
         Type::Float => Some((
             ScalarType {
                 kind: InterfaceScalarKind::Float,
@@ -486,6 +493,14 @@ pub fn scalar_llvm_type(module: &mut Module, scalar: ScalarType) -> u32 {
             module.ensure_type(Type::Integer(scalar.width.max(8)))
         }
         InterfaceScalarKind::Bool => module.ensure_type(Type::Integer(32)),
+        InterfaceScalarKind::BFloat16 => module.ensure_type(Type::BFloat),
+        InterfaceScalarKind::Float8E4M3
+        | InterfaceScalarKind::Float8E5M2
+        | InterfaceScalarKind::Float6E2M3
+        | InterfaceScalarKind::Float6E3M2
+        | InterfaceScalarKind::Float4E2M1
+        | InterfaceScalarKind::Float8E8M0
+        | InterfaceScalarKind::MxInt8 => module.ensure_type(Type::Integer(8)),
     }
 }
 
@@ -543,6 +558,7 @@ impl BufferWriter<'_> {
                 *width,
             ),
             Some(Type::Half) => (InterfaceScalarKind::Float, 16),
+            Some(Type::BFloat) => (InterfaceScalarKind::BFloat16, 16),
             Some(Type::Float) => (InterfaceScalarKind::Float, 32),
             Some(Type::Double) => (InterfaceScalarKind::Float, 64),
             _ => return Err(metal("instrumentation value is not a scalar")),
@@ -566,6 +582,35 @@ impl BufferWriter<'_> {
                     Ok((code.cast(7, target_ty, value), target_ty))
                 } else {
                     Ok((code.cast(8, target_ty, value), target_ty))
+                }
+            }
+            (InterfaceScalarKind::BFloat16, InterfaceScalarKind::BFloat16) => {
+                if actual.1 == target.width {
+                    Ok((value, target_ty))
+                } else {
+                    Err(metal(
+                        "instrumentation bfloat value does not match its metadata",
+                    ))
+                }
+            }
+            (InterfaceScalarKind::BFloat16, InterfaceScalarKind::Float) => {
+                let float = if actual.1 == 32 {
+                    value
+                } else if actual.1 > 32 {
+                    code.cast(7, self.types.f32, value)
+                } else {
+                    code.cast(8, self.types.f32, value)
+                };
+                Ok((code.cast(7, target_ty, float), target_ty))
+            }
+            (InterfaceScalarKind::Float, InterfaceScalarKind::BFloat16) => {
+                let wide = code.cast(8, self.types.f32, value);
+                if target.width == 32 {
+                    Ok((wide, target_ty))
+                } else if target.width > 32 {
+                    Ok((code.cast(8, target_ty, wide), target_ty))
+                } else {
+                    Ok((code.cast(7, target_ty, wide), target_ty))
                 }
             }
             (
@@ -707,6 +752,11 @@ impl BufferWriter<'_> {
                     let word = code.cast(1, self.types.i32, bits);
                     self.store_typed(code, offset, word, self.types.i32, 4)?;
                 }
+                Some(Type::BFloat) => {
+                    let float = code.cast(8, self.types.f32, element);
+                    let word = code.cast(11, self.types.i32, float);
+                    self.store_typed(code, offset, word, self.types.i32, 4)?;
+                }
                 Some(Type::Float) => {
                     let word = code.cast(11, self.types.i32, element);
                     self.store_typed(code, offset, word, self.types.i32, 4)?;
@@ -822,11 +872,21 @@ pub fn write_message_payload(
                     let high = code.cast(0, writer.types.i32, high);
                     words.extend([low, high]);
                 }
-                ScalarKind::Float16 | ScalarKind::Float32 => {
+                ScalarKind::Float16
+                | ScalarKind::Float32
+                | ScalarKind::BFloat16
+                | ScalarKind::Float8E4M3
+                | ScalarKind::Float8E5M2
+                | ScalarKind::Float6E2M3
+                | ScalarKind::Float6E3M2
+                | ScalarKind::Float4E2M1
+                | ScalarKind::Float8E8M0
+                | ScalarKind::MxInt8 => {
                     let float = match writer.module.types.get(llvm as usize) {
                         Some(Type::Float) => element,
                         Some(Type::Double) => code.cast(7, writer.types.f32, element),
-                        Some(Type::Half) => code.cast(8, writer.types.f32, element),
+                        Some(Type::Half | Type::BFloat) => code.cast(8, writer.types.f32, element),
+                        Some(Type::Integer(8)) => code.cast(1, writer.types.i32, element),
                         _ => return Err(metal("os_log float argument has unsupported type")),
                     };
                     let bits = code.cast(11, writer.types.i32, float);

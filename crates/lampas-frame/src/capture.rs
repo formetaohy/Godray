@@ -2134,7 +2134,17 @@ impl Capture {
         Some(delta as f64 * period)
     }
 
+    pub fn query_duration(&self, frame: u32, pool: ObjectId, query: u32) -> Option<f64> {
+        let result = self.query_result_at(frame, pool, query)?;
+        let ticks = result.ticks(query)?;
+        let period = f64::from(result.period);
+        (period.is_finite() && period > 0.0).then_some(ticks as f64 * period)
+    }
+
     pub fn query_elapsed(&self, frame: u32, pool: ObjectId, query: u32) -> Option<f64> {
+        if self.query_kind(pool) == Some(crate::QueryKind::TimeElapsed) {
+            return self.query_duration(frame, pool, query);
+        }
         let result = self.query_result_at(frame, pool, query)?;
         let ticks = result.ticks(query)?;
         let absolute = ticks as f64 * f64::from(result.period);

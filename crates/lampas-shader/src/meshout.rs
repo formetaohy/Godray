@@ -2423,7 +2423,7 @@ fn clone_type(
         .ok_or(Error::UntransferablePayload { type_id })?;
     let cloned = match node {
         TypeNode::Int { width, signed } => edit.type_int(width, signed),
-        TypeNode::Float { width } => edit.type_float(width),
+        TypeNode::Float { width, encoding } => edit.type_float_encoding(width, encoding),
         TypeNode::Bool => edit.type_bool(),
         TypeNode::Vector { component, count } => {
             let component = clone_type(

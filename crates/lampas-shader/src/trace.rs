@@ -242,9 +242,66 @@ pub enum ScalarKind {
     Float16,
     Float32,
     Float64,
+    BFloat16,
+    Float8E4M3,
+    Float8E5M2,
+    Float6E2M3,
+    Float6E3M2,
+    Float4E2M1,
+    Float8E8M0,
+    MxInt8,
 }
 
 impl ScalarKind {
+    pub fn from_encoding(encoding: crate::interface::FloatEncoding, width: u32) -> Self {
+        match encoding {
+            crate::interface::FloatEncoding::Ieee => match width {
+                16 => Self::Float16,
+                64 => Self::Float64,
+                _ => Self::Float32,
+            },
+            crate::interface::FloatEncoding::BFloat16 => Self::BFloat16,
+            crate::interface::FloatEncoding::Float8E4M3 => Self::Float8E4M3,
+            crate::interface::FloatEncoding::Float8E5M2 => Self::Float8E5M2,
+            crate::interface::FloatEncoding::Float6E2M3 => Self::Float6E2M3,
+            crate::interface::FloatEncoding::Float6E3M2 => Self::Float6E3M2,
+            crate::interface::FloatEncoding::Float4E2M1 => Self::Float4E2M1,
+            crate::interface::FloatEncoding::Float8E8M0 => Self::Float8E8M0,
+            crate::interface::FloatEncoding::MxInt8 => Self::MxInt8,
+        }
+    }
+
+    pub const fn is_float(self) -> bool {
+        matches!(
+            self,
+            Self::Float16
+                | Self::Float32
+                | Self::Float64
+                | Self::BFloat16
+                | Self::Float8E4M3
+                | Self::Float8E5M2
+                | Self::Float6E2M3
+                | Self::Float6E3M2
+                | Self::Float4E2M1
+                | Self::Float8E8M0
+                | Self::MxInt8
+        )
+    }
+
+    pub const fn is_encoded_float(self) -> bool {
+        matches!(
+            self,
+            Self::BFloat16
+                | Self::Float8E4M3
+                | Self::Float8E5M2
+                | Self::Float6E2M3
+                | Self::Float6E3M2
+                | Self::Float4E2M1
+                | Self::Float8E8M0
+                | Self::MxInt8
+        )
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::Bool => "bool",
@@ -257,6 +314,14 @@ impl ScalarKind {
             Self::Float16 => "float16",
             Self::Float32 => "float32",
             Self::Float64 => "float64",
+            Self::BFloat16 => "bfloat16",
+            Self::Float8E4M3 => "float8_e4m3",
+            Self::Float8E5M2 => "float8_e5m2",
+            Self::Float6E2M3 => "float6_e2m3",
+            Self::Float6E3M2 => "float6_e3m2",
+            Self::Float4E2M1 => "float4_e2m1",
+            Self::Float8E8M0 => "float8_e8m0",
+            Self::MxInt8 => "mxint8",
         }
     }
 
@@ -268,7 +333,15 @@ impl ScalarKind {
             | Self::Int32
             | Self::Uint32
             | Self::Float16
-            | Self::Float32 => 1,
+            | Self::Float32
+            | Self::BFloat16
+            | Self::Float8E4M3
+            | Self::Float8E5M2
+            | Self::Float6E2M3
+            | Self::Float6E3M2
+            | Self::Float4E2M1
+            | Self::Float8E8M0
+            | Self::MxInt8 => 1,
             Self::Int64 | Self::Uint64 | Self::Float64 => 2,
         }
     }
@@ -1020,7 +1093,6 @@ fn scalar_bits(value: ScalarValue) -> Option<u128> {
 
 fn scalar_from_float(kind: ScalarKind, value: f64) -> ScalarValue {
     match kind {
-        ScalarKind::Float16 | ScalarKind::Float32 => ScalarValue::Float32(value as f32),
         ScalarKind::Float64 => ScalarValue::Float64(value),
         _ => ScalarValue::Float32(value as f32),
     }
@@ -1035,9 +1107,16 @@ fn scalar_from_bits(kind: ScalarKind, bits: u128) -> ScalarValue {
         ScalarKind::Uint32 => ScalarValue::Uint32(bits as u32),
         ScalarKind::Int64 => ScalarValue::Int64(bits as u64 as i64),
         ScalarKind::Uint64 => ScalarValue::Uint64(bits as u64),
-        ScalarKind::Float16 | ScalarKind::Float32 => {
-            ScalarValue::Float32(f32::from_bits(bits as u32))
-        }
+        ScalarKind::BFloat16
+        | ScalarKind::Float8E4M3
+        | ScalarKind::Float8E5M2
+        | ScalarKind::Float6E2M3
+        | ScalarKind::Float6E3M2
+        | ScalarKind::Float4E2M1
+        | ScalarKind::Float8E8M0
+        | ScalarKind::MxInt8
+        | ScalarKind::Float16
+        | ScalarKind::Float32 => ScalarValue::Float32(f32::from_bits(bits as u32)),
         ScalarKind::Float64 => ScalarValue::Float64(f64::from_bits(bits as u64)),
     }
 }
@@ -1183,8 +1262,23 @@ fn scalar_info(types: &TypeIndex, type_id: Word) -> Option<ScalarInfo> {
             width: 32,
             signed: false,
         } => (ScalarKind::Uint32, type_id),
-        TypeNode::Float { width: 16 } => (ScalarKind::Float16, type_id),
-        TypeNode::Float { width: 32 } => (ScalarKind::Float32, type_id),
+        TypeNode::Float {
+            width,
+            encoding: crate::interface::FloatEncoding::Ieee,
+        } if *width == 16 => (ScalarKind::Float16, type_id),
+        TypeNode::Float {
+            width,
+            encoding: crate::interface::FloatEncoding::Ieee,
+        } if *width == 32 => (ScalarKind::Float32, type_id),
+        TypeNode::Float {
+            width,
+            encoding: crate::interface::FloatEncoding::Ieee,
+        } if *width == 64 => (ScalarKind::Float64, type_id),
+        TypeNode::Float { width, encoding }
+            if *encoding != crate::interface::FloatEncoding::Ieee && encoding.bits() == *width =>
+        {
+            (ScalarKind::from_encoding(*encoding, *width), type_id)
+        }
         TypeNode::Int {
             width: 64,
             signed: true,
@@ -1193,7 +1287,6 @@ fn scalar_info(types: &TypeIndex, type_id: Word) -> Option<ScalarInfo> {
             width: 64,
             signed: false,
         } => (ScalarKind::Uint64, type_id),
-        TypeNode::Float { width: 64 } => (ScalarKind::Float64, type_id),
         TypeNode::Vector { component, count }
         | TypeNode::CooperativeVector { component, count } => {
             let inner = scalar_info(types, *component)?;
@@ -1491,12 +1584,26 @@ fn collect_pointer_bases(module: &rspirv::dr::Module) -> HashMap<Word, Word> {
                 };
                 let is_pointer_op = matches!(
                     instruction.class.opcode,
-                    Op::AccessChain | Op::InBoundsAccessChain | Op::CopyObject
+                    Op::AccessChain
+                        | Op::InBoundsAccessChain
+                        | Op::CopyObject
+                        | Op::RawAccessChainNV
+                        | Op::UntypedAccessChainKHR
+                        | Op::UntypedInBoundsAccessChainKHR
+                        | Op::UntypedPtrAccessChainKHR
+                        | Op::UntypedInBoundsPtrAccessChainKHR
                 );
                 if !is_pointer_op {
                     continue;
                 }
-                if let Some(Operand::IdRef(base)) = instruction.operands.first() {
+                let base_index = usize::from(matches!(
+                    instruction.class.opcode,
+                    Op::UntypedAccessChainKHR
+                        | Op::UntypedInBoundsAccessChainKHR
+                        | Op::UntypedPtrAccessChainKHR
+                        | Op::UntypedInBoundsPtrAccessChainKHR
+                ));
+                if let Some(Operand::IdRef(base)) = instruction.operands.get(base_index) {
                     bases.insert(result_id, *base);
                 }
             }
@@ -1999,6 +2106,21 @@ impl<'a> TraceEmitter<'a> {
                     words.push(word);
                 }
                 ScalarKind::Float16 => {
+                    let float_type = self.edit.type_float(32);
+                    let float =
+                        self.append(out, Op::FConvert, float_type, vec![Operand::IdRef(scalar)]);
+                    let word =
+                        self.append(out, Op::Bitcast, self.uint, vec![Operand::IdRef(float)]);
+                    words.push(word);
+                }
+                ScalarKind::BFloat16
+                | ScalarKind::Float8E4M3
+                | ScalarKind::Float8E5M2
+                | ScalarKind::Float6E2M3
+                | ScalarKind::Float6E3M2
+                | ScalarKind::Float4E2M1
+                | ScalarKind::Float8E8M0
+                | ScalarKind::MxInt8 => {
                     let float_type = self.edit.type_float(32);
                     let float =
                         self.append(out, Op::FConvert, float_type, vec![Operand::IdRef(scalar)]);
@@ -2834,6 +2956,14 @@ fn decode_values(point: &TracePoint, words: &[u32]) -> Vec<ScalarValue> {
             ScalarKind::Uint32 => ScalarValue::Uint32(words[component]),
             ScalarKind::Float16 => ScalarValue::Float16(f32::from_bits(words[component])),
             ScalarKind::Float32 => ScalarValue::Float32(f32::from_bits(words[component])),
+            ScalarKind::BFloat16
+            | ScalarKind::Float8E4M3
+            | ScalarKind::Float8E5M2
+            | ScalarKind::Float6E2M3
+            | ScalarKind::Float6E3M2
+            | ScalarKind::Float4E2M1
+            | ScalarKind::Float8E8M0
+            | ScalarKind::MxInt8 => ScalarValue::Float32(f32::from_bits(words[component])),
             ScalarKind::Int64 => {
                 let bits =
                     u64::from(words[component * 2]) | (u64::from(words[component * 2 + 1]) << 32);

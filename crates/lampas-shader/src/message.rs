@@ -264,8 +264,23 @@ fn scalar_info(types: &TypeIndex, type_id: Word) -> Option<ScalarInfo> {
             width: 32,
             signed: false,
         } => (ScalarKind::Uint32, type_id),
-        TypeNode::Float { width: 16 } => (ScalarKind::Float16, type_id),
-        TypeNode::Float { width: 32 } => (ScalarKind::Float32, type_id),
+        TypeNode::Float {
+            width,
+            encoding: crate::interface::FloatEncoding::Ieee,
+        } if *width == 16 => (ScalarKind::Float16, type_id),
+        TypeNode::Float {
+            width,
+            encoding: crate::interface::FloatEncoding::Ieee,
+        } if *width == 32 => (ScalarKind::Float32, type_id),
+        TypeNode::Float {
+            width,
+            encoding: crate::interface::FloatEncoding::Ieee,
+        } if *width == 64 => (ScalarKind::Float64, type_id),
+        TypeNode::Float { width, encoding }
+            if *encoding != crate::interface::FloatEncoding::Ieee && encoding.bits() == *width =>
+        {
+            (ScalarKind::from_encoding(*encoding, *width), type_id)
+        }
         TypeNode::Int {
             width: 64,
             signed: true,
@@ -274,7 +289,6 @@ fn scalar_info(types: &TypeIndex, type_id: Word) -> Option<ScalarInfo> {
             width: 64,
             signed: false,
         } => (ScalarKind::Uint64, type_id),
-        TypeNode::Float { width: 64 } => (ScalarKind::Float64, type_id),
         TypeNode::Vector { component, count } => {
             let inner = scalar_info(types, *component)?;
             if inner.components != 1 {
@@ -598,7 +612,14 @@ impl Emitter {
         let pointee = match builtin {
             BuiltIn::FragCoord => {
                 let float = self.edit.type_float(32);
-                register_type(&mut self.types, float, TypeNode::Float { width: 32 });
+                register_type(
+                    &mut self.types,
+                    float,
+                    TypeNode::Float {
+                        width: 32,
+                        encoding: crate::interface::FloatEncoding::Ieee,
+                    },
+                );
                 let vector = self.edit.type_vector(float, 4);
                 register_type(
                     &mut self.types,
@@ -612,7 +633,14 @@ impl Emitter {
             }
             BuiltIn::TessCoord => {
                 let float = self.edit.type_float(32);
-                register_type(&mut self.types, float, TypeNode::Float { width: 32 });
+                register_type(
+                    &mut self.types,
+                    float,
+                    TypeNode::Float {
+                        width: 32,
+                        encoding: crate::interface::FloatEncoding::Ieee,
+                    },
+                );
                 let vector = self.edit.type_vector(float, 3);
                 register_type(
                     &mut self.types,
@@ -716,9 +744,10 @@ impl Emitter {
                 width: 32,
                 signed: true,
             })
-            | Some(TypeNode::Float { width: 32 }) => {
-                Ok(self.append(out, Op::Bitcast, self.uint, vec![Operand::IdRef(value)]))
-            }
+            | Some(TypeNode::Float {
+                width: 32,
+                encoding: crate::interface::FloatEncoding::Ieee,
+            }) => Ok(self.append(out, Op::Bitcast, self.uint, vec![Operand::IdRef(value)])),
             Some(TypeNode::Int {
                 width: 32,
                 signed: false,
@@ -921,6 +950,29 @@ impl Emitter {
                             words.push(word);
                         }
                         ScalarKind::Float16 => {
+                            let float_type = self.edit.type_float(32);
+                            let float = self.append(
+                                out,
+                                Op::FConvert,
+                                float_type,
+                                vec![Operand::IdRef(scalar)],
+                            );
+                            let word = self.append(
+                                out,
+                                Op::Bitcast,
+                                self.uint,
+                                vec![Operand::IdRef(float)],
+                            );
+                            words.push(word);
+                        }
+                        ScalarKind::BFloat16
+                        | ScalarKind::Float8E4M3
+                        | ScalarKind::Float8E5M2
+                        | ScalarKind::Float6E2M3
+                        | ScalarKind::Float6E3M2
+                        | ScalarKind::Float4E2M1
+                        | ScalarKind::Float8E8M0
+                        | ScalarKind::MxInt8 => {
                             let float_type = self.edit.type_float(32);
                             let float = self.append(
                                 out,
@@ -1339,6 +1391,17 @@ fn decode_value(kind: ScalarKind, bytes: &[u8], offset: usize) -> Result<(Scalar
             1,
         ),
         ScalarKind::Float32 => (
+            ScalarValue::Float32(f32::from_bits(read_u32(bytes, offset))),
+            1,
+        ),
+        ScalarKind::BFloat16
+        | ScalarKind::Float8E4M3
+        | ScalarKind::Float8E5M2
+        | ScalarKind::Float6E2M3
+        | ScalarKind::Float6E3M2
+        | ScalarKind::Float4E2M1
+        | ScalarKind::Float8E8M0
+        | ScalarKind::MxInt8 => (
             ScalarValue::Float32(f32::from_bits(read_u32(bytes, offset))),
             1,
         ),

@@ -276,6 +276,13 @@ pub fn read_scalar(data: &[u8], offset: usize, scalar: ScalarType) -> f64 {
         (ScalarKind::Bool, _) => f64::from(u32::from_le_bytes(
             bytes[..4].try_into().expect("four bytes"),
         )),
+        (ScalarKind::BFloat16, _) => {
+            let bits = u16::from_le_bytes(bytes[..2].try_into().expect("two bytes"));
+            f64::from(f32::from_bits(u32::from(bits) << 16))
+        }
+        (kind, _) if kind.is_float() && kind != ScalarKind::Float => {
+            lampas_shader::layout::decode_encoded_float(kind, bytes[0])
+        }
         _ => 0.0,
     }
 }

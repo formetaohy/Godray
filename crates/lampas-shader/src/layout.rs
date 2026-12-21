@@ -80,22 +80,36 @@ pub struct LayoutEntry {
 
 impl ScalarType {
     pub fn name(self) -> &'static str {
-        match (self.kind, self.width) {
-            (ScalarKind::Bool, _) => "bool",
-            (ScalarKind::Float, 16) => "half",
-            (ScalarKind::Float, 32) => "float",
-            (ScalarKind::Float, 64) => "double",
-            (ScalarKind::Float, _) => "float",
-            (ScalarKind::SignedInt, 8) => "int8",
-            (ScalarKind::SignedInt, 16) => "int16",
-            (ScalarKind::SignedInt, 32) => "int",
-            (ScalarKind::SignedInt, 64) => "int64",
-            (ScalarKind::SignedInt, _) => "int",
-            (ScalarKind::UnsignedInt, 8) => "uint8",
-            (ScalarKind::UnsignedInt, 16) => "uint16",
-            (ScalarKind::UnsignedInt, 32) => "uint",
-            (ScalarKind::UnsignedInt, 64) => "uint64",
-            (ScalarKind::UnsignedInt, _) => "uint",
+        match self.kind {
+            ScalarKind::Bool => "bool",
+            ScalarKind::Float => match self.width {
+                16 => "half",
+                32 => "float",
+                64 => "double",
+                _ => "float",
+            },
+            ScalarKind::BFloat16 => "bfloat16",
+            ScalarKind::Float8E4M3 => "float8_e4m3",
+            ScalarKind::Float8E5M2 => "float8_e5m2",
+            ScalarKind::Float6E2M3 => "float6_e2m3",
+            ScalarKind::Float6E3M2 => "float6_e3m2",
+            ScalarKind::Float4E2M1 => "float4_e2m1",
+            ScalarKind::Float8E8M0 => "float8_e8m0",
+            ScalarKind::MxInt8 => "mxint8",
+            ScalarKind::SignedInt => match self.width {
+                8 => "int8",
+                16 => "int16",
+                32 => "int",
+                64 => "int64",
+                _ => "int",
+            },
+            ScalarKind::UnsignedInt => match self.width {
+                8 => "uint8",
+                16 => "uint16",
+                32 => "uint",
+                64 => "uint64",
+                _ => "uint",
+            },
         }
     }
 }
@@ -464,7 +478,86 @@ fn decode_scalar(scalar: ScalarType, bytes: &[u8], offset: u32) -> LayoutValue {
             },
             _ => LayoutValue::Unavailable,
         },
+        ScalarKind::BFloat16 => match read_bytes::<2>(bytes, offset) {
+            Some(bytes) => {
+                let bits = u32::from(u16::from_le_bytes(bytes)) << 16;
+                LayoutValue::Float(f64::from(f32::from_bits(bits)))
+            }
+            None => LayoutValue::Unavailable,
+        },
+        ScalarKind::Float8E4M3
+        | ScalarKind::Float8E5M2
+        | ScalarKind::Float6E2M3
+        | ScalarKind::Float6E3M2
+        | ScalarKind::Float4E2M1
+        | ScalarKind::Float8E8M0
+        | ScalarKind::MxInt8 => match read_bytes::<1>(bytes, offset) {
+            Some([byte]) => LayoutValue::Float(decode_encoded_float(scalar.kind, byte)),
+            None => LayoutValue::Unavailable,
+        },
     }
+}
+
+pub fn decode_encoded_float(kind: ScalarKind, byte: u8) -> f64 {
+    let bits = u32::from(byte);
+    match kind {
+        ScalarKind::BFloat16 => unreachable!("bfloat16 is decoded from two bytes"),
+        ScalarKind::Float8E4M3 => decode_float_bits(bits, 4, 3, 7, false, false, true),
+        ScalarKind::Float8E5M2 => decode_float_bits(bits, 5, 2, 15, true, true, false),
+        ScalarKind::Float6E2M3 => decode_float_bits(bits & 0x3f, 2, 3, 1, false, false, false),
+        ScalarKind::Float6E3M2 => decode_float_bits(bits & 0x3f, 3, 2, 3, false, false, false),
+        ScalarKind::Float4E2M1 => decode_float_bits(bits & 0x0f, 2, 1, 1, false, false, false),
+        ScalarKind::Float8E8M0 => {
+            if byte == 0xff {
+                f64::NAN
+            } else {
+                2f64.powi(i32::from(byte) - 127)
+            }
+        }
+        ScalarKind::MxInt8 => f64::from(byte as i8) / 64.0,
+        _ => f64::NAN,
+    }
+}
+
+fn decode_float_bits(
+    bits: u32,
+    exponent_bits: u32,
+    mantissa_bits: u32,
+    bias: i32,
+    has_infinity: bool,
+    has_nan: bool,
+    only_max_mantissa_nan: bool,
+) -> f64 {
+    let width = 1 + exponent_bits + mantissa_bits;
+    let sign = (bits >> (width - 1)) & 1;
+    let exponent_mask = (1 << exponent_bits) - 1;
+    let mantissa_mask = (1 << mantissa_bits) - 1;
+    let exponent = (bits >> mantissa_bits) & exponent_mask;
+    let mantissa = bits & mantissa_mask;
+    let sign_factor = if sign != 0 { -1.0 } else { 1.0 };
+    if exponent == exponent_mask {
+        if only_max_mantissa_nan {
+            if mantissa == mantissa_mask {
+                return f64::NAN;
+            }
+        } else if has_nan && mantissa != 0 {
+            return f64::NAN;
+        } else if has_infinity && mantissa == 0 {
+            return sign_factor * f64::INFINITY;
+        }
+    }
+    let value = if exponent == 0 {
+        if mantissa == 0 {
+            0.0
+        } else {
+            let scale = 2f64.powi(1 - bias);
+            scale * (f64::from(mantissa) / f64::from(1 << mantissa_bits))
+        }
+    } else {
+        let scale = 2f64.powi(exponent as i32 - bias);
+        scale * (1.0 + f64::from(mantissa) / f64::from(1 << mantissa_bits))
+    };
+    sign_factor * value
 }
 
 fn format_float(value: f64) -> String {
@@ -530,6 +623,7 @@ impl LayoutValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FloatEncoding;
     use crate::interface::{ScalarKind, ScalarType};
 
     fn u32_scalar() -> ScalarType {
@@ -596,5 +690,48 @@ mod tests {
         };
         assert_eq!(*total, 1);
         assert_eq!(values, &vec![LayoutValue::Unsigned(10)]);
+    }
+    #[test]
+    fn decodes_encoded_float_scalars() {
+        let decode = |kind: ScalarKind, bytes: &[u8]| {
+            LayoutType::Scalar(ScalarType { kind, width: 8 }).decode(bytes)
+        };
+        for (kind, bytes, expected) in [
+            (ScalarKind::Float8E4M3, 0x38u8, 1.0f64),
+            (ScalarKind::Float8E5M2, 0x3c, 1.0),
+            (ScalarKind::Float6E2M3, 0x08, 1.0),
+            (ScalarKind::Float6E3M2, 0x0c, 1.0),
+            (ScalarKind::Float4E2M1, 0x02, 1.0),
+            (ScalarKind::Float8E8M0, 127, 1.0),
+            (ScalarKind::MxInt8, 0x40, 1.0),
+            (ScalarKind::MxInt8, 0xff, -0.015625),
+        ] {
+            assert_eq!(
+                decode(kind, &[bytes]),
+                LayoutValue::Float(expected),
+                "{kind:?} {bytes:#x}"
+            );
+        }
+        let bf16 = ScalarType::from_float(FloatEncoding::BFloat16, 16);
+        assert_eq!(
+            LayoutType::Scalar(bf16).decode(&0x3f80u16.to_le_bytes()),
+            LayoutValue::Float(1.0)
+        );
+        assert!(matches!(
+            decode(ScalarKind::Float8E4M3, &[0x7f]),
+            LayoutValue::Float(value) if value.is_nan()
+        ));
+        assert_eq!(
+            decode(ScalarKind::Float8E5M2, &[0x7c]),
+            LayoutValue::Float(f64::INFINITY)
+        );
+        assert!(matches!(
+            decode(ScalarKind::Float8E8M0, &[0xff]),
+            LayoutValue::Float(value) if value.is_nan()
+        ));
+        assert_eq!(
+            ScalarType::from_float(FloatEncoding::BFloat16, 16).name(),
+            "bfloat16"
+        );
     }
 }

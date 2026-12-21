@@ -72,14 +72,8 @@ const RESTART_SENTINEL: u32 = u32::MAX;
 fn column_of(slot: &VertexSlot) -> VertexColumn {
     let leaf = slot.leaf.first();
     let (components, floating) = match leaf.map(|leaf| leaf.kind) {
-        Some(LeafKind::Scalar(scalar)) => (
-            1u8,
-            scalar.kind == lampas_shader::interface::ScalarKind::Float,
-        ),
-        Some(LeafKind::Vector { scalar, count }) => (
-            count.min(4) as u8,
-            scalar.kind == lampas_shader::interface::ScalarKind::Float,
-        ),
+        Some(LeafKind::Scalar(scalar)) => (1u8, scalar.kind.is_float()),
+        Some(LeafKind::Vector { scalar, count }) => (count.min(4) as u8, scalar.kind.is_float()),
         None => (0, false),
     };
     let built_in = slot

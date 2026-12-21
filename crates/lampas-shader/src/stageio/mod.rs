@@ -60,6 +60,14 @@ fn scalar_name(kind: ScalarKind, width: u32) -> &'static str {
         (ScalarKind::UnsignedInt, 64) => "uint64",
         (ScalarKind::UnsignedInt, _) => "uint",
         (ScalarKind::Bool, _) => "bool",
+        (ScalarKind::BFloat16, _) => "bfloat16",
+        (ScalarKind::Float8E4M3, _) => "float8_e4m3",
+        (ScalarKind::Float8E5M2, _) => "float8_e5m2",
+        (ScalarKind::Float6E2M3, _) => "float6_e2m3",
+        (ScalarKind::Float6E3M2, _) => "float6_e3m2",
+        (ScalarKind::Float4E2M1, _) => "float4_e2m1",
+        (ScalarKind::Float8E8M0, _) => "float8_e8m0",
+        (ScalarKind::MxInt8, _) => "mxint8",
     }
 }
 

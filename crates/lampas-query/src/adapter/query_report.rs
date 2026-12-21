@@ -966,6 +966,27 @@ pub fn shader_counters_text(
     }
 }
 
+pub(crate) fn elapsed_text(timing: &TimingInfo) -> String {
+    if timing.elapsed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("elapsed event end pool query depth ns label\n");
+    for entry in &timing.elapsed {
+        let _ = writeln!(
+            out,
+            "{} {} {} {} {} {} {}",
+            entry.event,
+            entry.end_event,
+            entry.pool.raw(),
+            entry.query,
+            entry.depth,
+            decimal(entry.nanoseconds, 3),
+            quote(&entry.label)
+        );
+    }
+    out
+}
+
 pub(crate) fn timing_text(timing: Option<&TimingInfo>) -> String {
     let Some(timing) = timing else {
         return "timing 0\n".to_owned();
@@ -995,6 +1016,7 @@ pub(crate) fn timing_text(timing: Option<&TimingInfo>) -> String {
         }
         let _ = writeln!(out, "total {}ns", decimal(total, 3));
     }
+    out.push_str(&elapsed_text(timing));
     if !timing.samples.is_empty() {
         out.push_str("event heap query ticks ns\n");
         for sample in &timing.samples {

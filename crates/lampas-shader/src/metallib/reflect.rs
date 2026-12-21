@@ -47,7 +47,8 @@ impl<'a> TypeBuilder<'a> {
             "UCharType" | "UShortType" | "UIntType" | "ULongType" | "ULLongType" => {
                 ScalarKind::UnsignedInt
             }
-            "HalfType" | "FloatType" | "DoubleType" | "BFloatType" => ScalarKind::Float,
+            "HalfType" | "FloatType" | "DoubleType" => ScalarKind::Float,
+            "BFloatType" => ScalarKind::BFloat16,
             _ => return None,
         };
         if width == 0 || width > 64 {

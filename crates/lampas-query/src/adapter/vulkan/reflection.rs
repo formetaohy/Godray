@@ -100,6 +100,20 @@ fn scalar_name(scalar: lampas_shader::ScalarType) -> String {
 
 fn convert_type(ty: &lampas_shader::ReflectedType) -> TypeReflection {
     match ty {
+        lampas_shader::ReflectedType::Scalar { scalar } => TypeReflection {
+            kind: "scalar".to_owned(),
+            component: scalar_name(*scalar).to_owned(),
+            component_bits: scalar_bits(*scalar),
+            packed: false,
+            components: None,
+            rows: None,
+            columns: None,
+            scope: None,
+            usage: None,
+            bytes: ty.byte_size(),
+            dynamic: false,
+            id_count: false,
+        },
         lampas_shader::ReflectedType::Vector {
             component,
             components,
@@ -405,5 +419,49 @@ mod tests {
             text.contains("constantData shader:1 id=10 elementBits=8 elements=6 utf8=1 name=greeting text=hello"),
             "{text}"
         );
+    }
+    #[test]
+    fn encoded_float_scalar_reflects_as_scalar_type() {
+        let reflection = Reflection {
+            entry_points: Vec::new(),
+            bindings: Vec::new(),
+            heap_bindings: Vec::new(),
+            heap_complete: true,
+            push_constant_bytes: 0,
+            push_constant_blocks: Vec::new(),
+            types: vec![
+                ReflectedType::Scalar {
+                    scalar: ScalarType::from_float(lampas_shader::FloatEncoding::BFloat16, 16),
+                },
+                ReflectedType::Vector {
+                    component: ScalarType::from_float(lampas_shader::FloatEncoding::Float8E4M3, 8),
+                    components: Some(2),
+                    id_count: false,
+                },
+            ],
+            features: vec!["BFloat16TypeKHR".to_owned(), "Float8EXT".to_owned()],
+            constant_data: Vec::new(),
+        };
+        let shader = convert_reflection("shader:2".to_owned(), reflection);
+        assert_eq!(shader.types.len(), 2);
+        assert_eq!(shader.types[0].kind, "scalar");
+        assert_eq!(shader.types[0].component, "bfloat16");
+        assert_eq!(shader.types[0].component_bits, 16);
+        assert_eq!(shader.types[0].bytes, Some(2));
+        assert_eq!(shader.types[1].kind, "vector");
+        assert_eq!(shader.types[1].component, "float8_e4m3");
+        assert_eq!(shader.types[1].components, Some(2));
+        assert_eq!(shader.types[1].bytes, Some(2));
+        let view = crate::view::ShaderReflectionView::from(&shader);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["types"][0]["kind"], "scalar");
+        assert_eq!(json["types"][0]["component"], "bfloat16");
+        assert_eq!(json["features"][0], "BFloat16TypeKHR");
+        let text = crate::reflection::reflection_text(std::slice::from_ref(&shader));
+        assert!(
+            text.contains("type shader:2 kind=scalar component=bfloat16"),
+            "{text}"
+        );
+        assert!(text.contains("feature shader:2 name=Float8EXT"), "{text}");
     }
 }

@@ -211,19 +211,36 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
                 format!("maxAbortMessageSize={}", abort.max_message_size),
             );
         }
+        if let Some(feature) = device.ycbcr_image_mipmaps {
+            fact(
+                "ycbcrImageMipmapsFeature",
+                format!("supported={}", flag(feature.supported)),
+            );
+        }
         for entry in &device.ycbcr_image_mipmap_formats {
             let format = names::format(entry.format).map_or_else(
                 || entry.format.to_string(),
                 |name| format!("{name}({})", entry.format),
             );
+            let pnext = entry
+                .pnext
+                .iter()
+                .map(|word| format!("{word:#x}"))
+                .collect::<Vec<_>>()
+                .join(",");
             fact(
                 "ycbcrImageMipmaps",
                 format!(
-                    "format={format} type={} tiling={} usage={} flags={} multiLevelViews={} multiLevelYcbcrConversion={} preciseLevelDimensions={}",
+                    "format={format} type={} tiling={} usage={} flags={} pnext={} multiLevelViews={} multiLevelYcbcrConversion={} preciseLevelDimensions={}",
                     names::image_type(entry.image_type).unwrap_or("?"),
                     names::image_tiling(entry.tiling).unwrap_or("?"),
                     names::image_usage(entry.usage),
                     names::image_create(entry.flags),
+                    if pnext.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        pnext
+                    },
                     flag(entry.multi_level_views),
                     flag(entry.multi_level_ycbcr_conversion),
                     flag(entry.precise_level_dimensions)

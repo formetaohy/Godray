@@ -298,6 +298,7 @@ fn traceable_type(module: &Module, ty: u32) -> Option<(ScalarKind, u32, u32)> {
         Type::Integer(32) => (ScalarKind::Int32, 1, ty),
         Type::Integer(64) => (ScalarKind::Int64, 1, ty),
         Type::Half => (ScalarKind::Float16, 1, ty),
+        Type::BFloat => (ScalarKind::BFloat16, 1, ty),
         Type::Float => (ScalarKind::Float32, 1, ty),
         Type::Double => (ScalarKind::Float64, 1, ty),
         Type::Vector {
@@ -311,6 +312,7 @@ fn traceable_type(module: &Module, ty: u32) -> Option<(ScalarKind, u32, u32)> {
                 Type::Integer(32) => ScalarKind::Int32,
                 Type::Integer(64) => ScalarKind::Int64,
                 Type::Half => ScalarKind::Float16,
+                Type::BFloat => ScalarKind::BFloat16,
                 Type::Float => ScalarKind::Float32,
                 Type::Double => ScalarKind::Float64,
                 _ => return None,
@@ -423,7 +425,18 @@ impl<'a> PointWriter<'a> {
                 self.write_word(code, *word, bits)?;
                 *word += 1;
             }
-            ScalarKind::Float16 => {
+            ScalarKind::Float8E4M3
+            | ScalarKind::Float8E5M2
+            | ScalarKind::Float6E2M3
+            | ScalarKind::Float6E3M2
+            | ScalarKind::Float4E2M1
+            | ScalarKind::Float8E8M0
+            | ScalarKind::MxInt8 => {
+                let bits = code.cast(1, self.i32_ty, value);
+                self.write_word(code, *word, bits)?;
+                *word += 1;
+            }
+            ScalarKind::Float16 | ScalarKind::BFloat16 => {
                 let float = code.cast(8, self.f32_ty, value);
                 let bits = code.cast(11, self.i32_ty, float);
                 self.write_word(code, *word, bits)?;

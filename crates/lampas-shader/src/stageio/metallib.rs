@@ -45,6 +45,14 @@ fn type_format(type_name: &str) -> (String, u8) {
                     ScalarKind::SignedInt => "int",
                     ScalarKind::UnsignedInt => "uint",
                     ScalarKind::Bool => "bool",
+                    ScalarKind::BFloat16 => "bfloat16",
+                    ScalarKind::Float8E4M3 => "float8_e4m3",
+                    ScalarKind::Float8E5M2 => "float8_e5m2",
+                    ScalarKind::Float6E2M3 => "float6_e2m3",
+                    ScalarKind::Float6E3M2 => "float6_e3m2",
+                    ScalarKind::Float4E2M1 => "float4_e2m1",
+                    ScalarKind::Float8E8M0 => "float8_e8m0",
+                    ScalarKind::MxInt8 => "mxint8",
                 };
                 return (format!("{label}{columns}x{rows}"), rows.min(4) as u8);
             }

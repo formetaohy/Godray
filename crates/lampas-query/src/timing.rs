@@ -34,6 +34,18 @@ pub struct TimingSpan {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct TimingElapsed {
+    pub event: u32,
+    pub end_event: u32,
+    pub label: String,
+    #[serde(serialize_with = "crate::serde_support::object_id")]
+    pub pool: ObjectId,
+    pub query: u32,
+    pub depth: u32,
+    pub nanoseconds: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct TimingPoint {
     pub event: u32,
     pub label: String,
@@ -75,6 +87,8 @@ pub struct TimingInfo {
     pub samples: Vec<TimestampSample>,
     pub queries: Vec<QueryValues>,
     pub spans: Vec<TimingSpan>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub elapsed: Vec<TimingElapsed>,
     pub points: Vec<TimingPoint>,
     pub counters: Vec<TimingCounter>,
     pub unpaired: Vec<TimingMarker>,

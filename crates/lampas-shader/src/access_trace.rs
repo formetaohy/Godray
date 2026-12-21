@@ -411,6 +411,8 @@ fn propagation_opcode(opcode: Op) -> bool {
                 | Op::BufferPointerEXT
                 | Op::ImageTexelPointer
                 | Op::UntypedImageTexelPointerEXT
+                | Op::RawAccessChainNV
+                | Op::CompositeConstructReplicateEXT
         )
 }
 
@@ -538,7 +540,11 @@ fn compute_origins(
                                 .collect();
                             changed |= add_origins(&mut origins, result_id, incoming);
                         }
-                        Op::CopyObject | Op::Bitcast | Op::BufferPointerEXT => {
+                        Op::CopyObject
+                        | Op::Bitcast
+                        | Op::BufferPointerEXT
+                        | Op::RawAccessChainNV
+                        | Op::CompositeConstructReplicateEXT => {
                             let Some(source) = instruction.operands.first().and_then(id_ref) else {
                                 continue;
                             };
@@ -754,7 +760,9 @@ fn type_size(
     }
     Some(match types.node(type_id)? {
         TypeNode::Bool => 4,
-        TypeNode::Int { width, .. } | TypeNode::Float { width } => u64::from(*width).div_ceil(8),
+        TypeNode::Int { width, .. } | TypeNode::Float { width, .. } => {
+            u64::from(*width).div_ceil(8)
+        }
         TypeNode::Vector { component, count } => {
             type_size(types, decorations, constants, *component, depth + 1)?
                 .checked_mul(u64::from(*count))?
@@ -917,6 +925,7 @@ fn collect_sites(
     values: &HashMap<Word, Word>,
     descriptors: &HashMap<Word, DescriptorVar>,
     origins: &HashMap<Word, BTreeSet<Origin>>,
+    raw: &crate::raw::RawIndex,
 ) -> HashMap<(usize, usize, usize), Vec<Emission>> {
     let mut sites = HashMap::new();
     for (function_index, function) in module.functions.iter().enumerate() {
@@ -924,6 +933,41 @@ fn collect_sites(
             for (instruction_index, instruction) in block.instructions.iter().enumerate() {
                 let opcode = instruction.class.opcode;
                 let mut emissions = Vec::new();
+                if opcode == Op::Undef
+                    && let Some(raw_instruction) = instruction
+                        .result_id
+                        .and_then(|result| raw.instruction(result))
+                {
+                    let (pointer_word, access) = match raw_instruction.opcode {
+                        crate::raw::OP_COOPERATIVE_MATRIX_LOAD_TENSOR_NV => {
+                            (3usize, BindingAccess::from_bools(true, false))
+                        }
+                        crate::raw::OP_COOPERATIVE_MATRIX_STORE_TENSOR_NV => {
+                            (1usize, BindingAccess::from_bools(false, true))
+                        }
+                        _ => (usize::MAX, BindingAccess::default()),
+                    };
+                    if pointer_word != usize::MAX {
+                        let pointer = raw_instruction.words.get(pointer_word).copied();
+                        emit_binding_sites(
+                            &mut emissions,
+                            origins,
+                            descriptors,
+                            pointer,
+                            true,
+                            access,
+                        );
+                        emit_address_site(
+                            &mut emissions,
+                            types,
+                            decorations,
+                            constants,
+                            values,
+                            pointer,
+                            access,
+                        );
+                    }
+                }
                 let pointer_operand = instruction.operands.first().and_then(id_ref);
                 match opcode {
                     Op::Store => {
@@ -1188,15 +1232,42 @@ impl Emitter {
             Some(IndexValue::Int32) => {
                 self.append(out, Op::Bitcast, self.uint, vec![Operand::IdRef(id)])
             }
-            Some(IndexValue::Uint64) => {
-                self.append(out, Op::UConvert, self.uint, vec![Operand::IdRef(id)])
-            }
+            Some(IndexValue::Uint64) => self.checked_index(out, id),
             Some(IndexValue::Int64) => {
                 let bits = self.append(out, Op::Bitcast, self.ulong, vec![Operand::IdRef(id)]);
-                self.append(out, Op::UConvert, self.uint, vec![Operand::IdRef(bits)])
+                self.checked_index(out, bits)
             }
             _ => self.zero,
         }
+    }
+
+    fn checked_index(&mut self, out: &mut Vec<Instruction>, value: Word) -> Word {
+        let zero = self.literal_u64(0);
+        let shift = self.literal_u64(32);
+        let high = self.append(
+            out,
+            Op::ShiftRightLogical,
+            self.ulong,
+            vec![Operand::IdRef(value), Operand::IdRef(shift)],
+        );
+        let fits = self.append(
+            out,
+            Op::IEqual,
+            self.boolean,
+            vec![Operand::IdRef(high), Operand::IdRef(zero)],
+        );
+        let low = self.append(out, Op::UConvert, self.uint, vec![Operand::IdRef(value)]);
+        let unknown = self.literal_u32(UNKNOWN_ELEMENT);
+        self.append(
+            out,
+            Op::Select,
+            self.uint,
+            vec![
+                Operand::IdRef(fits),
+                Operand::IdRef(low),
+                Operand::IdRef(unknown),
+            ],
+        )
     }
 
     fn store_word(&mut self, out: &mut Vec<Instruction>, address: Word, word: u32, value: Word) {
@@ -1427,6 +1498,7 @@ pub fn instrument(
         &values,
         &descriptors,
         &origins,
+        edit.preserved().raw(),
     );
     if sites.is_empty() {
         return Ok(Instrumented {

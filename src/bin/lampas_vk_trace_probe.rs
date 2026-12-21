@@ -151,10 +151,17 @@ fn find_physical(
 }
 
 #[repr(C)]
-struct ExtensionFeature {
+struct FeatureBlock<const N: usize> {
     s_type: i32,
     p_next: *mut std::ffi::c_void,
-    enabled: u32,
+    flags: [u32; N],
+}
+
+impl<const N: usize> FeatureBlock<N> {
+    fn link(&mut self, tail: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+        self.p_next = tail;
+        (self as *mut Self).cast()
+    }
 }
 
 fn run() -> Result<(), String> {
@@ -194,72 +201,256 @@ fn run() -> Result<(), String> {
     };
     let split_barrier_available = has_extension(c"VK_EXT_shader_split_barrier");
     let constant_data_available = has_extension(c"VK_KHR_shader_constant_data");
-    let shader_abort_available = has_extension(c"VK_KHR_shader_abort")
-        && has_extension(c"VK_KHR_device_fault")
-        && constant_data_available;
-    let mut split_barrier = ExtensionFeature {
+    let device_fault_available = has_extension(c"VK_KHR_device_fault");
+    let shader_abort_available =
+        has_extension(c"VK_KHR_shader_abort") && device_fault_available && constant_data_available;
+    let bfloat16_available = has_extension(c"VK_KHR_shader_bfloat16");
+    let float8_available = has_extension(c"VK_EXT_shader_float8");
+    let ocp_available = has_extension(c"VK_EXT_shader_ocp_microscaling_types");
+    let replicated_available = has_extension(c"VK_EXT_shader_replicated_composites");
+    let fma_available = has_extension(c"VK_KHR_shader_fma");
+    let index64_available = has_extension(c"VK_EXT_shader_64bit_indexing");
+    let raw_access_available = has_extension(c"VK_NV_raw_access_chains");
+    let cooperative_matrix_available = has_extension(c"VK_KHR_cooperative_matrix");
+    let cooperative_maintenance_available =
+        has_extension(c"VK_EXT_cooperative_matrix_maintenance1");
+    let cooperative2_available = has_extension(c"VK_NV_cooperative_matrix2");
+    let decode_vector_available = has_extension(c"VK_NV_cooperative_matrix_decode_vector");
+    let mut split_barrier = FeatureBlock::<1> {
         s_type: 1_000_305_000,
         p_next: std::ptr::null_mut(),
-        enabled: 0,
+        flags: [0],
     };
-    let mut constant_data = ExtensionFeature {
+    let mut constant_data = FeatureBlock::<1> {
         s_type: 1_000_231_000,
         p_next: std::ptr::null_mut(),
-        enabled: 0,
+        flags: [0],
     };
-    let mut shader_abort = ExtensionFeature {
+    let mut shader_abort = FeatureBlock::<1> {
         s_type: 1_000_233_000,
         p_next: std::ptr::null_mut(),
-        enabled: 0,
+        flags: [0],
     };
-    let prepend = |tail: *mut std::ffi::c_void, feature: *mut ExtensionFeature| unsafe {
-        (*feature).p_next = tail;
-        feature.cast::<std::ffi::c_void>()
+    let mut device_fault = FeatureBlock::<2> {
+        s_type: 1_000_573_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0; 2],
+    };
+    let mut bfloat16 = FeatureBlock::<3> {
+        s_type: 1_000_141_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0; 3],
+    };
+    let mut float8 = FeatureBlock::<2> {
+        s_type: 1_000_567_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0; 2],
+    };
+    let mut ocp = FeatureBlock::<4> {
+        s_type: 1_000_672_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0; 4],
+    };
+    let mut replicated = FeatureBlock::<1> {
+        s_type: 1_000_564_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0],
+    };
+    let mut fma = FeatureBlock::<3> {
+        s_type: 1_000_579_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0; 3],
+    };
+    let mut index64 = FeatureBlock::<1> {
+        s_type: 1_000_627_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0],
+    };
+    let mut raw_access = FeatureBlock::<1> {
+        s_type: 1_000_555_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0],
+    };
+    let mut cooperative_matrix = FeatureBlock::<2> {
+        s_type: 1_000_506_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0; 2],
+    };
+    let mut cooperative_maintenance = FeatureBlock::<5> {
+        s_type: 1_000_659_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0; 5],
+    };
+    let mut cooperative2 = FeatureBlock::<7> {
+        s_type: 1_000_593_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0; 7],
+    };
+    let mut decode_vector = FeatureBlock::<1> {
+        s_type: 1_000_689_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0],
     };
     let mut query_tail: *mut std::ffi::c_void = std::ptr::null_mut();
     if split_barrier_available {
-        query_tail = prepend(query_tail, &mut split_barrier);
+        query_tail = split_barrier.link(query_tail);
     }
     if constant_data_available {
-        query_tail = prepend(query_tail, &mut constant_data);
+        query_tail = constant_data.link(query_tail);
     }
     if shader_abort_available {
-        query_tail = prepend(query_tail, &mut shader_abort);
+        query_tail = shader_abort.link(query_tail);
+    }
+    if device_fault_available {
+        query_tail = device_fault.link(query_tail);
+    }
+    if bfloat16_available {
+        query_tail = bfloat16.link(query_tail);
+    }
+    if float8_available {
+        query_tail = float8.link(query_tail);
+    }
+    if ocp_available {
+        query_tail = ocp.link(query_tail);
+    }
+    if replicated_available {
+        query_tail = replicated.link(query_tail);
+    }
+    if fma_available {
+        query_tail = fma.link(query_tail);
+    }
+    if index64_available {
+        query_tail = index64.link(query_tail);
+    }
+    if raw_access_available {
+        query_tail = raw_access.link(query_tail);
+    }
+    if cooperative_matrix_available {
+        query_tail = cooperative_matrix.link(query_tail);
+    }
+    if cooperative_maintenance_available {
+        query_tail = cooperative_maintenance.link(query_tail);
+    }
+    if cooperative2_available {
+        query_tail = cooperative2.link(query_tail);
+    }
+    if decode_vector_available {
+        query_tail = decode_vector.link(query_tail);
     }
     let mut features2 = vk::PhysicalDeviceFeatures2 {
         p_next: query_tail,
         ..Default::default()
     };
     unsafe { instance.get_physical_device_features2(found.physical, &mut features2) };
-    let split_barrier_enabled = split_barrier_available && split_barrier.enabled != 0;
-    let constant_data_enabled = constant_data_available && constant_data.enabled != 0;
-    let shader_abort_enabled = shader_abort_available && shader_abort.enabled != 0;
-    if !split_barrier_enabled || !constant_data_enabled {
+    let split_barrier_enabled = split_barrier_available && split_barrier.flags[0] != 0;
+    let constant_data_enabled = constant_data_available && constant_data.flags[0] != 0;
+    let shader_abort_enabled = shader_abort_available && shader_abort.flags[0] != 0;
+    let spirv_types = std::env::var("LAMPAS_PROBE_MODE").as_deref() == Ok("spirv-types");
+    if spirv_types {
+        let requirements = [
+            (
+                bfloat16_available && bfloat16.flags[0] != 0,
+                "VK_KHR_shader_bfloat16 shaderBFloat16Type",
+            ),
+            (
+                float8_available && float8.flags[0] != 0,
+                "VK_EXT_shader_float8 shaderFloat8",
+            ),
+            (
+                ocp_available && ocp.flags.iter().all(|value| *value != 0),
+                "VK_EXT_shader_ocp_microscaling_types features",
+            ),
+            (
+                replicated_available && replicated.flags[0] != 0,
+                "VK_EXT_shader_replicated_composites shaderReplicatedComposites",
+            ),
+            (
+                fma_available && fma.flags[1] != 0,
+                "VK_KHR_shader_fma shaderFmaFloat32",
+            ),
+            (
+                index64_available && index64.flags[0] != 0,
+                "VK_EXT_shader_64bit_indexing shader64BitIndexing",
+            ),
+            (
+                raw_access_available && raw_access.flags[0] != 0,
+                "VK_NV_raw_access_chains shaderRawAccessChains",
+            ),
+        ];
+        for (available, name) in requirements {
+            if !available {
+                return Err(format!("trace unsupported: missing {name}"));
+            }
+        }
+    } else if !split_barrier_enabled || !constant_data_enabled {
         return Err(
             "trace unsupported: missing VK_EXT_shader_split_barrier or VK_KHR_shader_constant_data features"
                 .to_owned(),
         );
     }
-    split_barrier.p_next = std::ptr::null_mut();
-    split_barrier.enabled = 1;
-    constant_data.p_next = std::ptr::null_mut();
-    constant_data.enabled = 1;
-    shader_abort.p_next = std::ptr::null_mut();
-    shader_abort.enabled = 1;
     let mut device_extensions = vec![ash::khr::swapchain::NAME.as_ptr()];
     let mut feature_tail: *mut std::ffi::c_void = std::ptr::null_mut();
-    if split_barrier_enabled {
-        feature_tail = prepend(feature_tail, &mut split_barrier);
+    if split_barrier_available {
+        feature_tail = split_barrier.link(feature_tail);
         device_extensions.push(c"VK_EXT_shader_split_barrier".as_ptr());
     }
-    if constant_data_enabled {
-        feature_tail = prepend(feature_tail, &mut constant_data);
+    if constant_data_available {
+        feature_tail = constant_data.link(feature_tail);
         device_extensions.push(c"VK_KHR_shader_constant_data".as_ptr());
     }
     if shader_abort_enabled {
-        feature_tail = prepend(feature_tail, &mut shader_abort);
+        feature_tail = shader_abort.link(feature_tail);
+    }
+    if device_fault_available {
+        feature_tail = device_fault.link(feature_tail);
         device_extensions.push(c"VK_KHR_device_fault".as_ptr());
+    }
+    if shader_abort_enabled {
         device_extensions.push(c"VK_KHR_shader_abort".as_ptr());
+    }
+    if bfloat16_available {
+        feature_tail = bfloat16.link(feature_tail);
+        device_extensions.push(c"VK_KHR_shader_bfloat16".as_ptr());
+    }
+    if float8_available {
+        feature_tail = float8.link(feature_tail);
+        device_extensions.push(c"VK_EXT_shader_float8".as_ptr());
+    }
+    if ocp_available {
+        feature_tail = ocp.link(feature_tail);
+        device_extensions.push(c"VK_EXT_shader_ocp_microscaling_types".as_ptr());
+    }
+    if replicated_available {
+        feature_tail = replicated.link(feature_tail);
+        device_extensions.push(c"VK_EXT_shader_replicated_composites".as_ptr());
+    }
+    if fma_available {
+        feature_tail = fma.link(feature_tail);
+        device_extensions.push(c"VK_KHR_shader_fma".as_ptr());
+    }
+    if index64_available {
+        feature_tail = index64.link(feature_tail);
+        device_extensions.push(c"VK_EXT_shader_64bit_indexing".as_ptr());
+    }
+    if raw_access_available {
+        feature_tail = raw_access.link(feature_tail);
+        device_extensions.push(c"VK_NV_raw_access_chains".as_ptr());
+    }
+    if cooperative_matrix_available {
+        feature_tail = cooperative_matrix.link(feature_tail);
+        device_extensions.push(c"VK_KHR_cooperative_matrix".as_ptr());
+    }
+    if cooperative_maintenance_available {
+        feature_tail = cooperative_maintenance.link(feature_tail);
+        device_extensions.push(c"VK_EXT_cooperative_matrix_maintenance1".as_ptr());
+    }
+    if cooperative2_available {
+        feature_tail = cooperative2.link(feature_tail);
+        device_extensions.push(c"VK_NV_cooperative_matrix2".as_ptr());
+    }
+    if decode_vector_available {
+        feature_tail = decode_vector.link(feature_tail);
+        device_extensions.push(c"VK_NV_cooperative_matrix_decode_vector".as_ptr());
     }
     let device_create = vk::DeviceCreateInfo {
         p_next: feature_tail,
@@ -378,7 +569,9 @@ fn run() -> Result<(), String> {
         std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
             .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?,
     );
-    let shader_path = shader_directory.join("workgroup_trace.comp.spv");
+    let shader_name = std::env::var("LAMPAS_PROBE_SHADER")
+        .unwrap_or_else(|_| "workgroup_trace.comp.spv".to_owned());
+    let shader_path = shader_directory.join(shader_name);
     let shader_bytes = std::fs::read(&shader_path)
         .map_err(|error| format!("read {}: {error}", shader_path.display()))?;
     if !shader_bytes.len().is_multiple_of(4) {

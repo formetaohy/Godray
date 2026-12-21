@@ -704,6 +704,7 @@ fn vulkan_extension_summary_pipelines_and_instrumentation_commands_report_captur
                 shader_split_barrier: None,
                 shader_abort: None,
                 ycbcr_image_mipmap_formats: Vec::new(),
+                ycbcr_image_mipmaps: None,
             }),
         ),
         (

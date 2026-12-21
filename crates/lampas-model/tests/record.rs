@@ -113,6 +113,7 @@ fn simple_record_variants_round_trip_and_report_identity() {
             shader_split_barrier: None,
             shader_abort: None,
             ycbcr_image_mipmap_formats: Vec::new(),
+            ycbcr_image_mipmaps: None,
         }),
         Record::DriverState(DriverState {
             physical_device: 2,
@@ -1085,10 +1086,14 @@ fn shader_instrumentation_values_and_extension_properties_round_trip() {
             tiling: 0,
             usage: 0x10,
             flags: 0,
+            pnext: vec![0x7, 0x11],
             multi_level_views: true,
             multi_level_ycbcr_conversion: false,
             precise_level_dimensions: true,
         }],
+        ycbcr_image_mipmaps: Some(lampas_model::vulkan::YcbcrImageMipmapsFeature {
+            supported: true,
+        }),
     });
     let decoded = round_trip(&physical);
     assert_eq!(decoded.chunk_id(), ids::PHYSICAL_DEVICE);

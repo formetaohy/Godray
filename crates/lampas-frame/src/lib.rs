@@ -40,4 +40,4 @@ pub use sparse::{
     unordered_memory_spans,
 };
 pub use stream::{CommandRunEntry, CommandStream};
-pub use timing::{Counter, Marker, Point, QueryAnnotation, QueryPhase, Span, Timing};
+pub use timing::{Counter, Elapsed, Marker, Point, QueryAnnotation, QueryPhase, Span, Timing};

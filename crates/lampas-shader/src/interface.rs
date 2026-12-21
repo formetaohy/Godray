@@ -79,12 +79,161 @@ impl Topology {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FloatEncoding {
+    Ieee,
+    BFloat16,
+    Float8E4M3,
+    Float8E5M2,
+    Float6E2M3,
+    Float6E3M2,
+    Float4E2M1,
+    Float8E8M0,
+    MxInt8,
+}
+
+impl FloatEncoding {
+    pub fn from_spirv(value: u32) -> Option<Self> {
+        Some(match value {
+            0 => Self::BFloat16,
+            4214 => Self::Float8E4M3,
+            4215 => Self::Float8E5M2,
+            4223 => Self::Float6E2M3,
+            4224 => Self::Float6E3M2,
+            4225 => Self::Float4E2M1,
+            4226 => Self::Float8E8M0,
+            4227 => Self::MxInt8,
+            _ => return None,
+        })
+    }
+
+    pub fn spirv(self) -> Option<u32> {
+        Some(match self {
+            Self::Ieee => return None,
+            Self::BFloat16 => 0,
+            Self::Float8E4M3 => 4214,
+            Self::Float8E5M2 => 4215,
+            Self::Float6E2M3 => 4223,
+            Self::Float6E3M2 => 4224,
+            Self::Float4E2M1 => 4225,
+            Self::Float8E8M0 => 4226,
+            Self::MxInt8 => 4227,
+        })
+    }
+
+    pub fn from_spec(name: &str) -> Option<Self> {
+        Some(match name {
+            "BFloat16KHR" => Self::BFloat16,
+            "Float8E4M3EXT" => Self::Float8E4M3,
+            "Float8E5M2EXT" => Self::Float8E5M2,
+            "Float6E2M3EXT" => Self::Float6E2M3,
+            "Float6E3M2EXT" => Self::Float6E3M2,
+            "Float4E2M1EXT" => Self::Float4E2M1,
+            "Float8UnsignedE8M0EXT" => Self::Float8E8M0,
+            "MXInt8EXT" => Self::MxInt8,
+            _ => return None,
+        })
+    }
+
+    pub fn spec_name(self) -> &'static str {
+        match self {
+            Self::Ieee => "IEEE-754",
+            Self::BFloat16 => "BFloat16KHR",
+            Self::Float8E4M3 => "Float8E4M3EXT",
+            Self::Float8E5M2 => "Float8E5M2EXT",
+            Self::Float6E2M3 => "Float6E2M3EXT",
+            Self::Float6E3M2 => "Float6E3M2EXT",
+            Self::Float4E2M1 => "Float4E2M1EXT",
+            Self::Float8E8M0 => "Float8UnsignedE8M0EXT",
+            Self::MxInt8 => "MXInt8EXT",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ieee => "float",
+            Self::BFloat16 => "bfloat16",
+            Self::Float8E4M3 => "float8_e4m3",
+            Self::Float8E5M2 => "float8_e5m2",
+            Self::Float6E2M3 => "float6_e2m3",
+            Self::Float6E3M2 => "float6_e3m2",
+            Self::Float4E2M1 => "float4_e2m1",
+            Self::Float8E8M0 => "float8_e8m0",
+            Self::MxInt8 => "mxint8",
+        }
+    }
+
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::Ieee => 0,
+            Self::BFloat16 => 16,
+            Self::Float8E4M3 | Self::Float8E5M2 | Self::Float8E8M0 | Self::MxInt8 => 8,
+            Self::Float6E2M3 | Self::Float6E3M2 => 6,
+            Self::Float4E2M1 => 4,
+        }
+    }
+
+    pub fn scalar_kind(self) -> ScalarKind {
+        match self {
+            Self::Ieee => ScalarKind::Float,
+            Self::BFloat16 => ScalarKind::BFloat16,
+            Self::Float8E4M3 => ScalarKind::Float8E4M3,
+            Self::Float8E5M2 => ScalarKind::Float8E5M2,
+            Self::Float6E2M3 => ScalarKind::Float6E2M3,
+            Self::Float6E3M2 => ScalarKind::Float6E3M2,
+            Self::Float4E2M1 => ScalarKind::Float4E2M1,
+            Self::Float8E8M0 => ScalarKind::Float8E8M0,
+            Self::MxInt8 => ScalarKind::MxInt8,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ScalarKind {
     Float,
     SignedInt,
     UnsignedInt,
     Bool,
+    BFloat16,
+    Float8E4M3,
+    Float8E5M2,
+    Float6E2M3,
+    Float6E3M2,
+    Float4E2M1,
+    Float8E8M0,
+    MxInt8,
+}
+
+impl ScalarKind {
+    pub const fn is_float(self) -> bool {
+        matches!(
+            self,
+            Self::Float
+                | Self::BFloat16
+                | Self::Float8E4M3
+                | Self::Float8E5M2
+                | Self::Float6E2M3
+                | Self::Float6E3M2
+                | Self::Float4E2M1
+                | Self::Float8E8M0
+                | Self::MxInt8
+        )
+    }
+
+    pub const fn encoded_float(self) -> Option<FloatEncoding> {
+        match self {
+            Self::Float => Some(FloatEncoding::Ieee),
+            Self::BFloat16 => Some(FloatEncoding::BFloat16),
+            Self::Float8E4M3 => Some(FloatEncoding::Float8E4M3),
+            Self::Float8E5M2 => Some(FloatEncoding::Float8E5M2),
+            Self::Float6E2M3 => Some(FloatEncoding::Float6E2M3),
+            Self::Float6E3M2 => Some(FloatEncoding::Float6E3M2),
+            Self::Float4E2M1 => Some(FloatEncoding::Float4E2M1),
+            Self::Float8E8M0 => Some(FloatEncoding::Float8E8M0),
+            Self::MxInt8 => Some(FloatEncoding::MxInt8),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -98,7 +247,21 @@ impl ScalarType {
         if self.kind == ScalarKind::Bool {
             return 4;
         }
-        self.width / 8
+        self.width.div_ceil(8)
+    }
+
+    pub fn bits(self) -> u32 {
+        if self.kind == ScalarKind::Bool {
+            return 32;
+        }
+        self.width
+    }
+
+    pub fn from_float(encoding: FloatEncoding, width: u32) -> Self {
+        Self {
+            kind: encoding.scalar_kind(),
+            width,
+        }
     }
 }
 
@@ -312,10 +475,17 @@ impl<'a> ShapeSolver<'a> {
                     width: *width,
                 })
             }
-            Some(TypeNode::Float { width }) if matches!(*width, 16 | 32 | 64) => Ok(ScalarType {
-                kind: ScalarKind::Float,
-                width: *width,
-            }),
+            Some(TypeNode::Float { width, encoding })
+                if *encoding == FloatEncoding::Ieee && matches!(*width, 16 | 32 | 64) =>
+            {
+                Ok(ScalarType {
+                    kind: ScalarKind::Float,
+                    width: *width,
+                })
+            }
+            Some(TypeNode::Float { width, encoding }) if encoding.bits() == *width => {
+                Ok(ScalarType::from_float(*encoding, *width))
+            }
             Some(TypeNode::Bool) => Ok(ScalarType {
                 kind: ScalarKind::Bool,
                 width: 1,

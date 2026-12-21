@@ -38,15 +38,74 @@ fn scalar_type(name: &str) -> Option<ScalarType> {
         "u32" | "uint" | "uint32" => (ScalarKind::UnsignedInt, 32),
         "u64" | "uint64" => (ScalarKind::UnsignedInt, 64),
         "bool" => (ScalarKind::Bool, 32),
+        "bf16" | "bfloat16" => (ScalarKind::BFloat16, 16),
+        "f8e4m3" | "fp8e4m3" | "float8_e4m3" | "float8e4m3" => (ScalarKind::Float8E4M3, 8),
+        "f8e5m2" | "fp8e5m2" | "float8_e5m2" | "float8e5m2" => (ScalarKind::Float8E5M2, 8),
+        "f8e8m0" | "float8_e8m0" | "float8e8m0" => (ScalarKind::Float8E8M0, 8),
+        "f6e2m3" | "float6_e2m3" | "float6e2m3" => (ScalarKind::Float6E2M3, 6),
+        "f6e3m2" | "float6_e3m2" | "float6e3m2" => (ScalarKind::Float6E3M2, 6),
+        "f4e2m1" | "float4_e2m1" | "float4e2m1" => (ScalarKind::Float4E2M1, 4),
+        "mxint8" => (ScalarKind::MxInt8, 8),
         _ => return None,
     };
     Some(ScalarType { kind, width })
 }
 
-const SCALAR_NAMES: [&str; 31] = [
-    "float16", "float32", "float64", "double", "float", "half", "int8", "int16", "int32", "int64",
-    "uint8", "uint16", "uint32", "uint64", "byte", "bool", "f16", "f32", "f64", "i8", "i16", "i32",
-    "i64", "u8", "u16", "u32", "u64", "int", "uint", "s8", "s32",
+const SCALAR_NAMES: [&str; 54] = [
+    "float16",
+    "float32",
+    "float64",
+    "double",
+    "float",
+    "half",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "uint8",
+    "uint16",
+    "uint32",
+    "uint64",
+    "byte",
+    "bool",
+    "f16",
+    "f32",
+    "f64",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "int",
+    "uint",
+    "s8",
+    "s32",
+    "bf16",
+    "bfloat16",
+    "f8e4m3",
+    "fp8e4m3",
+    "float8_e4m3",
+    "float8e4m3",
+    "f8e5m2",
+    "fp8e5m2",
+    "float8_e5m2",
+    "float8e5m2",
+    "f8e8m0",
+    "float8_e8m0",
+    "float8e8m0",
+    "f6e2m3",
+    "float6_e2m3",
+    "float6e2m3",
+    "f6e3m2",
+    "float6_e3m2",
+    "float6e3m2",
+    "f4e2m1",
+    "float4_e2m1",
+    "float4e2m1",
+    "mxint8",
 ];
 
 fn parse_dims(text: &str) -> Option<Vec<u32>> {
@@ -145,6 +204,7 @@ pub fn parse_format(spec: &str, row_major: bool) -> Result<LayoutType, Error> {
         let Some(rest) = lower.strip_prefix(name) else {
             continue;
         };
+        let rest = rest.strip_prefix('x').unwrap_or(rest);
         if rest.is_empty() {
             continue;
         }
@@ -943,7 +1003,29 @@ mod tests {
                 row_major: false,
             }
         );
-        for invalid in ["", "f32x5", "mat1", "float9", "nope", "f32xx4"] {
+        assert_eq!(
+            parse_format("bf16x2", false).unwrap(),
+            LayoutType::Vector {
+                scalar: scalar(ScalarKind::BFloat16, 16),
+                count: 2,
+            }
+        );
+        assert_eq!(
+            parse_format("fp8e5m2", false).unwrap(),
+            LayoutType::Scalar(scalar(ScalarKind::Float8E5M2, 8))
+        );
+        assert_eq!(
+            parse_format("mxint8x4", false).unwrap(),
+            LayoutType::Vector {
+                scalar: scalar(ScalarKind::MxInt8, 8),
+                count: 4,
+            }
+        );
+        assert_eq!(
+            parse_format("f4e2m1", false).unwrap(),
+            LayoutType::Scalar(scalar(ScalarKind::Float4E2M1, 4))
+        );
+        for invalid in ["", "f32x5", "mat1", "float9", "nope", "f32xx4", "mxint8x5"] {
             assert!(parse_format(invalid, false).is_err(), "{invalid}");
         }
     }

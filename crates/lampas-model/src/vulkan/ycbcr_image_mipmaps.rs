@@ -2,6 +2,7 @@ use std::ffi::c_void;
 
 use lampas_core::binary::{Reader, Writer};
 
+use crate::codec::{get_vec, put_vec};
 use crate::error::Result;
 
 pub const STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_MIPMAPS_FEATURES_NV: i32 = 1_000_714_000;
@@ -29,27 +30,50 @@ const _: () = assert!(size_of::<PhysicalDeviceYcbcrImageMipmapsFeaturesNv>() == 
 const _: () = assert!(size_of::<YcbcrImageMipmapsImageFormatPropertiesNv>() == 32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct YcbcrImageMipmapsFeature {
+    pub supported: bool,
+}
+
+impl YcbcrImageMipmapsFeature {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.bool(self.supported);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            supported: reader.bool()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct YcbcrImageMipmapFormat {
     pub format: u32,
     pub image_type: u32,
     pub tiling: u32,
     pub usage: u32,
     pub flags: u32,
+    pub pnext: Vec<u32>,
     pub multi_level_views: bool,
     pub multi_level_ycbcr_conversion: bool,
     pub precise_level_dimensions: bool,
 }
 
 impl YcbcrImageMipmapFormat {
-    pub fn encode(&self, writer: &mut Writer) {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.format);
         writer.u32(self.image_type);
         writer.u32(self.tiling);
         writer.u32(self.usage);
         writer.u32(self.flags);
+        put_vec(writer, &self.pnext, |writer, value| {
+            writer.u32(*value);
+            Ok(())
+        })?;
         writer.bool(self.multi_level_views);
         writer.bool(self.multi_level_ycbcr_conversion);
         writer.bool(self.precise_level_dimensions);
+        Ok(())
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -59,6 +83,7 @@ impl YcbcrImageMipmapFormat {
             tiling: reader.u32()?,
             usage: reader.u32()?,
             flags: reader.u32()?,
+            pnext: get_vec(reader, |reader| Ok(reader.u32()?))?,
             multi_level_views: reader.bool()?,
             multi_level_ycbcr_conversion: reader.bool()?,
             precise_level_dimensions: reader.bool()?,

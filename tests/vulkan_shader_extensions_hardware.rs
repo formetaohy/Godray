@@ -179,12 +179,22 @@ fn output_log(registry: &Path, name: &str) -> Option<String> {
 }
 
 fn launch(registry: &Path, name: &str, shaders: &Path) -> Result<Target, String> {
+    launch_env(registry, name, shaders, &[])
+}
+
+fn launch_env(
+    registry: &Path,
+    name: &str,
+    shaders: &Path,
+    environment: &[(&str, &str)],
+) -> Result<Target, String> {
     let probe = PathBuf::from(env!("CARGO_BIN_EXE_lampas_vk_trace_probe"));
     let output = Command::new(env!("CARGO_BIN_EXE_lampas"))
         .args(["launch", "--name", name, "--apis", "vulkan", "--"])
         .arg(probe)
         .env("LAMPAS_TARGET_DIR", registry)
         .env("LAMPAS_PROBE_SHADER_DIR", shaders)
+        .envs(environment.iter().copied())
         .output()
         .unwrap();
     if !output.status.success() {
@@ -379,4 +389,410 @@ fn vulkan_shader_extensions_reflect_and_trace_hardware() {
     }
     assert_eq!(arrive, 4, "{trace_json}");
     assert_eq!(wait, 4, "{trace_json}");
+}
+
+fn shader_abort_module() -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    for capability in [1u32, 5120, 5146] {
+        words.extend(inst(17, &[capability]));
+    }
+    for name in ["SPV_KHR_abort", "SPV_KHR_constant_data"] {
+        let operands = pack_name(name);
+        words.extend(inst(10, &operands));
+    }
+    words.extend(inst(14, &[0, 1]));
+    let mut entry = vec![5u32, 1];
+    entry.extend(pack_name("main"));
+    words.extend(inst(15, &entry));
+    words.extend(inst(16, &[1, 17, 1, 1, 1]));
+    words.extend(inst(71, &[8, 5145]));
+    words.extend(inst(19, &[2]));
+    words.extend(inst(33, &[3, 2]));
+    words.extend(inst(21, &[4, 32, 0]));
+    words.extend(inst(21, &[5, 8, 0]));
+    words.extend(inst(43, &[4, 6, 6]));
+    words.extend(inst(28, &[8, 5, 6]));
+    words.extend(inst(5147, &[8, 9, 0x726f_6261, 0x0000_0074]));
+    words.extend(inst(30, &[10, 8]));
+    words.extend(inst(44, &[10, 11, 9]));
+    words.extend(inst(54, &[2, 1, 0, 3]));
+    words.extend(inst(248, &[20]));
+    words.extend(inst(5121, &[10, 11]));
+    words.extend(inst(56, &[]));
+    words
+}
+
+#[test]
+fn vulkan_shader_abort_message_reports_fault_hardware() {
+    let directory = TempDir::new("abort");
+    let registry = directory.path().join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    let shaders = directory.path().join("shaders");
+    std::fs::create_dir_all(&shaders).unwrap();
+    let words = shader_abort_module();
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    std::fs::write(shaders.join("shader_abort.comp.spv"), bytes).unwrap();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_lampas_vk_shader_abort_probe"));
+    let name = "shader-abort-probe";
+    let output = Command::new(env!("CARGO_BIN_EXE_lampas"))
+        .args(["launch", "--name", name, "--apis", "vulkan", "--"])
+        .arg(&probe)
+        .env("LAMPAS_TARGET_DIR", &registry)
+        .env("LAMPAS_PROBE_SHADER_DIR", &shaders)
+        .output()
+        .unwrap();
+    if !output.status.success() {
+        let reason = format!(
+            "launch failed:\nstdout:{}\nstderr:{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        );
+        if skip(&reason) {
+            eprintln!("skipping Vulkan shader abort hardware test: {reason}");
+            return;
+        }
+        panic!("shader abort probe launch failed: {reason}");
+    }
+    let target = Target {
+        registry: registry.clone(),
+        name: name.to_owned(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let output = lampas(&registry, &["targets"]);
+        if text(&output.stdout).contains(name) {
+            break;
+        }
+        if let Some(log) = output_log(&registry, name)
+            && let Some(line) = log.lines().find(|line| line.contains("probe error:"))
+        {
+            if skip(line) {
+                eprintln!("skipping Vulkan shader abort hardware test: {line}");
+                return;
+            }
+            panic!("shader abort probe failed: {line}");
+        }
+        if Instant::now() >= deadline {
+            panic!("target {name} never appeared in the registry");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let capture_path = directory.path().join("shader-abort.lcap");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    let output = lampas(
+        &registry,
+        &[
+            "capture",
+            "--target",
+            name,
+            "--frames",
+            "1",
+            "--timeout",
+            "30",
+            "--out",
+            &capture_arg,
+        ],
+    );
+    if !output.status.success() {
+        let reason = format!(
+            "capture failed:\nstdout:{}\nstderr:{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        );
+        if skip(&reason) {
+            eprintln!("skipping Vulkan shader abort hardware test: {reason}");
+            return;
+        }
+        panic!("shader abort capture failed: {reason}");
+    }
+    drop(target);
+    let capture = lampas_frame::Capture::load_verified(&capture_path).unwrap();
+    assert!(
+        !capture.device_faults.is_empty(),
+        "shader abort capture holds no device fault"
+    );
+    let report = run_ok(&registry, &["fault", &capture_arg], "shader abort fault");
+    assert!(report.starts_with("faults "), "{report}");
+    let mut formatted = Vec::new();
+    for event in &capture.device_faults {
+        for message in lampas_shader::abort::messages(&event.abort_message) {
+            formatted.push(lampas_shader::abort::format(message));
+        }
+    }
+    if !formatted.is_empty() {
+        assert!(
+            formatted.iter().any(|message| message.contains("abort")),
+            "{formatted:?}"
+        );
+        assert!(
+            report.contains("abort-message=") && report.contains("abort"),
+            "{report}"
+        );
+    }
+}
+
+fn spirv_types_module() -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    for capability in [
+        1u32, 5116, 4212, 4228, 4229, 4230, 4231, 4232, 6024, 6030, 5426, 5414,
+    ] {
+        words.extend(inst(17, &[capability]));
+    }
+    for name in [
+        "SPV_KHR_bfloat16",
+        "SPV_EXT_float8",
+        "SPV_EXT_ocp_microscaling_types",
+        "SPV_EXT_replicated_composites",
+        "SPV_KHR_fma",
+        "SPV_EXT_shader_64bit_indexing",
+        "SPV_NV_raw_access_chains",
+    ] {
+        let operands = pack_name(name);
+        words.extend(inst(10, &operands));
+    }
+    words.extend(inst(14, &[0, 1]));
+    let mut entry = vec![5u32, 1];
+    entry.extend(pack_name("main"));
+    entry.push(30);
+    words.extend(inst(15, &entry));
+    words.extend(inst(16, &[1, 17, 1, 1, 1]));
+    words.extend(inst(16, &[1, 5427]));
+    words.extend(inst(71, &[16, 6, 4]));
+    words.extend(inst(71, &[17, 2]));
+    words.extend(inst(72, &[17, 0, 35, 0]));
+    words.extend(inst(71, &[30, 34, 0]));
+    words.extend(inst(71, &[30, 33, 0]));
+    words.extend(inst(19, &[2]));
+    words.extend(inst(33, &[3, 2]));
+    words.extend(inst(21, &[4, 32, 0]));
+    words.extend(inst(21, &[5, 64, 0]));
+    words.extend(inst(22, &[6, 32]));
+    words.extend(inst(23, &[7, 6, 4]));
+    words.extend(inst(22, &[8, 16, 0]));
+    words.extend(inst(22, &[9, 8, 4214]));
+    words.extend(inst(22, &[10, 8, 4215]));
+    words.extend(inst(22, &[11, 6, 4223]));
+    words.extend(inst(22, &[12, 6, 4224]));
+    words.extend(inst(22, &[13, 4, 4225]));
+    words.extend(inst(22, &[14, 8, 4226]));
+    words.extend(inst(22, &[15, 8, 4227]));
+    words.extend(inst(29, &[16, 4]));
+    words.extend(inst(30, &[17, 16]));
+    words.extend(inst(32, &[18, 12, 17]));
+    words.extend(inst(32, &[19, 12, 4]));
+    for (id, value) in [
+        (20u32, 0u32),
+        (21, 1),
+        (22, 4),
+        (23, 2),
+        (29, 3),
+        (31, 4),
+        (32, 5),
+        (33, 6),
+        (34, 7),
+        (35, 8),
+    ] {
+        words.extend(inst(43, &[4, id, value]));
+    }
+    words.extend(inst(43, &[5, 28, 0, 0]));
+    words.extend(inst(43, &[6, 25, 0x3f80_0000]));
+    words.extend(inst(43, &[6, 26, 0x4000_0000]));
+    words.extend(inst(43, &[6, 27, 0x4040_0000]));
+    words.extend(inst(4461, &[7, 62, 25]));
+    words.extend(inst(59, &[18, 30, 12]));
+    words.extend(inst(54, &[2, 1, 0, 3]));
+    words.extend(inst(248, &[40]));
+    words.extend(inst(115, &[8, 50, 25]));
+    words.extend(inst(115, &[6, 51, 50]));
+    words.extend(inst(124, &[4, 52, 51]));
+    words.extend(inst(115, &[9, 53, 25]));
+    words.extend(inst(115, &[10, 54, 25]));
+    words.extend(inst(115, &[6, 55, 53]));
+    words.extend(inst(115, &[6, 56, 54]));
+    words.extend(inst(124, &[4, 57, 55]));
+    words.extend(inst(124, &[4, 58, 56]));
+    words.extend(inst(4427, &[6, 60, 25, 26, 27]));
+    words.extend(inst(124, &[4, 61, 60]));
+    words.extend(inst(4463, &[7, 63, 26]));
+    words.extend(inst(81, &[6, 64, 62, 0]));
+    words.extend(inst(81, &[6, 65, 63, 1]));
+    words.extend(inst(124, &[4, 66, 64]));
+    words.extend(inst(124, &[4, 67, 65]));
+    words.extend(inst(68, &[5, 68, 30, 0]));
+    words.extend(inst(113, &[4, 69, 68]));
+    words.extend(inst(65, &[19, 70, 30, 20, 28]));
+    words.extend(inst(65, &[19, 72, 30, 20, 20]));
+    words.extend(inst(62, &[72, 52]));
+    words.extend(inst(65, &[19, 73, 30, 20, 21]));
+    words.extend(inst(62, &[73, 57]));
+    words.extend(inst(65, &[19, 74, 30, 20, 23]));
+    words.extend(inst(62, &[74, 58]));
+    words.extend(inst(65, &[19, 75, 30, 20, 29]));
+    words.extend(inst(62, &[75, 61]));
+    words.extend(inst(65, &[19, 76, 30, 20, 31]));
+    words.extend(inst(62, &[76, 66]));
+    words.extend(inst(65, &[19, 77, 30, 20, 32]));
+    words.extend(inst(62, &[77, 67]));
+    words.extend(inst(65, &[19, 78, 30, 20, 33]));
+    words.extend(inst(62, &[78, 69]));
+    words.extend(inst(61, &[4, 79, 70]));
+    words.extend(inst(65, &[19, 80, 30, 20, 34]));
+    words.extend(inst(62, &[80, 79]));
+    words.extend(inst(5398, &[19, 81, 30, 22, 21, 20]));
+    words.extend(inst(61, &[4, 82, 81]));
+    words.extend(inst(65, &[19, 83, 30, 20, 35]));
+    words.extend(inst(62, &[83, 82]));
+    words.extend(inst(253, &[]));
+    words.extend(inst(56, &[]));
+    words
+}
+
+#[test]
+fn vulkan_spirv_types_and_extensions_reflect_trace_and_replay_hardware() {
+    let directory = TempDir::new("spirv-types");
+    let registry = directory.path().join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    let shaders = directory.path().join("shaders");
+    std::fs::create_dir_all(&shaders).unwrap();
+    let words = spirv_types_module();
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    std::fs::write(shaders.join("spirv_types.comp.spv"), bytes).unwrap();
+    let target = match launch_env(
+        &registry,
+        "spirv-types-probe",
+        &shaders,
+        &[
+            ("LAMPAS_PROBE_MODE", "spirv-types"),
+            ("LAMPAS_PROBE_SHADER", "spirv_types.comp.spv"),
+        ],
+    ) {
+        Ok(target) => target,
+        Err(reason) if skip(&reason) => {
+            eprintln!("skipping Vulkan SPIR-V types hardware test: {reason}");
+            return;
+        }
+        Err(reason) => panic!("SPIR-V types probe launch failed: {reason}"),
+    };
+    let capture_path = directory.path().join("spirv-types.lcap");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    let output = lampas(
+        &registry,
+        &[
+            "capture",
+            "--target",
+            &target.name,
+            "--frames",
+            "1",
+            "--timeout",
+            "30",
+            "--out",
+            &capture_arg,
+        ],
+    );
+    if !output.status.success() {
+        let reason = format!(
+            "capture failed:\nstdout:{}\nstderr:{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        );
+        if skip(&reason) {
+            eprintln!("skipping Vulkan SPIR-V types hardware test: {reason}");
+            return;
+        }
+        panic!("SPIR-V types capture failed: {reason}");
+    }
+    drop(target);
+    run_ok(&registry, &["validate", &capture_arg], "capture validation");
+    let reflection = run_ok(
+        &registry,
+        &["reflection", &capture_arg, "--json"],
+        "SPIR-V types reflection",
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&reflection).unwrap();
+    let shader = parsed["shaders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|shader| {
+            shader["features"]
+                .as_array()
+                .is_some_and(|features| !features.is_empty())
+        })
+        .unwrap_or_else(|| panic!("capture holds no typed shader:\n{reflection}"));
+    let features: Vec<String> = shader["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|feature| feature.as_str().unwrap().to_owned())
+        .collect();
+    for feature in [
+        "BFloat16TypeKHR",
+        "Float8EXT",
+        "Float4EXT",
+        "Float6EXT",
+        "Float8UnsignedE8M0EXT",
+        "MXInt8EXT",
+        "BitcastExtractEXT",
+        "ReplicatedCompositesEXT",
+        "FMAKHR",
+        "Shader64BitIndexingEXT",
+        "RawAccessChainsNV",
+    ] {
+        assert!(
+            features.iter().any(|candidate| candidate == feature),
+            "missing feature {feature} in {features:?}"
+        );
+    }
+    let types = shader["types"].as_array().unwrap();
+    for component in [
+        "bfloat16",
+        "float8_e4m3",
+        "float8_e5m2",
+        "float6_e2m3",
+        "float6_e3m2",
+        "float4_e2m1",
+        "float8_e8m0",
+        "mxint8",
+    ] {
+        assert!(
+            types.iter().any(|ty| ty["component"] == component),
+            "missing scalar type {component} in {types:?}"
+        );
+    }
+    let replay = run_ok(&registry, &["replay", &capture_arg], "SPIR-V types replay");
+    assert!(replay.contains("compare identical"), "{replay}");
+    let capture = lampas_frame::Capture::load_verified(&capture_path).unwrap();
+    let frame = *capture.frames.first().expect("capture holds a frame");
+    let model = lampas_frame::Frame::build(&capture, frame).unwrap();
+    let event = model
+        .events
+        .iter()
+        .find(|event| event.kind == lampas_frame::EventKind::Dispatch)
+        .map(|event| event.id.raw())
+        .expect("capture holds the compute dispatch");
+    let trace = run_ok(
+        &registry,
+        &[
+            "trace",
+            &capture_arg,
+            &event.to_string(),
+            "--frame",
+            &frame.to_string(),
+            "--stage",
+            "compute",
+            "--invocation",
+            "0",
+            "0",
+            "0",
+            "--json",
+        ],
+        "SPIR-V types trace",
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&trace).unwrap();
+    assert!(
+        parsed["records"]
+            .as_array()
+            .is_some_and(|records| !records.is_empty()),
+        "{trace}"
+    );
 }

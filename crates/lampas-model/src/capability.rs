@@ -240,7 +240,7 @@ pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
         extension: "VK_NV_ycbcr_image_mipmaps",
         feature_structure: YCBCR_IMAGE_MIPMAPS_FEATURES,
         action: CapabilityAction::ClampViewLevels,
-        message: "the replay device does not support VK_NV_ycbcr_image_mipmaps, so replay clamps multi-level YCbCr image views to a single level and cannot recreate multi-level YCbCr images",
+        message: "the replay device does not support VK_NV_ycbcr_image_mipmaps, so replay clamps multi-level YCbCr images and views to a single level",
     },
 ];
 

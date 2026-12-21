@@ -39,8 +39,8 @@ pub use binding::{ArrayShape, Binding, BindingKind, BufferSize, WriteMode};
 pub use error::{Error, Result};
 pub use heap::{HeapBinding, HeapKind};
 pub use interface::{
-    MeshBuiltIn, MeshInterface, OutputVariable, PayloadShape, ScalarKind, ScalarType, SpecOverride,
-    StructMember, Topology, TypeShape,
+    FloatEncoding, MeshBuiltIn, MeshInterface, OutputVariable, PayloadShape, ScalarKind,
+    ScalarType, SpecOverride, StructMember, Topology, TypeShape,
 };
 pub use layout::{LayoutEntry, LayoutMember, LayoutOrigin, LayoutType, LayoutValue};
 pub use meshout::{

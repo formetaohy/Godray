@@ -549,6 +549,7 @@ pub unsafe extern "system" fn get_physical_device_image_format_properties2(
                     tiling: info.tiling.as_raw() as u32,
                     usage: info.usage.as_raw(),
                     flags: info.flags.as_raw(),
+                    pnext: crate::translate::image_format_query_pnext_key(info.p_next),
                     multi_level_views: source.multi_level_views != 0,
                     multi_level_ycbcr_conversion: source.multi_level_ycbcr_conversion != 0,
                     precise_level_dimensions: source.precise_level_dimensions != 0,
@@ -884,6 +885,27 @@ fn probe_extension_properties(
         };
         unsafe { get_properties2(physical_device, (&raw mut properties).cast()) };
         record_extension_properties(physical_device, (&raw mut push).cast::<c_void>());
+        if supported(c"VK_NV_ycbcr_image_mipmaps")
+            && let Some(get_features2) = instance.get_physical_device_features2
+        {
+            let mut feature =
+                lampas_model::vulkan::ycbcr_image_mipmaps::PhysicalDeviceYcbcrImageMipmapsFeaturesNv {
+                    s_type: lampas_model::vulkan::ycbcr_image_mipmaps::STRUCTURE_TYPE_PHYSICAL_DEVICE_YCBCR_IMAGE_MIPMAPS_FEATURES_NV,
+                    p_next: std::ptr::null_mut(),
+                    ycbcr_image_mipmaps: 0,
+                };
+            let mut features = vk::PhysicalDeviceFeatures2 {
+                p_next: (&raw mut feature).cast(),
+                ..Default::default()
+            };
+            unsafe { get_features2(physical_device, (&raw mut features).cast()) };
+            state::record_ycbcr_image_mipmaps_feature(
+                physical_device,
+                Some(lampas_model::vulkan::YcbcrImageMipmapsFeature {
+                    supported: feature.ycbcr_image_mipmaps != 0,
+                }),
+            );
+        }
     }
     if unsafe {
         crate::translate::device_extension_supported(

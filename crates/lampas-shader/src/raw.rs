@@ -9,6 +9,11 @@ pub(crate) const CAPABILITY_CONSTANT_DATA_KHR: u32 = 5146;
 pub(crate) const CAPABILITY_SPLIT_BARRIER_EXT: u32 = 6141;
 pub(crate) const DECORATION_UTF_ENCODED_KHR: u32 = 5145;
 
+const OP_TYPE_FLOAT: u16 = 22;
+const OP_BITCAST_EXTRACT_EXT: u16 = 4195;
+const OP_COOPERATIVE_MATRIX_GET_COORDINATE_EXT: u16 = 5363;
+pub(crate) const OP_COOPERATIVE_MATRIX_LOAD_TENSOR_NV: u16 = 5367;
+pub(crate) const OP_COOPERATIVE_MATRIX_STORE_TENSOR_NV: u16 = 5368;
 const OP_TYPE_COOPERATIVE_VECTOR_MATRIX_EXT: u16 = 5387;
 const OP_COOPERATIVE_VECTOR_MATRIX_LOAD_EXT: u16 = 5450;
 const OP_COOPERATIVE_VECTOR_MATRIX_MUL_EXT: u16 = 5451;
@@ -35,6 +40,48 @@ pub(crate) struct RawOpcode {
 }
 
 const RAW_OPCODES: &[RawOpcode] = &[
+    RawOpcode {
+        opcode: 43,
+        name: Some("OpConstant"),
+        shape: RawShape::Managed,
+        write_pointer_word: None,
+    },
+    RawOpcode {
+        opcode: 50,
+        name: Some("OpSpecConstant"),
+        shape: RawShape::Managed,
+        write_pointer_word: None,
+    },
+    RawOpcode {
+        opcode: OP_TYPE_FLOAT,
+        name: Some("OpTypeFloat"),
+        shape: RawShape::Managed,
+        write_pointer_word: None,
+    },
+    RawOpcode {
+        opcode: OP_BITCAST_EXTRACT_EXT,
+        name: Some("OpBitcastExtractEXT"),
+        shape: RawShape::Managed,
+        write_pointer_word: None,
+    },
+    RawOpcode {
+        opcode: OP_COOPERATIVE_MATRIX_GET_COORDINATE_EXT,
+        name: Some("OpCooperativeMatrixGetCoordinateEXT"),
+        shape: RawShape::Managed,
+        write_pointer_word: None,
+    },
+    RawOpcode {
+        opcode: OP_COOPERATIVE_MATRIX_LOAD_TENSOR_NV,
+        name: Some("OpCooperativeMatrixLoadTensorNV"),
+        shape: RawShape::Managed,
+        write_pointer_word: None,
+    },
+    RawOpcode {
+        opcode: OP_COOPERATIVE_MATRIX_STORE_TENSOR_NV,
+        name: Some("OpCooperativeMatrixStoreTensorNV"),
+        shape: RawShape::Managed,
+        write_pointer_word: None,
+    },
     RawOpcode {
         opcode: OP_TYPE_COOPERATIVE_VECTOR_MATRIX_EXT,
         name: Some("OpTypeCooperativeVectorMatrixEXT"),
@@ -92,8 +139,8 @@ const RAW_OPCODES: &[RawOpcode] = &[
 ];
 
 const RAW_OPCODE_LIST: &[u16] = &[
-    4195, 4505, 4537, 4538, 4545, 5158, 5159, 5193, 5194, 5195, 5196, 5197, 5198, 5199, 5200, 5201,
-    5363, 6208, 6217, 6219, 6258, 6259, 6267, 6424, 6916, 6917, 6918,
+    4505, 4537, 4538, 4545, 5158, 5159, 5193, 5194, 5195, 5196, 5197, 5198, 5199, 5200, 5201, 6208,
+    6217, 6219, 6258, 6259, 6267, 6424, 6916, 6917, 6918,
 ];
 
 pub(crate) fn spec(opcode: u16) -> Option<RawOpcode> {
@@ -197,6 +244,95 @@ pub(crate) struct Translation {
     pub instruction: RawInstruction,
 }
 
+pub(crate) fn translate_encoded_float_constant(
+    opcode: u16,
+    instruction: &[u32],
+    encoded_types: &HashMap<u32, u32>,
+    synthetic_type: u32,
+) -> Option<Translation> {
+    if synthetic_type == 0 || !matches!(opcode, 43 | 50) || instruction.len() < 4 {
+        return None;
+    }
+    let result_type = instruction[1];
+    if !encoded_types.contains_key(&result_type) {
+        return None;
+    }
+    let recorded = RawInstruction {
+        opcode,
+        words: instruction.to_vec(),
+    };
+    let mut words = vec![
+        code_in(instruction.len(), opcode as u32),
+        synthetic_type,
+        instruction[2],
+    ];
+    words.extend_from_slice(&instruction[3..]);
+    Some(Translation {
+        words,
+        anchor: instruction[2],
+        result: None,
+        instruction: recorded,
+    })
+}
+
+pub(crate) fn translate_known_overlay(
+    opcode: u16,
+    instruction: &[u32],
+    bound: &mut u32,
+    placeholder_type: u32,
+) -> Option<Result<Translation, ()>> {
+    let recorded = RawInstruction {
+        opcode,
+        words: instruction.to_vec(),
+    };
+    match opcode {
+        OP_TYPE_FLOAT => {
+            if instruction.len() != 4 {
+                return None;
+            }
+            if matches!(instruction[3], 0 | 4214 | 4215) {
+                return None;
+            }
+            let result = instruction[1];
+            let words = vec![code_in(3, Op::TypeFloat as u32), result, instruction[2]];
+            Some(Ok(Translation {
+                words,
+                anchor: result,
+                result: None,
+                instruction: recorded,
+            }))
+        }
+        OP_COOPERATIVE_MATRIX_LOAD_TENSOR_NV => {
+            if instruction.len() < 8 {
+                return Some(Err(()));
+            }
+            let result = instruction[2];
+            let words = vec![code_in(3, Op::Undef as u32), instruction[1], result];
+            Some(Ok(Translation {
+                words,
+                anchor: result,
+                result: None,
+                instruction: recorded,
+            }))
+        }
+        OP_COOPERATIVE_MATRIX_STORE_TENSOR_NV => {
+            if instruction.len() < 6 || placeholder_type == 0 {
+                return Some(Err(()));
+            }
+            let marker = *bound;
+            *bound = bound.saturating_add(1);
+            let words = vec![code_in(3, Op::Undef as u32), placeholder_type, marker];
+            Some(Ok(Translation {
+                words,
+                anchor: marker,
+                result: None,
+                instruction: recorded,
+            }))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn translate(
     opcode: u16,
     instruction: &[u32],
@@ -210,6 +346,19 @@ pub(crate) fn translate(
         words: instruction.to_vec(),
     };
     match opcode {
+        OP_BITCAST_EXTRACT_EXT | OP_COOPERATIVE_MATRIX_GET_COORDINATE_EXT => {
+            if instruction.len() != 5 {
+                return Some(Err(()));
+            }
+            let result = instruction[2];
+            let words = vec![code_in(3, Op::Undef as u32), instruction[1], result];
+            Some(Ok(Translation {
+                words,
+                anchor: result,
+                result: None,
+                instruction: recorded,
+            }))
+        }
         OP_TYPE_COOPERATIVE_VECTOR_MATRIX_EXT => {
             if instruction.len() != 6 {
                 return Some(Err(()));
@@ -340,19 +489,147 @@ pub(crate) fn translate(
     }
 }
 
+fn format_id_list(words: &[u32]) -> String {
+    words
+        .iter()
+        .map(|word| format!("%{word}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn tensor_operand_names(mask: u32) -> String {
+    let mut names = Vec::new();
+    if mask & 0x1 != 0 {
+        names.push("TensorView".to_owned());
+    }
+    if mask & 0x2 != 0 {
+        names.push("DecodeFunc".to_owned());
+    }
+    if mask & 0x4 != 0 {
+        names.push("DecodeVectorFunc".to_owned());
+    }
+    if names.is_empty() {
+        "None".to_owned()
+    } else {
+        names.join("|")
+    }
+}
+
+fn memory_access_extra(mask: u32) -> usize {
+    let mut extra = 0;
+    if mask & 0x2 != 0 {
+        extra += 1;
+    }
+    if mask & 0x8 != 0 {
+        extra += 1;
+    }
+    if mask & 0x10 != 0 {
+        extra += 1;
+    }
+    if mask & 0x10000 != 0 {
+        extra += 1;
+    }
+    if mask & 0x20000 != 0 {
+        extra += 1;
+    }
+    extra
+}
+
 pub(crate) fn text(instruction: &RawInstruction) -> String {
     let Some(name) = opcode_name(instruction.opcode) else {
         return String::new();
     };
     let words = &instruction.words;
-    let operands = |slice: &[u32]| {
-        slice
-            .iter()
-            .map(|word| format!("%{word}"))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
+    let operands = |slice: &[u32]| format_id_list(slice);
     match instruction.opcode {
+        43 | 50 => {
+            if words.len() < 3 {
+                return name.to_owned();
+            }
+            let literals = words[3..]
+                .iter()
+                .map(|word| format!("{word:#010x}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let prefix = format!("%{} = {name} %{}", words[2], words[1]);
+            if literals.is_empty() {
+                prefix
+            } else {
+                format!("{prefix} {literals}")
+            }
+        }
+        OP_TYPE_FLOAT => {
+            if words.len() < 3 {
+                return name.to_owned();
+            }
+            let encoding = words
+                .get(3)
+                .and_then(|value| crate::interface::FloatEncoding::from_spirv(*value))
+                .map(|encoding| format!(" {}", encoding.spec_name()))
+                .unwrap_or_default();
+            format!("%{} = {name} {}{encoding}", words[1], words[2])
+        }
+        OP_BITCAST_EXTRACT_EXT | OP_COOPERATIVE_MATRIX_GET_COORDINATE_EXT => {
+            if words.len() < 3 {
+                return name.to_owned();
+            }
+            let rest = operands(&words[3..]);
+            if rest.is_empty() {
+                format!("%{} = {name} %{}", words[2], words[1])
+            } else {
+                format!("%{} = {name} %{} {rest}", words[2], words[1])
+            }
+        }
+        OP_COOPERATIVE_MATRIX_LOAD_TENSOR_NV => {
+            if words.len() < 8 {
+                return name.to_owned();
+            }
+            let memory_mask = words[6];
+            let tensor_index = 7 + memory_access_extra(memory_mask);
+            let memory_extra = operands(words.get(7..tensor_index).unwrap_or(&[]));
+            let memory_suffix = if memory_extra.is_empty() {
+                String::new()
+            } else {
+                format!(" ({memory_extra})")
+            };
+            let tensor_mask = words.get(tensor_index).copied().unwrap_or(0);
+            let extra = operands(words.get(tensor_index + 1..).unwrap_or(&[]));
+            let tensor_names = tensor_operand_names(tensor_mask);
+            let suffix = if extra.is_empty() {
+                String::new()
+            } else {
+                format!(" {extra}")
+            };
+            format!(
+                "%{} = {name} %{} %{} %{} %{} 0x{:x}{memory_suffix} {tensor_names} ({tensor_mask:#x}){suffix}",
+                words[2], words[1], words[3], words[4], words[5], memory_mask
+            )
+        }
+        OP_COOPERATIVE_MATRIX_STORE_TENSOR_NV => {
+            if words.len() < 6 {
+                return name.to_owned();
+            }
+            let memory_mask = words[4];
+            let tensor_index = 5 + memory_access_extra(memory_mask);
+            let memory_extra = operands(words.get(5..tensor_index).unwrap_or(&[]));
+            let memory_suffix = if memory_extra.is_empty() {
+                String::new()
+            } else {
+                format!(" ({memory_extra})")
+            };
+            let tensor_mask = words.get(tensor_index).copied().unwrap_or(0);
+            let extra = operands(words.get(tensor_index + 1..).unwrap_or(&[]));
+            let tensor_names = tensor_operand_names(tensor_mask);
+            let suffix = if extra.is_empty() {
+                String::new()
+            } else {
+                format!(" {extra}")
+            };
+            format!(
+                "{name} %{} %{} %{} 0x{:x}{memory_suffix} {tensor_names} ({tensor_mask:#x}){suffix}",
+                words[1], words[2], words[3], memory_mask
+            )
+        }
         OP_TYPE_COOPERATIVE_VECTOR_MATRIX_EXT => {
             if words.len() < 2 {
                 return name.to_owned();
@@ -413,18 +690,51 @@ pub(crate) fn text(instruction: &RawInstruction) -> String {
     }
 }
 
-pub(crate) fn capability_name(value: u32) -> Option<&'static str> {
-    match value {
-        CAPABILITY_ABORT_KHR => Some("AbortKHR"),
-        CAPABILITY_CONSTANT_DATA_KHR => Some("ConstantDataKHR"),
-        CAPABILITY_SPLIT_BARRIER_EXT => Some("SplitBarrierEXT"),
-        _ => None,
-    }
+pub(crate) fn capability_feature(
+    value: u32,
+    maintenance1: bool,
+    nv2: bool,
+) -> Option<&'static str> {
+    Some(match value {
+        CAPABILITY_ABORT_KHR => "AbortKHR",
+        CAPABILITY_CONSTANT_DATA_KHR => "ConstantDataKHR",
+        CAPABILITY_SPLIT_BARRIER_EXT => "SplitBarrierEXT",
+        4201 => "CooperativeMatrixLayoutsARM",
+        4212 => "Float8EXT",
+        4213 => "Float8CooperativeMatrixEXT",
+        4228 => "Float6EXT",
+        4229 => "Float4EXT",
+        4230 => "Float8UnsignedE8M0EXT",
+        4231 => "MXInt8EXT",
+        4232 => "BitcastExtractEXT",
+        5116 => "BFloat16TypeKHR",
+        5117 => "BFloat16DotProductKHR",
+        5118 => "BFloat16CooperativeMatrixKHR",
+        5414 => "RawAccessChainsNV",
+        5426 => "Shader64BitIndexingEXT",
+        5429 => "CooperativeMatrixConversionsEXT",
+        5430 if maintenance1 || !nv2 => "CooperativeMatrixReductionsEXT",
+        5430 => "CooperativeMatrixReductionsNV",
+        5431 => "CooperativeMatrixConversionsNV",
+        5432 if maintenance1 || !nv2 => "CooperativeMatrixPerElementOperationsEXT",
+        5432 => "CooperativeMatrixPerElementOperationsNV",
+        5433 => "CooperativeMatrixTensorAddressingNV",
+        5434 => "CooperativeMatrixBlockLoadsNV",
+        5438 => "CooperativeMatrixGetCoordinateEXT",
+        5439 => "TensorAddressingNV",
+        5447 => "CooperativeMatrixDecodeVectorNV",
+        6024 => "ReplicatedCompositesEXT",
+        6030 => "FMAKHR",
+        6226 => "BFloat16ArithmeticEXT",
+        _ => return None,
+    })
 }
 
 pub(crate) fn decoration_name(value: u32) -> Option<&'static str> {
     match value {
         DECORATION_UTF_ENCODED_KHR => Some("UTFEncodedKHR"),
+        4216 => Some("SaturatedToLargestFloat8NormalConversionEXT"),
+        5440 => Some("CooperativeMatrixTransposeEXT"),
         _ => None,
     }
 }
@@ -433,6 +743,8 @@ pub(crate) fn opcode_feature(opcode: u16) -> Option<&'static str> {
     match opcode {
         OP_ABORT_KHR => Some("AbortKHR"),
         OP_CONSTANT_DATA_KHR | OP_SPEC_CONSTANT_DATA_KHR => Some("ConstantDataKHR"),
+        OP_BITCAST_EXTRACT_EXT => Some("BitcastExtractEXT"),
+        OP_COOPERATIVE_MATRIX_GET_COORDINATE_EXT => Some("CooperativeMatrixGetCoordinateEXT"),
         _ => None,
     }
 }

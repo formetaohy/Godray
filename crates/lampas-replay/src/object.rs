@@ -583,6 +583,8 @@ pub struct Scene {
     pub indirect_execution_sets: HashMap<ObjectId, u64>,
     pub texel_views: HashMap<ObjectId, vk::BufferView>,
     pub images: HashMap<ObjectId, vk::Image>,
+    pub image_mip_levels: HashMap<ObjectId, u32>,
+    ycbcr_mipmapped_images: HashSet<ObjectId>,
     pub image_samples: HashMap<ObjectId, vk::SampleCountFlags>,
     pub views: HashMap<ObjectId, vk::ImageView>,
     pub view_formats: HashMap<ObjectId, vk::Format>,
@@ -799,6 +801,8 @@ impl Scene {
             buffer_sizes: HashMap::new(),
             texel_views: HashMap::new(),
             images: HashMap::new(),
+            image_mip_levels: HashMap::new(),
+            ycbcr_mipmapped_images: HashSet::new(),
             image_samples: HashMap::new(),
             buffer_addresses: HashMap::new(),
             acceleration_structures: HashMap::new(),
@@ -887,7 +891,7 @@ impl Scene {
                     scene.create_buffer(context, entry.id, buffer)?;
                 }
                 Object::Image(image) => {
-                    scene.create_image(context, entry.id, image)?;
+                    scene.create_image(context, entry.id, image, warnings)?;
                 }
                 _ => {}
             }
@@ -4126,6 +4130,7 @@ impl Scene {
         context: &Context,
         id: ObjectId,
         image: &lampas_model::vulkan::Image,
+        warnings: &mut Vec<String>,
     ) -> Result<(), Error> {
         let sharing = vk::SharingMode::from_raw(image.sharing_mode as i32);
         let emulated = self.format_plan.emulated(id).cloned();
@@ -4169,7 +4174,7 @@ impl Scene {
                 height: image.extent[1],
                 depth: image.extent[2],
             })
-            .mip_levels(image.mip_levels)
+            .mip_levels(image.mip_levels.max(1))
             .array_layers(image.array_layers)
             .samples(vk::SampleCountFlags::from_raw(image.samples))
             .flags(flags)
@@ -4271,11 +4276,32 @@ impl Scene {
             control.p_next = create.p_next;
             create.p_next = (control as *const vk::ImageCompressionControlEXT<'_>).cast();
         }
+        let planar_format = lampas_image::PixelFormat::from_vulkan_raw(format.as_raw() as u32)
+            .is_some_and(lampas_image::PixelFormat::is_multiplanar);
+        let ycbcr_mipmapped = planar_format && image.mip_levels > 1;
+        let effective_mips = if ycbcr_mipmapped
+            && !context.has_extension("VK_NV_ycbcr_image_mipmaps")
+        {
+            warnings.push(format!(
+                "image #{} uses {} mip levels with a format that requires sampler YCbCr conversion, but the replay device does not support VK_NV_ycbcr_image_mipmaps, so replay recreates it with mipLevels 1 instead of {}",
+                id.raw(),
+                image.mip_levels,
+                image.mip_levels
+            ));
+            1
+        } else {
+            image.mip_levels.max(1)
+        };
+        create = create.mip_levels(effective_mips);
         let handle = check("vkCreateImage", unsafe {
             context.device.create_image(&create, None)
         })?;
 
         self.images.insert(id, handle);
+        self.image_mip_levels.insert(id, effective_mips);
+        if ycbcr_mipmapped {
+            self.ycbcr_mipmapped_images.insert(id);
+        }
         if let Some(format) = migrated {
             self.migrated_formats.insert(id, format.as_raw() as u32);
         }
@@ -4295,7 +4321,7 @@ impl Scene {
         self.layouts.insert(
             id,
             SubresourceLayouts::new(
-                image.mip_levels,
+                effective_mips,
                 image.layout_layers(),
                 aspects,
                 image.initial_layout,
@@ -4324,12 +4350,14 @@ impl Scene {
             view.aspects
         });
         let requested_levels = view.level_count.max(1);
-        let level_count = if view.ycbcr_conversion.is_some()
+        let spans_ycbcr_levels =
+            view.ycbcr_conversion.is_some() || self.ycbcr_mipmapped_images.contains(&view.image);
+        let level_count = if spans_ycbcr_levels
             && requested_levels > 1
             && !context.has_extension("VK_NV_ycbcr_image_mipmaps")
         {
             warnings.push(format!(
-                "image view #{id} uses a multi-level YCbCr conversion, but the replay device does not support VK_NV_ycbcr_image_mipmaps, so replay recreates it with levelCount 1 instead of {requested_levels}",
+                "image view #{id} spans multiple mip levels of a YCbCr image, but the replay device does not support VK_NV_ycbcr_image_mipmaps, so replay recreates it with levelCount 1 instead of {requested_levels}",
                 id = id.raw()
             ));
             1
@@ -6058,6 +6086,23 @@ impl Scene {
         Ok(())
     }
 
+    fn clamp_mip_range(
+        &self,
+        image: ObjectId,
+        range: &SubresourceRange,
+    ) -> Option<SubresourceRange> {
+        let mips = self.image_mip_levels.get(&image).copied()?;
+        if range.base_mip_level >= mips {
+            return None;
+        }
+        let available = mips - range.base_mip_level;
+        let mut clamped = *range;
+        if clamped.level_count == 0 || clamped.level_count > available {
+            clamped.level_count = available;
+        }
+        Some(clamped)
+    }
+
     pub fn ensure_layout(
         &mut self,
         device: &ash::Device,
@@ -6071,6 +6116,10 @@ impl Scene {
         {
             return Ok(());
         }
+        let Some(range) = self.clamp_mip_range(image, range) else {
+            return Ok(());
+        };
+        let range = &range;
         let handle = self.image(image)?;
         let transitions = self.transitions(image, range, layout)?;
         let target = image_layout(layout);
@@ -6122,6 +6171,10 @@ impl Scene {
     }
 
     pub fn set_layout(&mut self, image: ObjectId, range: &SubresourceRange, layout: u32) {
+        let Some(range) = self.clamp_mip_range(image, range) else {
+            return;
+        };
+        let range = &range;
         let Some(layouts) = self.layouts.get_mut(&image) else {
             return;
         };
@@ -6135,8 +6188,11 @@ impl Scene {
     }
 
     pub fn apply_layout(&mut self, image: ObjectId, range: &SubresourceRange, layout: u32) {
+        let Some(range) = self.clamp_mip_range(image, range) else {
+            return;
+        };
         if let Some(layouts) = self.layouts.get_mut(&image) {
-            layouts.set(range, layout);
+            layouts.set(&range, layout);
         }
     }
 

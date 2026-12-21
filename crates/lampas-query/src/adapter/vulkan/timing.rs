@@ -1,4 +1,4 @@
-use crate::{TimingCounter, TimingInfo, TimingMarker, TimingPoint, TimingSpan};
+use crate::{TimingCounter, TimingElapsed, TimingInfo, TimingMarker, TimingPoint, TimingSpan};
 use lampas_frame::{Capture, Frame, FrameOp};
 use lampas_model::vulkan::PresentTimingRequest;
 use lampas_model::vulkan::present_timing::{
@@ -281,6 +281,19 @@ pub fn timing(capture: &Capture, frame: &Frame) -> Option<TimingInfo> {
                 nanoseconds: span.nanoseconds,
             })
             .collect(),
+        elapsed: source
+            .elapsed
+            .iter()
+            .map(|entry| TimingElapsed {
+                event: entry.event,
+                end_event: entry.end_event,
+                label: entry.label.clone(),
+                pool: entry.pool,
+                query: entry.query,
+                depth: entry.depth,
+                nanoseconds: entry.nanoseconds,
+            })
+            .collect(),
         points: source
             .points
             .iter()
@@ -389,6 +402,7 @@ pub fn timing_text(capture: &Capture, frame: &Frame) -> String {
         }
         out.push_str(&format!("total {}ns\n", decimal(total, 3)));
     }
+    out.push_str(&crate::adapter::query_report::elapsed_text(&timing));
     if !timing.points.is_empty() {
         out.push_str("event pool query ns\n");
         for point in &timing.points {
@@ -645,5 +659,109 @@ mod tests {
         empty.frames.push(1);
         let empty_frame = Frame::build(&empty, 1).unwrap();
         assert_eq!(timing_text(&empty, &empty_frame), "timing 0\n");
+    }
+    #[test]
+    fn timing_text_and_json_report_elapsed_timer_durations() {
+        use lampas_frame::capture::FrameOp;
+        use lampas_frame::{Frame, QueryKind, QueryOrigin, QueryResult};
+        use lampas_model::vulkan::{
+            Command, Object, QueryPool, QueueInfo, Recording, Submission, SubmissionKind,
+        };
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        capture.queues.insert(
+            0,
+            QueueInfo {
+                id: 0,
+                device: 0,
+                family: 0,
+                index: 0,
+            },
+        );
+        let pool = ObjectId::from_raw(10);
+        capture.objects.insert(
+            pool,
+            Some(0),
+            "elapsed".to_owned(),
+            Object::QueryPool(QueryPool {
+                kind: QueryKind::TimeElapsed,
+                query_type: 1_000_173_000,
+                count: 1,
+                statistics: 0,
+                flags: 0,
+                video_profile: None,
+                video_encode_feedback: None,
+                video_encode_per_partition_feedback: None,
+                performance_counters: Vec::new(),
+                performance_queue_family: None,
+                performance_passes: None,
+            }),
+        );
+        capture.query_results.push(
+            QueryResult::new(
+                pool,
+                0,
+                1,
+                0,
+                1,
+                1,
+                2.0,
+                64,
+                QueryOrigin::FrameBoundary,
+                vec![2500],
+                Some(vec![true]),
+                1,
+            )
+            .expect("elapsed result"),
+        );
+        capture.query_index.insert((pool, 0), vec![0]);
+        capture.seed_commands(
+            1,
+            ObjectId::from_raw(101),
+            vec![
+                Command::BeginQuery {
+                    pool,
+                    query: 0,
+                    flags: 0,
+                    index: 0,
+                },
+                Command::EndQuery {
+                    pool,
+                    query: 0,
+                    index: 0,
+                },
+            ],
+        );
+        capture.frame_ops.push(FrameOp::Submit(Submission {
+            sequence: 1,
+            queue: 0,
+            frame_index: 1,
+            descriptor_sequence: 0,
+            kind: SubmissionKind::Submit,
+            command_buffer_device_masks: Vec::new(),
+            command_buffers: vec![Recording {
+                buffer: ObjectId::from_raw(101),
+                recording: 1,
+            }],
+            waits: Vec::new(),
+            signals: Vec::new(),
+            fence: ObjectId::NONE,
+            counter_pass_index: None,
+        }));
+        capture.frames.push(1);
+        let frame = Frame::build(&capture, 1).unwrap();
+        let text = timing_text(&capture, &frame);
+        assert!(
+            text.contains("elapsed event end pool query depth ns label"),
+            "{text}"
+        );
+        assert!(text.contains(" 5000 "), "{text}");
+        assert!(!text.contains("ticks"), "{text}");
+        let info = super::timing(&capture, &frame).expect("timing info");
+        assert_eq!(info.elapsed.len(), 1);
+        assert_eq!(info.elapsed[0].nanoseconds, 5000.0);
+        let view = crate::view::TimingView::new(1, Some(info));
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["elapsed"][0]["nanoseconds"], 5000.0);
+        assert_eq!(json["elapsed"][0]["query"], 0);
     }
 }

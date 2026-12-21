@@ -473,6 +473,7 @@ fn capture_merges_extension_properties_and_loads_shader_instrumentation_values()
         shader_split_barrier: None,
         shader_abort: None,
         ycbcr_image_mipmap_formats: Vec::new(),
+        ycbcr_image_mipmaps: None,
     };
     let mut later = base.clone();
     later.push_constant_bank = None;

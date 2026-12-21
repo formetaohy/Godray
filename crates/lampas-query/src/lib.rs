@@ -60,5 +60,6 @@ pub use texel::{
     TexelView, texel_text,
 };
 pub use timing::{
-    QueryValues, TimestampSample, TimingCounter, TimingInfo, TimingMarker, TimingPoint, TimingSpan,
+    QueryValues, TimestampSample, TimingCounter, TimingElapsed, TimingInfo, TimingMarker,
+    TimingPoint, TimingSpan,
 };

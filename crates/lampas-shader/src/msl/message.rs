@@ -491,7 +491,15 @@ fn emit_payload(
                     );
                     word += 1;
                 }
-                ScalarKind::Float32 => {
+                ScalarKind::Float32
+                | ScalarKind::BFloat16
+                | ScalarKind::Float8E4M3
+                | ScalarKind::Float8E5M2
+                | ScalarKind::Float6E2M3
+                | ScalarKind::Float6E3M2
+                | ScalarKind::Float4E2M1
+                | ScalarKind::Float8E8M0
+                | ScalarKind::MxInt8 => {
                     emit_word(
                         out,
                         pointer,

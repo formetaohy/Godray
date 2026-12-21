@@ -160,4 +160,6 @@ pub use video::{
     VideoRateControlLayerCodec, VideoRateControlState, VideoReferenceSlot, VideoRgbConversion,
     VideoSession, VideoSessionParameters, VideoSessionParametersUpdate, VideoStdHeader,
 };
-pub use ycbcr_image_mipmaps::{YcbcrImageMipmapFormat, YcbcrImageMipmapsImageFormatPropertiesNv};
+pub use ycbcr_image_mipmaps::{
+    YcbcrImageMipmapFormat, YcbcrImageMipmapsFeature, YcbcrImageMipmapsImageFormatPropertiesNv,
+};

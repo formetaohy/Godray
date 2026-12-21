@@ -1,11 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rspirv::binary::{Assemble, Consumer, ParseAction};
 use rspirv::dr::{Instruction, Loader, Module, ModuleHeader, Operand};
 use rspirv::spirv::{AddressingModel, Capability, Decoration, Op, StorageClass, Word};
 
 use crate::error::{Error, Result};
-use crate::raw::{self, RawIndex, RawType};
+use crate::interface::FloatEncoding;
+use crate::raw::{self, RawIndex, RawInstruction, RawType};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TypeNode {
@@ -17,6 +18,7 @@ pub enum TypeNode {
     },
     Float {
         width: u32,
+        encoding: FloatEncoding,
     },
     Vector {
         component: u32,
@@ -193,13 +195,24 @@ impl TypeIndex {
                     }
                 }
                 Op::TypeFloat => {
-                    let [Operand::LiteralBit32(width)] = instruction.operands.as_slice() else {
-                        continue;
+                    let (width, encoding) = match instruction.operands.as_slice() {
+                        [Operand::LiteralBit32(width)] => (*width, FloatEncoding::Ieee),
+                        [Operand::LiteralBit32(width), Operand::FPEncoding(encoding)] => {
+                            let Some(encoding) = FloatEncoding::from_spirv(*encoding as u32) else {
+                                continue;
+                            };
+                            (*width, encoding)
+                        }
+                        _ => continue,
                     };
-                    if !matches!(*width, 16 | 32 | 64) {
+                    let valid_width = match encoding {
+                        FloatEncoding::Ieee => matches!(width, 16 | 32 | 64),
+                        _ => encoding.bits() == width,
+                    };
+                    if !valid_width {
                         continue;
                     }
-                    TypeNode::Float { width: *width }
+                    TypeNode::Float { width, encoding }
                 }
                 Op::TypeVector => {
                     let [Operand::IdRef(component), Operand::LiteralBit32(count)] =
@@ -361,6 +374,20 @@ impl TypeIndex {
                             usage,
                         },
                     );
+                }
+            }
+            for (result_id, instruction) in &raw.instructions {
+                if instruction.opcode != Op::TypeFloat as u16 || instruction.words.len() != 4 {
+                    continue;
+                }
+                let width = instruction.words[2];
+                let Some(encoding) = FloatEncoding::from_spirv(instruction.words[3]) else {
+                    continue;
+                };
+                if encoding.bits() == width {
+                    index
+                        .nodes
+                        .insert(*result_id, TypeNode::Float { width, encoding });
                 }
             }
         }
@@ -739,7 +766,7 @@ fn rewrite_known(opcode: u16, instruction: &[u32]) -> KnownRewrite {
         }
         return KnownRewrite::Keep;
     }
-    if op == Op::TypeFloat as u32 && instruction.len() > 3 {
+    if op == Op::TypeFloat as u32 && instruction.len() > 4 {
         let mut replaced = instruction[..3].to_vec();
         replaced[0] = code_in(3, op);
         return KnownRewrite::Replace(replaced);
@@ -808,6 +835,7 @@ pub struct PreservedEdits {
     decorations: Vec<Vec<u32>>,
     undef: HashMap<u32, Vec<u32>>,
     opaque_types: HashMap<u32, Vec<u32>>,
+    synthetic_types: HashSet<u32>,
     raw: RawIndex,
     pub complete: bool,
     pub altered_function: bool,
@@ -825,6 +853,7 @@ impl Default for PreservedEdits {
             decorations: Vec::new(),
             undef: HashMap::new(),
             opaque_types: HashMap::new(),
+            synthetic_types: HashSet::new(),
             raw: RawIndex::default(),
             complete: true,
             altered_function: false,
@@ -843,6 +872,7 @@ impl PreservedEdits {
             || !self.decorations.is_empty()
             || !self.undef.is_empty()
             || !self.opaque_types.is_empty()
+            || !self.synthetic_types.is_empty()
             || !self.raw.is_empty()
     }
 
@@ -852,6 +882,10 @@ impl PreservedEdits {
 
     pub(crate) fn capability_instructions(&self) -> &[Vec<u32>] {
         &self.capabilities
+    }
+
+    pub(crate) fn synthetic_types(&self) -> &HashSet<u32> {
+        &self.synthetic_types
     }
 
     pub(crate) fn decoration_instructions(&self) -> &[Vec<u32>] {
@@ -970,7 +1004,86 @@ fn sanitize_words(words: &[u32]) -> Option<SanitizedModule> {
     let mut bound = *output.get(3).unwrap_or(&0);
     let mut in_function = false;
     let mut rewritten = false;
+    let mut encoded_float_types = HashMap::new();
+    let mut placeholder_type = 0u32;
+    for &(opcode, instruction) in &raw {
+        if opcode == Op::TypeFloat as u16 && instruction.len() >= 3 {
+            if instruction.len() == 4 {
+                encoded_float_types.insert(instruction[1], instruction[2]);
+            }
+        } else if placeholder_type == 0
+            && instruction.len() >= 2
+            && matches!(
+                opcode,
+                value if value == Op::TypeVoid as u16
+                    || value == Op::TypeBool as u16
+                    || value == Op::TypeInt as u16
+                    || value == Op::TypeFloat as u16
+            )
+        {
+            placeholder_type = instruction[1];
+        }
+    }
+    let has_encoded_constant = raw.iter().any(|&(opcode, instruction)| {
+        matches!(opcode, 43 | 50)
+            && instruction.len() >= 4
+            && encoded_float_types.contains_key(&instruction[1])
+    });
+    let synthetic_constant_type = if has_encoded_constant {
+        let id = bound;
+        bound = bound.saturating_add(1);
+        output[3] = bound;
+        edits.synthetic_types.insert(id);
+        id
+    } else {
+        0
+    };
+    let mut synthetic_emitted = synthetic_constant_type == 0;
     for (index, &(opcode, instruction)) in raw.iter().enumerate() {
+        if !synthetic_emitted
+            && !is_pre_debug_opcode(u32::from(opcode))
+            && !is_debug_opcode(u32::from(opcode))
+            && !is_annotation_opcode(u32::from(opcode))
+        {
+            output.extend_from_slice(&[
+                code_in(3, Op::TypeFloat as u32),
+                synthetic_constant_type,
+                32,
+            ]);
+            synthetic_emitted = true;
+        }
+        if let Some(translation) = raw::translate_encoded_float_constant(
+            opcode,
+            instruction,
+            &encoded_float_types,
+            synthetic_constant_type,
+        ) {
+            rewritten = true;
+            output.extend_from_slice(&translation.words);
+            edits
+                .raw
+                .instructions
+                .insert(translation.anchor, translation.instruction);
+            output[3] = bound;
+            continue;
+        }
+        if let Some(overlay) =
+            raw::translate_known_overlay(opcode, instruction, &mut bound, placeholder_type)
+        {
+            rewritten = true;
+            match overlay {
+                Ok(translation) => {
+                    output.extend_from_slice(&translation.words);
+                    edits
+                        .raw
+                        .instructions
+                        .insert(translation.anchor, translation.instruction);
+                    output[3] = bound;
+                }
+                Err(()) => edits.fail(opcode),
+            }
+            continue;
+        }
         let known = rspirv::grammar::INSTRUCTION_TABLE.lookup_opcode(u32::from(opcode));
         if known.is_some() {
             match rewrite_known(opcode, instruction) {
@@ -1091,6 +1204,9 @@ fn sanitize_words(words: &[u32]) -> Option<SanitizedModule> {
             in_function = false;
         }
     }
+    if !synthetic_emitted {
+        return None;
+    }
     rewritten.then_some(SanitizedModule {
         words: output,
         edits,
@@ -1184,6 +1300,13 @@ fn restore_preserved(words: Vec<u32>, edits: &PreservedEdits) -> Vec<u32> {
             return words;
         }
         let instruction = &words[cursor..cursor + length];
+        if opcode == Op::TypeFloat as u16
+            && length >= 2
+            && edits.synthetic_types.contains(&instruction[1])
+        {
+            cursor += length;
+            continue;
+        }
         let raw_instruction = if opcode == Op::TypeOpaque as u16 && length >= 2 {
             edits.raw.instruction(instruction[1])
         } else if matches!(
@@ -1192,6 +1315,18 @@ fn restore_preserved(words: Vec<u32>, edits: &PreservedEdits) -> Vec<u32> {
         ) && length >= 3
         {
             edits.raw.instruction(instruction[2])
+        } else if opcode == Op::TypeFloat as u16 && length >= 2 {
+            edits
+                .raw
+                .instruction(instruction[1])
+                .filter(|raw| raw.opcode == Op::TypeFloat as u16)
+        } else if (opcode == Op::Constant as u16 || opcode == Op::SpecConstant as u16)
+            && length >= 3
+        {
+            edits
+                .raw
+                .instruction(instruction[2])
+                .filter(|raw| raw.opcode == opcode)
         } else if opcode == Op::CooperativeVectorOuterProductAccumulateNV as u16 && length >= 5 {
             edits.raw.instruction(instruction[4])
         } else if opcode == Op::ReturnValue as u16 && length >= 2 {
@@ -1287,6 +1422,21 @@ pub fn load_module(words: &[u32]) -> Result<Module> {
     let mut module = consumer.loader.module();
     module.execution_modes.extend(consumer.execution_mode_ids);
     Ok(module)
+}
+
+fn native_fp_encoding(encoding: FloatEncoding) -> Option<rspirv::spirv::FPEncoding> {
+    use rspirv::spirv::FPEncoding;
+    Some(match encoding {
+        FloatEncoding::Ieee => return None,
+        FloatEncoding::BFloat16 => FPEncoding::BFloat16KHR,
+        FloatEncoding::Float8E4M3 => FPEncoding::Float8E4M3EXT,
+        FloatEncoding::Float8E5M2 => FPEncoding::Float8E5M2EXT,
+        FloatEncoding::Float6E2M3
+        | FloatEncoding::Float6E3M2
+        | FloatEncoding::Float4E2M1
+        | FloatEncoding::Float8E8M0
+        | FloatEncoding::MxInt8 => return None,
+    })
 }
 
 pub struct EditModule {
@@ -1419,6 +1569,64 @@ impl EditModule {
 
     pub fn type_float(&mut self, width: u32) -> Word {
         self.intern(Op::TypeFloat, None, vec![Operand::LiteralBit32(width)])
+    }
+
+    pub fn type_float_encoding(&mut self, width: u32, encoding: FloatEncoding) -> Word {
+        if encoding == FloatEncoding::Ieee {
+            return self.type_float(width);
+        }
+        for instruction in &self.module.types_global_values {
+            if instruction.class.opcode != Op::TypeFloat {
+                continue;
+            }
+            let Some(result_id) = instruction.result_id else {
+                continue;
+            };
+            let matches = if let Some(native) = native_fp_encoding(encoding) {
+                instruction.operands.as_slice()
+                    == [Operand::LiteralBit32(width), Operand::FPEncoding(native)]
+            } else {
+                self.preserved
+                    .raw
+                    .instruction(result_id)
+                    .is_some_and(|raw| {
+                        raw.opcode == Op::TypeFloat as u16
+                            && raw.words.len() == 4
+                            && raw.words[2] == width
+                            && FloatEncoding::from_spirv(raw.words[3]) == Some(encoding)
+                    })
+            };
+            if matches {
+                return result_id;
+            }
+        }
+        let id = self.fresh_id();
+        if let Some(native) = native_fp_encoding(encoding) {
+            self.module.types_global_values.push(Instruction::new(
+                Op::TypeFloat,
+                None,
+                Some(id),
+                vec![Operand::LiteralBit32(width), Operand::FPEncoding(native)],
+            ));
+        } else {
+            self.module.types_global_values.push(Instruction::new(
+                Op::TypeFloat,
+                None,
+                Some(id),
+                vec![Operand::LiteralBit32(32)],
+            ));
+            let encoding = encoding
+                .spirv()
+                .expect("encoded float has a SPIR-V encoding value");
+            self.preserved.raw.instructions.insert(
+                id,
+                RawInstruction {
+                    opcode: Op::TypeFloat as u16,
+                    words: vec![((4u32) << 16) | Op::TypeFloat as u32, id, width, encoding],
+                },
+            );
+        }
+        id
     }
 
     pub fn type_bool(&mut self) -> Word {

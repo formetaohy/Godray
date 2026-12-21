@@ -143,6 +143,9 @@ pub struct PushConstantBlock {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReflectedType {
+    Scalar {
+        scalar: ScalarType,
+    },
     Vector {
         component: ScalarType,
         components: Option<u32>,
@@ -166,13 +169,15 @@ pub enum ReflectedType {
 impl ReflectedType {
     pub fn byte_size(&self) -> Option<u64> {
         match self {
+            Self::Scalar { scalar } => Some(u64::from(scalar.bits().div_ceil(8))),
             Self::Vector {
                 component,
                 components,
                 ..
             } => {
                 let components = (*components)?;
-                u64::from(component.size()).checked_mul(u64::from(components))
+                let bits = u64::from(component.bits()).checked_mul(u64::from(components))?;
+                Some(bits.div_ceil(8))
             }
             Self::CooperativeMatrix {
                 component,
@@ -181,9 +186,10 @@ impl ReflectedType {
                 ..
             } => {
                 let component = (*component)?;
-                u64::from(component.size())
+                let bits = u64::from(component.bits())
                     .checked_mul(u64::from(*rows))?
-                    .checked_mul(u64::from(*columns))
+                    .checked_mul(u64::from(*columns))?;
+                Some(bits.div_ceil(8))
             }
             Self::CooperativeVectorMatrix {
                 component,
@@ -263,6 +269,7 @@ impl Reflection {
             &member_names,
             &decorations,
             &constants,
+            analysis.edits.raw(),
         );
         let features = collect_features(&module, &analysis.edits);
         let constant_data = collect_constant_data(&analysis.edits, &types, &names, &constants);
@@ -303,6 +310,31 @@ impl Reflection {
     }
 }
 
+fn float_scalar(width: u32, encoding: crate::interface::FloatEncoding) -> Option<ScalarType> {
+    if encoding == crate::interface::FloatEncoding::Ieee {
+        if matches!(width, 16 | 32 | 64) {
+            Some(ScalarType {
+                kind: ScalarKind::Float,
+                width,
+            })
+        } else {
+            None
+        }
+    } else if encoding.bits() == width {
+        Some(ScalarType::from_float(encoding, width))
+    } else {
+        None
+    }
+}
+
+fn layout_float_scalar(
+    width: u32,
+    encoding: crate::interface::FloatEncoding,
+) -> Option<ScalarType> {
+    let scalar = float_scalar(width, encoding)?;
+    (scalar.width >= 8).then_some(scalar)
+}
+
 fn scalar_type_of(types: &TypeIndex, type_id: u32) -> Option<ScalarType> {
     match types.node(type_id)? {
         TypeNode::Bool => Some(ScalarType {
@@ -317,10 +349,7 @@ fn scalar_type_of(types: &TypeIndex, type_id: u32) -> Option<ScalarType> {
             },
             width: *width,
         }),
-        TypeNode::Float { width } => Some(ScalarType {
-            kind: ScalarKind::Float,
-            width: *width,
-        }),
+        TypeNode::Float { width, encoding } => float_scalar(*width, *encoding),
         _ => None,
     }
 }
@@ -329,7 +358,23 @@ fn collect_reflected_types(types: &TypeIndex) -> Vec<ReflectedType> {
     let mut entries: Vec<(u32, ReflectedType)> = Vec::new();
     for (&type_id, node) in &types.nodes {
         let reflected = match node {
-            TypeNode::Vector { component, count } if *count > 4 || *count == 1 => {
+            TypeNode::Float { width, encoding }
+                if *encoding != crate::interface::FloatEncoding::Ieee =>
+            {
+                let Some(scalar) = float_scalar(*width, *encoding) else {
+                    continue;
+                };
+                ReflectedType::Scalar { scalar }
+            }
+            TypeNode::Vector { component, count }
+                if *count > 4
+                    || *count == 1
+                    || matches!(
+                        types.node(*component),
+                        Some(TypeNode::Float { encoding, .. })
+                            if *encoding != crate::interface::FloatEncoding::Ieee
+                    ) =>
+            {
                 let Some(component) = scalar_type_of(types, *component) else {
                     continue;
                 };
@@ -394,7 +439,9 @@ pub struct Disassembly {
     replacements: HashMap<u32, (u16, String)>,
     capabilities: Vec<String>,
     decorations: Vec<String>,
+    synthetic_types: HashSet<u32>,
     split_barrier_extension: bool,
+    cooperative_matrix_maintenance1: bool,
 }
 
 impl Disassembly {
@@ -408,13 +455,29 @@ impl Disassembly {
             .raw_disassembly_entries()
             .map(|(id, opcode, text)| (id, (opcode, text)))
             .collect();
+        let extensions: HashSet<&str> = analysis
+            .module
+            .extensions
+            .iter()
+            .filter_map(|instruction| match instruction.operands.as_slice() {
+                [Operand::LiteralString(extension)] => Some(extension.as_str()),
+                _ => None,
+            })
+            .collect();
+        let cooperative_matrix_maintenance1 =
+            extensions.contains("SPV_EXT_cooperative_matrix_maintenance1");
+        let cooperative_matrix2 = extensions.contains("SPV_NV_cooperative_matrix2");
         let capabilities = analysis
             .edits
             .capability_instructions()
             .iter()
             .filter_map(|instruction| {
                 let value = *instruction.get(1)?;
-                let name = crate::raw::capability_name(value)?;
+                let name = crate::raw::capability_feature(
+                    value,
+                    cooperative_matrix_maintenance1,
+                    cooperative_matrix2,
+                )?;
                 Some(format!("OpCapability {name}"))
             })
             .collect();
@@ -431,18 +494,16 @@ impl Disassembly {
                 decorations.push(format!("OpDecorate %{} {name}", instruction[1]));
             }
         }
-        let split_barrier_extension = analysis.module.extensions.iter().any(|instruction| {
-            matches!(
-                instruction.operands.as_slice(),
-                [Operand::LiteralString(extension)] if extension == "SPV_EXT_split_barrier"
-            )
-        });
+        let split_barrier_extension = extensions.contains("SPV_EXT_split_barrier");
+        let synthetic_types = analysis.edits.synthetic_types().clone();
         Ok(Self {
             module: analysis.module,
             replacements,
             capabilities,
             decorations,
+            synthetic_types,
             split_barrier_extension,
+            cooperative_matrix_maintenance1,
         })
     }
 
@@ -451,15 +512,30 @@ impl Disassembly {
         let mut lines: Vec<String> = Vec::new();
         for line in text.split_inclusive('\n') {
             let trimmed = line.trim_start();
+            if self
+                .synthetic_types
+                .iter()
+                .any(|id| trimmed.starts_with(&format!("%{id} = OpTypeFloat ")))
+            {
+                continue;
+            }
             let replacement = if self.replacements.is_empty() {
                 None
             } else {
                 let expected: &[u16] = if trimmed.contains("OpTypeOpaque") {
                     &[5387]
+                } else if trimmed.contains("OpTypeFloat") {
+                    &[22]
+                } else if trimmed.contains("OpConstant ") || trimmed.contains("OpConstant\t") {
+                    &[43]
+                } else if trimmed.contains("OpSpecConstant ")
+                    || trimmed.contains("OpSpecConstant\t")
+                {
+                    &[50]
                 } else if trimmed.contains("OpCooperativeMatrixLoadKHR") {
                     &[5450]
                 } else if trimmed.contains("OpUndef") {
-                    &[5451, 5452, 5453, 5121, 5147, 5148]
+                    &[4195, 5121, 5147, 5148, 5363, 5367, 5368, 5451, 5452, 5453]
                 } else if trimmed.contains("OpCooperativeVectorOuterProductAccumulateNV") {
                     &[5454]
                 } else if trimmed.contains("OpReturnValue") {
@@ -533,58 +609,123 @@ impl Disassembly {
                 .replace("OpControlBarrierArriveINTEL", "OpControlBarrierArriveEXT")
                 .replace("OpControlBarrierWaitINTEL", "OpControlBarrierWaitEXT");
         }
+        if self.cooperative_matrix_maintenance1 {
+            output = output
+                .replace(
+                    "CooperativeMatrixReductionsNV",
+                    "CooperativeMatrixReductionsEXT",
+                )
+                .replace(
+                    "CooperativeMatrixPerElementOperationsNV",
+                    "CooperativeMatrixPerElementOperationsEXT",
+                )
+                .replace(
+                    "OpCooperativeMatrixReduceNV",
+                    "OpCooperativeMatrixReduceEXT",
+                )
+                .replace(
+                    "OpCooperativeMatrixPerElementOpNV",
+                    "OpCooperativeMatrixPerElementOpEXT",
+                )
+                .replace(
+                    "OpCooperativeMatrixConvertNV",
+                    "OpCooperativeMatrixConvertUseEXT",
+                );
+        }
         output
     }
 }
 
 fn collect_features(module: &Module, edits: &PreservedEdits) -> Vec<String> {
     let mut features = BTreeSet::new();
-    let split_extension = module.extensions.iter().any(|instruction| {
-        matches!(
-            instruction.operands.as_slice(),
-            [Operand::LiteralString(extension)] if extension == "SPV_EXT_split_barrier"
-        )
-    });
-    for instruction in &module.extensions {
-        if let Some(Operand::LiteralString(extension)) = instruction.operands.first() {
-            match extension.as_str() {
-                "SPV_EXT_split_barrier" => {
-                    features.insert("SplitBarrierEXT");
-                }
-                "SPV_INTEL_split_barrier" => {
-                    features.insert("SplitBarrierINTEL");
-                }
-                "SPV_KHR_abort" => {
-                    features.insert("AbortKHR");
-                }
-                "SPV_KHR_constant_data" => {
-                    features.insert("ConstantDataKHR");
-                }
-                _ => {}
+    let extensions: HashSet<&str> = module
+        .extensions
+        .iter()
+        .filter_map(|instruction| match instruction.operands.as_slice() {
+            [Operand::LiteralString(extension)] => Some(extension.as_str()),
+            _ => None,
+        })
+        .collect();
+    let split_extension = extensions.contains("SPV_EXT_split_barrier");
+    let cooperative_matrix_maintenance1 =
+        extensions.contains("SPV_EXT_cooperative_matrix_maintenance1");
+    let cooperative_matrix2 = extensions.contains("SPV_NV_cooperative_matrix2");
+    for extension in &extensions {
+        match *extension {
+            "SPV_EXT_split_barrier" => {
+                features.insert("SplitBarrierEXT");
             }
+            "SPV_INTEL_split_barrier" => {
+                features.insert("SplitBarrierINTEL");
+            }
+            "SPV_KHR_abort" => {
+                features.insert("AbortKHR");
+            }
+            "SPV_KHR_constant_data" => {
+                features.insert("ConstantDataKHR");
+            }
+            "SPV_KHR_bfloat16" => {
+                features.insert("BFloat16TypeKHR");
+            }
+            "SPV_EXT_bfloat16_arithmetic" => {
+                features.insert("BFloat16ArithmeticEXT");
+            }
+            "SPV_EXT_float8" => {
+                features.insert("Float8EXT");
+            }
+            "SPV_EXT_replicated_composites" => {
+                features.insert("ReplicatedCompositesEXT");
+            }
+            "SPV_KHR_fma" => {
+                features.insert("FMAKHR");
+            }
+            "SPV_EXT_shader_64bit_indexing" => {
+                features.insert("Shader64BitIndexingEXT");
+            }
+            "SPV_NV_raw_access_chains" => {
+                features.insert("RawAccessChainsNV");
+            }
+            "SPV_ARM_cooperative_matrix_layouts" => {
+                features.insert("CooperativeMatrixLayoutsARM");
+            }
+            "SPV_NV_cooperative_matrix_decode_vector" => {
+                features.insert("CooperativeMatrixDecodeVectorNV");
+            }
+            "SPV_NV_tensor_addressing" => {
+                features.insert("TensorAddressingNV");
+            }
+            _ => {}
         }
     }
     if split_extension {
         features.remove("SplitBarrierINTEL");
     }
     for instruction in &module.capabilities {
-        if matches!(
-            instruction.operands.first(),
-            Some(Operand::Capability(
-                rspirv::spirv::Capability::SplitBarrierINTEL
-            ))
-        ) {
-            features.insert(if split_extension {
-                "SplitBarrierEXT"
-            } else {
-                "SplitBarrierINTEL"
-            });
+        if let Some(Operand::Capability(capability)) = instruction.operands.first() {
+            let value = *capability as u32;
+            if value == rspirv::spirv::Capability::SplitBarrierINTEL as u32 {
+                features.insert(if split_extension {
+                    "SplitBarrierEXT"
+                } else {
+                    "SplitBarrierINTEL"
+                });
+            }
+            if let Some(name) = crate::raw::capability_feature(
+                value,
+                cooperative_matrix_maintenance1,
+                cooperative_matrix2,
+            ) {
+                features.insert(name);
+            }
         }
     }
     for instruction in edits.capability_instructions() {
-        if let Some(name) = instruction
-            .get(1)
-            .and_then(|value| crate::raw::capability_name(*value))
+        if let Some(value) = instruction.get(1)
+            && let Some(name) = crate::raw::capability_feature(
+                *value,
+                cooperative_matrix_maintenance1,
+                cooperative_matrix2,
+            )
         {
             features.insert(name);
         }
@@ -910,6 +1051,7 @@ fn collect_commutative_atomics(module: &Module, types: &TypeIndex) -> HashSet<u3
         | Op::UntypedInBoundsAccessChainKHR
         | Op::UntypedPtrAccessChainKHR
         | Op::UntypedInBoundsPtrAccessChainKHR
+        | Op::RawAccessChainNV
         | Op::CopyObject
         | Op::Bitcast => {
             let untyped = matches!(
@@ -1005,6 +1147,7 @@ fn collect_commutative_atomics(module: &Module, types: &TypeIndex) -> HashSet<u3
                     | Op::UntypedInBoundsAccessChainKHR
                     | Op::UntypedPtrAccessChainKHR
                     | Op::UntypedInBoundsPtrAccessChainKHR
+                    | Op::RawAccessChainNV
                     | Op::CopyObject
                     | Op::Bitcast => {
                         let base_index = usize::from(matches!(
@@ -1505,7 +1648,9 @@ impl<'a> LayoutSolver<'a> {
     fn scalar_bytes(&self, type_id: u32) -> Option<u32> {
         match self.types.node(type_id)? {
             TypeNode::Int { width, .. } if matches!(*width, 8 | 16 | 32 | 64) => Some(width / 8),
-            TypeNode::Float { width } if matches!(*width, 16 | 32 | 64) => Some(width / 8),
+            TypeNode::Float { width, encoding } => {
+                layout_float_scalar(*width, *encoding).map(|_| width.div_ceil(8))
+            }
             _ => None,
         }
     }
@@ -1637,10 +1782,8 @@ impl<'a> LayoutBuilder<'a> {
                     width: *width,
                 })
             }
-            TypeNode::Float { width } if matches!(*width, 16 | 32 | 64) => Some(ScalarType {
-                kind: ScalarKind::Float,
-                width: *width,
-            }),
+            TypeNode::Float { width, encoding } => layout_float_scalar(*width, *encoding)
+                .map(|_| ScalarType::from_float(*encoding, *width)),
             _ => None,
         }
     }

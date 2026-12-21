@@ -7,6 +7,17 @@ use crate::capture::Capture;
 use crate::frame::{Event, EventKind, Frame};
 
 #[derive(Clone, Debug)]
+pub struct Elapsed {
+    pub event: u32,
+    pub end_event: u32,
+    pub label: String,
+    pub pool: ObjectId,
+    pub query: u32,
+    pub depth: u32,
+    pub nanoseconds: f64,
+}
+
+#[derive(Clone, Debug)]
 pub struct Span {
     pub event: u32,
     pub label: String,
@@ -53,6 +64,7 @@ pub struct Timing {
     pub wall_clock_offset_nanoseconds: Option<i64>,
     pub max_deviation: Option<u64>,
     pub spans: Vec<Span>,
+    pub elapsed: Vec<Elapsed>,
     pub points: Vec<Point>,
     pub counters: Vec<Counter>,
     pub unpaired: Vec<Marker>,
@@ -115,10 +127,13 @@ impl Timing {
             .map(|anchor| anchor.valid_bits)
             .or_else(|| clock.map(|clock| clock.valid_bits));
         let mut spans: Vec<Span> = Vec::new();
+        let mut elapsed: Vec<Elapsed> = Vec::new();
         let mut points: Vec<Point> = Vec::new();
         let mut counters: Vec<Counter> = Vec::new();
         let mut unpaired: Vec<Marker> = Vec::new();
         let mut unavailable: Vec<Marker> = Vec::new();
+        let resets = frame_resets(capture, frame);
+        let mut pending_elapsed: BTreeMap<(ObjectId, u32), (usize, Marker)> = BTreeMap::new();
         for (index, event) in frame.events.iter().enumerate() {
             let Some(annotation) = event.query.as_ref() else {
                 continue;
@@ -149,9 +164,69 @@ impl Timing {
                         ),
                     });
                 }
+                QueryKind::TimeElapsed => {
+                    let marker = Marker {
+                        event: index as u32,
+                        label: annotation.label(),
+                        pool: annotation.pool,
+                        query: annotation.query,
+                    };
+                    match annotation.phase {
+                        QueryPhase::Begin => {
+                            if let Some((_, previous)) = pending_elapsed
+                                .insert((annotation.pool, annotation.query), (index, marker))
+                            {
+                                unpaired.push(previous);
+                            }
+                        }
+                        QueryPhase::End => {
+                            let Some((begin_index, begin_marker)) =
+                                pending_elapsed.remove(&(annotation.pool, annotation.query))
+                            else {
+                                unpaired.push(marker);
+                                continue;
+                            };
+                            if reset_between(
+                                begin_index,
+                                index,
+                                annotation.pool,
+                                annotation.query,
+                                frame,
+                                &resets,
+                            ) {
+                                unpaired.push(begin_marker);
+                                unpaired.push(marker);
+                                continue;
+                            }
+                            let nanoseconds = capture
+                                .query_result_at(frame.frame, annotation.pool, annotation.query)
+                                .filter(|result| result.contains(annotation.query))
+                                .and_then(|result| {
+                                    let ticks = result.ticks(annotation.query)?;
+                                    let period = f64::from(result.period);
+                                    (period.is_finite() && period > 0.0)
+                                        .then_some(ticks as f64 * period)
+                                });
+                            let Some(nanoseconds) = nanoseconds else {
+                                unavailable.push(begin_marker);
+                                unavailable.push(marker);
+                                continue;
+                            };
+                            elapsed.push(Elapsed {
+                                event: begin_marker.event,
+                                end_event: marker.event,
+                                label: begin_marker.label.clone(),
+                                pool: annotation.pool,
+                                query: annotation.query,
+                                depth: frame.events[begin_index].depth,
+                                nanoseconds,
+                            });
+                        }
+                        QueryPhase::Point => unpaired.push(marker),
+                    }
+                }
                 QueryKind::Occlusion
                 | QueryKind::PipelineStatistics
-                | QueryKind::TimeElapsed
                 | QueryKind::TransformFeedback
                 | QueryKind::Performance
                 | QueryKind::VideoEncodeFeedback
@@ -182,10 +257,15 @@ impl Timing {
                 }
             }
         }
-        pairs_of(&mut spans, &points, capture, frame, &mut unpaired);
+        for (_, (_, marker)) in pending_elapsed {
+            unpaired.push(marker);
+        }
+        pairs_of(&mut spans, &points, capture, frame, &resets, &mut unpaired);
         unpaired.sort_by_key(|marker| marker.event);
+        elapsed.sort_by_key(|entry| entry.event);
         points.sort_by_key(|point| point.event);
         if spans.is_empty()
+            && elapsed.is_empty()
             && points.is_empty()
             && counters.is_empty()
             && unpaired.is_empty()
@@ -202,6 +282,7 @@ impl Timing {
             }),
             max_deviation: clock.map(|clock| clock.max_deviation),
             spans,
+            elapsed,
             points,
             counters,
             unpaired,
@@ -210,14 +291,10 @@ impl Timing {
     }
 }
 
-fn pairs_of(
-    spans: &mut Vec<Span>,
-    points: &[Point],
-    capture: &Capture,
-    frame: &Frame,
-    unpaired: &mut Vec<Marker>,
-) {
-    let resets: Vec<(u64, ObjectId, u32, u32)> = capture
+type QueryReset = (u64, ObjectId, u32, u32);
+
+fn frame_resets(capture: &Capture, frame: &Frame) -> Vec<QueryReset> {
+    capture
         .frame_ops_for(frame.frame)
         .filter_map(|operation| match operation {
             crate::capture::FrameOp::QueryPoolReset(reset) => {
@@ -225,7 +302,37 @@ fn pairs_of(
             }
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+fn reset_between(
+    begin_event: usize,
+    end_event: usize,
+    pool: ObjectId,
+    query: u32,
+    frame: &Frame,
+    resets: &[QueryReset],
+) -> bool {
+    let first = frame.events[begin_event].submission;
+    let last = frame.events[end_event].submission;
+    resets
+        .iter()
+        .any(|(sequence, reset_pool, first_query, count)| {
+            *reset_pool == pool
+                && *sequence > first
+                && *sequence < last
+                && covers(query, *first_query, *count)
+        })
+}
+
+fn pairs_of(
+    spans: &mut Vec<Span>,
+    points: &[Point],
+    capture: &Capture,
+    frame: &Frame,
+    resets: &[QueryReset],
+    unpaired: &mut Vec<Marker>,
+) {
     let mut groups: BTreeMap<(Option<usize>, ObjectId, u64), Vec<usize>> = BTreeMap::new();
     for (pointer, point) in points.iter().enumerate() {
         let event = &frame.events[point.event as usize];
@@ -244,7 +351,7 @@ fn pairs_of(
             };
             let end = &points[next];
             cursor += 2;
-            if invalid_pair(start, end, frame, &resets) {
+            if invalid_pair(start, end, frame, resets) {
                 unpaired.push(marker_at(start));
                 unpaired.push(marker_at(end));
                 continue;
@@ -278,12 +385,7 @@ fn pairs_of(
     }
 }
 
-fn invalid_pair(
-    start: &Point,
-    end: &Point,
-    frame: &Frame,
-    resets: &[(u64, ObjectId, u32, u32)],
-) -> bool {
+fn invalid_pair(start: &Point, end: &Point, frame: &Frame, resets: &[QueryReset]) -> bool {
     if start.pool != end.pool || start.query == end.query {
         return true;
     }

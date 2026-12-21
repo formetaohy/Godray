@@ -327,6 +327,35 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
     };
     for instruction in instructions {
         let opcode = instruction.class.opcode;
+        if opcode == Op::Undef
+            && let Some(raw) = instruction
+                .result_id
+                .and_then(|result| edits.raw().instruction(result))
+        {
+            let (pointer_index, write) = match raw.opcode {
+                crate::raw::OP_COOPERATIVE_MATRIX_LOAD_TENSOR_NV => (3usize, false),
+                crate::raw::OP_COOPERATIVE_MATRIX_STORE_TENSOR_NV => (1usize, true),
+                _ => (usize::MAX, false),
+            };
+            if pointer_index != usize::MAX
+                && let Some(pointer) = raw.words.get(pointer_index).copied()
+            {
+                let target = if write { &mut writes } else { &mut reads };
+                record(&origins, pointer, true, target);
+                if origins.get(&pointer).is_none_or(BTreeSet::is_empty)
+                    && pointer_storage.get(&pointer).is_some_and(|storage| {
+                        matches!(
+                            storage,
+                            StorageClass::StorageBuffer
+                                | StorageClass::Uniform
+                                | StorageClass::UniformConstant
+                        )
+                    })
+                {
+                    incomplete = true;
+                }
+            }
+        }
         match opcode {
             Op::Store => {
                 if let Some(pointer) = instruction.operands.first().and_then(id_ref) {
@@ -490,6 +519,15 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
             | Op::Return
             | Op::BufferPointerEXT
             | Op::UntypedImageTexelPointerEXT
+            | Op::RawAccessChainNV
+            | Op::FmaKHR
+            | Op::ConstantCompositeReplicateEXT
+            | Op::SpecConstantCompositeReplicateEXT
+            | Op::CompositeConstructReplicateEXT
+            | Op::CooperativeMatrixConvertNV
+            | Op::CooperativeMatrixReduceNV
+            | Op::CooperativeMatrixPerElementOpNV
+            | Op::CooperativeMatrixTransposeNV
             | Op::Function
             | Op::Label
             | Op::Variable
@@ -650,7 +688,11 @@ fn propagate(
             let incoming = origins_of(origins, base);
             add_origins(origins, result_id, incoming)
         }
-        Op::CopyObject | Op::Bitcast | Op::BufferPointerEXT => {
+        Op::CopyObject
+        | Op::Bitcast
+        | Op::BufferPointerEXT
+        | Op::RawAccessChainNV
+        | Op::CompositeConstructReplicateEXT => {
             let Some(source) = instruction.operands.first().and_then(id_ref) else {
                 return false;
             };

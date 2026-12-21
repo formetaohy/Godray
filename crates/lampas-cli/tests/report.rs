@@ -475,10 +475,14 @@ fn detail_reports_compression_controls_usage2_and_device_extension_properties() 
             tiling: 0,
             usage: 0x10,
             flags: 0,
+            pnext: vec![0x10, 0x1, 0x2],
             multi_level_views: true,
             multi_level_ycbcr_conversion: false,
             precise_level_dimensions: false,
         }],
+        ycbcr_image_mipmaps: Some(lampas_model::vulkan::YcbcrImageMipmapsFeature {
+            supported: true,
+        }),
     });
     let frame = Frame::build(&capture, 0).unwrap();
     let text = summary(&capture, Path::new("capture.lcap"), &frame);
@@ -500,7 +504,14 @@ fn detail_reports_compression_controls_usage2_and_device_extension_properties() 
         text.contains("shaderAbort maxAbortMessageSize=2048\n"),
         "{text}"
     );
-    assert!(text.contains("ycbcrImageMipmaps format="), "{text}");
+    assert!(
+        text.contains("ycbcrImageMipmapsFeature supported=1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("pnext=0x10,0x1,0x2 multiLevelViews=1"),
+        "{text}"
+    );
 }
 
 #[test]

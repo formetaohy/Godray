@@ -11882,8 +11882,15 @@ impl Replayer {
                 template_image
             {
                 let format = emulated.unwrap_or(template_format);
+                let effective_mips = self
+                    .scene
+                    .image_mip_levels
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(image.mip_levels);
                 let layers = template_layers
                     .iter()
+                    .filter(|layer| layer.mip_level < effective_mips)
                     .map(|layer| {
                         let geometry = format
                             .aspect_layout(layer.aspect)
@@ -11927,7 +11934,13 @@ impl Replayer {
                     let Some(layout) = format.aspect_layout(aspect) else {
                         continue;
                     };
-                    for mip in 0..image.mip_levels {
+                    let effective_mips = self
+                        .scene
+                        .image_mip_levels
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(image.mip_levels);
+                    for mip in 0..effective_mips {
                         let geometry = layout.geometry(extent, mip);
                         for array in 0..image.array_layers {
                             if source_samples > 1 {

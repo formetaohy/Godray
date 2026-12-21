@@ -158,6 +158,7 @@ pub struct PhysicalDeviceInfo {
     pub shader_split_barrier: Option<crate::vulkan::ShaderSplitBarrierProperties>,
     pub shader_abort: Option<crate::vulkan::ShaderAbortProperties>,
     pub ycbcr_image_mipmap_formats: Vec<crate::vulkan::YcbcrImageMipmapFormat>,
+    pub ycbcr_image_mipmaps: Option<crate::vulkan::YcbcrImageMipmapsFeature>,
 }
 
 impl PhysicalDeviceInfo {
@@ -252,9 +253,15 @@ impl PhysicalDeviceInfo {
             None => writer.bool(false),
         }
         crate::codec::put_vec(writer, &self.ycbcr_image_mipmap_formats, |writer, entry| {
-            entry.encode(writer);
-            Ok(())
+            entry.encode(writer)
         })?;
+        match &self.ycbcr_image_mipmaps {
+            Some(feature) => {
+                writer.bool(true);
+                feature.encode(writer);
+            }
+            None => writer.bool(false),
+        }
         Ok(())
     }
 
@@ -348,6 +355,11 @@ impl PhysicalDeviceInfo {
         };
         let ycbcr_image_mipmap_formats =
             crate::codec::get_vec(reader, crate::vulkan::YcbcrImageMipmapFormat::decode)?;
+        let ycbcr_image_mipmaps = if reader.bool()? {
+            Some(crate::vulkan::YcbcrImageMipmapsFeature::decode(reader)?)
+        } else {
+            None
+        };
         Ok(Self {
             index,
             name,
@@ -375,6 +387,7 @@ impl PhysicalDeviceInfo {
             shader_split_barrier,
             shader_abort,
             ycbcr_image_mipmap_formats,
+            ycbcr_image_mipmaps,
         })
     }
 }

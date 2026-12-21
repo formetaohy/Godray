@@ -6,6 +6,7 @@ use rspirv::spirv::{BuiltIn, Op, StorageClass};
 use crate::binding::{BindingKind, WriteMode};
 use crate::cooperative;
 use crate::layout::LayoutType;
+use crate::raw;
 use crate::reflect::LayoutBuilder;
 use crate::rewrite::{ConstantIndex, DecorationIndex, TypeIndex, TypeNode, id_ref};
 
@@ -131,6 +132,7 @@ struct Collector<'a> {
     constants: &'a ConstantIndex,
     origins: HashMap<u32, Vec<Origin>>,
     returns: HashMap<u32, Vec<Origin>>,
+    raw: &'a raw::RawIndex,
     usage: Vec<Usage>,
     incomplete: bool,
 }
@@ -142,6 +144,7 @@ pub(crate) fn collect_heap_bindings(
     member_names: &HashMap<(u32, u32), String>,
     decorations: &DecorationIndex,
     constants: &ConstantIndex,
+    raw: &raw::RawIndex,
 ) -> (Vec<HeapBinding>, bool) {
     let heap_variables = discover_heap_variables(types, decorations);
     if heap_variables.is_empty() {
@@ -153,6 +156,7 @@ pub(crate) fn collect_heap_bindings(
         constants,
         origins: HashMap::new(),
         returns: HashMap::new(),
+        raw,
         usage: Vec::new(),
         incomplete: false,
     };
@@ -461,6 +465,14 @@ impl<'a> Collector<'a> {
                 let incoming = self.propagate_chain(base, base_type, &indexes);
                 add_origins(&mut self.origins, result_id, incoming)
             }
+            Op::RawAccessChainNV => {
+                let Some(base) = instruction.operands.first().and_then(id_ref) else {
+                    return false;
+                };
+                let base_type = self.base_pointee_type(base);
+                let incoming = self.propagate_chain(base, base_type, &[]);
+                add_origins(&mut self.origins, result_id, incoming)
+            }
             Op::CopyObject | Op::Bitcast => {
                 let Some(source) = instruction.operands.first().and_then(id_ref) else {
                     return false;
@@ -587,6 +599,7 @@ impl<'a> Collector<'a> {
             Op::UntypedInBoundsAccessChainKHR,
             Op::UntypedPtrAccessChainKHR,
             Op::UntypedInBoundsPtrAccessChainKHR,
+            Op::RawAccessChainNV,
             Op::CopyObject,
             Op::Bitcast,
             Op::Phi,
@@ -615,6 +628,27 @@ impl<'a> Collector<'a> {
         }
         for instruction in instructions {
             let opcode = instruction.class.opcode;
+            if opcode == Op::Undef
+                && let Some(raw_instruction) = instruction
+                    .result_id
+                    .and_then(|result| self.raw.instruction(result))
+            {
+                match raw_instruction.opcode {
+                    raw::OP_COOPERATIVE_MATRIX_LOAD_TENSOR_NV => {
+                        if let Some(pointer) = raw_instruction.words.get(3) {
+                            self.record_pointer_access(*pointer, None, WriteState::None);
+                        }
+                        continue;
+                    }
+                    raw::OP_COOPERATIVE_MATRIX_STORE_TENSOR_NV => {
+                        if let Some(pointer) = raw_instruction.words.get(1) {
+                            self.record_pointer_access(*pointer, None, WriteState::General);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             if opcode != Op::Load
                 && opcode != Op::BufferPointerEXT
                 && opcode != Op::UntypedImageTexelPointerEXT
@@ -657,6 +691,7 @@ impl<'a> Collector<'a> {
                 | Op::UntypedInBoundsAccessChainKHR
                 | Op::UntypedPtrAccessChainKHR
                 | Op::UntypedInBoundsPtrAccessChainKHR
+                | Op::RawAccessChainNV
                 | Op::CopyObject
                 | Op::Bitcast
                 | Op::Phi

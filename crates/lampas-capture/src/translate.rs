@@ -363,7 +363,6 @@ fn sharing_queue_families(
     unsafe { std::slice::from_raw_parts(indices, count as usize) }.to_vec()
 }
 
-const VIDEO_ENCODE_DOWNSAMPLED_PICTURE_IMAGE_CREATE_INFO_NV: i32 = 1_000_715_006;
 const IMAGE_TILING_CONTROL_CREATE_INFO_EXT: i32 = 1_000_687_001;
 const BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE: i32 = 1_000_709_002;
 
@@ -386,6 +385,157 @@ struct BufferDeviceAddressAlignmentAllocateInfoValveRaw {
     s_type: i32,
     p_next: *const std::ffi::c_void,
     alignment: u32,
+}
+
+const VIDEO_ENCODE_DOWNSAMPLED_PICTURE_IMAGE_CREATE_INFO_NV: i32 = 1_000_715_006;
+
+fn push_u64(words: &mut Vec<u32>, value: u64) {
+    words.push(value as u32);
+    words.push((value >> 32) as u32);
+}
+
+pub(crate) fn image_format_query_pnext_key(p_next: *const std::ffi::c_void) -> Vec<u32> {
+    if p_next.is_null() {
+        return Vec::new();
+    }
+    let mut types = Vec::new();
+    unsafe { crate::ffi::chain_each(p_next, |s_type| types.push(s_type as u32)) };
+    types.sort_unstable();
+    let mut key = Vec::new();
+    key.push(types.len() as u32);
+    key.extend(types);
+    if let Some(info) = unsafe {
+        crate::ffi::chain_find::<vk::PhysicalDeviceExternalImageFormatInfo<'_>>(
+            p_next,
+            vk::StructureType::PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO.as_raw(),
+        )
+    } {
+        let info = unsafe { &*info };
+        key.push(vk::StructureType::PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO.as_raw() as u32);
+        key.push(info.handle_type.as_raw());
+    }
+    if let Some(info) = unsafe {
+        crate::ffi::chain_find::<vk::ImageFormatListCreateInfo<'_>>(
+            p_next,
+            vk::StructureType::IMAGE_FORMAT_LIST_CREATE_INFO.as_raw(),
+        )
+    } {
+        let info = unsafe { &*info };
+        key.push(vk::StructureType::IMAGE_FORMAT_LIST_CREATE_INFO.as_raw() as u32);
+        key.push(info.view_format_count);
+        if !info.p_view_formats.is_null() && info.view_format_count != 0 {
+            let formats = unsafe {
+                std::slice::from_raw_parts(info.p_view_formats, info.view_format_count as usize)
+            };
+            key.extend(formats.iter().map(|format| format.as_raw() as u32));
+        }
+    }
+    if let Some(info) = unsafe {
+        crate::ffi::chain_find::<vk::ImageStencilUsageCreateInfo<'_>>(
+            p_next,
+            vk::StructureType::IMAGE_STENCIL_USAGE_CREATE_INFO.as_raw(),
+        )
+    } {
+        let info = unsafe { &*info };
+        key.push(vk::StructureType::IMAGE_STENCIL_USAGE_CREATE_INFO.as_raw() as u32);
+        key.push(info.stencil_usage.as_raw());
+    }
+    if let Some(info) = unsafe {
+        crate::ffi::chain_find::<vk::ImageCompressionControlEXT<'_>>(
+            p_next,
+            vk::StructureType::IMAGE_COMPRESSION_CONTROL_EXT.as_raw(),
+        )
+    } {
+        let info = unsafe { &*info };
+        key.push(vk::StructureType::IMAGE_COMPRESSION_CONTROL_EXT.as_raw() as u32);
+        key.push(info.flags.as_raw());
+        key.push(info.compression_control_plane_count);
+        if !info.p_fixed_rate_flags.is_null() && info.compression_control_plane_count != 0 {
+            let flags = unsafe {
+                std::slice::from_raw_parts(
+                    info.p_fixed_rate_flags,
+                    info.compression_control_plane_count as usize,
+                )
+            };
+            key.extend(flags.iter().map(|flags| flags.as_raw()));
+        }
+    }
+    if let Some(info) = unsafe {
+        crate::ffi::chain_find::<vk::PhysicalDeviceImageDrmFormatModifierInfoEXT<'_>>(
+            p_next,
+            vk::StructureType::PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT.as_raw(),
+        )
+    } {
+        let info = unsafe { &*info };
+        key.push(
+            vk::StructureType::PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT.as_raw() as u32,
+        );
+        push_u64(&mut key, info.drm_format_modifier);
+        key.push(info.sharing_mode.as_raw() as u32);
+        key.push(info.queue_family_index_count);
+        if !info.p_queue_family_indices.is_null() && info.queue_family_index_count != 0 {
+            let families = unsafe {
+                std::slice::from_raw_parts(
+                    info.p_queue_family_indices,
+                    info.queue_family_index_count as usize,
+                )
+            };
+            key.extend_from_slice(families);
+        }
+    }
+    if let Some(info) = unsafe {
+        crate::ffi::chain_find::<vk::PhysicalDeviceImageViewImageFormatInfoEXT<'_>>(
+            p_next,
+            vk::StructureType::PHYSICAL_DEVICE_IMAGE_VIEW_IMAGE_FORMAT_INFO_EXT.as_raw(),
+        )
+    } {
+        let info = unsafe { &*info };
+        key.push(
+            vk::StructureType::PHYSICAL_DEVICE_IMAGE_VIEW_IMAGE_FORMAT_INFO_EXT.as_raw() as u32,
+        );
+        key.push(info.image_view_type.as_raw() as u32);
+    }
+    if let Some(info) = unsafe {
+        crate::ffi::chain_find::<vk::OpticalFlowImageFormatInfoNV<'_>>(
+            p_next,
+            vk::StructureType::OPTICAL_FLOW_IMAGE_FORMAT_INFO_NV.as_raw(),
+        )
+    } {
+        let info = unsafe { &*info };
+        key.push(vk::StructureType::OPTICAL_FLOW_IMAGE_FORMAT_INFO_NV.as_raw() as u32);
+        key.push(info.usage.as_raw());
+    }
+    if let Some(info) = unsafe {
+        crate::ffi::chain_find::<VideoEncodeDownsampledPictureImageCreateInfoRaw>(
+            p_next,
+            VIDEO_ENCODE_DOWNSAMPLED_PICTURE_IMAGE_CREATE_INFO_NV,
+        )
+    } {
+        let info = unsafe { &*info };
+        key.push(VIDEO_ENCODE_DOWNSAMPLED_PICTURE_IMAGE_CREATE_INFO_NV as u32);
+        key.push(info.downsample_factors);
+    }
+    if let Some(info) = unsafe {
+        crate::ffi::chain_find::<vk::VideoProfileListInfoKHR<'_>>(
+            p_next,
+            vk::StructureType::VIDEO_PROFILE_LIST_INFO_KHR.as_raw(),
+        )
+    } {
+        let info = unsafe { &*info };
+        key.push(vk::StructureType::VIDEO_PROFILE_LIST_INFO_KHR.as_raw() as u32);
+        key.push(info.profile_count);
+        if !info.p_profiles.is_null() && info.profile_count != 0 {
+            let profiles =
+                unsafe { std::slice::from_raw_parts(info.p_profiles, info.profile_count as usize) };
+            for profile in profiles {
+                key.push(profile.video_codec_operation.as_raw());
+                key.push(profile.chroma_subsampling.as_raw());
+                key.push(profile.luma_bit_depth.as_raw());
+                key.push(profile.chroma_bit_depth.as_raw());
+            }
+        }
+    }
+    key
 }
 
 pub(crate) fn chain_device_address_alignment(p_next: *const std::ffi::c_void) -> Option<u32> {
@@ -4288,6 +4438,54 @@ mod tests {
             lampas_model::vulkan::swapchain_image_flags(parsed.flags),
             0x40000
         );
+    }
+
+    #[test]
+    fn images_format_query_pnext_keys_include_each_structure_contents() {
+        let formats = [vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT];
+        let list = vk::ImageFormatListCreateInfo {
+            view_format_count: formats.len() as u32,
+            p_view_formats: formats.as_ptr(),
+            ..Default::default()
+        };
+        let external = vk::PhysicalDeviceExternalImageFormatInfo {
+            handle_type: vk::ExternalMemoryHandleTypeFlags::from_raw(1),
+            p_next: (&list as *const vk::ImageFormatListCreateInfo<'_>).cast(),
+            ..Default::default()
+        };
+        let first = super::image_format_query_pnext_key(
+            (&external as *const vk::PhysicalDeviceExternalImageFormatInfo<'_>).cast(),
+        );
+        assert_eq!(first[0], 2);
+        assert!(first.len() > 5);
+        assert_eq!(
+            super::image_format_query_pnext_key(std::ptr::null()),
+            Vec::<u32>::new()
+        );
+        let other_formats = [vk::Format::R8G8B8A8_UNORM, vk::Format::R32G32_SFLOAT];
+        let other_list = vk::ImageFormatListCreateInfo {
+            view_format_count: other_formats.len() as u32,
+            p_view_formats: other_formats.as_ptr(),
+            ..Default::default()
+        };
+        let other_external = vk::PhysicalDeviceExternalImageFormatInfo {
+            handle_type: vk::ExternalMemoryHandleTypeFlags::from_raw(1),
+            p_next: (&other_list as *const vk::ImageFormatListCreateInfo<'_>).cast(),
+            ..Default::default()
+        };
+        let second = super::image_format_query_pnext_key(
+            (&other_external as *const vk::PhysicalDeviceExternalImageFormatInfo<'_>).cast(),
+        );
+        assert_ne!(first, second);
+        let other_handle = vk::PhysicalDeviceExternalImageFormatInfo {
+            handle_type: vk::ExternalMemoryHandleTypeFlags::from_raw(2),
+            p_next: (&list as *const vk::ImageFormatListCreateInfo<'_>).cast(),
+            ..Default::default()
+        };
+        let third = super::image_format_query_pnext_key(
+            (&other_handle as *const vk::PhysicalDeviceExternalImageFormatInfo<'_>).cast(),
+        );
+        assert_ne!(first, third);
     }
 
     #[test]

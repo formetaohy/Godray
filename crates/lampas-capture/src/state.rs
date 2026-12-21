@@ -274,6 +274,7 @@ pub struct PhysicalDeviceData {
     pub shader_split_barrier: Option<lampas_model::vulkan::ShaderSplitBarrierProperties>,
     pub shader_abort: Option<lampas_model::vulkan::ShaderAbortProperties>,
     pub ycbcr_image_mipmap_formats: Vec<lampas_model::vulkan::YcbcrImageMipmapFormat>,
+    pub ycbcr_image_mipmaps: Option<lampas_model::vulkan::YcbcrImageMipmapsFeature>,
 }
 
 impl PhysicalDeviceData {
@@ -310,6 +311,7 @@ impl PhysicalDeviceData {
             shader_split_barrier: None,
             shader_abort: None,
             ycbcr_image_mipmap_formats: Vec::new(),
+            ycbcr_image_mipmaps: None,
         }
     }
 
@@ -341,6 +343,7 @@ impl PhysicalDeviceData {
             shader_split_barrier: self.shader_split_barrier,
             shader_abort: self.shader_abort,
             ycbcr_image_mipmap_formats: self.ycbcr_image_mipmap_formats.clone(),
+            ycbcr_image_mipmaps: self.ycbcr_image_mipmaps,
         }
     }
 }
@@ -357,6 +360,7 @@ pub fn record_ycbcr_image_mipmap_format(
                 candidate.tiling,
                 candidate.usage,
                 candidate.flags,
+                candidate.pnext.clone(),
             )
         };
         if let Some(existing) = data
@@ -371,6 +375,19 @@ pub fn record_ycbcr_image_mipmap_format(
             return true;
         }
         data.ycbcr_image_mipmap_formats.push(entry);
+        true
+    });
+}
+
+pub fn record_ycbcr_image_mipmaps_feature(
+    physical_device: vk::PhysicalDevice,
+    feature: Option<lampas_model::vulkan::YcbcrImageMipmapsFeature>,
+) {
+    update_physical_device_shared(physical_device, |data| {
+        if data.ycbcr_image_mipmaps == feature {
+            return false;
+        }
+        data.ycbcr_image_mipmaps = feature;
         true
     });
 }
