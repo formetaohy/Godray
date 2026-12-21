@@ -4288,66 +4288,86 @@ pub fn write(path: &Path, records: &[md::Record]) -> Result<lampas_format::Writt
     let mut contents = ChunkSpool::new(&target);
     let mut recordings = ChunkSpool::new(&target);
     let mut frames = ChunkSpool::new(&target);
+    let mut content_entries = Vec::new();
     for record in records {
-        if let md::Record::Content {
-            frame,
-            stage,
-            resource,
-            data,
-        } = record
-        {
-            let keys =
-                lampas_format::content::push_dedup_content(&mut contents, record.category(), data)?;
-            let blocks = md::Record::ContentBlocks {
-                frame: *frame,
-                stage: *stage,
-                resource: *resource,
-                data_len: data.len() as u64,
-                keys,
-            };
-            let payload = blocks.encode()?;
-            contents.push(blocks.chunk_id(), blocks.category(), &payload)?;
-            continue;
+        match record {
+            md::Record::Content { data, .. } | md::Record::ContentPart { data, .. } => {
+                content_entries.push((record.category(), data.as_slice()));
+            }
+            md::Record::ContentBlocks { .. } | md::Record::ContentPartBlocks { .. } => {
+                return Err(Error::Metal(
+                    "metal content blocks are generated from content records".to_owned(),
+                ));
+            }
+            _ => {}
         }
-        if let md::Record::ContentPart {
-            frame,
-            stage,
-            resource,
-            offset,
-            total,
-            data,
-        } = record
-        {
-            let keys =
-                lampas_format::content::push_dedup_content(&mut contents, record.category(), data)?;
-            let blocks = md::Record::ContentPartBlocks {
-                frame: *frame,
-                stage: *stage,
-                resource: *resource,
-                offset: *offset,
-                total: *total,
-                data_len: data.len() as u64,
-                keys,
-            };
-            let payload = blocks.encode()?;
-            contents.push(blocks.chunk_id(), blocks.category(), &payload)?;
-            continue;
+    }
+    let mut content_keys = if content_entries.is_empty() {
+        Vec::new()
+    } else {
+        lampas_format::content::push_dedup_contents(&mut contents, &content_entries)?
+    }
+    .into_iter();
+    for record in records {
+        match record {
+            md::Record::Content {
+                frame,
+                stage,
+                resource,
+                data,
+            } => {
+                let keys = content_keys
+                    .next()
+                    .expect("content keys match content records");
+                let blocks = md::Record::ContentBlocks {
+                    frame: *frame,
+                    stage: *stage,
+                    resource: *resource,
+                    data_len: data.len() as u64,
+                    keys,
+                };
+                let payload = blocks.encode()?;
+                contents.push(blocks.chunk_id(), blocks.category(), &payload)?;
+            }
+            md::Record::ContentPart {
+                frame,
+                stage,
+                resource,
+                offset,
+                total,
+                data,
+            } => {
+                let keys = content_keys
+                    .next()
+                    .expect("content keys match content records");
+                let blocks = md::Record::ContentPartBlocks {
+                    frame: *frame,
+                    stage: *stage,
+                    resource: *resource,
+                    offset: *offset,
+                    total: *total,
+                    data_len: data.len() as u64,
+                    keys,
+                };
+                let payload = blocks.encode()?;
+                contents.push(blocks.chunk_id(), blocks.category(), &payload)?;
+            }
+            md::Record::ContentBlocks { .. } | md::Record::ContentPartBlocks { .. } => {
+                unreachable!("content blocks were rejected before writing records");
+            }
+            _ => {
+                let payload = record.encode()?;
+                let spool = match record {
+                    md::Record::ContentReuse(_) | md::Record::ContentPartReuse(_) => &mut contents,
+                    md::Record::Commands { .. }
+                    | md::Record::IndirectCommands { .. }
+                    | md::Record::Present { .. } => &mut recordings,
+                    md::Record::FrameBegin(_) | md::Record::FrameEnd(_) => &mut frames,
+                    _ => &mut objects,
+                };
+                spool.push(record.chunk_id(), record.category(), &payload)?;
+            }
         }
-        if let md::Record::ContentBlocks { .. } | md::Record::ContentPartBlocks { .. } = record {
-            return Err(Error::Metal(
-                "metal content blocks are generated from content records".to_owned(),
-            ));
-        }
-        let payload = record.encode()?;
-        let spool = match record {
-            md::Record::ContentReuse(_) | md::Record::ContentPartReuse(_) => &mut contents,
-            md::Record::Commands { .. }
-            | md::Record::IndirectCommands { .. }
-            | md::Record::Present { .. } => &mut recordings,
-            md::Record::FrameBegin(_) | md::Record::FrameEnd(_) => &mut frames,
-            _ => &mut objects,
-        };
-        spool.push(record.chunk_id(), record.category(), &payload)?;
     }
     lampas_format::write(
         path,

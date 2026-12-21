@@ -400,6 +400,88 @@ impl ChunkSpool {
         Ok(true)
     }
 
+    pub fn push_dedup_content(
+        &mut self,
+        category: Category,
+        data: &[u8],
+    ) -> Result<Vec<[u8; DEDUP_KEY_BYTES]>, Error> {
+        let mut all = self.push_dedup_contents(&[(category, data)])?;
+        Ok(all.pop().unwrap_or_default())
+    }
+
+    pub fn push_dedup_contents(
+        &mut self,
+        entries: &[(Category, &[u8])],
+    ) -> Result<Vec<Vec<[u8; DEDUP_KEY_BYTES]>>, Error> {
+        const BLOCK_BYTES: usize = 64 << 10;
+        let total_blocks: usize = entries
+            .iter()
+            .map(|(_, data)| data.len().div_ceil(BLOCK_BYTES))
+            .sum();
+        if total_blocks <= 4 {
+            let mut all_keys = Vec::with_capacity(entries.len());
+            for (category, data) in entries {
+                let mut keys = Vec::with_capacity(data.len().div_ceil(BLOCK_BYTES));
+                for block in data.chunks(BLOCK_BYTES) {
+                    let dedup = DedupBlock::new(block);
+                    let key = dedup.key();
+                    self.push_dedup_block_unique(*category, dedup)?;
+                    keys.push(key);
+                }
+                all_keys.push(keys);
+            }
+            return Ok(all_keys);
+        }
+        let mut blocks: Vec<(Category, &[u8])> = Vec::with_capacity(total_blocks);
+        let mut counts = Vec::with_capacity(entries.len());
+        for (category, data) in entries {
+            counts.push(data.len().div_ceil(BLOCK_BYTES));
+            for block in data.chunks(BLOCK_BYTES) {
+                blocks.push((*category, block));
+            }
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1)
+            .min(total_blocks)
+            .max(1);
+        let mut keys = vec![[0u8; DEDUP_KEY_BYTES]; total_blocks];
+        let per_worker = total_blocks.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (chunk, slots) in keys.chunks_mut(per_worker).enumerate() {
+                let first = chunk * per_worker;
+                let blocks = &blocks;
+                scope.spawn(move || {
+                    for (offset, slot) in slots.iter_mut().enumerate() {
+                        let (_, data) = blocks[first + offset];
+                        *slot = DedupBlock::new(data).key();
+                    }
+                });
+            }
+        });
+        let mut fresh = HashSet::new();
+        let mut unique = Vec::new();
+        for (index, key) in keys.iter().copied().enumerate() {
+            let (_, data) = blocks[index];
+            if self.dedup_seen.contains(&key) || !fresh.insert(key) {
+                self.stats.account_dedup_reference(data.len() as u64, true);
+            } else {
+                unique.push((index, key));
+            }
+        }
+        let encoded = encode_unique_dedup_blocks(&blocks, &unique)?;
+        for unit in encoded {
+            self.append_encoded(unit)?;
+        }
+        let mut result = Vec::with_capacity(entries.len());
+        let mut cursor = 0usize;
+        for count in counts {
+            result.push(keys[cursor..cursor + count].to_vec());
+            cursor += count;
+        }
+        Ok(result)
+    }
+
     pub fn encode_dedup_block(category: Category, block: DedupBlock<'_>) -> Result<Encoded, Error> {
         let DedupBlock { data, key } = block;
         let raw = DEDUP_KEY_BYTES.saturating_add(data.len());
@@ -746,6 +828,68 @@ impl Drop for ChunkSpool {
         self.parts.clear();
         self.release_all();
     }
+}
+
+fn encode_unique_dedup_blocks(
+    blocks: &[(Category, &[u8])],
+    unique: &[(usize, [u8; DEDUP_KEY_BYTES])],
+) -> Result<Vec<Encoded>, Error> {
+    if unique.len() <= 1 {
+        return unique
+            .iter()
+            .map(|(index, key)| {
+                let (category, data) = blocks[*index];
+                ChunkSpool::encode_dedup_block(category, DedupBlock { data, key: *key })
+            })
+            .collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1)
+        .min(unique.len())
+        .max(1);
+    let ranges = plan_ranges_unique(unique.len(), workers);
+    let mut encoded = Vec::with_capacity(unique.len());
+    std::thread::scope(|scope| -> Result<(), Error> {
+        let mut handles = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            let slice = &unique[start..end];
+            handles.push(scope.spawn(move || {
+                slice
+                    .iter()
+                    .map(|(index, key)| {
+                        let (category, data) = blocks[*index];
+                        ChunkSpool::encode_dedup_block(category, DedupBlock { data, key: *key })
+                    })
+                    .collect::<Result<Vec<_>, Error>>()
+            }));
+        }
+        for handle in handles {
+            let part = handle.join().map_err(|_| {
+                Error::Io(std::io::Error::other("dedup compression worker panicked"))
+            })??;
+            encoded.extend(part);
+        }
+        Ok(())
+    })?;
+    Ok(encoded)
+}
+
+fn plan_ranges_unique(items: usize, workers: usize) -> Vec<(usize, usize)> {
+    if items == 0 || workers == 0 {
+        return Vec::new();
+    }
+    let workers = workers.min(items);
+    let mut ranges = Vec::with_capacity(workers);
+    let mut start = 0;
+    for index in 0..workers {
+        let remaining = items - start;
+        let remaining_workers = workers - index;
+        let take = remaining.div_ceil(remaining_workers);
+        ranges.push((start, start + take));
+        start += take;
+    }
+    ranges
 }
 
 fn encode_pieces(pieces: &[Piece<'_>]) -> Result<Vec<Encoded>, Error> {

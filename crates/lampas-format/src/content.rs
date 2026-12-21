@@ -3,7 +3,7 @@ use lampas_core::binary::{Error as BinaryError, Reader, Writer};
 use crate::error::Error;
 use crate::policy::Category;
 use crate::reader::CaptureReader;
-use crate::spool::{ChunkSpool, DedupBlock};
+use crate::spool::ChunkSpool;
 
 pub const DEDUP_BLOCK_BYTES: u64 = 64 << 10;
 pub const DEDUP_KEY_BYTES: usize = 16;
@@ -13,14 +13,14 @@ pub fn push_dedup_content(
     category: Category,
     data: &[u8],
 ) -> Result<Vec<[u8; DEDUP_KEY_BYTES]>, Error> {
-    let mut keys = Vec::with_capacity(data.len().div_ceil(DEDUP_BLOCK_BYTES as usize));
-    for block in data.chunks(DEDUP_BLOCK_BYTES as usize) {
-        let dedup = DedupBlock::new(block);
-        let key = dedup.key();
-        spool.push_dedup_block_unique(category, dedup)?;
-        keys.push(key);
-    }
-    Ok(keys)
+    spool.push_dedup_content(category, data)
+}
+
+pub fn push_dedup_contents(
+    spool: &mut ChunkSpool,
+    entries: &[(Category, &[u8])],
+) -> Result<Vec<Vec<[u8; DEDUP_KEY_BYTES]>>, Error> {
+    spool.push_dedup_contents(entries)
 }
 
 pub fn encode_keys(
