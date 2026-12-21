@@ -57,6 +57,20 @@ impl GraphicsPipeline {
         if let Some(fill) = state.fill_mode {
             self.polygon_mode = fill.vulkan();
         }
+        if let Some(topology) = state.topology {
+            self.topology = topology.vulkan();
+        }
+        if let Some(discard) = state.rasterizer_discard {
+            let dynamic = crate::vulkan::state::DynamicKind::RasterizerDiscardEnable
+                .vulkan()
+                .expect("rasterizer discard supports dynamic state");
+            if !self.dynamic_states.contains(&dynamic) {
+                self.dynamic_states.push(dynamic);
+            }
+            self.states |= crate::vulkan::object::pipeline_state::DYNAMIC;
+            self.rasterizer_discard = false;
+            let _ = discard;
+        }
         if let Some(bias) = state.depth_bias {
             self.depth_bias_enable = true;
             self.depth_bias = [bias.constant, bias.clamp, bias.slope];
@@ -89,6 +103,10 @@ impl GraphicsPipeline {
         if let Some(compare) = state.depth_compare {
             self.depth_compare = compare.vulkan();
         }
+        if let Some(bounds) = state.depth_bounds {
+            self.depth_bounds = bounds;
+            self.depth_bounds_test = state.depth_test != Some(false);
+        }
         if let Some(enabled) = state.stencil_test {
             self.stencil_test = enabled;
         }
@@ -118,6 +136,10 @@ impl GraphicsPipeline {
         }
         if let Some(constants) = state.blend_constants {
             self.blend_constants = constants;
+        }
+        if let Some(op) = state.logic_op {
+            self.logic_op_enable = true;
+            self.logic_op = op.vulkan();
         }
         for (index, attachment) in self.color_attachments.iter_mut().enumerate() {
             let slot = index as u32;
@@ -152,6 +174,11 @@ impl GraphicsPipeline {
                 state.blend_alpha_op.resolved(slot),
             );
         }
+        if state.logic_op.is_some() {
+            for attachment in &mut self.color_attachments {
+                attachment.blend_enable = false;
+            }
+        }
     }
 }
 
@@ -167,6 +194,12 @@ impl StateOverride {
             DynamicState::PolygonMode(value) => {
                 DynamicState::PolygonMode(self.fill_mode.map_or(value, |fill| fill.vulkan()))
             }
+            DynamicState::PrimitiveTopology(value) => DynamicState::PrimitiveTopology(
+                self.topology.map_or(value, |topology| topology.vulkan()),
+            ),
+            DynamicState::RasterizerDiscardEnable(value) => {
+                DynamicState::RasterizerDiscardEnable(self.rasterizer_discard.unwrap_or(value))
+            }
             DynamicState::DepthTestEnable(value) => {
                 DynamicState::DepthTestEnable(self.depth_test.unwrap_or(value))
             }
@@ -179,11 +212,20 @@ impl StateOverride {
             DynamicState::DepthBoundsTestEnable(value) => {
                 let enabled = if self.depth_test == Some(false) {
                     false
+                } else if self.depth_bounds.is_some() {
+                    true
                 } else {
                     value
                 };
                 DynamicState::DepthBoundsTestEnable(enabled)
             }
+            DynamicState::DepthBounds { min, max } => match self.depth_bounds {
+                Some(bounds) => DynamicState::DepthBounds {
+                    min: bounds[0],
+                    max: bounds[1],
+                },
+                None => DynamicState::DepthBounds { min, max },
+            },
             DynamicState::DepthBias {
                 constant,
                 clamp,
@@ -269,6 +311,12 @@ impl StateOverride {
             DynamicState::BlendConstants(values) => {
                 DynamicState::BlendConstants(self.blend_constants.unwrap_or(values))
             }
+            DynamicState::LogicOp(value) => {
+                DynamicState::LogicOp(self.logic_op.map_or(value, |op| op.vulkan()))
+            }
+            DynamicState::LogicOpEnable(value) => {
+                DynamicState::LogicOpEnable(self.logic_op.is_some() || value)
+            }
             DynamicState::AlphaToCoverageEnable(value) => {
                 DynamicState::AlphaToCoverageEnable(self.alpha_to_coverage.unwrap_or(value))
             }
@@ -290,6 +338,9 @@ impl StateOverride {
                     if let Some(enabled) = self.blend.resolved(slot) {
                         *mask = u32::from(enabled);
                     }
+                }
+                if self.logic_op.is_some() {
+                    masks.fill(0);
                 }
                 DynamicState::ColorBlendEnable { first, masks }
             }

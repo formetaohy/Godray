@@ -217,7 +217,6 @@ pub struct Controller {
 #[derive(Default)]
 struct ClaimState {
     active: Option<u64>,
-    completed: bool,
 }
 
 impl Controller {
@@ -298,9 +297,7 @@ impl Controller {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.completed {
-                Some("target already captured; launch a new target".to_owned())
-            } else if guard.active.is_some() {
+            if guard.active.is_some() {
                 Some("target is already capturing".to_owned())
             } else {
                 match state {
@@ -310,7 +307,7 @@ impl Controller {
                     }
                     TargetState::Capturing => Some("target is already capturing".to_owned()),
                     TargetState::Captured => {
-                        Some("target already captured; launch a new target".to_owned())
+                        Some("target already captured; re-arm it with lampas arm".to_owned())
                     }
                     TargetState::Failed(message) => Some(message),
                 }
@@ -331,17 +328,16 @@ impl Controller {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.active = None;
-            guard.completed = true;
         }
         let state = match &outcome {
             Ok(_) => TargetState::Captured,
             Err(message) => TargetState::Failed(message.clone()),
         };
-        if let Err(error) = write_result(&self.directory, id, &outcome) {
-            eprintln!("w lampas control result: {error}");
-        }
         if let Err(error) = write_status(&self.directory, &state) {
             eprintln!("w lampas control state: {error}");
+        }
+        if let Err(error) = write_result(&self.directory, id, &outcome) {
+            eprintln!("w lampas control result: {error}");
         }
     }
 
@@ -352,7 +348,6 @@ impl Controller {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.completed = true;
             guard.active.take()
         };
         if let Some(id) = active {

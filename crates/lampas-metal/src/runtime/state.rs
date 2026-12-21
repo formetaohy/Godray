@@ -718,10 +718,40 @@ impl Capturer {
             self.fail(message.clone());
             return Err(message);
         };
-        let records = std::mem::take(&mut self.records);
+        let all = std::mem::take(&mut self.records);
+        let (baseline, capture): (Vec<md::Record>, Vec<md::Record>) =
+            all.into_iter().partition(persistent_record);
+        let baseline = baseline
+            .into_iter()
+            .map(|record| match record {
+                md::Record::Resource {
+                    id,
+                    created: _,
+                    resource,
+                } => md::Record::Resource {
+                    id,
+                    created: 1,
+                    resource,
+                },
+                other => other,
+            })
+            .collect::<Vec<_>>();
+        let mut records = baseline.clone();
+        records.extend(capture);
         match file::write(&path, &records) {
             Ok(_) => {
-                self.completed = true;
+                self.records = baseline;
+                self.path = None;
+                self.first_frame = u32::MAX;
+                self.last_frame = 0;
+                self.frame_capture = None;
+                self.frames_presented = 0;
+                self.blockers_seen.clear();
+                self.content_generations.clear();
+                self.content_baselines.clear();
+                self.queue_events.clear();
+                self.failure = None;
+                self.completed = false;
                 if let Some(id) = self.capture_id.take()
                     && let Some(control) = lampas_control::global()
                 {
@@ -736,6 +766,39 @@ impl Capturer {
             }
         }
     }
+}
+
+fn persistent_record(record: &md::Record) -> bool {
+    matches!(
+        record,
+        md::Record::CaptureInfo(_)
+            | md::Record::CaptureEnvironment(_)
+            | md::Record::Device(_)
+            | md::Record::Resource { .. }
+            | md::Record::ObjectNamed { .. }
+            | md::Record::Library { .. }
+            | md::Record::DynamicLibrary { .. }
+            | md::Record::Function { .. }
+            | md::Record::FunctionDescriptor { .. }
+            | md::Record::BinaryFunction { .. }
+            | md::Record::PipelineLinking { .. }
+            | md::Record::PipelineSpecialization { .. }
+            | md::Record::RenderPipeline { .. }
+            | md::Record::ComputePipeline { .. }
+            | md::Record::DepthStencilState { .. }
+            | md::Record::Sampler { .. }
+            | md::Record::ArgumentTable { .. }
+            | md::Record::CallStack { .. }
+            | md::Record::ResourceStack { .. }
+            | md::Record::FunctionHandle { .. }
+            | md::Record::MachineLearningPipeline { .. }
+            | md::Record::HeapPlacement { .. }
+            | md::Record::TextureViewPool { .. }
+            | md::Record::TextureView { .. }
+            | md::Record::ResidencySet { .. }
+            | md::Record::ResidencySetState { .. }
+            | md::Record::ResidencySetQueueBinding { .. }
+    )
 }
 
 static STATE: OnceLock<Option<Mutex<Capturer>>> = OnceLock::new();

@@ -57,6 +57,14 @@ fn apply_blend(blend: &mut BlendDesc, state: &StateOverride) {
         if let Some(op) = state.blend_alpha_op.resolved(slot) {
             target.blend_op_alpha = op.direct3d();
         }
+        if let Some(op) = state.logic_op {
+            target.logic_op_enable = index == 0;
+            target.logic_op = op.direct3d();
+            target.blend_enable = false;
+        }
+    }
+    if state.logic_op.is_some() {
+        blend.independent_blend_enable = false;
     }
 }
 
@@ -117,6 +125,14 @@ fn apply_depth_stencil(desc: &mut DepthStencilDesc, state: &StateOverride) {
     }
 }
 
+fn apply_depth_bounds_enable(enabled: &mut bool, state: &StateOverride) {
+    if state.depth_test == Some(false) {
+        *enabled = false;
+    } else if state.depth_bounds.is_some() {
+        *enabled = true;
+    }
+}
+
 fn apply_depth_stencil1(desc: &mut DepthStencilDesc1, state: &StateOverride) {
     apply_depth_stencil_common(
         state,
@@ -137,6 +153,7 @@ fn apply_depth_stencil1(desc: &mut DepthStencilDesc1, state: &StateOverride) {
     if let Some(face) = state.stencil_back {
         apply_stencil_face(&mut desc.back_face, face);
     }
+    apply_depth_bounds_enable(&mut desc.depth_bounds_test_enable, state);
 }
 
 fn apply_depth_stencil2(desc: &mut DepthStencilDesc2, state: &StateOverride) {
@@ -161,6 +178,7 @@ fn apply_depth_stencil2(desc: &mut DepthStencilDesc2, state: &StateOverride) {
     if let Some(face) = state.stencil_back {
         apply_stencil_face1(&mut desc.back_face, face);
     }
+    apply_depth_bounds_enable(&mut desc.depth_bounds_test_enable, state);
 }
 
 fn apply_rasterizer(desc: &mut RasterizerDesc, state: &StateOverride) {
@@ -254,6 +272,11 @@ fn apply_subobject(
             }
             found[3] = true;
         }
+        PipelineSubobject::PrimitiveTopology(value) => {
+            if let Some(topology) = state.topology {
+                *value = topology.direct3d_type();
+            }
+        }
         _ => {}
     }
 }
@@ -261,10 +284,32 @@ fn apply_subobject(
 fn wanted_subobjects(state: &StateOverride) -> [bool; 4] {
     [
         state.has_rasterizer_override(),
-        state.has_depth_override(),
+        state.has_depth_override() || state.depth_bounds.is_some(),
         state.has_blend_override(),
         state.sample_mask.is_some(),
     ]
+}
+
+fn depth_stencil1_from_base(desc: DepthStencilDesc, state: &StateOverride) -> DepthStencilDesc1 {
+    let mut enabled = false;
+    apply_depth_bounds_enable(&mut enabled, state);
+    DepthStencilDesc1 {
+        depth_enable: desc.depth_enable,
+        depth_write_mask: desc.depth_write_mask,
+        depth_func: desc.depth_func,
+        stencil_enable: desc.stencil_enable,
+        stencil_read_mask: desc.stencil_read_mask,
+        stencil_write_mask: desc.stencil_write_mask,
+        front_face: desc.front_face,
+        back_face: desc.back_face,
+        depth_bounds_test_enable: enabled,
+    }
+}
+
+fn upgrade_depth_stencil(subobject: &mut PipelineSubobject, state: &StateOverride) {
+    if let PipelineSubobject::DepthStencil(desc) = subobject {
+        *subobject = PipelineSubobject::DepthStencil1(depth_stencil1_from_base(*desc, state));
+    }
 }
 
 fn default_subobject(kind: usize, state: &StateOverride) -> PipelineSubobject {
@@ -277,7 +322,12 @@ fn default_subobject(kind: usize, state: &StateOverride) -> PipelineSubobject {
         1 => {
             let mut desc: DepthStencilDesc = default_depth_stencil_state();
             apply_depth_stencil(&mut desc, state);
-            PipelineSubobject::DepthStencil(desc)
+            if state.depth_bounds.is_some() {
+                let converted = depth_stencil1_from_base(desc, state);
+                PipelineSubobject::DepthStencil1(converted)
+            } else {
+                PipelineSubobject::DepthStencil(desc)
+            }
         }
         2 => {
             let mut desc: BlendDesc = default_blend_state();
@@ -288,6 +338,68 @@ fn default_subobject(kind: usize, state: &StateOverride) -> PipelineSubobject {
     }
 }
 
+fn graphics_stream_subobjects(
+    graphics: &GraphicsPipeline,
+    state: &StateOverride,
+) -> Vec<PipelineSubobject> {
+    let mut subobjects = vec![PipelineSubobject::RootSignature {
+        root_signature: graphics.root_signature,
+    }];
+    if !graphics.vs.is_empty() {
+        subobjects.push(PipelineSubobject::VertexShader(graphics.vs.clone()));
+    }
+    if !graphics.ps.is_empty() {
+        subobjects.push(PipelineSubobject::PixelShader(graphics.ps.clone()));
+    }
+    if !graphics.ds.is_empty() {
+        subobjects.push(PipelineSubobject::DomainShader(graphics.ds.clone()));
+    }
+    if !graphics.hs.is_empty() {
+        subobjects.push(PipelineSubobject::HullShader(graphics.hs.clone()));
+    }
+    if !graphics.gs.is_empty() {
+        subobjects.push(PipelineSubobject::GeometryShader(graphics.gs.clone()));
+    }
+    subobjects.push(PipelineSubobject::StreamOutput(
+        graphics.stream_output.clone(),
+    ));
+    subobjects.push(PipelineSubobject::Blend(Box::new(
+        graphics.blend_state.clone(),
+    )));
+    subobjects.push(PipelineSubobject::SampleMask(graphics.sample_mask));
+    subobjects.push(PipelineSubobject::Rasterizer(graphics.rasterizer_state));
+    subobjects.push(PipelineSubobject::DepthStencil1(depth_stencil1_from_base(
+        graphics.depth_stencil_state,
+        state,
+    )));
+    subobjects.push(PipelineSubobject::InputLayout(
+        graphics.input_layout.clone(),
+    ));
+    subobjects.push(PipelineSubobject::IbStripCutValue(
+        graphics.ib_strip_cut_value,
+    ));
+    subobjects.push(PipelineSubobject::PrimitiveTopology(
+        graphics.primitive_topology_type,
+    ));
+    subobjects.push(PipelineSubobject::RenderTargetFormats {
+        num_render_targets: graphics.num_render_targets,
+        formats: graphics.rtv_formats,
+    });
+    subobjects.push(PipelineSubobject::DepthStencilFormat(graphics.dsv_format));
+    subobjects.push(PipelineSubobject::SampleDesc {
+        count: graphics.sample_count,
+        quality: graphics.sample_quality,
+    });
+    subobjects.push(PipelineSubobject::NodeMask(graphics.node_mask));
+    if !graphics.cached_pso.is_empty() {
+        subobjects.push(PipelineSubobject::CachedPso(graphics.cached_pso.clone()));
+    }
+    if graphics.flags != 0 {
+        subobjects.push(PipelineSubobject::Flags(graphics.flags));
+    }
+    subobjects
+}
+
 impl GraphicsPipeline {
     pub fn apply_state_override(&mut self, state: &StateOverride) {
         if state.is_empty() {
@@ -296,6 +408,9 @@ impl GraphicsPipeline {
         apply_blend(&mut self.blend_state, state);
         apply_rasterizer(&mut self.rasterizer_state, state);
         apply_depth_stencil(&mut self.depth_stencil_state, state);
+        if let Some(topology) = state.topology {
+            self.primitive_topology_type = topology.direct3d_type();
+        }
         if let Some(mask) = state.sample_mask {
             self.sample_mask = mask;
         }
@@ -309,7 +424,13 @@ impl PipelineDesc {
             return;
         }
         match self {
-            Self::Graphics(graphics) => graphics.apply_state_override(state),
+            Self::Graphics(graphics) => {
+                graphics.apply_state_override(state);
+                if state.depth_bounds.is_some() {
+                    let subobjects = graphics_stream_subobjects(graphics, state);
+                    *self = Self::Stream(Box::new(super::pipeline::StreamPipeline { subobjects }));
+                }
+            }
             Self::Compute(_) => {}
             Self::Stream(stream) => {
                 let compute_only = {
@@ -337,6 +458,11 @@ impl PipelineDesc {
                 stream
                     .subobjects
                     .retain(|subobject| !matches!(subobject, PipelineSubobject::CachedPso(_)));
+                if state.depth_bounds.is_some() {
+                    for subobject in &mut stream.subobjects {
+                        upgrade_depth_stencil(subobject, state);
+                    }
+                }
                 let mut found = [false; 4];
                 for subobject in &mut stream.subobjects {
                     apply_subobject(subobject, state, &mut found);
@@ -356,6 +482,13 @@ impl StateObjectDesc {
     pub fn apply_state_override(&mut self, state: &StateOverride) {
         if state.is_empty() {
             return;
+        }
+        if state.depth_bounds.is_some() {
+            for subobject in &mut self.subobjects {
+                if let StateSubobject::Graphics(graphics) = subobject {
+                    upgrade_depth_stencil(graphics, state);
+                }
+            }
         }
         let mut found = [false; 4];
         for subobject in &mut self.subobjects {

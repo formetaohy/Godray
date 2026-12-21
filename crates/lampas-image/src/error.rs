@@ -69,6 +69,8 @@ pub enum Error {
     Png(String),
     #[error("exr: {0}")]
     Exr(String),
+    #[error("image import: {0}")]
+    Import(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

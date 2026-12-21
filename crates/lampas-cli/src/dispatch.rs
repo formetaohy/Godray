@@ -109,6 +109,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             program,
             validation: validate,
         })?,
+        Command::Arm { target } => target::arm(target::ArmArgs { target })?,
         Command::Capture {
             target,
             out,
@@ -329,7 +330,12 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             ..
         } => {
             let image_compare_options = image_compare.resolved()?;
-            let mut overrides = parse_overrides(&shader, &content, &edit)?;
+            let content_inputs = crate::content_override::parse_content_inputs(&content)
+                .map_err(|message| Error::Replay(lampas_replay::Error::InvalidOverride(message)))?;
+            let edit_inputs = crate::content_override::parse_edit_inputs(&edit)
+                .map_err(|message| Error::Replay(lampas_replay::Error::InvalidOverride(message)))?;
+            let has_override_inputs = !content_inputs.is_empty() || !edit_inputs.is_empty();
+            let mut overrides = parse_shader_overrides(&shader)?;
             let state_override = parse_state_overrides(&state)
                 .map_err(|message| Error::Replay(lampas_replay::Error::InvalidOverride(message)))?;
             let entry = session.load(&capture)?;
@@ -371,9 +377,67 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     None => return Err(Error::NoPresentedImage(capture.clone())),
                 },
             };
+            if has_override_inputs {
+                data.attach_content(&capture, |frame, id, stage| {
+                    frame == index
+                        && match stage {
+                            ContentStage::Start => true,
+                            ContentStage::End => !no_compare || id == readback,
+                        }
+                })?;
+                for input in &content_inputs {
+                    let bytes = if input.needs_shape() {
+                        let (shape, base) =
+                            crate::content_override::vulkan_shape(&data, index, input.id, false)
+                                .map_err(|message| {
+                                    Error::Replay(lampas_replay::Error::InvalidOverride(message))
+                                })?;
+                        crate::content_override::resolve_content(
+                            input,
+                            base.as_deref(),
+                            &shape,
+                            &format!("--content {}", input.id.raw()),
+                        )
+                        .map_err(|message| {
+                            Error::Replay(lampas_replay::Error::InvalidOverride(message))
+                        })?
+                    } else {
+                        input.bytes.clone()
+                    };
+                    overrides.insert_content(input.id, bytes)?;
+                }
+                for input in &edit_inputs {
+                    let bytes = if input.needs_shape() {
+                        let (shape, base) =
+                            crate::content_override::vulkan_shape(&data, index, input.id, true)
+                                .map_err(|message| {
+                                    Error::Replay(lampas_replay::Error::InvalidOverride(message))
+                                })?;
+                        crate::content_override::resolve_edit(
+                            input,
+                            base.as_deref(),
+                            &shape,
+                            &format!("--edit event {} resource {}", input.event, input.id.raw()),
+                        )
+                        .map_err(|message| {
+                            Error::Replay(lampas_replay::Error::InvalidOverride(message))
+                        })?
+                    } else {
+                        input.bytes.clone()
+                    };
+                    overrides.insert_edit(input.event, input.id, bytes)?;
+                }
+            }
             let plans: Vec<lampas_replay::DevicePlan> = (0..data.devices.len())
                 .map(|device_index| lampas_replay::DevicePlan::of(&data, device_index))
                 .collect::<Result<_, _>>()?;
+            let requirements = lampas_replay::Requirements {
+                logic_op: state_override.logic_op.is_some(),
+                depth_bounds: state_override.depth_bounds.is_some()
+                    && state_override.depth_test != Some(false),
+                rasterizer_discard: state_override.rasterizer_discard.is_some(),
+                ..Default::default()
+            };
             let options = lampas_replay::Options {
                 compare: !no_compare,
                 validate,
@@ -391,19 +455,19 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 std::thread::scope(|scope| -> Result<lampas_replay::Federation, Error> {
                     let plans_ref = &plans;
                     let federation_thread = scope.spawn(|| {
-                        lampas_replay::Federation::create_planned(
-                            plans_ref,
-                            validate,
-                            Default::default(),
-                        )
+                        lampas_replay::Federation::create_planned(plans_ref, validate, requirements)
                     });
-                    let attach_result = data.attach_content(&capture, |frame, id, stage| {
-                        frame == index
-                            && match stage {
-                                ContentStage::Start => true,
-                                ContentStage::End => !no_compare || id == readback,
-                            }
-                    });
+                    let attach_result = if has_override_inputs {
+                        Ok(())
+                    } else {
+                        data.attach_content(&capture, |frame, id, stage| {
+                            frame == index
+                                && match stage {
+                                    ContentStage::Start => true,
+                                    ContentStage::End => !no_compare || id == readback,
+                                }
+                        })
+                    };
                     let federation_result = federation_thread
                         .join()
                         .expect("lampas federation creation thread must not panic");
@@ -818,56 +882,6 @@ pub(crate) fn parse_target_file(
     Ok((target.to_owned(), std::path::PathBuf::from(path)))
 }
 
-pub(crate) fn parse_edit_spec(
-    spec: &str,
-) -> Result<(u32, lampas_core::ObjectId, std::path::PathBuf), Error> {
-    parse_edit_file(spec)
-        .map_err(|message| Error::Replay(lampas_replay::Error::InvalidOverride(message)))
-}
-
-pub(crate) fn parse_edit_file(
-    spec: &str,
-) -> Result<(u32, lampas_core::ObjectId, std::path::PathBuf), String> {
-    let (prefix, path) = spec
-        .split_once('=')
-        .ok_or_else(|| format!("--edit expects EVENT:ID=FILE, got {spec:?}"))?;
-    let (event, id) = prefix
-        .split_once(':')
-        .ok_or_else(|| format!("--edit expects EVENT:ID=FILE, got {spec:?}"))?;
-    let event = event
-        .parse::<u32>()
-        .map_err(|_| format!("--edit event {event:?} is not a number"))?;
-    let id = id
-        .parse::<u32>()
-        .map_err(|_| format!("--edit object id {id:?} is not a number"))?;
-    if path.is_empty() {
-        return Err(format!(
-            "--edit override for event {event} resource {id} has no file path"
-        ));
-    }
-    Ok((
-        event,
-        lampas_core::ObjectId::from_raw(id),
-        std::path::PathBuf::from(path),
-    ))
-}
-
-pub(crate) fn parse_content_files(
-    contents: &[String],
-) -> Result<Vec<(lampas_core::ObjectId, Vec<u8>)>, Error> {
-    let mut parsed = std::collections::BTreeMap::new();
-    for spec in contents {
-        let (id, path) = parse_override_spec("--content", spec)?;
-        let bytes = std::fs::read(&path)?;
-        if parsed.insert(id, bytes).is_some() {
-            return Err(Error::Replay(lampas_replay::Error::InvalidOverride(
-                format!("resource {} content is replaced more than once", id.raw()),
-            )));
-        }
-    }
-    Ok(parsed.into_iter().collect())
-}
-
 pub(crate) fn parse_state_overrides(
     specs: &[String],
 ) -> Result<lampas_model::StateOverride, String> {
@@ -878,11 +892,7 @@ pub(crate) fn parse_state_overrides(
     Ok(state)
 }
 
-fn parse_overrides(
-    shaders: &[String],
-    contents: &[String],
-    edits: &[String],
-) -> Result<lampas_replay::Overrides, Error> {
+fn parse_shader_overrides(shaders: &[String]) -> Result<lampas_replay::Overrides, Error> {
     let mut overrides = lampas_replay::Overrides::default();
     for spec in shaders {
         let (id, path) = parse_override_spec("--shader", spec)?;
@@ -910,14 +920,6 @@ fn parse_overrides(
             .map(|chunk| u32::from_le_bytes(*chunk))
             .collect();
         overrides.insert_shader(id, words)?;
-    }
-    for (id, bytes) in parse_content_files(contents)? {
-        overrides.insert_content(id, bytes)?;
-    }
-    for spec in edits {
-        let (event, id, path) = parse_edit_spec(spec)?;
-        let bytes = std::fs::read(&path)?;
-        overrides.insert_edit(event, id, bytes)?;
     }
     Ok(overrides)
 }

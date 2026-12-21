@@ -8,6 +8,7 @@ pub mod eac;
 pub mod encode;
 pub mod error;
 pub mod format;
+pub mod import;
 pub mod pixel;
 pub mod pvrtc;
 pub mod recombine;
@@ -28,6 +29,10 @@ pub use dds::encode_dds;
 pub use encode::{encode_exr, encode_png};
 pub use error::{Error, Result};
 pub use format::{Channel, NumericClass, NumericKind, PixelFormat, Role};
+pub use import::{
+    ContentFileKind, ImportedImage, ImportedSurface, TargetSurface, apply_image_import,
+    decode_content_image, encode_surface,
+};
 pub use pixel::{
     AspectLayout, BlockSize, ImageAspect, PlaneLayout, SubresourceGeometry, mip_extent,
     mip_extent_dimension,

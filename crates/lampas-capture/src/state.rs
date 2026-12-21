@@ -9,12 +9,12 @@ use lampas_format::{ChunkSpool, LiveWriter, SectionKind, SpoolTarget};
 use lampas_image::{ClearValue, PixelFormat};
 use lampas_model::Record;
 use lampas_model::vulkan::{
-    AccelerationStructureBuild, Acquire, ClusterBuild, CustomBorderColorEvent,
+    AccelerationStructureBuild, Acquire, ClusterBuild, CustomBorderColorEvent, CustomBorderColorOp,
     DescriptorBindingContent, DescriptorContent, DescriptorCounts, DescriptorKind, DeviceInfo,
     HostDescriptorWrite, LinearImageMemory, MemoryBinding, MemoryHeap, MemoryType, Object,
     PartitionedBuild, PhysicalDeviceInfo, QueryCalibration, QueryClock, QueryOrigin, QueryResult,
-    QueueFamilyInfo, QueueInfo, RecordingBegin, ResourceDescriptor, SubresourceLayouts,
-    SubresourceMemory, SubresourceRange,
+    QueueFamilyInfo, QueueInfo, ResourceDescriptor, SubresourceLayouts, SubresourceMemory,
+    SubresourceRange,
 };
 
 struct ImageAspectSet {
@@ -1180,9 +1180,6 @@ pub fn collect_heap_targets(
 
 pub struct RecordingBuffer {
     pub recording: u32,
-    pub id: ObjectId,
-    pub level: u32,
-    pub begin: RecordingBegin,
     pub stream: ChunkSpool,
     pub block: lampas_model::CommandBlockEncoder,
     pub sink: crate::blockpipe::BlockSink,
@@ -1663,9 +1660,16 @@ pub struct HostDescriptorRecord {
     pub resource: ResourceDescriptor,
 }
 
+#[derive(Clone)]
+pub struct HostDescriptorSamplerRecord {
+    pub size: u64,
+    pub sampler: lampas_model::vulkan::Sampler,
+}
+
 #[derive(Default)]
 pub struct HostDescriptorTable {
     records: BTreeMap<(ObjectId, u64), HostDescriptorRecord>,
+    samplers: BTreeMap<(ObjectId, u64), HostDescriptorSamplerRecord>,
     spans: BTreeMap<ObjectId, Vec<(u64, u64)>>,
 }
 
@@ -1692,6 +1696,19 @@ impl HostDescriptorTable {
             for key in stale {
                 self.records.remove(&key);
             }
+            let stale: Vec<(ObjectId, u64)> = self
+                .samplers
+                .range((range.memory, 0)..(range.memory, end))
+                .filter(|((memory, offset), record)| {
+                    *memory == range.memory
+                        && *offset < end
+                        && offset.saturating_add(record.size.max(1)) > start
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            for key in stale {
+                self.samplers.remove(&key);
+            }
         }
         for (resource, range) in write.resources.iter().zip(write.ranges.iter()) {
             self.records.insert(
@@ -1702,6 +1719,49 @@ impl HostDescriptorTable {
                 },
             );
         }
+        for (sampler, range) in write.samplers.iter().zip(write.ranges.iter()) {
+            self.samplers.insert(
+                (range.memory, range.offset),
+                HostDescriptorSamplerRecord {
+                    size: range.size,
+                    sampler: sampler.clone(),
+                },
+            );
+        }
+    }
+
+    pub fn baseline_writes(&self) -> Vec<HostDescriptorWrite> {
+        let mut writes = Vec::with_capacity(self.records.len() + self.samplers.len());
+        let mut sequence = 0u64;
+        for (&(memory, offset), record) in &self.records {
+            writes.push(HostDescriptorWrite {
+                sequence,
+                frame_index: 0,
+                resources: vec![record.resource.clone()],
+                samplers: Vec::new(),
+                ranges: vec![lampas_model::vulkan::HostDescriptorRange {
+                    memory,
+                    offset,
+                    size: record.size,
+                }],
+            });
+            sequence = sequence.saturating_add(1);
+        }
+        for (&(memory, offset), record) in &self.samplers {
+            writes.push(HostDescriptorWrite {
+                sequence,
+                frame_index: 0,
+                resources: Vec::new(),
+                samplers: vec![record.sampler.clone()],
+                ranges: vec![lampas_model::vulkan::HostDescriptorRange {
+                    memory,
+                    offset,
+                    size: record.size,
+                }],
+            });
+            sequence = sequence.saturating_add(1);
+        }
+        writes
     }
 
     pub fn spans_of(&self, memory: ObjectId) -> Vec<(u64, u64)> {
@@ -1710,6 +1770,8 @@ impl HostDescriptorTable {
 
     pub fn remove_memory(&mut self, memory: ObjectId) {
         self.records
+            .retain(|(candidate, _), _| *candidate != memory);
+        self.samplers
             .retain(|(candidate, _), _| *candidate != memory);
         self.spans.remove(&memory);
     }
@@ -1985,6 +2047,8 @@ pub struct Tables {
     pub diagnostic_frame: std::sync::atomic::AtomicU32,
     pub content: Mutex<Option<Arc<LiveWriter>>>,
     pub object_spools: [Mutex<lampas_format::ChunkSpool>; OBJECT_SPOOL_SHARDS],
+    pub event_spools: [Mutex<lampas_format::ChunkSpool>; OBJECT_SPOOL_SHARDS],
+    pub border_colors: Mutex<BTreeMap<(u32, u32), lampas_model::vulkan::SamplerCustomBorderColor>>,
     pub swapchains: RwLock<HashMap<usize, (SwapchainTemplate, Vec<ObjectId>)>>,
     pub linear_memory: RwLock<HashMap<ObjectId, Arc<lampas_model::vulkan::LinearImageMemory>>>,
     pub format_caches: RwLock<FormatCaches>,
@@ -2044,6 +2108,8 @@ impl Tables {
             ))
         });
         let object_spools =
+            std::array::from_fn(|_| Mutex::new(lampas_format::ChunkSpool::new(&spool)));
+        let event_spools =
             std::array::from_fn(|_| Mutex::new(lampas_format::ChunkSpool::new(&spool)));
         Self {
             spool,
@@ -2110,6 +2176,8 @@ impl Tables {
             pending_diagnostics: Mutex::new(Vec::new()),
             diagnostic_frame: std::sync::atomic::AtomicU32::new(0),
             object_spools,
+            event_spools,
+            border_colors: Mutex::new(BTreeMap::new()),
             swapchains: RwLock::new(HashMap::new()),
             linear_memory: RwLock::new(HashMap::new()),
             format_caches: RwLock::new(FormatCaches::default()),
@@ -2221,7 +2289,12 @@ impl Tables {
         let payload = record.encode().map_err(record_error)?;
         let encoded =
             lampas_format::ChunkSpool::encode(record.chunk_id(), record.category(), &payload)?;
-        let shard = &self.object_spools[object.raw() as usize % OBJECT_SPOOL_SHARDS];
+        let shards = if record_is_persistent(&record) {
+            &self.object_spools
+        } else {
+            &self.event_spools
+        };
+        let shard = &shards[object.raw() as usize % OBJECT_SPOOL_SHARDS];
         let mut spool = shard
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2242,11 +2315,22 @@ impl Tables {
         }
     }
 
+    pub fn push_setup_record(&self, record: Record) {
+        if let Err(error) = self.append_meta_record(record) {
+            eprintln!("w capture setup record could not be stored: {error}");
+        }
+    }
+
     fn append_meta_record(&self, record: Record) -> Result<(), lampas_format::Error> {
         let payload = record.encode().map_err(record_error)?;
         let encoded =
             lampas_format::ChunkSpool::encode(record.chunk_id(), record.category(), &payload)?;
-        let mut spool = self.object_spools[0]
+        let shards = if record_is_persistent(&record) {
+            &self.object_spools
+        } else {
+            &self.event_spools
+        };
+        let mut spool = shards[0]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for unit in encoded {
@@ -2262,23 +2346,118 @@ impl Tables {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *spool = lampas_format::ChunkSpool::new(&self.spool);
         }
+        for shard in &self.event_spools {
+            let mut spool = shard
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *spool = lampas_format::ChunkSpool::new(&self.spool);
+        }
     }
 
-    pub fn merge_object_spools(&self) -> Result<lampas_format::ChunkSpool, lampas_format::Error> {
+    pub fn snapshot_object_spools(
+        &self,
+    ) -> Result<lampas_format::ChunkSpool, lampas_format::Error> {
         let mut merged = lampas_format::ChunkSpool::new(&self.spool);
         for shard in &self.object_spools {
+            let spool = shard
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if spool.is_empty() && !spool.is_faulted() {
+                continue;
+            }
+            let copy = spool.duplicate()?;
+            drop(spool);
+            merged.merge(copy)?;
+        }
+        for shard in &self.event_spools {
             let mut spool = shard
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if spool.is_empty() && !spool.is_faulted() {
                 continue;
             }
-            let source =
-                std::mem::replace(&mut *spool, lampas_format::ChunkSpool::new(&self.spool));
+            let taken = std::mem::replace(&mut *spool, lampas_format::ChunkSpool::new(&self.spool));
             drop(spool);
-            merged.merge(source)?;
+            merged.merge(taken)?;
         }
         Ok(merged)
+    }
+
+    pub fn reset_capture_counters(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.device_lost_recorded.store(false, Relaxed);
+        self.overhead_record_commands.store(0, Relaxed);
+        self.overhead_record_nanos.store(0, Relaxed);
+        self.copy_bytes.store(0, Relaxed);
+        self.copy_bytes_full.store(0, Relaxed);
+        self.copy_buffer_bytes.store(0, Relaxed);
+        self.copy_buffer_full.store(0, Relaxed);
+        self.copy_memory_bytes.store(0, Relaxed);
+        self.copy_memory_full.store(0, Relaxed);
+        self.copy_image_bytes.store(0, Relaxed);
+        self.copy_image_full.store(0, Relaxed);
+        self.stitch_bytes.store(0, Relaxed);
+        self.overhead_drain_nanos.store(0, Relaxed);
+        self.overhead_gate_nanos.store(0, Relaxed);
+        self.overhead_join_nanos.store(0, Relaxed);
+        self.overhead_finalize_nanos.store(0, Relaxed);
+        self.queue_sequence.store(0, Relaxed);
+    }
+
+    pub fn clear_capture_messages(&self) {
+        {
+            let mut warnings = self
+                .warnings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            warnings.0.clear();
+            warnings.1.clear();
+        }
+        {
+            let mut blockers = self
+                .blockers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            blockers.0.clear();
+            blockers.1.clear();
+        }
+        self.pending_diagnostics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.diagnostic_frame
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn host_descriptor_baseline(&self) -> Vec<lampas_model::vulkan::HostDescriptorWrite> {
+        self.host_descriptors
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .baseline_writes()
+    }
+
+    pub fn border_color_baseline(&self) -> Vec<lampas_model::vulkan::CustomBorderColorEvent> {
+        let colors = self
+            .border_colors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        colors
+            .iter()
+            .enumerate()
+            .map(|(sequence, (&(device, index), &color))| {
+                lampas_model::vulkan::CustomBorderColorEvent {
+                    sequence: sequence as u64,
+                    frame_index: 0,
+                    device,
+                    op: lampas_model::vulkan::CustomBorderColorOp::Register { index, color },
+                }
+            })
+            .collect()
+    }
+
+    pub fn activate_capture(&self) {
+        self.capture_phase
+            .store(CAPTURE_ACTIVE, std::sync::atomic::Ordering::Release);
     }
 
     pub fn push_warning(&self, message: String) {
@@ -2641,6 +2820,43 @@ pub fn tables() -> &'static Tables {
             Tables::new(spool, request)
         }
     })
+}
+
+fn record_is_persistent(record: &Record) -> bool {
+    matches!(
+        record,
+        Record::CaptureInfo(_)
+            | Record::CaptureEnvironment(_)
+            | Record::Instance(_)
+            | Record::PhysicalDevice(_)
+            | Record::DriverState(_)
+            | Record::Device(_)
+            | Record::Queue(_)
+            | Record::ObjectCreated { .. }
+            | Record::ObjectDestroyed(_)
+            | Record::ObjectNamed { .. }
+            | Record::ObjectMemory { .. }
+            | Record::BufferAddress { .. }
+            | Record::ImageViewHandle(_)
+            | Record::ImageViewAddress(_)
+            | Record::CombinedImageSamplerIndex(_)
+            | Record::InternalHandle(_)
+            | Record::DescriptorSetSnapshot { .. }
+            | Record::DescriptorBufferSet { .. }
+            | Record::ImageLayout(_)
+            | Record::LinearImageMemory(_)
+            | Record::SparseImageMemory(_)
+            | Record::SparseBufferMemory(_)
+            | Record::SemaphoreExternal(_)
+            | Record::ShaderGroupHandles { .. }
+            | Record::AccelerationStructureBuilds { .. }
+            | Record::MicromapBuilds { .. }
+            | Record::Indirect2Layout { .. }
+            | Record::IndirectAccelerationLayout { .. }
+            | Record::CallStack { .. }
+            | Record::ResourceStack { .. }
+            | Record::CommandStack { .. }
+    )
 }
 
 fn record_object_key(record: &Record) -> Option<ObjectId> {
@@ -3570,6 +3786,20 @@ pub fn record_custom_border_color(mut event: CustomBorderColorEvent) {
     }
     event.sequence = layer.next_sequence();
     event.frame_index = layer.frame_index;
+    {
+        let mut colors = tables()
+            .border_colors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match event.op {
+            CustomBorderColorOp::Register { index, color } => {
+                colors.insert((event.device, index), color);
+            }
+            CustomBorderColorOp::Unregister { index } => {
+                colors.remove(&(event.device, index));
+            }
+        }
+    }
     tables().push_meta_record(Record::HostBorderColor(event));
 }
 
@@ -4757,7 +4987,6 @@ impl Layer {
         for id in ids {
             self.write_object(id);
         }
-        tables().pending_write().clear();
     }
 
     fn push(&mut self, record: Record) {
@@ -5202,6 +5431,7 @@ pub fn clear_host_descriptor_resources() {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     descriptors.records.clear();
+    descriptors.samplers.clear();
     descriptors.spans.clear();
 }
 
@@ -6320,10 +6550,11 @@ pub fn complete_capture() {
         let mut domain = crate::readback::readback();
         domain.join_content();
         account_join(started.elapsed());
+        let counters = domain.counters();
         domain.release();
-        domain.counters()
+        counters
     };
-    layer().complete(counters);
+    let pending = layer().complete(counters);
     if std::env::var_os("LAMPAS_WRITER_STATS").is_some() {
         for memory in crate::writerproof::memories() {
             eprintln!("{}", crate::writerproof::memory_summary(memory));
@@ -6335,6 +6566,18 @@ pub fn complete_capture() {
     crate::writerproof::reset();
     for data in tables().registry_read().devices.values() {
         data.sync.reset();
+    }
+    tables().reset_capture_counters();
+    if pending.is_some() {
+        layer().activate_capture();
+    }
+    if let Some((id, outcome)) = pending
+        && let Some(control) = lampas_control::global()
+    {
+        match outcome {
+            Ok(path) => control.finish(id, Ok(path)),
+            Err(message) => control.finish(id, Err(message)),
+        }
     }
 }
 
@@ -6366,67 +6609,80 @@ pub fn take_relay_semaphores(device: usize) -> Vec<usize> {
     taken
 }
 
+impl Layer {
+    pub fn snapshot_recordings(&self) -> Result<ChunkSpool, lampas_format::Error> {
+        let target = tables().spool.clone();
+        let mut spool = ChunkSpool::new(&target);
+        let mut runs = Vec::new();
+        {
+            let recordings = tables().recordings_read();
+            let mut ordered: Vec<(u32, Arc<Mutex<RecordingBuffer>>)> = recordings
+                .iter()
+                .map(|(id, entry)| (*id, Arc::clone(entry)))
+                .collect();
+            ordered.sort_by_key(|(id, _)| *id);
+            for (id, entry) in ordered {
+                let mut buffer = lock_recording(&entry);
+                buffer.seal();
+                buffer.flush_blocks();
+                let offset = spool.len();
+                let copy = buffer.stream.duplicate()?;
+                spool.merge(copy)?;
+                runs.push(lampas_model::CommandRun {
+                    recording: id,
+                    offset,
+                    commands: buffer.commands,
+                });
+            }
+        }
+        let payload = Record::CommandIndex { runs }
+            .encode()
+            .map_err(record_error)?;
+        spool.push(
+            lampas_format::ids::COMMAND_INDEX,
+            lampas_format::Category::Command,
+            &payload,
+        )?;
+        Ok(spool)
+    }
+}
+
 pub fn detach_capture(
     layer: &mut Layer,
 ) -> Result<Option<crate::io::CapturePayload>, lampas_format::Error> {
     let Some(path) = layer.request.as_ref().map(|request| request.path.clone()) else {
-        layer.release_capture_state();
+        layer.rearm_session();
         return Ok(None);
     };
-    let recordings: Vec<RecordingBuffer> = {
-        let entries: Vec<Arc<Mutex<RecordingBuffer>>> =
-            tables().recordings_write().values().cloned().collect();
-        entries
-            .iter()
-            .map(|entry| {
-                let mut buffer = crate::state::lock_recording(entry);
-                let recording = buffer.recording;
-                let stream =
-                    std::mem::replace(&mut buffer.stream, ChunkSpool::new(&tables().spool));
-                let block = std::mem::replace(
-                    &mut buffer.block,
-                    lampas_model::CommandBlockEncoder::new(recording),
-                );
-                RecordingBuffer {
-                    recording,
-                    id: buffer.id,
-                    level: buffer.level,
-                    begin: buffer.begin.clone(),
-                    stream,
-                    block,
-                    sink: buffer.sink.clone(),
-                    commands: buffer.commands,
-                    state: RecordingState::new(ColorState::Absent),
-                    submitted: buffer.submitted,
-                    superseded: buffer.superseded,
-                    referenced: buffer.referenced,
-                    scan_cache: None,
-                    query_mirror: BTreeMap::new(),
-                }
-            })
-            .collect()
+    let recordings = match layer.snapshot_recordings() {
+        Ok(spool) => spool,
+        Err(error) => {
+            tables().abort_content();
+            layer.rearm_session();
+            return Err(error);
+        }
     };
-    let objects = match tables().merge_object_spools() {
+    let objects = match tables().snapshot_object_spools() {
         Ok(objects) => objects,
         Err(error) => {
             tables().abort_content();
-            layer.release_capture_state();
+            layer.rearm_session();
             return Err(error);
         }
     };
     let Some(content) = tables().take_content() else {
-        layer.release_capture_state();
+        layer.rearm_session();
         return Ok(None);
     };
+    let frames = std::mem::replace(&mut layer.frames, ChunkSpool::new(&layer.spool));
     let payload = crate::io::CapturePayload {
         path,
-        spool: layer.spool.clone(),
         content,
         objects,
         recordings,
-        frames: std::mem::replace(&mut layer.frames, ChunkSpool::new(&layer.spool)),
+        frames,
     };
-    layer.release_capture_state();
+    layer.rearm_session();
     Ok(Some(payload))
 }
 

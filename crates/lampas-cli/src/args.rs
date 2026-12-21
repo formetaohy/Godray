@@ -548,6 +548,11 @@ pub(crate) enum Command {
         )]
         program: Vec<OsString>,
     },
+    #[command(about = "Re-arm a captured running target for another capture")]
+    Arm {
+        #[arg(long, help = "Target name; defaults to the only running target")]
+        target: Option<String>,
+    },
     #[command(about = "Trigger a running target to capture its next presented frames")]
     Capture {
         #[arg(long, help = "Target name; defaults to the only running target")]
@@ -1091,19 +1096,19 @@ pub(crate) enum Command {
         #[arg(
             long,
             value_name = "ID=FILE",
-            help = "Replace start content with a raw file of the same size: ID=FILE; repeatable"
+            help = "Replace start content with a raw, PNG, EXR or DDS file; raw files accept @OFFSET or @START..END patches: ID=FILE[@PATCH]; repeatable"
         )]
         content: Vec<String>,
         #[arg(
             long,
             value_name = "EVENT:ID=FILE",
-            help = "Inject raw content before an event: EVENT:ID=FILE; repeatable"
+            help = "Inject content before an event; raw files accept @OFFSET or @START..END patches: EVENT:ID=FILE[@PATCH]; repeatable"
         )]
         edit: Vec<String>,
         #[arg(
             long,
             value_name = "STATE=VALUE",
-            help = "Override pipeline state as KEY=VALUE; repeatable: cull, front-face, fill-mode, depth-test, depth-write, depth-compare, depth-bias, viewport, scissor, stencil-*, blend*, alpha-to-coverage, sample-mask, write-mask[SLOT]"
+            help = "Override pipeline state as KEY=VALUE; repeatable: cull, front-face, fill-mode, topology, rasterizer-discard, depth-test, depth-write, depth-compare, depth-bias, depth-bounds, viewport, scissor, stencil-*, blend*, logic-op, alpha-to-coverage, sample-mask, write-mask[SLOT]"
         )]
         state: Vec<String>,
         #[command(flatten)]

@@ -75,7 +75,7 @@ fn wait_until(mut condition: impl FnMut() -> bool) {
 }
 
 #[test]
-fn capture_trigger_claims_request_writes_result_and_rejects_second_capture() {
+fn capture_trigger_claims_request_writes_result_and_rearms_after_capture() {
     let directory = TempDir::new("handshake");
     let registry = directory.path().join("targets");
     let target = lampas_control::target_directory(&registry, "app");
@@ -159,6 +159,60 @@ fn capture_trigger_claims_request_writes_result_and_rejects_second_capture() {
         "{}",
         text(&second.stderr)
     );
+
+    let armed = lampas(&registry, &["arm", "--target", "app"]);
+    assert!(armed.status.success(), "{}", text(&armed.stderr));
+    assert_eq!(text(&armed.stdout), "arm app\n");
+    assert_eq!(lampas_control::read_status(&target), TargetState::Armed);
+    assert_eq!(
+        lampas(&registry, &["arm", "--target", "app"]).status.code(),
+        Some(1)
+    );
+
+    let again = lampas(
+        &registry,
+        &[
+            "capture",
+            "--target",
+            "app",
+            "--out",
+            out.to_str().unwrap(),
+            "--timeout",
+            "5",
+        ],
+    );
+    assert_eq!(again.status.code(), Some(1));
+    assert!(
+        text(&again.stderr).contains("exists:"),
+        "{}",
+        text(&again.stderr)
+    );
+    let other = directory.path().join("later.lcap");
+    let child = Command::new(env!("CARGO_BIN_EXE_lampas"))
+        .args([
+            "capture",
+            "--target",
+            "app",
+            "--out",
+            other.to_str().unwrap(),
+            "--timeout",
+            "5",
+        ])
+        .env("LAMPAS_TARGET_DIR", &registry)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until(|| controller.has_pending());
+    let trigger = controller.try_claim().expect("second trigger must claim");
+    assert_eq!(trigger.path, other);
+    assert_eq!(lampas_control::read_status(&target), TargetState::Capturing);
+    write_capture(&trigger.path);
+    controller.finish(trigger.id, Ok(trigger.path.clone()));
+    let captured = child.wait_with_output().unwrap();
+    assert!(captured.status.success(), "{}", text(&captured.stderr));
+    assert!(text(&captured.stdout).contains(&format!("capture {}", other.display())));
+    assert_eq!(lampas_control::read_status(&target), TargetState::Captured);
 }
 
 #[test]

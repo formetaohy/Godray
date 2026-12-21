@@ -4260,12 +4260,18 @@ impl Scene {
                         );
                     }
                 }
-                md::Command::SetPrimitiveTopology(topology) => unsafe {
-                    (vtable.IASetPrimitiveTopology)(
-                        context_raw,
-                        D3D_PRIMITIVE_TOPOLOGY(*topology as i32),
-                    );
-                },
+                md::Command::SetPrimitiveTopology(topology) => {
+                    let topology = self
+                        .state_override
+                        .topology
+                        .map_or(*topology, |topology| topology.direct3d());
+                    unsafe {
+                        (vtable.IASetPrimitiveTopology)(
+                            context_raw,
+                            D3D_PRIMITIVE_TOPOLOGY(topology as i32),
+                        );
+                    }
+                }
                 md::Command::SetShader {
                     stage,
                     shader,
@@ -5200,6 +5206,14 @@ impl Scene {
                 }
                 md::Command::ClearState => {
                     unsafe { (vtable.ClearState)(context_raw) };
+                    if let Some(topology) = self.state_override.topology {
+                        unsafe {
+                            (vtable.IASetPrimitiveTopology)(
+                                context_raw,
+                                D3D_PRIMITIVE_TOPOLOGY(topology.direct3d() as i32),
+                            );
+                        }
+                    }
                     if let Some(handle) = self.override_rasterizer.as_ref() {
                         unsafe { (vtable.RSSetState)(context_raw, state_handle_raw(handle)) };
                     }

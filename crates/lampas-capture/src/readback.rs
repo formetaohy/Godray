@@ -503,6 +503,12 @@ impl Domain {
         }
         drop(registry);
         self.executor = None;
+        self.issued_sequence = 0;
+        self.content_sequence = 0;
+        self.discarded.clear();
+        self.content_snapshots = 0;
+        self.readback_bytes = 0;
+        self.content_nanos = 0;
     }
 }
 

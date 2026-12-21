@@ -237,6 +237,35 @@ impl ChunkSpool {
         Self::new(&self.target)
     }
 
+    pub fn duplicate(&self) -> Result<Self, Error> {
+        self.ensure_healthy()?;
+        let mut copy = Self::new(&self.target);
+        for part in &self.parts {
+            match part {
+                Part::Bytes(bytes) => copy.parts.push(Part::Bytes(bytes.clone())),
+                Part::File { path, len } => {
+                    let destination = copy.target.reserve();
+                    copy.charge(*len)?;
+                    if let Err(error) = std::fs::copy(path, &destination) {
+                        let _ = std::fs::remove_file(&destination);
+                        copy.refund(*len);
+                        return Err(copy.fault(error.into()));
+                    }
+                    copy.parts.push(Part::File {
+                        path: destination,
+                        len: *len,
+                    });
+                }
+            }
+        }
+        copy.open = self.open.clone();
+        copy.chunks = self.chunks;
+        copy.stats = self.stats;
+        copy.dedup_entries = self.dedup_entries.clone();
+        copy.dedup_seen = self.dedup_seen.clone();
+        Ok(copy)
+    }
+
     pub fn target(&self) -> &SpoolTarget {
         &self.target
     }

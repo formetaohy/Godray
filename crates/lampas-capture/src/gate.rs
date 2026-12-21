@@ -34,6 +34,14 @@ impl Gate {
         self.lock().closed = true;
     }
 
+    pub fn open(&self) {
+        let mut state = self.lock();
+        state.closed = false;
+        if state.active == 0 {
+            self.idle.notify_all();
+        }
+    }
+
     pub fn wait_idle(&self) {
         let mut state = self.lock();
         while state.active != 0 {

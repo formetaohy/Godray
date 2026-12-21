@@ -1804,6 +1804,14 @@ struct Replay {
 }
 
 impl Replay {
+    fn draw_primitive(&self, recorded: u32) -> MTLPrimitiveType {
+        MTLPrimitiveType(
+            self.state_override
+                .topology
+                .map_or(recorded, |topology| topology.metal()) as usize,
+        )
+    }
+
     fn create(capture: &file::Capture, frame: u32) -> Result<Self, file::Error> {
         Self::create_with_logging(
             capture,
@@ -7225,7 +7233,7 @@ impl Replay {
                 }
                 unsafe {
                     command.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                        MTLPrimitiveType(draw.primitive_type as usize),
+                        self.draw_primitive(draw.primitive_type),
                         draw.vertex_start as usize,
                         draw.vertex_count as usize,
                         draw.instance_count as usize,
@@ -7246,7 +7254,7 @@ impl Replay {
                 let buffer = self.buffer(buffer)?;
                 unsafe {
                     command.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
-                        MTLPrimitiveType(draw.primitive_type as usize),
+                        self.draw_primitive(draw.primitive_type),
                         draw.index_count as usize,
                         MTLIndexType(draw.index_type as usize),
                         buffer,
@@ -8651,7 +8659,7 @@ impl Replay {
             }
             (ReplayEncoder::Render(encoder), md::Command::DrawPrimitives(draw)) => unsafe {
                 encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                    MTLPrimitiveType(draw.primitive_type as usize),
+                    self.draw_primitive(draw.primitive_type),
                     draw.vertex_start as usize,
                     draw.vertex_count as usize,
                     draw.instance_count as usize,
@@ -8666,7 +8674,7 @@ impl Replay {
                 unsafe {
                     encoder
                             .drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
-                                MTLPrimitiveType(draw.primitive_type as usize),
+                                self.draw_primitive(draw.primitive_type),
                                 draw.index_count as usize,
                                 MTLIndexType(draw.index_type as usize),
                                 buffer,
@@ -8747,7 +8755,7 @@ impl Replay {
                 let buffer = self.buffer(*indirect_buffer)?;
                 unsafe {
                     encoder.drawPrimitives_indirectBuffer_indirectBufferOffset(
-                        MTLPrimitiveType(*primitive_type as usize),
+                        self.draw_primitive(*primitive_type),
                         buffer,
                         *indirect_buffer_offset as usize,
                     );
@@ -8772,7 +8780,7 @@ impl Replay {
                 unsafe {
                     encoder
                             .drawIndexedPrimitives_indexType_indexBuffer_indexBufferOffset_indirectBuffer_indirectBufferOffset(
-                                MTLPrimitiveType(*primitive_type as usize),
+                                self.draw_primitive(*primitive_type),
                                 MTLIndexType(*index_type as usize),
                                 index_buffer,
                                 *index_buffer_offset as usize,
@@ -10025,7 +10033,7 @@ impl Replay {
                 );
             },
             md::Command::DrawPrimitives(draw) => {
-                let primitive = MTLPrimitiveType(draw.primitive_type as usize);
+                let primitive = self.draw_primitive(draw.primitive_type);
                 let vertex_start = draw.vertex_start as usize;
                 let vertex_count = draw.vertex_count as usize;
                 let instance_count = draw.instance_count as usize;
@@ -10061,7 +10069,7 @@ impl Replay {
                     draw.index_buffer_offset,
                     draw.index_type,
                 )?;
-                let primitive = MTLPrimitiveType(draw.primitive_type as usize);
+                let primitive = self.draw_primitive(draw.primitive_type);
                 let index_count = draw.index_count as usize;
                 let index_type = MTLIndexType(draw.index_type as usize);
                 let instance_count = draw.instance_count as usize;
@@ -10106,10 +10114,8 @@ impl Replay {
             } => {
                 let address =
                     self.mtl4_indirect_address(*indirect_buffer, *indirect_buffer_offset)?;
-                encoder.drawPrimitives_indirectBuffer(
-                    MTLPrimitiveType(*primitive_type as usize),
-                    address,
-                );
+                encoder
+                    .drawPrimitives_indirectBuffer(self.draw_primitive(*primitive_type), address);
             }
             md::Command::DrawIndexedPrimitivesIndirect {
                 primitive_type,
@@ -10125,7 +10131,7 @@ impl Replay {
                     self.mtl4_indirect_address(*indirect_buffer, *indirect_buffer_offset)?;
                 unsafe {
                     encoder.drawIndexedPrimitives_indexType_indexBuffer_indexBufferLength_indirectBuffer(
-                        MTLPrimitiveType(*primitive_type as usize),
+                        self.draw_primitive(*primitive_type),
                         MTLIndexType(*index_type as usize),
                         index_address,
                         index_length,

@@ -305,16 +305,24 @@ impl Plan {
                     builder.arg(format!("{}={remote}", parsed.target_spec()));
                 }
                 for spec in content {
-                    let (id, path) = crate::parse_override_spec("--content", spec)?;
+                    let (id, path, patch) = crate::content_override::parse_content_spec(spec)
+                        .map_err(|message| {
+                            crate::Error::Replay(lampas_replay::Error::InvalidOverride(message))
+                        })?;
                     let remote = builder.input(&path);
+                    let suffix = patch.map_or_else(String::new, |patch| patch.suffix());
                     builder.arg("--content");
-                    builder.arg(format!("{}={remote}", id.raw()));
+                    builder.arg(format!("{}={remote}{suffix}", id.raw()));
                 }
                 for spec in edit {
-                    let (event, id, path) = crate::parse_edit_spec(spec)?;
+                    let (event, id, path, patch) =
+                        crate::content_override::parse_edit_spec_text(spec).map_err(|message| {
+                            crate::Error::Replay(lampas_replay::Error::InvalidOverride(message))
+                        })?;
                     let remote = builder.input(&path);
+                    let suffix = patch.map_or_else(String::new, |patch| patch.suffix());
                     builder.arg("--edit");
-                    builder.arg(format!("{event}:{}={remote}", id.raw()));
+                    builder.arg(format!("{event}:{}={remote}{suffix}", id.raw()));
                 }
             }
             crate::Command::Profile {

@@ -43,7 +43,7 @@ pub mod transfer;
 pub mod verify;
 pub mod video;
 
-pub use device::DevicePlan;
+pub use device::{DevicePlan, Requirements};
 pub use error::Error;
 pub use federation::Federation;
 pub use overrides::Overrides;

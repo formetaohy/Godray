@@ -287,6 +287,152 @@ impl BlendFactor {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrimitiveTopology {
+    PointList,
+    LineList,
+    LineStrip,
+    TriangleList,
+    TriangleStrip,
+}
+
+impl PrimitiveTopology {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::PointList => "point-list",
+            Self::LineList => "line-list",
+            Self::LineStrip => "line-strip",
+            Self::TriangleList => "triangle-list",
+            Self::TriangleStrip => "triangle-strip",
+        }
+    }
+
+    pub const fn vulkan(self) -> u32 {
+        match self {
+            Self::PointList => 0,
+            Self::LineList => 1,
+            Self::LineStrip => 2,
+            Self::TriangleList => 3,
+            Self::TriangleStrip => 4,
+        }
+    }
+
+    pub const fn direct3d(self) -> u32 {
+        self.vulkan() + 1
+    }
+
+    pub const fn direct3d_type(self) -> u32 {
+        match self {
+            Self::PointList => 1,
+            Self::LineList | Self::LineStrip => 2,
+            Self::TriangleList | Self::TriangleStrip => 3,
+        }
+    }
+
+    pub const fn metal(self) -> u32 {
+        match self {
+            Self::PointList => 0,
+            Self::LineList => 1,
+            Self::LineStrip => 2,
+            Self::TriangleList => 3,
+            Self::TriangleStrip => 4,
+        }
+    }
+
+    pub const fn metal_class(self) -> u32 {
+        match self {
+            Self::PointList => 1,
+            Self::LineList | Self::LineStrip => 2,
+            Self::TriangleList | Self::TriangleStrip => 3,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogicOp {
+    Clear,
+    Set,
+    Copy,
+    CopyInverted,
+    NoOp,
+    Invert,
+    And,
+    AndReverse,
+    AndInverted,
+    Xor,
+    Or,
+    Nor,
+    Equivalent,
+    OrReverse,
+    OrInverted,
+    Nand,
+}
+
+impl LogicOp {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Clear => "clear",
+            Self::Set => "set",
+            Self::Copy => "copy",
+            Self::CopyInverted => "copy-inverted",
+            Self::NoOp => "no-op",
+            Self::Invert => "invert",
+            Self::And => "and",
+            Self::AndReverse => "and-reverse",
+            Self::AndInverted => "and-inverted",
+            Self::Xor => "xor",
+            Self::Or => "or",
+            Self::Nor => "nor",
+            Self::Equivalent => "equivalent",
+            Self::OrReverse => "or-reverse",
+            Self::OrInverted => "or-inverted",
+            Self::Nand => "nand",
+        }
+    }
+
+    pub const fn vulkan(self) -> u32 {
+        match self {
+            Self::Clear => 0,
+            Self::And => 1,
+            Self::AndReverse => 2,
+            Self::Copy => 3,
+            Self::AndInverted => 4,
+            Self::NoOp => 5,
+            Self::Xor => 6,
+            Self::Or => 7,
+            Self::Nor => 8,
+            Self::Equivalent => 9,
+            Self::Invert => 10,
+            Self::OrReverse => 11,
+            Self::CopyInverted => 12,
+            Self::OrInverted => 13,
+            Self::Nand => 14,
+            Self::Set => 15,
+        }
+    }
+
+    pub const fn direct3d(self) -> u32 {
+        match self {
+            Self::Clear => 0,
+            Self::Set => 1,
+            Self::Copy => 2,
+            Self::CopyInverted => 3,
+            Self::NoOp => 4,
+            Self::Invert => 5,
+            Self::And => 6,
+            Self::Nand => 7,
+            Self::Or => 8,
+            Self::Nor => 9,
+            Self::Xor => 10,
+            Self::Equivalent => 11,
+            Self::AndReverse => 12,
+            Self::AndInverted => 13,
+            Self::OrReverse => 14,
+            Self::OrInverted => 15,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlendOp {
     Add,
     Subtract,
@@ -553,6 +699,10 @@ pub struct StateOverride {
     pub blend_src_alpha: SlotOverride<BlendFactor>,
     pub blend_dst_alpha: SlotOverride<BlendFactor>,
     pub blend_alpha_op: SlotOverride<BlendOp>,
+    pub topology: Option<PrimitiveTopology>,
+    pub logic_op: Option<LogicOp>,
+    pub depth_bounds: Option<[f32; 2]>,
+    pub rasterizer_discard: Option<bool>,
 }
 
 impl StateOverride {
@@ -583,6 +733,10 @@ impl StateOverride {
             && self.blend_src_alpha.is_empty()
             && self.blend_dst_alpha.is_empty()
             && self.blend_alpha_op.is_empty()
+            && self.topology.is_none()
+            && self.logic_op.is_none()
+            && self.depth_bounds.is_none()
+            && self.rasterizer_discard.is_none()
     }
 
     pub fn has_rasterizer_override(&self) -> bool {
@@ -613,6 +767,7 @@ impl StateOverride {
             || !self.blend_src_alpha.is_empty()
             || !self.blend_dst_alpha.is_empty()
             || !self.blend_alpha_op.is_empty()
+            || self.logic_op.is_some()
     }
 
     pub fn insert_spec(&mut self, spec: &str) -> Result<(), String> {
@@ -756,6 +911,26 @@ impl StateOverride {
                 let op = parse_blend_op(value)?;
                 self.blend_alpha_op.insert(key, slot, op)?;
             }
+            "topology" => {
+                reject_slot(key, slot)?;
+                let topology = parse_topology(value)?;
+                set_once(&mut self.topology, topology, "topology")?;
+            }
+            "logic-op" => {
+                reject_slot(key, slot)?;
+                let op = parse_logic_op(value)?;
+                set_once(&mut self.logic_op, op, "logic-op")?;
+            }
+            "depth-bounds" => {
+                reject_slot(key, slot)?;
+                let bounds = parse_depth_bounds(value)?;
+                set_once(&mut self.depth_bounds, bounds, "depth-bounds")?;
+            }
+            "rasterizer-discard" => {
+                reject_slot(key, slot)?;
+                let enabled = parse_toggle("rasterizer-discard", value)?;
+                set_once(&mut self.rasterizer_discard, enabled, "rasterizer-discard")?;
+            }
             _ => return Err(format!("unknown state override key {name:?}")),
         }
         Ok(())
@@ -790,8 +965,21 @@ impl StateOverride {
         if let Some(value) = self.fill_mode {
             lines.push(format!("fill-mode={}", value.name()));
         }
+        if let Some(value) = self.topology {
+            lines.push(format!("topology={}", value.name()));
+        }
+        if let Some(value) = self.rasterizer_discard {
+            lines.push(format!("rasterizer-discard={}", toggle_name(value)));
+        }
         if let Some(value) = self.depth_bias {
             lines.push(format!("depth-bias={}", value.summary()));
+        }
+        if let Some(value) = self.depth_bounds {
+            lines.push(format!(
+                "depth-bounds={},{}",
+                number(value[0]),
+                number(value[1])
+            ));
         }
         if let Some(value) = self.viewport {
             lines.push(format!("viewport={}", value.summary()));
@@ -865,6 +1053,9 @@ impl StateOverride {
             &self.blend_alpha_op,
             |value| value.name().to_owned(),
         );
+        if let Some(value) = self.logic_op {
+            lines.push(format!("logic-op={}", value.name()));
+        }
         lines
     }
 }
@@ -966,6 +1157,58 @@ fn parse_fill_mode(value: &str) -> Result<FillMode, String> {
             "state override fill-mode expects solid or wireframe, got {value:?}"
         )),
     }
+}
+
+fn parse_topology(value: &str) -> Result<PrimitiveTopology, String> {
+    match value {
+        "point-list" => Ok(PrimitiveTopology::PointList),
+        "line-list" => Ok(PrimitiveTopology::LineList),
+        "line-strip" => Ok(PrimitiveTopology::LineStrip),
+        "triangle-list" => Ok(PrimitiveTopology::TriangleList),
+        "triangle-strip" => Ok(PrimitiveTopology::TriangleStrip),
+        _ => Err(format!(
+            "state override topology expects point-list, line-list, line-strip, triangle-list or triangle-strip, got {value:?}"
+        )),
+    }
+}
+
+fn parse_logic_op(value: &str) -> Result<LogicOp, String> {
+    match value {
+        "clear" => Ok(LogicOp::Clear),
+        "set" => Ok(LogicOp::Set),
+        "copy" => Ok(LogicOp::Copy),
+        "copy-inverted" => Ok(LogicOp::CopyInverted),
+        "no-op" => Ok(LogicOp::NoOp),
+        "invert" => Ok(LogicOp::Invert),
+        "and" => Ok(LogicOp::And),
+        "and-reverse" => Ok(LogicOp::AndReverse),
+        "and-inverted" => Ok(LogicOp::AndInverted),
+        "xor" => Ok(LogicOp::Xor),
+        "or" => Ok(LogicOp::Or),
+        "nor" => Ok(LogicOp::Nor),
+        "equivalent" => Ok(LogicOp::Equivalent),
+        "or-reverse" => Ok(LogicOp::OrReverse),
+        "or-inverted" => Ok(LogicOp::OrInverted),
+        "nand" => Ok(LogicOp::Nand),
+        _ => Err(format!(
+            "state override logic-op expects clear, set, copy, copy-inverted, no-op, invert, and, and-reverse, and-inverted, xor, or, nor, equivalent, or-reverse, or-inverted or nand, got {value:?}"
+        )),
+    }
+}
+
+fn parse_depth_bounds(value: &str) -> Result<[f32; 2], String> {
+    let values = parse_floats("depth-bounds", value, 2)?;
+    if values[0] < 0.0 || values[1] > 1.0 {
+        return Err(format!(
+            "state override depth-bounds must lie between 0 and 1, got {value:?}"
+        ));
+    }
+    if values[0] > values[1] {
+        return Err(format!(
+            "state override depth-bounds minimum exceeds maximum, got {value:?}"
+        ));
+    }
+    Ok([values[0], values[1]])
 }
 
 fn parse_compare(name: &str, value: &str) -> Result<CompareOp, String> {

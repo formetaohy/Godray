@@ -665,6 +665,10 @@ fn execute_core_with(
             crate::device::Requirements {
                 probe_features: probe.is_some(),
                 profile_counters: options.profile_counters,
+                logic_op: options.state.logic_op.is_some(),
+                depth_bounds: options.state.depth_bounds.is_some()
+                    && options.state.depth_test != Some(false),
+                rasterizer_discard: options.state.rasterizer_discard.is_some(),
             },
         )?,
     };
@@ -1379,6 +1383,26 @@ struct TraceSbt {
 impl Replayer {
     fn realm(&self) -> &crate::realm::Realm {
         self.federation.realm(self.recording_realm)
+    }
+
+    fn apply_bound_pipeline_state_override(
+        &self,
+        buffer: vk::CommandBuffer,
+        bind_point: vk::PipelineBindPoint,
+    ) -> Result<(), Error> {
+        if bind_point != vk::PipelineBindPoint::GRAPHICS {
+            return Ok(());
+        }
+        let Some(discard) = self.state_override.rasterizer_discard else {
+            return Ok(());
+        };
+        let Some(set) = self.realm().optional.set_rasterizer_discard_enable else {
+            return Err(Error::UnsupportedCommand(
+                "dynamic rasterizer discard enable",
+            ));
+        };
+        unsafe { set(buffer, vk::Bool32::from(discard)) };
+        Ok(())
     }
 
     fn prepare_edits(
@@ -3146,6 +3170,7 @@ impl Replayer {
                         handle,
                     )
                 };
+                self.apply_bound_pipeline_state_override(buffer, vk::PipelineBindPoint::GRAPHICS)?;
                 self.variant = Some(VariantWindow {
                     bound: Some(pipeline),
                     ..variant
@@ -3169,6 +3194,7 @@ impl Replayer {
                     handle,
                 )
             };
+            self.apply_bound_pipeline_state_override(buffer, vk::PipelineBindPoint::GRAPHICS)?;
             self.variant = Some(VariantWindow {
                 bound: None,
                 ..variant
@@ -3251,6 +3277,10 @@ impl Replayer {
                         handle,
                     )
                 };
+                self.apply_bound_pipeline_state_override(
+                    buffer,
+                    vk::PipelineBindPoint::from_raw(bind_point as i32),
+                )?;
             }
             crate::instrument::ShaderProbeBinding::ShaderObjects(bindings) => {
                 if bindings.is_empty() {
@@ -3482,6 +3512,7 @@ impl Replayer {
                         .cmd_bind_pipeline(buffer, bind_point, handle);
                     bind(buffer, bind_point, handle, *group);
                 }
+                self.apply_bound_pipeline_state_override(buffer, bind_point)?;
             }
             Command::BindPipeline {
                 bind_point,
@@ -3579,6 +3610,10 @@ impl Replayer {
                         handle,
                     )
                 };
+                self.apply_bound_pipeline_state_override(
+                    buffer,
+                    vk::PipelineBindPoint::from_raw(*bind_point as i32),
+                )?;
             }
             Command::BindDescriptorSets {
                 bind_point,
@@ -8206,7 +8241,12 @@ impl Replayer {
                             reference,
                         ),
                     DynamicState::RasterizerDiscardEnable(value) => {
-                        device.cmd_set_rasterizer_discard_enable(buffer, value)
+                        let Some(set) = self.realm().optional.set_rasterizer_discard_enable else {
+                            return Err(Error::UnsupportedCommand(
+                                "dynamic rasterizer discard enable",
+                            ));
+                        };
+                        set(buffer, vk::Bool32::from(value));
                     }
                     DynamicState::BlendConstants(values) => {
                         device.cmd_set_blend_constants(buffer, &values)

@@ -2268,6 +2268,68 @@ fn finish_for_fault(guard: &mut State) -> Option<PendingWrite> {
     })
 }
 
+fn persistent_record(record: &md::Record) -> bool {
+    matches!(
+        record,
+        md::Record::CaptureInfo(_)
+            | md::Record::CaptureEnvironment(_)
+            | md::Record::Device(_)
+            | md::Record::Resource { .. }
+            | md::Record::RootSignature { .. }
+            | md::Record::Pipeline { .. }
+            | md::Record::DescriptorHeap { .. }
+            | md::Record::Queue { .. }
+            | md::Record::Fence { .. }
+            | md::Record::Heap { .. }
+            | md::Record::QueryHeap { .. }
+            | md::Record::CommandSignature { .. }
+            | md::Record::Swapchain { .. }
+            | md::Record::StateObject { .. }
+            | md::Record::StateObjectIdentifier(_)
+            | md::Record::BufferAddress { .. }
+            | md::Record::MetaCommand { .. }
+            | md::Record::ProtectedSession { .. }
+            | md::Record::ProtectedObject { .. }
+            | md::Record::ShaderCacheSession { .. }
+            | md::Record::Video { .. }
+            | md::Record::PsdbBinding { .. }
+            | md::Record::ApplicationIdentity(_)
+            | md::Record::Runtime(_)
+            | md::Record::DepthUavSupport(_)
+            | md::Record::DebugBreakSupport(_)
+            | md::Record::ByteOffsetViewsSupport(_)
+            | md::Record::VariableGroupSharedLimits(_)
+            | md::Record::Raytracing2Support(_)
+            | md::Record::StateObjectDatabase { .. }
+            | md::Record::StateObjectDatabaseOperation { .. }
+            | md::Record::StateObjectDatabaseCapture(_)
+            | md::Record::ObjectNamed { .. }
+            | md::Record::AnnotationMode(_)
+            | md::Record::DriverReportedMessages(_)
+            | md::Record::DumpFile(_)
+            | md::Record::CallStack { .. }
+            | md::Record::ResourceStack { .. }
+    )
+}
+
+fn reset_capture_session(guard: &mut State) {
+    guard.settings.path = None;
+    guard.settings.first = u32::MAX;
+    guard.settings.last = 0;
+    guard.settings.capture_id = None;
+    guard.frames = 0;
+    guard.frame_submissions = 0;
+    guard.finished = false;
+    guard.mode = FrameMode::Legacy;
+    guard.active = None;
+    guard.active_events = 0;
+    guard.fault_keys.clear();
+    guard.content_generations.clear();
+    guard.content_baselines.clear();
+    guard.descriptor_sequence = 0;
+    guard.descriptor_writes.clear();
+}
+
 fn clear_capture_state(guard: &mut State) {
     guard.resources.clear();
     guard.root_signature_blobs.clear();
@@ -15701,16 +15763,34 @@ fn finish_frame(
     if frame != guard.settings.last {
         return Ok(None);
     }
-    guard.frame_submissions = 0;
-    guard.finished = true;
-    RECORDING.store(false, Ordering::Release);
-    FINISHED.store(true, Ordering::Release);
     let Some(path) = guard.settings.path.clone() else {
         return Err("Direct3D 12 capture finished without an output path".to_owned());
     };
     let capture_id = guard.settings.capture_id.take();
-    let records = std::mem::take(&mut guard.records);
-    clear_capture_state(guard);
+    let all = std::mem::take(&mut guard.records);
+    let (baseline, capture): (Vec<md::Record>, Vec<md::Record>) =
+        all.into_iter().partition(persistent_record);
+    let baseline = baseline
+        .into_iter()
+        .map(|record| match record {
+            md::Record::Resource {
+                id,
+                resource,
+                created: _,
+            } => md::Record::Resource {
+                id,
+                resource,
+                created: 1,
+            },
+            other => other,
+        })
+        .collect::<Vec<_>>();
+    guard.records = baseline.clone();
+    let mut records = baseline;
+    records.extend(capture);
+    reset_capture_session(guard);
+    RECORDING.store(false, Ordering::Release);
+    FINISHED.store(false, Ordering::Release);
     Ok(Some(PendingWrite {
         path,
         records,

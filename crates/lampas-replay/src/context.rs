@@ -259,6 +259,7 @@ pub struct OptionalCommands {
     pub set_color_blend_enable: Option<FnCmdSetColorBlendEnable>,
     pub set_color_blend_equation: Option<FnCmdSetColorBlendEquation>,
     pub set_logic_op_enable: Option<FnCmdSetBool>,
+    pub set_rasterizer_discard_enable: Option<FnCmdSetBool>,
     pub set_primitive_restart_index: Option<FnCmdSetUint>,
     pub set_patch_control_points: Option<FnCmdSetUint>,
     pub set_tessellation_domain_origin: Option<FnCmdSetTessellationDomainOrigin>,

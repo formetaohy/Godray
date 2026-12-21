@@ -9,6 +9,7 @@ mod args;
 mod buffer;
 pub mod calls;
 pub mod content;
+mod content_override;
 mod diff;
 mod direct3d;
 mod direct3d11;
@@ -39,9 +40,8 @@ mod vulkan;
 pub(crate) use args::*;
 pub use args::{Arguments, CaptureApi, InitComponent, SessionCommand};
 pub(crate) use dispatch::{
-    execute, parse_content_files, parse_edit_file, parse_edit_spec, parse_id_file,
-    parse_override_spec, parse_source_filters, parse_state_overrides, parse_target_file,
-    trace_export, trace_scope,
+    execute, parse_id_file, parse_override_spec, parse_source_filters, parse_state_overrides,
+    parse_target_file, trace_export, trace_scope,
 };
 pub use error::Error;
 

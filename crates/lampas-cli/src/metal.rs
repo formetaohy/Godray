@@ -318,11 +318,14 @@ pub(crate) fn dispatch(
             let image_compare_options = image_compare.resolved()?;
             let state_override =
                 crate::parse_state_overrides(state).map_err(FileError::InvalidOverride)?;
-            let content_overrides = crate::parse_content_files(content)?;
+            let content_inputs = crate::content_override::parse_content_inputs(content)
+                .map_err(FileError::InvalidOverride)?;
+            let edit_inputs = crate::content_override::parse_edit_inputs(edit)
+                .map_err(FileError::InvalidOverride)?;
             let has_overrides = !shader.is_empty()
                 || !shader_source.is_empty()
-                || !content_overrides.is_empty()
-                || !edit.is_empty();
+                || !content_inputs.is_empty()
+                || !edit_inputs.is_empty();
             let mut loaded = if has_overrides {
                 Some(Capture::load(capture, Verification::Complete)?)
             } else {
@@ -412,20 +415,57 @@ pub(crate) fn dispatch(
                     data,
                     shader_source,
                 )?);
-                for (id, bytes) in content_overrides {
+                for input in &content_inputs {
+                    let bytes = if input.needs_shape() {
+                        let entry = data.resource(input.id)?;
+                        let shape = crate::content_override::metal_shape(entry)
+                            .map_err(FileError::InvalidOverride)?;
+                        let base = crate::content_override::base_slice(
+                            data.content(index, input.id, ContentStage::Start),
+                            None,
+                        );
+                        crate::content_override::resolve_content(
+                            input,
+                            base.as_deref(),
+                            &shape,
+                            &format!("--content {}", input.id.raw()),
+                        )
+                        .map_err(FileError::InvalidOverride)?
+                    } else {
+                        input.bytes.clone()
+                    };
                     let length = bytes.len();
-                    data.override_start_content(index, id, bytes)?;
-                    override_lines.push(format!("override content {} bytes={length}\n", id.raw()));
-                }
-                for spec in edit {
-                    let (event, id, path) =
-                        crate::parse_edit_file(spec).map_err(FileError::InvalidOverride)?;
-                    let bytes = std::fs::read(&path)?;
-                    let length = bytes.len();
-                    data.override_event_content(index, event, id, bytes)?;
+                    data.override_start_content(index, input.id, bytes)?;
                     override_lines.push(format!(
-                        "override edit event {event} resource {} bytes={length}\n",
-                        id.raw()
+                        "override content {} bytes={length}\n",
+                        input.id.raw()
+                    ));
+                }
+                for input in &edit_inputs {
+                    let bytes = if input.needs_shape() {
+                        let entry = data.resource(input.id)?;
+                        let shape = crate::content_override::metal_shape(entry)
+                            .map_err(FileError::InvalidOverride)?;
+                        let base = crate::content_override::base_slice(
+                            data.content(index, input.id, ContentStage::Start),
+                            data.content(index, input.id, ContentStage::End),
+                        );
+                        crate::content_override::resolve_edit(
+                            input,
+                            base.as_deref(),
+                            &shape,
+                            &format!("--edit event {} resource {}", input.event, input.id.raw()),
+                        )
+                        .map_err(FileError::InvalidOverride)?
+                    } else {
+                        input.bytes.clone()
+                    };
+                    let length = bytes.len();
+                    data.override_event_content(index, input.event, input.id, bytes)?;
+                    override_lines.push(format!(
+                        "override edit event {} resource {} bytes={length}\n",
+                        input.event,
+                        input.id.raw()
                     ));
                 }
             }
@@ -1077,6 +1117,7 @@ pub(crate) fn dispatch(
         }
         Command::Minimize { .. } | Command::Diff { .. } => Ok(None),
         Command::Launch { .. }
+        | Command::Arm { .. }
         | Command::Capture { .. }
         | Command::Targets
         | Command::Stop { .. }

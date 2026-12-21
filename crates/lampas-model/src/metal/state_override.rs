@@ -50,11 +50,20 @@ impl RenderPipelineDesc {
                 if let Some(enabled) = state.alpha_to_coverage {
                     pipeline.alpha_to_coverage_enabled = enabled;
                 }
+                if let Some(discard) = state.rasterizer_discard {
+                    pipeline.rasterization_enabled = !discard;
+                }
+                if let Some(topology) = state.topology {
+                    pipeline.input_primitive_topology = topology.metal_class();
+                }
             }
             Self::Mesh(pipeline) => {
                 apply_color_attachments(&mut pipeline.color_attachments, state);
                 if let Some(enabled) = state.alpha_to_coverage {
                     pipeline.alpha_to_coverage_enabled = enabled;
+                }
+                if let Some(discard) = state.rasterizer_discard {
+                    pipeline.rasterization_enabled = !discard;
                 }
             }
             Self::Tile(_) => {}

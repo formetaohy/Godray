@@ -1,18 +1,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use lampas_format::{Category, ChunkSpool, LiveWriter, Section, SectionKind, SpoolTarget, ids};
-use lampas_model::CommandRun;
-use lampas_model::Record as CaptureRecord;
-
-use crate::state::RecordingBuffer;
+use lampas_format::{ChunkSpool, LiveWriter, Section, SectionKind};
 
 pub struct CapturePayload {
     pub path: PathBuf,
-    pub spool: SpoolTarget,
     pub content: Arc<LiveWriter>,
     pub objects: ChunkSpool,
-    pub recordings: Vec<RecordingBuffer>,
+    pub recordings: ChunkSpool,
     pub frames: ChunkSpool,
 }
 
@@ -21,13 +16,11 @@ impl CapturePayload {
         let started = std::time::Instant::now();
         let Self {
             path: _,
-            spool,
             content,
             objects,
-            mut recordings,
+            recordings,
             frames,
         } = self;
-        let recordings = encode_recordings(&mut recordings, &spool)?;
         crate::state::account_finalize(started.elapsed());
         let written_started = std::time::Instant::now();
         let sections = [
@@ -72,34 +65,6 @@ impl CapturePayload {
         }
         written
     }
-}
-
-fn encode_recordings(
-    recordings: &mut [RecordingBuffer],
-    target: &SpoolTarget,
-) -> Result<ChunkSpool, lampas_format::Error> {
-    recordings.sort_by_key(|recording| recording.recording);
-    let mut spool = ChunkSpool::new(target);
-    let mut runs = Vec::with_capacity(recordings.len());
-    for recording in recordings.iter_mut() {
-        recording.seal();
-        recording.flush_blocks();
-        let offset = spool.len();
-        spool.merge(std::mem::replace(
-            &mut recording.stream,
-            ChunkSpool::new(target),
-        ))?;
-        runs.push(CommandRun {
-            recording: recording.recording,
-            offset,
-            commands: recording.commands,
-        });
-    }
-    let payload = CaptureRecord::CommandIndex { runs }
-        .encode()
-        .map_err(crate::state::record_error)?;
-    spool.push(ids::COMMAND_INDEX, Category::Command, &payload)?;
-    Ok(spool)
 }
 
 pub fn write_reported(payload: CapturePayload) -> Result<PathBuf, String> {

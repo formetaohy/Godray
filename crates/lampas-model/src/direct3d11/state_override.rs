@@ -40,6 +40,11 @@ fn apply_blend_target(desc: &mut RenderTargetBlendDesc, state: &StateOverride, s
     if let Some(op) = state.blend_alpha_op.resolved(slot) {
         desc.blend_op_alpha = op.direct3d();
     }
+    if let Some(op) = state.logic_op {
+        desc.logic_op_enable = slot == 0;
+        desc.logic_op = op.direct3d();
+        desc.blend_enable = false;
+    }
 }
 
 fn apply_stencil_face(face: &mut StencilOpDesc, value: StencilFaceOverride) {
@@ -112,6 +117,9 @@ impl BlendDesc {
         }
         for (index, target) in self.render_targets.iter_mut().enumerate() {
             apply_blend_target(target, state, index as u32);
+        }
+        if state.logic_op.is_some() {
+            self.independent_blend_enable = false;
         }
     }
 }

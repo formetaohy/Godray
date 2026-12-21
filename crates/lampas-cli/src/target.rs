@@ -38,6 +38,10 @@ pub struct StopArgs {
     pub timeout: u64,
 }
 
+pub struct ArmArgs {
+    pub target: Option<String>,
+}
+
 fn control_error(error: lampas_control::Error) -> Error {
     Error::Target(error.to_string())
 }
@@ -302,7 +306,7 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
         }
         TargetState::Captured => {
             return Err(Error::Target(format!(
-                "target {} already captured a frame; launch a new target",
+                "target {} already captured a frame; re-arm it with lampas arm",
                 record.name
             )));
         }
@@ -396,6 +400,29 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
             });
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+pub fn arm(args: ArmArgs) -> Result<String, Error> {
+    let registry = lampas_control::registry_directory();
+    let (record, directory) = resolve_target(&registry, args.target.as_deref())?;
+    match lampas_control::read_status(&directory) {
+        TargetState::Armed => Err(Error::Target(format!(
+            "target {} is already armed",
+            record.name
+        ))),
+        TargetState::Capturing => Err(Error::Target(format!(
+            "target {} is already capturing",
+            record.name
+        ))),
+        TargetState::Failed(message) => Err(Error::Target(format!(
+            "target {} failed: {message}",
+            record.name
+        ))),
+        TargetState::Captured => {
+            lampas_control::write_status(&directory, &TargetState::Armed).map_err(control_error)?;
+            Ok(format!("arm {}\n", record.name))
+        }
     }
 }
 

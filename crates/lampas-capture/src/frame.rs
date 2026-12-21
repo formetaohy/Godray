@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use ash::vk::{self, Handle};
@@ -1812,8 +1813,16 @@ impl Layer {
         )
     }
 
-    pub fn complete(&mut self, counters: (u64, u64, u64)) {
-        self.finish(counters);
+    pub fn complete(
+        &mut self,
+        counters: (u64, u64, u64),
+    ) -> Option<(u64, Result<PathBuf, String>)> {
+        self.finish(counters)
+    }
+
+    pub fn activate_capture(&mut self) {
+        tables().activate_capture();
+        self.gate.open();
     }
 
     pub fn emergency_capture(&mut self) {
@@ -2148,14 +2157,14 @@ impl Layer {
         }
     }
 
-    fn finish(&mut self, counters: (u64, u64, u64)) {
+    fn finish(&mut self, counters: (u64, u64, u64)) -> Option<(u64, Result<PathBuf, String>)> {
         crate::state::audit_external_semaphores();
         if tables().capture_faulted() {
             self.request = None;
             self.capture_id = None;
             tables().abort_content();
             self.release_capture_state();
-            return;
+            return None;
         }
         if self.frame_open {
             self.drain_diagnostics();
@@ -2234,15 +2243,8 @@ impl Layer {
             Ok(None) => Err("capture ended without an output path".to_owned()),
             Err(error) => Err(format!("capture could not be detached: {error}")),
         };
-        if let Some(id) = capture_id
-            && let Some(control) = lampas_control::global()
-        {
-            match result {
-                Ok(path) => control.finish(id, Ok(path)),
-                Err(message) => control.finish(id, Err(message)),
-            }
-        }
         self.request = None;
+        capture_id.map(|id| (id, result))
     }
 
     pub fn dispose_faulted(&mut self) {
@@ -2255,6 +2257,64 @@ impl Layer {
         self.request = None;
         self.capture_id = None;
         self.release_capture_state();
+    }
+
+    pub fn rearm_session(&mut self) {
+        tables().set_request(None);
+        self.request = None;
+        self.capture_id = None;
+        self.frame_submitted = false;
+        self.frames = self.frames.fork();
+        self.last_frames = self.last_frames.fork();
+        self.frame_open = false;
+        self.frame_index = 1;
+        self.present_count = 0;
+        self.presented_image = None;
+        self.sequence = 0;
+        self.boundary_taken = false;
+        self.warning_mark = 0;
+        self.blocker_mark = 0;
+        self.frame_recordings.clear();
+        self.last_frame_recordings.clear();
+        self.submitted_recordings.clear();
+        self.last_submitted_recordings.clear();
+        self.last_referenced.clear();
+        self.frame.clear();
+        self.frame_queries.clear();
+        self.clock_devices.clear();
+        self.session_start = std::time::Instant::now();
+        self.overhead = lampas_model::vulkan::CaptureOverhead::default();
+        self.sparse_seed_done = false;
+        self.indirect2_declared.clear();
+        self.acceleration_declared.clear();
+        self.indirect_blocked.clear();
+        self.host_written.clear();
+        self.acquired_semaphores.clear();
+        self.frame_used_resources.clear();
+        self.frame_waited_semaphores.clear();
+        self.content_stats.clear();
+        crate::state::clear_descriptor_resolve_cache();
+        crate::state::clear_optical_flow_resources();
+        crate::state::clear_dirty_queues();
+        tables().referenced.clear();
+        tables().clear_capture_messages();
+        tables().serialized_host_spans_write().clear();
+        crate::hostpointer::clear();
+        {
+            let recordings = tables().recordings_read();
+            for entry in recordings.values() {
+                let mut buffer = crate::state::lock_recording(entry);
+                buffer.submitted = false;
+                buffer.referenced = false;
+            }
+        }
+        self.retain_recordings();
+        for write in tables().host_descriptor_baseline() {
+            tables().push_setup_record(Record::HostDescriptor(write));
+        }
+        for event in tables().border_color_baseline() {
+            tables().push_setup_record(Record::HostBorderColor(event));
+        }
     }
 
     pub fn release_capture_state(&mut self) {
@@ -2582,9 +2642,6 @@ pub fn begin_recording_shared(
     }
     let entry = Arc::new(Mutex::new(RecordingBuffer {
         recording,
-        id,
-        level,
-        begin,
         stream,
         block: lampas_model::CommandBlockEncoder::with_capacity(
             recording,

@@ -120,6 +120,15 @@ impl Realm {
         if requirements.profile_counters {
             profile.require_pipeline_statistics_query();
         }
+        if requirements.logic_op {
+            profile.require_logic_op();
+        }
+        if requirements.depth_bounds {
+            profile.require_depth_bounds();
+        }
+        if requirements.rasterizer_discard {
+            profile.require_dynamic_rasterizer_discard();
+        }
         profile.require_timeline_semaphore();
         trace(&format!("device {device_index} physical selected"));
         let properties = unsafe { instance.get_physical_device_properties(physical) };
@@ -1203,6 +1212,13 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         set_color_blend_enable: None,
         set_color_blend_equation: None,
         set_logic_op_enable: None,
+        set_rasterizer_discard_enable: command_pointer(
+            instance,
+            handle,
+            c"vkCmdSetRasterizerDiscardEnable",
+        )
+        .or_else(|| command_pointer(instance, handle, c"vkCmdSetRasterizerDiscardEnableEXT"))
+        .map(|pointer| unsafe { std::mem::transmute(pointer) }),
         set_primitive_restart_index: None,
         set_patch_control_points: None,
         set_tessellation_domain_origin: None,

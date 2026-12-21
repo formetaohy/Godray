@@ -1015,6 +1015,47 @@ fn append_fault_record(path: &Path, record: &md::Record) {
     }
 }
 
+fn persistent_record(record: &md::Record) -> bool {
+    matches!(
+        record,
+        md::Record::CaptureInfo(_)
+            | md::Record::CaptureEnvironment(_)
+            | md::Record::Device(_)
+            | md::Record::Resource { .. }
+            | md::Record::ObjectNamed { .. }
+            | md::Record::Shader { .. }
+            | md::Record::InputLayout { .. }
+            | md::Record::View { .. }
+            | md::Record::State { .. }
+            | md::Record::ClassLinkage { .. }
+            | md::Record::ClassInstance { .. }
+            | md::Record::Query { .. }
+            | md::Record::Counter { .. }
+            | md::Record::ContextState { .. }
+            | md::Record::Fence { .. }
+            | md::Record::Video { .. }
+            | md::Record::CommandList { .. }
+            | md::Record::Swapchain { .. }
+            | md::Record::SwapchainResized { .. }
+            | md::Record::CallStack { .. }
+            | md::Record::ResourceStack { .. }
+    )
+}
+
+fn reset_capture_session(guard: &mut State) {
+    guard.settings.path = None;
+    guard.settings.first = u32::MAX;
+    guard.settings.last = 0;
+    guard.settings.capture_id = None;
+    guard.frames = 0;
+    guard.frame_touched = false;
+    guard.finished = false;
+    guard.active = None;
+    guard.fault_keys.clear();
+    guard.content_generations.clear();
+    guard.content_baselines.clear();
+}
+
 fn clear_capture_state(guard: &mut State) {
     guard.resources.clear();
     guard.view_resources.clear();
@@ -6821,13 +6862,17 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
     if frame != guard.settings.last {
         return Ok(None);
     }
-    guard.finished = true;
     let Some(path) = guard.settings.path.clone() else {
         return Err("Direct3D 11 capture finished without an output path".to_owned());
     };
     let capture_id = guard.settings.capture_id.take();
-    let records = std::mem::take(&mut guard.records);
-    clear_capture_state(guard);
+    let all = std::mem::take(&mut guard.records);
+    let (baseline, capture): (Vec<md::Record>, Vec<md::Record>) =
+        all.into_iter().partition(persistent_record);
+    guard.records = baseline.clone();
+    let mut records = baseline;
+    records.extend(capture);
+    reset_capture_session(guard);
     Ok(Some(PendingWrite {
         path,
         records,

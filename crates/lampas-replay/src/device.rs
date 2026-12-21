@@ -578,6 +578,9 @@ const PROMOTED_VULKAN_1_4_DEVICE_EXTENSIONS: &[&str] = &[
 pub struct Requirements {
     pub probe_features: bool,
     pub profile_counters: bool,
+    pub logic_op: bool,
+    pub depth_bounds: bool,
+    pub rasterizer_discard: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -933,6 +936,48 @@ impl Profile {
         let pipeline_statistics =
             std::mem::offset_of!(vk::PhysicalDeviceFeatures, pipeline_statistics_query) / 4;
         self.core[pipeline_statistics] = 1;
+    }
+
+    pub fn require_logic_op(&mut self) {
+        self.require_core_feature(std::mem::offset_of!(vk::PhysicalDeviceFeatures, logic_op) / 4);
+    }
+
+    pub fn require_depth_bounds(&mut self) {
+        self.require_core_feature(
+            std::mem::offset_of!(vk::PhysicalDeviceFeatures, depth_bounds) / 4,
+        );
+    }
+
+    pub fn require_dynamic_rasterizer_discard(&mut self) {
+        if self.device_api_version >= vk::API_VERSION_1_3 {
+            return;
+        }
+        const EXTENSION: &str = "VK_EXT_extended_dynamic_state2";
+        if !self.enabled_extensions.iter().any(|name| name == EXTENSION) {
+            self.enabled_extensions.push(EXTENSION.to_owned());
+        }
+        let structure = vk::StructureType::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT
+            .as_raw() as u32;
+        if let Some(block) = self
+            .blocks
+            .iter_mut()
+            .find(|block| block.structure_type == structure)
+        {
+            block.values.resize(block.values.len().max(3), 0);
+            block.values[0] = 1;
+        } else {
+            self.blocks.push(FeatureBlock::of(
+                structure,
+                "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT",
+                vec![1, 0, 0],
+            ));
+        }
+        self.normalize();
+    }
+
+    fn require_core_feature(&mut self, field: usize) {
+        self.core.resize(CORE_WORDS, 0);
+        self.core[field] = 1;
     }
 
     fn degrade(

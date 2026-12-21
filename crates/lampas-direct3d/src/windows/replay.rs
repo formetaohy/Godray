@@ -4373,6 +4373,15 @@ fn apply_initial_state_override(
         })?;
         unsafe { list9.RSSetDepthBias(bias.constant, bias.clamp, bias.slope) };
     }
+    if let Some(topology) = state.state_override.topology {
+        unsafe { list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(topology.direct3d() as i32)) };
+    }
+    if let Some(bounds) = state.state_override.depth_bounds {
+        let list1: ID3D12GraphicsCommandList1 = list.cast().map_err(|error| {
+            Error::Windows(format!("ID3D12GraphicsCommandList1 unavailable: {error}"))
+        })?;
+        unsafe { list1.OMSetDepthBounds(bounds[0], bounds[1]) };
+    }
     Ok(())
 }
 
@@ -4486,9 +4495,13 @@ fn restore_graphics_state(
         };
         unsafe { list.RSSetScissorRects(&converted) };
     }
-    unsafe {
-        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(graphics.topology.unwrap_or(0) as i32))
-    };
+    let topology = state
+        .state_override
+        .topology
+        .map_or(graphics.topology.unwrap_or(0), |topology| {
+            topology.direct3d()
+        });
+    unsafe { list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(topology as i32)) };
     let mut handles = Vec::with_capacity(graphics.render_targets.len());
     for target in &graphics.render_targets {
         handles.push(state.cpu_handle(*target)?);
@@ -4523,6 +4536,12 @@ fn restore_graphics_state(
     }
     if let Some(factor) = state.state_override.blend_constants {
         unsafe { list.OMSetBlendFactor(Some(&factor)) };
+    }
+    if let Some(bounds) = state.state_override.depth_bounds {
+        let list1: ID3D12GraphicsCommandList1 = list.cast().map_err(|error| {
+            Error::Windows(format!("ID3D12GraphicsCommandList1 unavailable: {error}"))
+        })?;
+        unsafe { list1.OMSetDepthBounds(bounds[0], bounds[1]) };
     }
     Ok(())
 }
@@ -7045,6 +7064,7 @@ fn record_command(
                 }
                 None => unsafe { list.ClearState(None::<&ID3D12PipelineState>) },
             }
+            apply_initial_state_override(state, list)?;
         }
         md::Command::SetDescriptorHeaps { heaps } => {
             let mut values: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(heaps.len());
@@ -7230,8 +7250,12 @@ fn record_command(
             }
         }
         md::Command::IASetPrimitiveTopology { topology } => {
-            state.graphics.topology = Some(*topology);
-            unsafe { list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(*topology as i32)) }
+            let topology = state
+                .state_override
+                .topology
+                .map_or(*topology, |topology| topology.direct3d());
+            state.graphics.topology = Some(topology);
+            unsafe { list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(topology as i32)) }
         }
         md::Command::IASetVertexBuffers { start_slot, views } => {
             let mut converted = Vec::with_capacity(views.len());
@@ -7672,10 +7696,14 @@ fn record_command(
             min_depth,
             max_depth,
         } => {
+            let (min_depth, max_depth) = match state.state_override.depth_bounds {
+                Some(bounds) => (bounds[0], bounds[1]),
+                None => (*min_depth, *max_depth),
+            };
             let list1: ID3D12GraphicsCommandList1 = list.cast().map_err(|error| {
                 Error::Windows(format!("ID3D12GraphicsCommandList1 unavailable: {error}"))
             })?;
-            unsafe { list1.OMSetDepthBounds(*min_depth, *max_depth) };
+            unsafe { list1.OMSetDepthBounds(min_depth, max_depth) };
         }
         md::Command::SetSamplePositions {
             samples_per_pixel,
