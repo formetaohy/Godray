@@ -303,18 +303,77 @@ pub fn statistics_text(statistics: &Statistics) -> String {
                 "pixels={} nonzeroPixels={} bounds={bounds}",
                 image.pixels, image.nonzero_pixels
             );
-            for channel in &image.channels {
+            let anomalies = &image.anomalies;
+            let _ = writeln!(
+                out,
+                "anomalies nan={} posInf={} negInf={} negative={} aboveOne={}",
+                anomalies.nan.pixels,
+                anomalies.positive_infinity.pixels,
+                anomalies.negative_infinity.pixels,
+                anomalies.negative.pixels,
+                anomalies.above_one.pixels
+            );
+            for (name, region) in [
+                ("nan", anomalies.nan),
+                ("posInf", anomalies.positive_infinity),
+                ("negInf", anomalies.negative_infinity),
+                ("negative", anomalies.negative),
+                ("aboveOne", anomalies.above_one),
+            ] {
+                if region.pixels == 0 {
+                    continue;
+                }
+                let bounds = match region.bounds {
+                    Some((minimum, maximum)) => format!(
+                        "{},{},{}..{},{},{}",
+                        minimum[0], minimum[1], minimum[2], maximum[0], maximum[1], maximum[2]
+                    ),
+                    None => "-".to_owned(),
+                };
+                let first = region
+                    .first
+                    .map(|point| format!("{},{},{}", point[0], point[1], point[2]))
+                    .unwrap_or_else(|| "-".to_owned());
                 let _ = writeln!(
                     out,
-                    "channel {} min={} max={} mean={} nonzero={} nan={} posInf={} negInf={}",
+                    "anomaly {name} pixels={} bounds={bounds} first={first}",
+                    region.pixels
+                );
+            }
+            for channel in &image.channels {
+                let positions = |position: Option<[u32; 3]>| {
+                    position.map_or_else(
+                        || "-".to_owned(),
+                        |point| format!("{},{},{}", point[0], point[1], point[2]),
+                    )
+                };
+                let _ = writeln!(
+                    out,
+                    "channel {} min={} minAt={} max={} maxAt={} mean={} nonzero={} nan={} posInf={} negInf={} belowZero={} aboveOne={}",
                     channel.name,
                     statistics_optional(channel.min),
+                    positions(channel.min_position),
                     statistics_optional(channel.max),
+                    positions(channel.max_position),
                     statistics_optional(channel.mean),
                     channel.nonzero,
                     channel.nan,
                     channel.positive_infinity,
-                    channel.negative_infinity
+                    channel.negative_infinity,
+                    channel.below_zero,
+                    channel.above_one
+                );
+                let histogram = channel
+                    .histogram
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let _ = writeln!(
+                    out,
+                    "histogram {} bins={} counts={histogram}",
+                    channel.name,
+                    channel.histogram.len()
                 );
             }
         }
@@ -1129,6 +1188,53 @@ pub(crate) fn geometry_stages_text(stages: &[crate::view::GeometryStageView]) ->
     out
 }
 
+pub(crate) fn geometry_analysis_text(analysis: &geometry::GeometryAnalysis) -> String {
+    use std::fmt::Write as _;
+
+    let range = |value: Option<[u32; 2]>| {
+        value.map_or_else(
+            || "-".to_owned(),
+            |[minimum, maximum]| format!("{minimum}..{maximum}"),
+        )
+    };
+    let primitives = analysis
+        .primitives
+        .map_or_else(|| "-".to_owned(), |value| value.to_string());
+    let mut out = format!(
+        "mesh topology={} vertices={} restarts={} primitives={primitives} degenerate={} leftover={} nonFinite={} index={} vertex={}\n",
+        analysis.topology.unwrap_or("-"),
+        analysis.vertices,
+        analysis.restarts,
+        analysis.degenerate,
+        analysis.leftover,
+        analysis.non_finite_rows,
+        range(analysis.index_range),
+        range(analysis.vertex_range)
+    );
+    let component_list = |values: &[Option<f64>; 4], components: u8| {
+        values[..usize::from(components).min(4)]
+            .iter()
+            .map(|value| statistics_optional(*value))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    for attribute in &analysis.attributes {
+        let _ = writeln!(
+            out,
+            "attribute location={} binding={} components={} finite={} nonFinite={} min={} max={} mean={}",
+            attribute.location,
+            attribute.binding,
+            attribute.components,
+            attribute.finite,
+            attribute.non_finite,
+            component_list(&attribute.min, attribute.components),
+            component_list(&attribute.max, attribute.components),
+            component_list(&attribute.mean, attribute.components)
+        );
+    }
+    out
+}
+
 pub(crate) fn geometry_text(geometry: &geometry::Geometry) -> String {
     let draw = geometry.draw;
     let mut out = format!(
@@ -1159,6 +1265,7 @@ pub(crate) fn geometry_text(geometry: &geometry::Geometry) -> String {
             column.location, column.binding, column.format, column.components
         ));
     }
+    out.push_str(&geometry_analysis_text(&geometry.analysis));
     out.push_str("index vertex");
     for column in &geometry.columns {
         out.push_str(&format!(" a{}", column.location));

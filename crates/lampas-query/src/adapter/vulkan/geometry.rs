@@ -88,6 +88,7 @@ struct Plan {
     attributes: Vec<Attribute>,
     indexed: bool,
     restart: Option<u32>,
+    topology: Option<crate::geometry::Topology>,
     ranges: Vec<BufferRange>,
     pipeline: Option<ObjectId>,
 }
@@ -330,6 +331,21 @@ impl Plan {
             Some(DynamicState::PrimitiveRestartIndex(value)) => Some(*value),
             _ => None,
         };
+        let topology = match pipeline {
+            Some(pipeline) => {
+                let raw = match state.dynamic_gated(pipeline, DynamicKind::PrimitiveTopology) {
+                    Some(DynamicState::PrimitiveTopology(value)) => *value,
+                    _ => pipeline.topology,
+                };
+                crate::geometry::Topology::from_vulkan(raw)
+            }
+            None => match state.dynamic(DynamicKind::PrimitiveTopology) {
+                Some(DynamicState::PrimitiveTopology(value)) => {
+                    crate::geometry::Topology::from_vulkan(*value)
+                }
+                _ => None,
+            },
+        };
         let indexed_call = match &call {
             DrawCall::Indexed { .. }
             | DrawCall::Indirect { indexed: true, .. }
@@ -553,6 +569,7 @@ impl Plan {
             attributes,
             indexed,
             restart: index_restart,
+            topology,
             ranges,
             pipeline: pipeline_id,
         })
@@ -850,6 +867,7 @@ impl Plan {
             bindings: bindings.into_values().collect(),
             index,
             restart,
+            topology: None,
         })
     }
 
@@ -892,6 +910,7 @@ impl Plan {
                 bindings: self.bindings.clone(),
                 index: self.index,
                 restart: self.restart,
+                topology: self.topology,
                 draw_states,
             };
             return Ok((input, parameters));
@@ -909,6 +928,7 @@ impl Plan {
             bindings: self.bindings.clone(),
             index: self.index,
             restart: self.restart,
+            topology: self.topology,
             draw_states: BTreeMap::new(),
         };
         Ok((input, parameters))
@@ -945,6 +965,9 @@ fn geometry_draw_text(geometry: &crate::geometry::Geometry) -> String {
             column.location, column.binding, column.format_name, column.components
         ));
     }
+    out.push_str(&crate::adapter::query_report::geometry_analysis_text(
+        &geometry.analysis,
+    ));
     out.push_str("index vertex");
     for column in &geometry.columns {
         out.push_str(&format!(" a{}", column.location));

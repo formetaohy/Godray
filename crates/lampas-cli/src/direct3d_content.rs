@@ -200,7 +200,7 @@ pub(crate) fn statistics_data(
                 })?,
                 None => view,
             };
-            StatisticsData::Image(view.statistics()?)
+            StatisticsData::Image(Box::new(view.statistics()?))
         }
     };
     Ok(Statistics {

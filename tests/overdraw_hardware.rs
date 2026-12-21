@@ -58,6 +58,39 @@ fn assert_probe_overdraw(api: &str, probe: &str, expect_reflection_io: bool) {
         !audit.contains("category=shader-interface"),
         "{probe} matching interfaces raised audit findings:\n{audit}"
     );
+    let stats = support::run_ok(&registry, &["stats", &capture_arg], "stats");
+    assert!(
+        stats.contains("anomalies nan=0 posInf=0 negInf=0 negative=0 aboveOne=0"),
+        "{probe} stats anomalies:\n{stats}"
+    );
+    assert!(
+        stats
+            .lines()
+            .any(|line| line.starts_with("histogram r bins=16 ")),
+        "{probe} stats lacks a channel histogram:\n{stats}"
+    );
+    if probe == "vk_state" {
+        let events = support::run_ok(&registry, &["events", &capture_arg, "--draws"], "events");
+        let event = events
+            .lines()
+            .find_map(|line| {
+                if !line.contains("draw") {
+                    return None;
+                }
+                line.split_whitespace()
+                    .find_map(|token| token.parse::<u32>().ok())
+            })
+            .unwrap_or_else(|| panic!("{probe} lists no draw event:\n{events}"));
+        let geometry = support::run_ok(
+            &registry,
+            &["geometry", &capture_arg, &event.to_string()],
+            "geometry",
+        );
+        assert!(
+            geometry.contains("mesh topology=triangle-list"),
+            "{probe} geometry lacks mesh analysis:\n{geometry}"
+        );
+    }
 }
 
 #[test]

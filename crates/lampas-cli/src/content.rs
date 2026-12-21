@@ -155,7 +155,7 @@ pub fn statistics_snapshot(
                 }
                 None => view,
             };
-            StatisticsData::Image(view.statistics()?)
+            StatisticsData::Image(Box::new(view.statistics()?))
         }
         Content::Alias { .. } | Content::Sparse { .. } => {
             unreachable!("content aliases resolve to their source before statistics")

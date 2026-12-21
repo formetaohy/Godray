@@ -1875,7 +1875,7 @@ fn statistics_data(
             };
             let view = ImageView::new(format, aspect, extent, selected.row_bytes, data)
                 .map_err(|error| metal_error(format!("Metal texture view failed: {error}")))?;
-            StatisticsData::Image(view.statistics()?)
+            StatisticsData::Image(Box::new(view.statistics()?))
         }
         _ => unreachable!("checked resource kinds have no statistics"),
     };

@@ -3630,6 +3630,13 @@ fn geometry_input(
     }
     let command = commands[event as usize - 1];
     let state = d3d12_state(capture, frame, event)?;
+    let topology = state
+        .topology
+        .and_then(crate::geometry::Topology::from_direct3d)
+        .or_else(|| {
+            let graphics = capture.pipelines.get(&state.pipeline?)?.graphics()?;
+            crate::geometry::Topology::from_direct3d_type(graphics.primitive_topology_type)
+        });
     let program_graphics = if state.pipeline.is_none() {
         resolve_generic_program(capture, &state)?
     } else {
@@ -3821,6 +3828,7 @@ fn geometry_input(
                                     bindings: current_bindings.values().copied().collect(),
                                     index: None,
                                     restart: None,
+                                    topology,
                                 },
                             );
                         }
@@ -3855,6 +3863,7 @@ fn geometry_input(
                                     bindings: current_bindings.values().copied().collect(),
                                     index,
                                     restart,
+                                    topology,
                                 },
                             );
                         }
@@ -3898,6 +3907,7 @@ fn geometry_input(
         bindings,
         index,
         restart,
+        topology,
         draw_states,
     })
 }

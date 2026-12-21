@@ -112,6 +112,120 @@ pub struct IndexBinding {
     pub format: IndexFormat,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Topology {
+    PointList,
+    LineList,
+    LineStrip,
+    TriangleList,
+    TriangleStrip,
+    TriangleFan,
+    LineListAdjacency,
+    LineStripAdjacency,
+    TriangleListAdjacency,
+    TriangleStripAdjacency,
+    PatchList,
+}
+
+impl Topology {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::PointList => "point-list",
+            Self::LineList => "line-list",
+            Self::LineStrip => "line-strip",
+            Self::TriangleList => "triangle-list",
+            Self::TriangleStrip => "triangle-strip",
+            Self::TriangleFan => "triangle-fan",
+            Self::LineListAdjacency => "line-list-adjacency",
+            Self::LineStripAdjacency => "line-strip-adjacency",
+            Self::TriangleListAdjacency => "triangle-list-adjacency",
+            Self::TriangleStripAdjacency => "triangle-strip-adjacency",
+            Self::PatchList => "patch-list",
+        }
+    }
+
+    pub const fn from_vulkan(value: u32) -> Option<Self> {
+        Some(match value {
+            0 => Self::PointList,
+            1 => Self::LineList,
+            2 => Self::LineStrip,
+            3 => Self::TriangleList,
+            4 => Self::TriangleStrip,
+            5 => Self::TriangleFan,
+            6 => Self::LineListAdjacency,
+            7 => Self::LineStripAdjacency,
+            8 => Self::TriangleListAdjacency,
+            9 => Self::TriangleStripAdjacency,
+            10 => Self::PatchList,
+            _ => return None,
+        })
+    }
+
+    pub const fn from_direct3d(value: u32) -> Option<Self> {
+        Some(match value {
+            1 => Self::PointList,
+            2 => Self::LineList,
+            3 => Self::LineStrip,
+            4 => Self::TriangleList,
+            5 => Self::TriangleStrip,
+            6 => Self::TriangleFan,
+            10 => Self::LineListAdjacency,
+            11 => Self::LineStripAdjacency,
+            12 => Self::TriangleListAdjacency,
+            13 => Self::TriangleStripAdjacency,
+            33..=64 => Self::PatchList,
+            _ => return None,
+        })
+    }
+
+    pub const fn from_metal(value: u32) -> Option<Self> {
+        Some(match value {
+            0 => Self::PointList,
+            1 => Self::LineList,
+            2 => Self::LineStrip,
+            3 => Self::TriangleList,
+            4 => Self::TriangleStrip,
+            _ => return None,
+        })
+    }
+
+    pub(crate) const fn from_direct3d_type(value: u32) -> Option<Self> {
+        Some(match value {
+            1 => Self::PointList,
+            2 => Self::LineList,
+            3 => Self::TriangleList,
+            4 => Self::PatchList,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttributeAnalysis {
+    pub location: u32,
+    pub binding: u32,
+    pub components: u8,
+    pub finite: u64,
+    pub non_finite: u64,
+    pub min: [Option<f64>; 4],
+    pub max: [Option<f64>; 4],
+    pub mean: [Option<f64>; 4],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeometryAnalysis {
+    pub topology: Option<&'static str>,
+    pub vertices: u32,
+    pub restarts: u32,
+    pub primitives: Option<u64>,
+    pub degenerate: u64,
+    pub leftover: u64,
+    pub non_finite_rows: u64,
+    pub index_range: Option<[u32; 2]>,
+    pub vertex_range: Option<[u32; 2]>,
+    pub attributes: Vec<AttributeAnalysis>,
+}
+
 #[derive(Clone, Debug)]
 pub struct DrawState {
     pub indexed: bool,
@@ -119,6 +233,7 @@ pub struct DrawState {
     pub bindings: Vec<Binding>,
     pub index: Option<IndexBinding>,
     pub restart: Option<u32>,
+    pub topology: Option<Topology>,
 }
 
 #[derive(Clone, Debug)]
@@ -132,6 +247,7 @@ pub struct Input {
     pub bindings: Vec<Binding>,
     pub index: Option<IndexBinding>,
     pub restart: Option<u32>,
+    pub topology: Option<Topology>,
     pub draw_states: BTreeMap<u32, DrawState>,
 }
 
@@ -244,6 +360,7 @@ pub struct Geometry {
     pub columns: Vec<Column>,
     pub rows: Vec<Row>,
     pub skipped: u32,
+    pub analysis: GeometryAnalysis,
 }
 
 #[derive(Clone, Copy)]
@@ -309,6 +426,9 @@ impl Input {
             draw_state.map_or(self.bindings.as_slice(), |state| state.bindings.as_slice());
         let index = draw_state.map_or(self.index, |state| state.index);
         let restart = draw_state.map_or(self.restart, |state| state.restart);
+        let topology = draw_state
+            .and_then(|state| state.topology)
+            .or(self.topology);
         let indices = match index {
             Some(index) if indexed => {
                 let bytes = index.format.bytes();
@@ -354,7 +474,7 @@ impl Input {
         if indexed && indices.is_none() {
             return Err(Error::MissingIndexBuffer { event: self.event });
         }
-        let columns = selected_attributes
+        let columns: Vec<Column> = selected_attributes
             .iter()
             .map(|attribute| Column {
                 location: attribute.location,
@@ -448,6 +568,7 @@ impl Input {
                 restart: false,
             });
         }
+        let analysis = analyze(&columns, &rows, topology);
         Ok(Geometry {
             event: self.event,
             label: self.label.clone(),
@@ -459,10 +580,227 @@ impl Input {
             columns,
             rows,
             skipped: total - count,
+            analysis,
         })
     }
 }
 
+fn analyze(columns: &[Column], rows: &[Row], topology: Option<Topology>) -> GeometryAnalysis {
+    let mut vertices = 0u32;
+    let mut restarts = 0u32;
+    let mut index_range: Option<[u32; 2]> = None;
+    let mut vertex_range: Option<[u32; 2]> = None;
+    let mut non_finite_rows = 0u64;
+    let mut attributes: Vec<AttributeAnalysis> = columns
+        .iter()
+        .map(|column| AttributeAnalysis {
+            location: column.location,
+            binding: column.binding,
+            components: column.components,
+            finite: 0,
+            non_finite: 0,
+            min: [None; 4],
+            max: [None; 4],
+            mean: [None; 4],
+        })
+        .collect();
+    let mut sums: Vec<[f64; 4]> = vec![[0.0; 4]; columns.len()];
+    let mut counts: Vec<[u64; 4]> = vec![[0; 4]; columns.len()];
+    for row in rows {
+        if row.restart {
+            restarts += 1;
+            continue;
+        }
+        vertices += 1;
+        if let Some(index) = row.index {
+            index_range = Some(match index_range {
+                Some([minimum, maximum]) => [minimum.min(index), maximum.max(index)],
+                None => [index, index],
+            });
+        }
+        if let Some(vertex) = row.vertex {
+            vertex_range = Some(match vertex_range {
+                Some([minimum, maximum]) => [minimum.min(vertex), maximum.max(vertex)],
+                None => [vertex, vertex],
+            });
+        }
+        let mut row_non_finite = false;
+        for (column_index, attribute) in attributes.iter_mut().enumerate() {
+            let values = row.values.get(column_index).copied().unwrap_or([0.0; 4]);
+            let components = usize::from(attribute.components).min(4);
+            for component in 0..components {
+                let value = values[component];
+                if value.is_finite() {
+                    attribute.finite += 1;
+                    sums[column_index][component] += value;
+                    counts[column_index][component] += 1;
+                    attribute.min[component] =
+                        Some(attribute.min[component].map_or(value, |current| current.min(value)));
+                    attribute.max[component] =
+                        Some(attribute.max[component].map_or(value, |current| current.max(value)));
+                } else {
+                    attribute.non_finite += 1;
+                    row_non_finite = true;
+                }
+            }
+        }
+        if row_non_finite {
+            non_finite_rows += 1;
+        }
+    }
+    for (column_index, attribute) in attributes.iter_mut().enumerate() {
+        for component in 0..4 {
+            let count = counts[column_index][component];
+            attribute.mean[component] =
+                (count > 0).then(|| sums[column_index][component] / count as f64);
+        }
+    }
+    let (primitives, degenerate, leftover) = primitive_analysis(rows, topology);
+    GeometryAnalysis {
+        topology: topology.map(Topology::name),
+        vertices,
+        restarts,
+        primitives,
+        degenerate,
+        leftover,
+        non_finite_rows,
+        index_range,
+        vertex_range,
+        attributes,
+    }
+}
+
+fn degenerate_triangle(first: Option<u32>, second: Option<u32>, third: Option<u32>) -> bool {
+    let (Some(first), Some(second), Some(third)) = (first, second, third) else {
+        return false;
+    };
+    first == second || first == third || second == third
+}
+
+fn vertex_identity(row: &Row) -> Option<u32> {
+    row.vertex
+}
+
+fn primitives_from_run(
+    topology: Topology,
+    run: &[&Row],
+    degenerate: &mut u64,
+    leftover: &mut u64,
+) -> Option<u64> {
+    let count = run.len();
+    let count_u64 = count as u64;
+    let (size, triangles) = match topology {
+        Topology::PointList => return Some(count_u64),
+        Topology::LineList => (2, false),
+        Topology::LineStrip => return Some(count.saturating_sub(1) as u64),
+        Topology::LineListAdjacency => (4, false),
+        Topology::TriangleList => (3, true),
+        Topology::TriangleListAdjacency => (6, true),
+        Topology::TriangleStrip => {
+            let mut primitives = 0u64;
+            for index in 0..count.saturating_sub(2) {
+                if degenerate_triangle(
+                    vertex_identity(run[index]),
+                    vertex_identity(run[index + 1]),
+                    vertex_identity(run[index + 2]),
+                ) {
+                    *degenerate += 1;
+                }
+                primitives += 1;
+            }
+            return Some(primitives);
+        }
+        Topology::TriangleStripAdjacency => {
+            let mut primitives = 0u64;
+            for index in 0..count.saturating_sub(4) / 2 {
+                let base = index * 2;
+                if degenerate_triangle(
+                    vertex_identity(run[base]),
+                    vertex_identity(run[base + 2]),
+                    vertex_identity(run[base + 4]),
+                ) {
+                    *degenerate += 1;
+                }
+                primitives += 1;
+            }
+            return Some(primitives);
+        }
+        Topology::TriangleFan => {
+            let mut primitives = 0u64;
+            let first = run.first().and_then(|row| vertex_identity(row));
+            for index in 0..count.saturating_sub(2) {
+                if degenerate_triangle(
+                    first,
+                    vertex_identity(run[index + 1]),
+                    vertex_identity(run[index + 2]),
+                ) {
+                    *degenerate += 1;
+                }
+                primitives += 1;
+            }
+            return Some(primitives);
+        }
+        Topology::LineStripAdjacency => {
+            return Some(count.saturating_sub(2) as u64 / 2);
+        }
+        Topology::PatchList => return None,
+    };
+    let primitives = count_u64 / size as u64;
+    *leftover += count_u64 % size as u64;
+    if triangles {
+        let step = if topology == Topology::TriangleListAdjacency {
+            6
+        } else {
+            3
+        };
+        let third_offset = if step == 6 { 4 } else { 2 };
+        let second_offset = if step == 6 { 2 } else { 1 };
+        for triangle in run.chunks_exact(step) {
+            if degenerate_triangle(
+                vertex_identity(triangle[0]),
+                vertex_identity(triangle[second_offset]),
+                vertex_identity(triangle[third_offset]),
+            ) {
+                *degenerate += 1;
+            }
+        }
+    }
+    Some(primitives)
+}
+
+fn primitive_analysis(rows: &[Row], topology: Option<Topology>) -> (Option<u64>, u64, u64) {
+    let Some(topology) = topology else {
+        return (None, 0, 0);
+    };
+    let mut primitives = Some(0u64);
+    let mut degenerate = 0u64;
+    let mut leftover = 0u64;
+    let mut run: Vec<&Row> = Vec::new();
+    for row in rows {
+        if row.restart || row.vertex.is_none() {
+            if !run.is_empty() {
+                match primitives_from_run(topology, &run, &mut degenerate, &mut leftover) {
+                    Some(count) => {
+                        primitives = primitives.map(|current| current + count);
+                    }
+                    None => primitives = None,
+                }
+                run.clear();
+            }
+        } else {
+            run.push(row);
+        }
+    }
+    if !run.is_empty() {
+        match primitives_from_run(topology, &run, &mut degenerate, &mut leftover) {
+            Some(count) => {
+                primitives = primitives.map(|current| current + count);
+            }
+            None => primitives = None,
+        }
+    }
+    (primitives, degenerate, leftover)
+}
 fn attribute_plan(attribute: &Attribute) -> Result<AttributePlan, Error> {
     let channels = attribute.format.aspect_channels(ImageAspect::Color).ok_or(
         Error::UnsupportedVertexFormat {
@@ -496,4 +834,56 @@ fn decode_attribute(channels: &[Channel], pixel: &[u8]) -> [f64; 4] {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(index: Option<u32>, vertex: Option<u32>, values: [f64; 3]) -> Row {
+        Row {
+            index,
+            vertex,
+            values: vec![[values[0], values[1], values[2], 1.0]],
+            restart: false,
+        }
+    }
+
+    #[test]
+    fn analysis_reports_primitives_degenerate_and_non_finite_attributes() {
+        let columns = vec![Column {
+            location: 0,
+            binding: 0,
+            format: "R32G32B32_SFLOAT",
+            format_name: "R32G32B32_SFLOAT",
+            components: 3,
+        }];
+        let rows = vec![
+            row(Some(0), Some(0), [0.0, 0.0, 0.0]),
+            row(Some(1), Some(1), [1.0, 0.0, 0.0]),
+            row(Some(1), Some(1), [1.0, 0.0, 0.0]),
+            row(Some(2), Some(2), [f64::NAN, 0.0, 2.0]),
+            Row {
+                index: Some(0xffff_ffff),
+                vertex: None,
+                values: Vec::new(),
+                restart: true,
+            },
+        ];
+        let analysis = analyze(&columns, &rows, Some(Topology::TriangleList));
+        assert_eq!(analysis.topology, Some("triangle-list"));
+        assert_eq!(analysis.vertices, 4);
+        assert_eq!(analysis.restarts, 1);
+        assert_eq!(analysis.primitives, Some(1));
+        assert_eq!(analysis.degenerate, 1);
+        assert_eq!(analysis.leftover, 1);
+        assert_eq!(analysis.non_finite_rows, 1);
+        assert_eq!(analysis.index_range, Some([0, 2]));
+        assert_eq!(analysis.vertex_range, Some([0, 2]));
+        let attribute = &analysis.attributes[0];
+        assert_eq!(attribute.finite, 11);
+        assert_eq!(attribute.non_finite, 1);
+        assert_eq!(attribute.min, [Some(0.0), Some(0.0), Some(0.0), None]);
+        assert_eq!(attribute.max, [Some(1.0), Some(0.0), Some(2.0), None]);
+    }
 }

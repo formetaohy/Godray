@@ -182,6 +182,62 @@ impl From<&DrawParameters> for GeometryDrawParametersView {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GeometryAttributeAnalysisView {
+    pub location: u32,
+    pub binding: u32,
+    pub components: u8,
+    pub finite: u64,
+    pub non_finite: u64,
+    pub min: [Option<f64>; 4],
+    pub max: [Option<f64>; 4],
+    pub mean: [Option<f64>; 4],
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GeometryAnalysisView {
+    pub topology: Option<String>,
+    pub vertices: u32,
+    pub restarts: u32,
+    pub primitives: Option<u64>,
+    pub degenerate: u64,
+    pub leftover: u64,
+    pub non_finite_rows: u64,
+    pub index_range: Option<[u32; 2]>,
+    pub vertex_range: Option<[u32; 2]>,
+    pub attributes: Vec<GeometryAttributeAnalysisView>,
+}
+
+impl From<&crate::geometry::GeometryAnalysis> for GeometryAnalysisView {
+    fn from(value: &crate::geometry::GeometryAnalysis) -> Self {
+        Self {
+            topology: value.topology.map(str::to_owned),
+            vertices: value.vertices,
+            restarts: value.restarts,
+            primitives: value.primitives,
+            degenerate: value.degenerate,
+            leftover: value.leftover,
+            non_finite_rows: value.non_finite_rows,
+            index_range: value.index_range,
+            vertex_range: value.vertex_range,
+            attributes: value
+                .attributes
+                .iter()
+                .map(|attribute| GeometryAttributeAnalysisView {
+                    location: attribute.location,
+                    binding: attribute.binding,
+                    components: attribute.components,
+                    finite: attribute.finite,
+                    non_finite: attribute.non_finite,
+                    min: attribute.min,
+                    max: attribute.max,
+                    mean: attribute.mean,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct GeometryDrawView {
     pub event: u32,
     pub label: String,
@@ -199,6 +255,7 @@ pub struct GeometryDrawView {
     pub rows: Vec<GeometryRowView>,
     pub shown: usize,
     pub skipped: u32,
+    pub analysis: GeometryAnalysisView,
 }
 
 impl From<&Geometry> for GeometryDrawView {
@@ -238,6 +295,7 @@ impl From<&Geometry> for GeometryDrawView {
                 .collect(),
             shown: geometry.rows.len(),
             skipped: geometry.skipped,
+            analysis: GeometryAnalysisView::from(&geometry.analysis),
         }
     }
 }

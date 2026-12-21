@@ -40,7 +40,9 @@ pub use pixel::{
 pub use pvrtc::decode_pvrtc1;
 pub use recombine::{Ycbcr, recombine};
 pub use slice::{ImageSlice, SliceData, SliceRange};
-pub use statistics::{ChannelStatistics, ImageStatistics};
+pub use statistics::{
+    AnomalyRegion, ChannelStatistics, HISTOGRAM_BINS, ImageAnomalies, ImageStatistics,
+};
 pub use view::{FloatImage, ImageView, RgbaImage};
 pub use window::TexelWindow;
 

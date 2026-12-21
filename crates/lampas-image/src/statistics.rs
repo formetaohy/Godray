@@ -4,6 +4,90 @@ use crate::format::{NumericKind, PixelFormat, Role, srgb_to_linear};
 use crate::pixel::ImageAspect;
 use crate::view::ImageView;
 
+pub const HISTOGRAM_BINS: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AnomalyRegion {
+    pub pixels: u64,
+    pub bounds: Option<([u32; 3], [u32; 3])>,
+    pub first: Option<[u32; 3]>,
+}
+
+impl AnomalyRegion {
+    fn observe(&mut self, coordinate: [u32; 3]) {
+        self.pixels += 1;
+        if self.first.is_none() {
+            self.first = Some(coordinate);
+        }
+        match self.bounds.as_mut() {
+            Some((minimum, maximum)) => {
+                for axis in 0..3 {
+                    minimum[axis] = minimum[axis].min(coordinate[axis]);
+                    maximum[axis] = maximum[axis].max(coordinate[axis]);
+                }
+            }
+            None => self.bounds = Some((coordinate, coordinate)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageAnomalies {
+    pub nan: AnomalyRegion,
+    pub positive_infinity: AnomalyRegion,
+    pub negative_infinity: AnomalyRegion,
+    pub negative: AnomalyRegion,
+    pub above_one: AnomalyRegion,
+}
+
+#[derive(Default)]
+struct AnomalyAccumulator {
+    regions: ImageAnomalies,
+}
+
+impl AnomalyAccumulator {
+    fn observe(&mut self, coordinate: [u32; 3], values: impl IntoIterator<Item = (f64, bool)>) {
+        let mut nan = false;
+        let mut positive_infinity = false;
+        let mut negative_infinity = false;
+        let mut negative = false;
+        let mut above_one = false;
+        for (value, range_checked) in values {
+            if value.is_nan() {
+                nan = true;
+                continue;
+            }
+            if value.is_infinite() {
+                if value > 0.0 {
+                    positive_infinity = true;
+                } else {
+                    negative_infinity = true;
+                }
+                continue;
+            }
+            if range_checked {
+                negative |= value < 0.0;
+                above_one |= value > 1.0;
+            }
+        }
+        if nan {
+            self.regions.nan.observe(coordinate);
+        }
+        if positive_infinity {
+            self.regions.positive_infinity.observe(coordinate);
+        }
+        if negative_infinity {
+            self.regions.negative_infinity.observe(coordinate);
+        }
+        if negative {
+            self.regions.negative.observe(coordinate);
+        }
+        if above_one {
+            self.regions.above_one.observe(coordinate);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChannelStatistics {
     pub name: &'static str,
@@ -15,6 +99,11 @@ pub struct ChannelStatistics {
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub mean: Option<f64>,
+    pub min_position: Option<[u32; 3]>,
+    pub max_position: Option<[u32; 3]>,
+    pub below_zero: u64,
+    pub above_one: u64,
+    pub histogram: [u64; HISTOGRAM_BINS],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -25,10 +114,12 @@ pub struct ImageStatistics {
     pub pixels: u64,
     pub nonzero_pixels: u64,
     pub bounds: Option<([u32; 3], [u32; 3])>,
+    pub anomalies: ImageAnomalies,
     pub channels: Vec<ChannelStatistics>,
 }
 
 struct Accumulator {
+    range_checked: bool,
     finite: u64,
     nonzero: u64,
     nan: u64,
@@ -37,11 +128,16 @@ struct Accumulator {
     min: f64,
     max: f64,
     sum: f64,
+    min_position: Option<[u32; 3]>,
+    max_position: Option<[u32; 3]>,
+    below_zero: u64,
+    above_one: u64,
 }
 
 impl Accumulator {
-    fn new() -> Self {
+    fn new(range_checked: bool) -> Self {
         Self {
+            range_checked,
             finite: 0,
             nonzero: 0,
             nan: 0,
@@ -50,10 +146,14 @@ impl Accumulator {
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
             sum: 0.0,
+            min_position: None,
+            max_position: None,
+            below_zero: 0,
+            above_one: 0,
         }
     }
 
-    fn observe(&mut self, value: f64) -> bool {
+    fn observe(&mut self, value: f64, coordinate: [u32; 3]) -> bool {
         if value.is_nan() {
             self.nan += 1;
             return false;
@@ -67,21 +167,43 @@ impl Accumulator {
             return true;
         }
         self.finite += 1;
+        if self.range_checked {
+            if value < 0.0 {
+                self.below_zero += 1;
+            }
+            if value > 1.0 {
+                self.above_one += 1;
+            }
+        }
         let nonzero = value != 0.0;
         if nonzero {
             self.nonzero += 1;
         }
         if value < self.min {
             self.min = value;
+            self.min_position = Some(coordinate);
         }
         if value > self.max {
             self.max = value;
+            self.max_position = Some(coordinate);
         }
         self.sum += value;
         nonzero
     }
 
-    fn finish(self, name: &'static str) -> ChannelStatistics {
+    fn bin(&self, value: f64) -> Option<usize> {
+        if !value.is_finite() || self.finite == 0 {
+            return None;
+        }
+        if self.max <= self.min {
+            return Some(0);
+        }
+        let ratio = (value - self.min) / (self.max - self.min);
+        let bin = (ratio * HISTOGRAM_BINS as f64).floor() as usize;
+        Some(bin.min(HISTOGRAM_BINS - 1))
+    }
+
+    fn finish(self, name: &'static str, histogram: [u64; HISTOGRAM_BINS]) -> ChannelStatistics {
         let has_finite = self.finite > 0;
         ChannelStatistics {
             name,
@@ -93,7 +215,32 @@ impl Accumulator {
             min: has_finite.then_some(self.min),
             max: has_finite.then_some(self.max),
             mean: has_finite.then_some(self.sum / self.finite as f64),
+            min_position: has_finite.then_some(self.min_position).flatten(),
+            max_position: has_finite.then_some(self.max_position).flatten(),
+            below_zero: self.below_zero,
+            above_one: self.above_one,
+            histogram,
         }
+    }
+}
+
+fn kind_range_checked(kind: NumericKind) -> bool {
+    matches!(
+        kind,
+        NumericKind::Unorm | NumericKind::Float | NumericKind::Ufloat
+    )
+}
+
+fn aspect_range_checked(format: PixelFormat, aspect: ImageAspect) -> bool {
+    match aspect {
+        ImageAspect::Color | ImageAspect::Depth => match format.aspect_channels(aspect) {
+            Some(channels) => channels
+                .iter()
+                .all(|channel| kind_range_checked(channel.kind)),
+            None => true,
+        },
+        ImageAspect::Stencil => false,
+        ImageAspect::Plane0 | ImageAspect::Plane1 | ImageAspect::Plane2 => true,
     }
 }
 
@@ -134,7 +281,8 @@ impl Tracker {
         format: PixelFormat,
         aspect: ImageAspect,
         extent: [u32; 3],
-        channels: Vec<(&'static str, Accumulator)>,
+        anomalies: ImageAnomalies,
+        channels: Vec<(&'static str, Accumulator, [u64; HISTOGRAM_BINS])>,
     ) -> ImageStatistics {
         ImageStatistics {
             format,
@@ -143,9 +291,10 @@ impl Tracker {
             pixels: self.pixels,
             nonzero_pixels: self.nonzero_pixels,
             bounds: self.bounded.then_some((self.minimum, self.maximum)),
+            anomalies,
             channels: channels
                 .into_iter()
-                .map(|(name, accumulator)| accumulator.finish(name))
+                .map(|(name, accumulator, histogram)| accumulator.finish(name, histogram))
                 .collect(),
         }
     }
@@ -207,10 +356,12 @@ fn decoded(
     let pixels = u64::from(width)
         .saturating_mul(u64::from(height))
         .saturating_mul(u64::from(extent[2].max(1)));
-    let mut channels: Vec<(&'static str, Accumulator)> = names
+    let range_checked = aspect_range_checked(format, aspect);
+    let mut accumulators: Vec<(&'static str, Accumulator)> = names
         .iter()
-        .map(|name| (*name, Accumulator::new()))
+        .map(|name| (*name, Accumulator::new(range_checked)))
         .collect();
+    let mut anomaly_accumulator = AnomalyAccumulator::default();
     let mut tracker = Tracker::new();
     let row = width as usize;
     let plane = row.saturating_mul(height as usize);
@@ -222,16 +373,49 @@ fn decoded(
         let x = (index % row) as u32;
         let y = ((index / row) % height as usize) as u32;
         let z = (index / plane) as u32;
+        let coordinate = [x, y, z];
+        let mut values = [0.0f64; 4];
         let mut nonzero = false;
-        for (channel, (_, accumulator)) in channels.iter_mut().enumerate() {
+        for (channel, (_, accumulator)) in accumulators.iter_mut().enumerate() {
             let value = f64::from(image.pixels[base + channel]);
-            if accumulator.observe(value) {
+            values[channel] = value;
+            if accumulator.observe(value, coordinate) {
                 nonzero = true;
             }
         }
-        tracker.observe([x, y, z], nonzero);
+        anomaly_accumulator.observe(
+            coordinate,
+            values[..accumulators.len()]
+                .iter()
+                .map(|value| (*value, range_checked)),
+        );
+        tracker.observe(coordinate, nonzero);
     }
-    Ok(tracker.finish(format, aspect, [width, height, extent[2].max(1)], channels))
+    let mut histograms = vec![[0u64; HISTOGRAM_BINS]; accumulators.len()];
+    for index in 0..pixels as usize {
+        let base = index * 4;
+        if base + 4 > image.pixels.len() {
+            break;
+        }
+        for (channel, (_, accumulator)) in accumulators.iter().enumerate() {
+            let value = f64::from(image.pixels[base + channel]);
+            if let Some(bin) = accumulator.bin(value) {
+                histograms[channel][bin] += 1;
+            }
+        }
+    }
+    let channels = accumulators
+        .into_iter()
+        .zip(histograms)
+        .map(|((name, accumulator), histogram)| (name, accumulator, histogram))
+        .collect();
+    Ok(tracker.finish(
+        format,
+        aspect,
+        [width, height, extent[2].max(1)],
+        anomaly_accumulator.regions,
+        channels,
+    ))
 }
 
 fn planar(
@@ -254,10 +438,11 @@ fn planar(
         _ => &["y"],
     };
     let names = &names[..plane.channels as usize];
-    let mut channels: Vec<(&'static str, Accumulator)> = names
+    let mut accumulators: Vec<(&'static str, Accumulator)> = names
         .iter()
-        .map(|name| (*name, Accumulator::new()))
+        .map(|name| (*name, Accumulator::new(true)))
         .collect();
+    let mut anomaly_accumulator = AnomalyAccumulator::default();
     let stride = statistics.row_pitch() as usize;
     let element_bytes = layout.element_bytes as usize;
     let rows_per_slice = element[1] as usize;
@@ -270,19 +455,56 @@ fn planar(
             for x in 0..columns {
                 let offset = start + x * element_bytes;
                 let pixel = &statistics.data()[offset..offset + element_bytes];
+                let coordinate = [x as u32, y as u32, z as u32];
+                let mut values = [0.0f64; 2];
                 let mut nonzero = false;
-                for (index, (_, accumulator)) in channels.iter_mut().enumerate() {
+                for (index, (_, accumulator)) in accumulators.iter_mut().enumerate() {
                     let value =
                         f64::from(plane.channel(pixel, index * plane.channel_bytes as usize));
-                    if accumulator.observe(value) {
+                    values[index] = value;
+                    if accumulator.observe(value, coordinate) {
                         nonzero = true;
                     }
                 }
-                tracker.observe([x as u32, y as u32, z as u32], nonzero);
+                anomaly_accumulator.observe(
+                    coordinate,
+                    values[..accumulators.len()]
+                        .iter()
+                        .map(|value| (*value, true)),
+                );
+                tracker.observe(coordinate, nonzero);
             }
         }
     }
-    Ok(tracker.finish(format, aspect, element, channels))
+    let mut histograms = vec![[0u64; HISTOGRAM_BINS]; accumulators.len()];
+    for z in 0..slices {
+        for y in 0..rows_per_slice {
+            let start = (z * rows_per_slice + y) * stride;
+            for x in 0..columns {
+                let offset = start + x * element_bytes;
+                let pixel = &statistics.data()[offset..offset + element_bytes];
+                for (index, (_, accumulator)) in accumulators.iter().enumerate() {
+                    let value =
+                        f64::from(plane.channel(pixel, index * plane.channel_bytes as usize));
+                    if let Some(bin) = accumulator.bin(value) {
+                        histograms[index][bin] += 1;
+                    }
+                }
+            }
+        }
+    }
+    let channels = accumulators
+        .into_iter()
+        .zip(histograms)
+        .map(|((name, accumulator), histogram)| (name, accumulator, histogram))
+        .collect();
+    Ok(tracker.finish(
+        format,
+        aspect,
+        element,
+        anomaly_accumulator.regions,
+        channels,
+    ))
 }
 
 fn channels(
@@ -310,21 +532,33 @@ fn channels(
         } else {
             "stencil"
         };
-        let mut accumulator = Accumulator::new();
+        let range_checked = aspect != ImageAspect::Stencil && kind_range_checked(channel.kind);
+        let mut accumulator = Accumulator::new(range_checked);
+        let mut anomaly_accumulator = AnomalyAccumulator::default();
         let mut tracker = Tracker::new();
         each_element(statistics, layout, extent, |coordinate, pixel| {
-            let nonzero = accumulator.observe(channel.value(pixel));
+            let value = channel.value(pixel);
+            let nonzero = accumulator.observe(value, coordinate);
+            anomaly_accumulator.observe(coordinate, [(value, range_checked)]);
             tracker.observe(coordinate, nonzero);
+        });
+        let mut histogram = [0u64; HISTOGRAM_BINS];
+        each_element(statistics, layout, extent, |_, pixel| {
+            let value = channel.value(pixel);
+            if let Some(bin) = accumulator.bin(value) {
+                histogram[bin] += 1;
+            }
         });
         return Ok(tracker.finish(
             format,
             aspect,
             layout.extent(extent),
-            vec![(name, accumulator)],
+            anomaly_accumulator.regions,
+            vec![(name, accumulator, histogram)],
         ));
     }
     let names = ["r", "g", "b", "a"];
-    let mut accumulators: [Accumulator; 4] = std::array::from_fn(|_| Accumulator::new());
+    let mut accumulators: [Accumulator; 4] = std::array::from_fn(|_| Accumulator::new(false));
     let mut present = [false; 4];
     let mut channel_slots = Vec::new();
     for channel in source {
@@ -336,12 +570,16 @@ fn channels(
             Role::X | Role::Depth | Role::Stencil => continue,
         };
         present[slot] = true;
+        accumulators[slot] = Accumulator::new(kind_range_checked(channel.kind));
         channel_slots.push((channel, slot));
     }
     let linearize = format.is_srgb();
+    let mut anomaly_accumulator = AnomalyAccumulator::default();
     let mut tracker = Tracker::new();
     each_element(statistics, layout, extent, |coordinate, pixel| {
         let mut nonzero = false;
+        let mut anomaly_values = [(0.0f64, false); 4];
+        let mut anomaly_count = 0usize;
         for (channel, slot) in &channel_slots {
             let mut value = channel.value(pixel);
             if linearize
@@ -351,19 +589,47 @@ fn channels(
             {
                 value = f64::from(srgb_to_linear(value as f32));
             }
-            if accumulators[*slot].observe(value) {
+            if accumulators[*slot].observe(value, coordinate) {
                 nonzero = true;
             }
+            anomaly_values[anomaly_count] = (value, accumulators[*slot].range_checked);
+            anomaly_count += 1;
         }
+        anomaly_accumulator.observe(coordinate, anomaly_values[..anomaly_count].iter().copied());
         tracker.observe(coordinate, nonzero);
+    });
+    let mut histograms = [[0u64; HISTOGRAM_BINS]; 4];
+    each_element(statistics, layout, extent, |_, pixel| {
+        for (channel, slot) in &channel_slots {
+            let mut value = channel.value(pixel);
+            if linearize
+                && channel.role.is_color()
+                && channel.kind == NumericKind::Unorm
+                && channel.bits == 8
+            {
+                value = f64::from(srgb_to_linear(value as f32));
+            }
+            if let Some(bin) = accumulators[*slot].bin(value) {
+                histograms[*slot][bin] += 1;
+            }
+        }
     });
     let channels = names
         .into_iter()
-        .zip(accumulators)
         .zip(present)
-        .filter_map(|((name, accumulator), present)| present.then_some((name, accumulator)))
+        .zip(accumulators)
+        .zip(histograms)
+        .filter_map(|(((name, present), accumulator), histogram)| {
+            present.then_some((name, accumulator, histogram))
+        })
         .collect();
-    Ok(tracker.finish(format, aspect, layout.extent(extent), channels))
+    Ok(tracker.finish(
+        format,
+        aspect,
+        layout.extent(extent),
+        anomaly_accumulator.regions,
+        channels,
+    ))
 }
 
 fn each_element(
@@ -389,5 +655,71 @@ fn each_element(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statistics_localizes_anomalies_extrema_and_histograms() {
+        let pixels: [[f32; 4]; 6] = [
+            [0.25, 0.0, 0.5, 1.0],
+            [f32::NAN, 0.0, 0.5, 1.0],
+            [-1.0, 0.0, 2.0, 1.0],
+            [0.25, f32::INFINITY, 0.5, 1.0],
+            [0.75, f32::NEG_INFINITY, 0.5, 1.0],
+            [0.75, 1.0, 0.5, 1.0],
+        ];
+        let data: Vec<u8> = pixels
+            .iter()
+            .flatten()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let view = ImageView::new(
+            PixelFormat::R32G32B32A32Sfloat,
+            ImageAspect::Color,
+            [3, 2, 1],
+            3 * 16,
+            &data,
+        )
+        .unwrap();
+        let statistics = view.statistics().unwrap();
+        assert_eq!(statistics.pixels, 6);
+        assert_eq!(statistics.nonzero_pixels, 6);
+        assert_eq!(statistics.anomalies.nan.first, Some([1, 0, 0]));
+        assert_eq!(statistics.anomalies.nan.pixels, 1);
+        assert_eq!(
+            statistics.anomalies.positive_infinity.first,
+            Some([0, 1, 0])
+        );
+        assert_eq!(
+            statistics.anomalies.negative_infinity.first,
+            Some([1, 1, 0])
+        );
+        assert_eq!(statistics.anomalies.negative.first, Some([2, 0, 0]));
+        assert_eq!(
+            statistics.anomalies.above_one.bounds,
+            Some(([2, 0, 0], [2, 0, 0]))
+        );
+        let red = statistics.channels[0];
+        assert_eq!(red.name, "r");
+        assert_eq!(red.finite, 5);
+        assert_eq!(red.nan, 1);
+        assert_eq!(red.min, Some(-1.0));
+        assert_eq!(red.min_position, Some([2, 0, 0]));
+        assert_eq!(red.max, Some(0.75));
+        assert_eq!(red.max_position, Some([1, 1, 0]));
+        assert_eq!(red.below_zero, 1);
+        assert_eq!(red.histogram.iter().sum::<u64>(), 5);
+        let green = statistics.channels[1];
+        assert_eq!(green.positive_infinity, 1);
+        assert_eq!(green.negative_infinity, 1);
+        assert_eq!(green.max_position, Some([2, 1, 0]));
+        let blue = statistics.channels[2];
+        assert_eq!(blue.above_one, 1);
+        assert_eq!(blue.histogram[0], 5);
+        assert_eq!(blue.histogram[HISTOGRAM_BINS - 1], 1);
     }
 }

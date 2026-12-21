@@ -1874,7 +1874,7 @@ fn statistics_data(
             texture_view(entry, data, selection, resource.raw())?;
         let view = ImageView::new(format, aspect, extent, row_pitch, slice)
             .map_err(|error| d3d_error(format!("Direct3D 11 texture view failed: {error}")))?;
-        StatisticsData::Image(view.statistics()?)
+        StatisticsData::Image(Box::new(view.statistics()?))
     };
     Ok(Statistics {
         resource,

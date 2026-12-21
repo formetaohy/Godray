@@ -2514,6 +2514,7 @@ struct GeometryDraw {
     index: Option<crate::geometry::IndexBinding>,
     indexed: bool,
     indirect: bool,
+    topology: Option<crate::geometry::Topology>,
 }
 
 fn geometry_draw_command(command: &md::Command) -> bool {
@@ -2613,6 +2614,9 @@ fn command_draw(
         index,
         indexed,
         indirect,
+        topology: state
+            .topology
+            .and_then(crate::geometry::Topology::from_direct3d),
     })
 }
 
@@ -2735,6 +2739,7 @@ fn geometry_input(
             bindings: draw.bindings,
             index: draw.index,
             restart: None,
+            topology: draw.topology,
             draw_states: BTreeMap::new(),
         });
     }
@@ -2757,6 +2762,7 @@ fn geometry_input(
                 bindings: draw.bindings,
                 index: draw.index,
                 restart: None,
+                topology: draw.topology,
             },
         );
     }
@@ -2770,6 +2776,7 @@ fn geometry_input(
         bindings: Vec::new(),
         index: None,
         restart: None,
+        topology: None,
         draw_states,
     })
 }

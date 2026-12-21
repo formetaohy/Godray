@@ -3731,15 +3731,16 @@ fn geometry_input(
             pipeline_id.raw()
         )));
     };
-    let descriptor = match pipeline {
-        md::RenderPipelineDesc::Vertex(pipeline) => {
+    let (descriptor, topology) = match pipeline {
+        md::RenderPipelineDesc::Vertex(pipeline) => (
             pipeline.vertex_descriptor.as_ref().ok_or_else(|| {
                 metal_error(format!(
                     "Metal render pipeline {} has no vertex descriptor",
                     pipeline_id.raw()
                 ))
-            })?
-        }
+            })?,
+            crate::geometry::Topology::from_metal(pipeline.input_primitive_topology),
+        ),
         md::RenderPipelineDesc::Mesh(_) | md::RenderPipelineDesc::Tile(_) => {
             return Err(metal_error(format!(
                 "Metal render pipeline {} is not a vertex pipeline",
@@ -3820,6 +3821,7 @@ fn geometry_input(
         bindings,
         index,
         restart: None,
+        topology,
         draw_states: BTreeMap::new(),
     })
 }

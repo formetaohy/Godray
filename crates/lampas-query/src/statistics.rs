@@ -52,7 +52,7 @@ pub fn buffer_statistics(data: &[u8]) -> BufferStatistics {
 #[derive(Clone, Debug, PartialEq)]
 pub enum StatisticsData {
     Buffer(BufferStatistics),
-    Image(ImageStatistics),
+    Image(Box<ImageStatistics>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -124,6 +124,44 @@ impl From<BufferStatistics> for BufferStatisticsView {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct AnomalyRegionView {
+    pub pixels: u64,
+    pub bounds: Option<([u32; 3], [u32; 3])>,
+    pub first: Option<[u32; 3]>,
+}
+
+impl From<lampas_image::AnomalyRegion> for AnomalyRegionView {
+    fn from(value: lampas_image::AnomalyRegion) -> Self {
+        Self {
+            pixels: value.pixels,
+            bounds: value.bounds,
+            first: value.first,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ImageAnomaliesView {
+    pub nan: AnomalyRegionView,
+    pub positive_infinity: AnomalyRegionView,
+    pub negative_infinity: AnomalyRegionView,
+    pub negative: AnomalyRegionView,
+    pub above_one: AnomalyRegionView,
+}
+
+impl From<lampas_image::ImageAnomalies> for ImageAnomaliesView {
+    fn from(value: lampas_image::ImageAnomalies) -> Self {
+        Self {
+            nan: value.nan.into(),
+            positive_infinity: value.positive_infinity.into(),
+            negative_infinity: value.negative_infinity.into(),
+            negative: value.negative.into(),
+            above_one: value.above_one.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct ChannelStatisticsView {
     pub name: String,
     pub finite: u64,
@@ -134,6 +172,11 @@ pub struct ChannelStatisticsView {
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub mean: Option<f64>,
+    pub min_position: Option<[u32; 3]>,
+    pub max_position: Option<[u32; 3]>,
+    pub below_zero: u64,
+    pub above_one: u64,
+    pub histogram: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -144,6 +187,7 @@ pub struct ImageStatisticsView {
     pub pixels: u64,
     pub nonzero_pixels: u64,
     pub bounds: Option<([u32; 3], [u32; 3])>,
+    pub anomalies: ImageAnomaliesView,
     pub channels: Vec<ChannelStatisticsView>,
 }
 
@@ -156,6 +200,7 @@ impl From<lampas_image::ImageStatistics> for ImageStatisticsView {
             pixels: value.pixels,
             nonzero_pixels: value.nonzero_pixels,
             bounds: value.bounds,
+            anomalies: value.anomalies.into(),
             channels: value
                 .channels
                 .into_iter()
@@ -169,6 +214,11 @@ impl From<lampas_image::ImageStatistics> for ImageStatisticsView {
                     min: channel.min,
                     max: channel.max,
                     mean: channel.mean,
+                    min_position: channel.min_position,
+                    max_position: channel.max_position,
+                    below_zero: channel.below_zero,
+                    above_one: channel.above_one,
+                    histogram: channel.histogram.to_vec(),
                 })
                 .collect(),
         }
@@ -192,7 +242,7 @@ impl StatisticsView {
     pub fn new(frame: u32, statistics: &Statistics) -> Self {
         let (buffer, image) = match &statistics.data {
             StatisticsData::Buffer(buffer) => (Some((*buffer).into()), None),
-            StatisticsData::Image(image) => (None, Some(image.clone().into())),
+            StatisticsData::Image(image) => (None, Some((**image).clone().into())),
         };
         Self {
             frame,
