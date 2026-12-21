@@ -6,6 +6,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT licensed" /></a>
+  <a href="https://github.com/formetaohy/Lampas/releases"><img src="https://img.shields.io/github/v/release/formetaohy/Lampas?label=version" alt="Version" /></a>
   <a href="https://github.com/formetaohy/Lampas/actions"><img src="https://github.com/formetaohy/Lampas/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
 </p>
 
