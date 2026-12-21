@@ -250,6 +250,7 @@ fn load_gpa(instance: &ash::Instance, device: vk::Device) -> Result<GpaApi, Stri
 fn run() -> Result<(), String> {
     let mode = std::env::var("LAMPAS_PROBE_MODE").unwrap_or_default();
     let cooperative = mode == "cooperative";
+    let performance_query_mode = mode == "performance-query";
     let window = Window::create()?;
     let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;
     let application = vk::ApplicationInfo::default()
@@ -272,12 +273,14 @@ fn run() -> Result<(), String> {
         .hwnd(window.handle as _);
     let surface = unsafe { win32.create_win32_surface(&surface_create, None) }
         .map_err(|error| format!("vkCreateWin32SurfaceKHR: {error}"))?;
-    let found = find_physical(
-        &instance,
-        &surface_instance,
-        surface,
-        (mode == "gpa").then_some(c"VK_AMD_gpa_interface"),
-    )?;
+    let required_extension = if mode == "gpa" {
+        Some(c"VK_AMD_gpa_interface")
+    } else if performance_query_mode {
+        Some(c"VK_KHR_performance_query")
+    } else {
+        None
+    };
+    let found = find_physical(&instance, &surface_instance, surface, required_extension)?;
     let priorities = [1.0f32];
     let queue_create = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(found.queue_family)
@@ -308,6 +311,7 @@ fn run() -> Result<(), String> {
     let decode_vector_available = has_extension(c"VK_NV_cooperative_matrix_decode_vector");
     let cooperative_layouts_available = has_extension(c"VK_ARM_cooperative_matrix_layouts");
     let gpa_available = has_extension(c"VK_AMD_gpa_interface");
+    let performance_query_available = has_extension(c"VK_KHR_performance_query");
     let mut split_barrier = FeatureBlock::<1> {
         s_type: 1_000_305_000,
         p_next: std::ptr::null_mut(),
@@ -408,6 +412,11 @@ fn run() -> Result<(), String> {
         p_next: std::ptr::null_mut(),
         flags: [0; 4],
     };
+    let mut performance_query = FeatureBlock::<2> {
+        s_type: 1_000_116_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0; 2],
+    };
     let mut buffer_device_address = FeatureBlock::<3> {
         s_type: 1_000_257_000,
         p_next: std::ptr::null_mut(),
@@ -475,6 +484,9 @@ fn run() -> Result<(), String> {
     if cooperative_layouts_available {
         query_tail = cooperative_layouts.link(query_tail);
     }
+    if performance_query_mode && performance_query_available {
+        query_tail = performance_query.link(query_tail);
+    }
     let mut features2 = vk::PhysicalDeviceFeatures2 {
         p_next: query_tail,
         ..Default::default()
@@ -491,6 +503,12 @@ fn run() -> Result<(), String> {
     let extensions_mode = mode == "extensions";
     let cooperative_layouts_mode = mode == "cooperative-layouts";
     let ycbcr_mode = mode == "ycbcr";
+    if performance_query_mode && (!performance_query_available || performance_query.flags[0] == 0) {
+        return Err(
+            "trace unsupported: missing VK_KHR_performance_query performanceCounterQueryPools feature"
+                .to_owned(),
+        );
+    }
     if gpa_mode && (!gpa_available || gpa_features.flags[0] == 0) {
         return Err(
             "trace unsupported: missing VK_AMD_gpa_interface perfCounters feature".to_owned(),
@@ -644,7 +662,7 @@ fn run() -> Result<(), String> {
         )
     } else if cooperative_layouts_mode {
         crate::vk_raw::spirv_cooperative_layouts()
-    } else if gpa_mode || ycbcr_mode {
+    } else if gpa_mode || ycbcr_mode || performance_query_mode {
         spirv::spirv("vk_presentation")?
     } else {
         spirv::spirv("vk_trace_workgroup")?
@@ -732,6 +750,11 @@ fn run() -> Result<(), String> {
         feature_tail = gpa_features.link(feature_tail);
         device_extensions.push(c"VK_AMD_gpa_interface".as_ptr());
     }
+    if performance_query_mode {
+        performance_query.flags[0] = 1;
+        feature_tail = performance_query.link(feature_tail);
+        device_extensions.push(c"VK_KHR_performance_query".as_ptr());
+    }
     let device_create = vk::DeviceCreateInfo {
         p_next: feature_tail,
         ..Default::default()
@@ -762,6 +785,74 @@ fn run() -> Result<(), String> {
             return Err(format!("vkCreateGpaSessionAMD: {result:?}"));
         }
         Some((api, session))
+    } else {
+        None
+    };
+    let performance = if performance_query_mode {
+        let loader = ash::khr::performance_query::Instance::new(&entry, &instance);
+        let device_loader = ash::khr::performance_query::Device::new(&instance, &device);
+        let counter_count = unsafe {
+            loader.enumerate_physical_device_queue_family_performance_query_counters_len(
+                found.physical,
+                found.queue_family,
+            )
+        }
+        .map_err(|error| format!("performance query counters: {error}"))?;
+        if counter_count == 0 {
+            return Err(
+                "trace unsupported: queue family exposes no performance counters".to_owned(),
+            );
+        }
+        let mut counters = vec![vk::PerformanceCounterKHR::default(); counter_count];
+        let mut descriptions = vec![vk::PerformanceCounterDescriptionKHR::default(); counter_count];
+        unsafe {
+            loader.enumerate_physical_device_queue_family_performance_query_counters(
+                found.physical,
+                found.queue_family,
+                &mut counters,
+                &mut descriptions,
+            )
+        }
+        .map_err(|error| format!("performance query counters: {error}"))?;
+        let selected = counters
+            .iter()
+            .position(|counter| counter.scope == vk::PerformanceCounterScopeKHR::COMMAND)
+            .or_else(|| {
+                counters.iter().position(|counter| {
+                    counter.scope == vk::PerformanceCounterScopeKHR::RENDER_PASS
+                })
+            })
+            .ok_or_else(|| {
+                "trace unsupported: no command or render pass scoped performance counter available"
+                    .to_owned()
+            })?;
+        let indices = [selected as u32];
+        let mut perf_info = vk::QueryPoolPerformanceCreateInfoKHR::default()
+            .queue_family_index(found.queue_family)
+            .counter_indices(&indices);
+        let passes = unsafe {
+            loader.get_physical_device_queue_family_performance_query_passes(
+                found.physical,
+                &perf_info,
+            )
+        };
+        if passes == 0 {
+            return Err("trace unsupported: performance query passes are zero".to_owned());
+        }
+        let pool_create = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::PERFORMANCE_QUERY_KHR)
+            .query_count(1)
+            .push_next(&mut perf_info);
+        let query_pool = unsafe { device.create_query_pool(&pool_create, None) }
+            .map_err(|error| format!("performance query pool: {error}"))?;
+        let lock = vk::AcquireProfilingLockInfoKHR::default()
+            .flags(vk::AcquireProfilingLockFlagsKHR::empty())
+            .timeout(5_000_000_000);
+        unsafe { device_loader.acquire_profiling_lock(&lock) }
+            .map_err(|error| format!("vkAcquireProfilingLockKHR: {error}"))?;
+        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+            .map_err(|error| format!("performance query fence: {error}"))?;
+        Some((device_loader, query_pool, passes, fence))
     } else {
         None
     };
@@ -1135,13 +1226,26 @@ fn run() -> Result<(), String> {
             device
                 .reset_command_pool(command_pool, vk::CommandPoolResetFlags::empty())
                 .map_err(|error| format!("reset command pool: {error}"))?;
+            let usage = if performance_query_mode {
+                vk::CommandBufferUsageFlags::empty()
+            } else {
+                vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT
+            };
             device
                 .begin_command_buffer(
                     command_buffer,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    &vk::CommandBufferBeginInfo::default().flags(usage),
                 )
                 .map_err(|error| format!("begin command buffer: {error}"))?;
+            if let Some((_, query_pool, _, _)) = &performance {
+                device.cmd_reset_query_pool(command_buffer, *query_pool, 0, 1);
+                device.cmd_begin_query(
+                    command_buffer,
+                    *query_pool,
+                    0,
+                    vk::QueryControlFlags::empty(),
+                );
+            }
             let mut gpa_sample_id = 0u32;
             if let Some((api, session)) = &gpa {
                 let result = (api.cmd_begin_session)(command_buffer, *session);
@@ -1213,6 +1317,9 @@ fn run() -> Result<(), String> {
                 .clear_values(std::slice::from_ref(&clear));
             device.cmd_begin_render_pass(command_buffer, &pass_begin, vk::SubpassContents::INLINE);
             device.cmd_end_render_pass(command_buffer);
+            if let Some((_, query_pool, _, _)) = &performance {
+                device.cmd_end_query(command_buffer, *query_pool, 0);
+            }
             if let Some((api, session)) = &gpa {
                 (api.cmd_end_sample)(command_buffer, *session, gpa_sample_id);
                 let result = (api.cmd_end_session)(command_buffer, *session);
@@ -1224,14 +1331,54 @@ fn run() -> Result<(), String> {
                 .end_command_buffer(command_buffer)
                 .map_err(|error| format!("end command buffer: {error}"))?;
             let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-            let submit = vk::SubmitInfo::default()
-                .wait_semaphores(std::slice::from_ref(&acquire_semaphore))
-                .wait_dst_stage_mask(&wait_stages)
-                .command_buffers(std::slice::from_ref(&command_buffer))
-                .signal_semaphores(std::slice::from_ref(&render_semaphore));
-            device
-                .queue_submit(queue, &[submit], vk::Fence::null())
-                .map_err(|error| format!("submit: {error}"))?;
+            if let Some((_, query_pool, passes, fence)) = &performance {
+                for pass in 0..*passes {
+                    device
+                        .reset_fences(std::slice::from_ref(fence))
+                        .map_err(|error| format!("reset performance query fence: {error}"))?;
+                    let mut pass_info =
+                        vk::PerformanceQuerySubmitInfoKHR::default().counter_pass_index(pass);
+                    let mut submit = vk::SubmitInfo::default()
+                        .command_buffers(std::slice::from_ref(&command_buffer))
+                        .push_next(&mut pass_info);
+                    if pass == 0 {
+                        submit = submit
+                            .wait_semaphores(std::slice::from_ref(&acquire_semaphore))
+                            .wait_dst_stage_mask(&wait_stages)
+                            .signal_semaphores(std::slice::from_ref(&render_semaphore));
+                    }
+                    device
+                        .queue_submit(queue, &[submit], *fence)
+                        .map_err(|error| format!("submit performance query pass: {error}"))?;
+                    device
+                        .wait_for_fences(std::slice::from_ref(fence), true, u64::MAX)
+                        .map_err(|error| format!("wait performance query fence: {error}"))?;
+                }
+                let mut results = [0u64; 1];
+                let read = device.fp_v1_0().get_query_pool_results;
+                let status = read(
+                    device.handle(),
+                    *query_pool,
+                    0,
+                    1,
+                    std::mem::size_of_val(&results),
+                    results.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&results) as u64,
+                    vk::QueryResultFlags::empty(),
+                );
+                if status != vk::Result::SUCCESS {
+                    return Err(format!("performance query results: {status:?}"));
+                }
+            } else {
+                let submit = vk::SubmitInfo::default()
+                    .wait_semaphores(std::slice::from_ref(&acquire_semaphore))
+                    .wait_dst_stage_mask(&wait_stages)
+                    .command_buffers(std::slice::from_ref(&command_buffer))
+                    .signal_semaphores(std::slice::from_ref(&render_semaphore));
+                device
+                    .queue_submit(queue, &[submit], vk::Fence::null())
+                    .map_err(|error| format!("submit: {error}"))?;
+            }
             if let Some((api, session)) = &gpa {
                 device
                     .queue_wait_idle(queue)
@@ -1300,6 +1447,11 @@ fn run() -> Result<(), String> {
             (api.destroy_session)(device.handle(), *session, std::ptr::null());
         }
         device.device_wait_idle().ok();
+        if let Some((loader, query_pool, _, fence)) = &performance {
+            loader.release_profiling_lock();
+            device.destroy_fence(*fence, None);
+            device.destroy_query_pool(*query_pool, None);
+        }
     }
     Ok(())
 }

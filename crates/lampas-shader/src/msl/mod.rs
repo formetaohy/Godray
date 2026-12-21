@@ -410,6 +410,7 @@ impl ValueType {
 }
 
 pub(crate) fn scalar_from_name(name: &str) -> Option<SourceScalar> {
+    let name = name.strip_prefix("atomic_").unwrap_or(name);
     match name {
         "bool" => Some(SourceScalar::Bool),
         "char" | "int8_t" | "short" | "int16_t" | "int" | "int32_t" => {
@@ -1104,13 +1105,28 @@ struct PendingPoint {
     variable_type: ValueType,
     variable: String,
     prelude: Option<String>,
+    prelude_offset: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct PendingBarrier {
     offset: usize,
     kind: BarrierKind,
+    execution_scope: Option<u32>,
+    memory_scope: Option<u32>,
     semantics: u32,
+}
+
+#[derive(Clone, Debug)]
+enum SharedType {
+    Value(ValueType),
+    Struct(String),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SharedTarget {
+    value: Option<ValueType>,
+    end: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1213,8 +1229,10 @@ struct Instrumenter<'a> {
     current_statement: usize,
     return_shape: ReturnShape,
     scopes: Vec<BTreeMap<String, Option<ValueType>>>,
-    shared: BTreeMap<String, ValueType>,
+    shared: BTreeMap<String, SharedType>,
+    structs: &'a BTreeMap<String, StructDef>,
     workgroup: bool,
+    exclude_shared: bool,
     points: Vec<TracePoint>,
     pending: Vec<PendingPoint>,
     pending_barriers: Vec<PendingBarrier>,
@@ -1317,28 +1335,36 @@ impl<'a> Instrumenter<'a> {
             variable_type,
             variable,
             prelude,
+            prelude_offset: None,
         });
     }
 
     fn statement_metadata(
-        &self,
+        &mut self,
         indices: &[usize],
+        trace_insert: bool,
     ) -> (TraceMemory, TraceAccess, Option<SubgroupOperation>) {
         let mut shared = false;
         let mut atomic = false;
-        for &index in indices {
-            let text = self.text(index);
-            if self.tokens[index].kind != TokenKind::Ident {
-                continue;
-            }
-            if self.shared.contains_key(text) {
-                shared = true;
-            }
-            if text.starts_with("atomic_") {
-                atomic = true;
+        if !self.exclude_shared {
+            for &index in indices {
+                let text = self.text(index);
+                if self.tokens[index].kind != TokenKind::Ident {
+                    continue;
+                }
+                if self.shared.contains_key(text) {
+                    shared = true;
+                }
+                if text.starts_with("atomic_") {
+                    atomic = true;
+                }
             }
         }
-        let subgroup = self.subgroup_metadata(indices);
+        let subgroup = if trace_insert {
+            self.subgroup_metadata(indices)
+        } else {
+            None
+        };
         if shared {
             (
                 TraceMemory::Workgroup,
@@ -1354,12 +1380,14 @@ impl<'a> Instrumenter<'a> {
         }
     }
 
-    fn subgroup_metadata(&self, indices: &[usize]) -> Option<SubgroupOperation> {
+    fn subgroup_metadata(&mut self, indices: &[usize]) -> Option<SubgroupOperation> {
         let position = indices.iter().position(|index| {
             self.tokens[*index].kind == TokenKind::Ident
                 && simd_subgroup_op(self.text(*index)).is_some()
         })?;
-        let op = simd_subgroup_op(self.text(indices[position]))?;
+        let name = self.text(indices[position]).to_owned();
+        let op = simd_subgroup_op(&name)?;
+        let broadcast_first = name == "simd_broadcast_first";
         if indices
             .get(position + 1)
             .is_none_or(|index| self.text(*index) != "(")
@@ -1367,17 +1395,112 @@ impl<'a> Instrumenter<'a> {
             return Some(SubgroupOperation {
                 op,
                 source: None,
-                lane: None,
+                lane: broadcast_first.then_some(0),
+                lane_source: None,
             });
         }
         let args = self.call_arguments(indices, position + 1);
-        let source = args.first().and_then(|arg| self.source_point(arg));
-        let lane = if matches!(op, SubgroupOp::Broadcast | SubgroupOp::Shuffle) {
-            args.get(1).and_then(|arg| self.lane_literal(arg))
-        } else {
-            None
-        };
-        Some(SubgroupOperation { op, source, lane })
+        let source = args.first().and_then(|arg| {
+            if let Some(point) = self.source_point(arg) {
+                Some(point)
+            } else if broadcast_first {
+                None
+            } else {
+                self.synthetic_argument_point(arg, "simdgroup source")
+            }
+        });
+        let mut lane = None;
+        let mut lane_source = None;
+        if matches!(op, SubgroupOp::Broadcast | SubgroupOp::Shuffle) {
+            if broadcast_first {
+                lane = Some(0);
+            } else if let Some(arg) = args.get(1) {
+                if let Some(value) = self.lane_literal(arg) {
+                    lane = Some(value);
+                } else if let Some(point) = self.source_point(arg) {
+                    lane_source = Some(point);
+                } else {
+                    lane_source = self.synthetic_argument_point(arg, "simdgroup lane");
+                }
+            }
+        }
+        Some(SubgroupOperation {
+            op,
+            source,
+            lane,
+            lane_source,
+        })
+    }
+
+    fn synthetic_argument_point(&mut self, arg: &[usize], label: &str) -> Option<u32> {
+        let value_type = self.infer_argument_type(arg)?;
+        let expression = self.argument_expression(arg)?;
+        let point = self.points.len() as u32;
+        let variable = format!("__lampas_trace_arg{point}");
+        let prelude = format!("auto {variable} = ({expression});");
+        self.points.push(TracePoint {
+            result_id: point,
+            instruction: format!("{label} {expression}"),
+            kind: value_type.kind(),
+            components: value_type.components,
+            memory: TraceMemory::Register,
+            access: TraceAccess::Value,
+            role: TraceRole::Value,
+            subgroup: None,
+            source: Some(self.line_index.locate(self.current_statement)),
+        });
+        self.pending.push(PendingPoint {
+            offset: self.current_offset,
+            point_index: point,
+            variable_type: value_type,
+            variable,
+            prelude: Some(prelude),
+            prelude_offset: Some(self.current_statement),
+        });
+        Some(point)
+    }
+
+    fn infer_argument_type(&self, arg: &[usize]) -> Option<ValueType> {
+        if let [index] = arg {
+            let token = self.tokens[*index];
+            if token.kind == TokenKind::Number {
+                return number_literal_type(self.text(*index));
+            }
+            if token.kind == TokenKind::Ident {
+                let name = self.text(*index);
+                if let Some(value) = self.lookup(name).flatten() {
+                    return Some(value);
+                }
+                if let Some(value) = self.shared.get(name) {
+                    return match value {
+                        SharedType::Value(value) => Some(*value),
+                        SharedType::Struct(_) => None,
+                    };
+                }
+            }
+            return None;
+        }
+        let texts: Vec<&str> = arg.iter().map(|index| self.text(*index)).collect();
+        match texts.as_slice() {
+            ["thread_index_in_simdgroup", "(", ")"] => Some(ValueType {
+                scalar: SourceScalar::UnsignedInt,
+                components: 1,
+            }),
+            ["threads_per_simdgroup", "(", ")"] | ["simdgroups_per_threadgroup", "(", ")"] => {
+                Some(ValueType {
+                    scalar: SourceScalar::UnsignedInt,
+                    components: 1,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn argument_expression(&self, arg: &[usize]) -> Option<String> {
+        let first = *arg.first()?;
+        let last = *arg.last()?;
+        let text = self.source[self.tokens[first].start..self.tokens[last].end].trim();
+        (!text.is_empty()).then(|| text.to_owned())
     }
 
     fn call_arguments<'b>(&self, indices: &'b [usize], open: usize) -> Vec<&'b [usize]> {
@@ -1685,41 +1808,33 @@ impl<'a> Instrumenter<'a> {
         );
         self.current_offset = self.tokens[semicolon].end;
         self.current_statement = self.tokens[indices[0]].start;
-        let barrier_call = self.workgroup
-            && indices.iter().take(4).any(|&index| {
+        self.exclude_shared = false;
+        let barrier_position = if self.workgroup {
+            indices.iter().take(8).position(|&index| {
                 self.tokens[index].kind == TokenKind::Ident
                     && matches!(
                         self.text(index),
                         "threadgroup_barrier" | "simdgroup_barrier"
                     )
-            });
-        if barrier_call {
-            let mut semantics = 0u32;
-            let simdgroup = indices.iter().take(4).any(|&index| {
-                self.tokens[index].kind == TokenKind::Ident
-                    && self.text(index) == "simdgroup_barrier"
-            });
-            for &index in indices {
-                if self.tokens[index].kind != TokenKind::Ident {
-                    continue;
-                }
-                match self.text(index) {
-                    "mem_threadgroup" => semantics |= 1,
-                    "mem_device" => semantics |= 2,
-                    "mem_texture" => semantics |= 4,
-                    "mem_simdgroup" => semantics |= 8,
-                    _ => {}
-                }
-            }
-            if semantics == 0 {
-                semantics = if simdgroup { 8 } else { 1 };
-            }
+            })
+        } else {
+            None
+        };
+        if let Some(position) = barrier_position {
+            let name = self.text(indices[position]).to_owned();
+            let args = self.call_arguments(indices, position + 1);
+            let (execution_scope, memory_scope, semantics) = self.barrier_signature(&name, &args);
             self.pending_barriers.push(PendingBarrier {
                 offset: self.current_offset,
                 kind: BarrierKind::Control,
+                execution_scope,
+                memory_scope,
                 semantics,
             });
             return Ok(());
+        }
+        if trace_insert && self.atomic_shared_access(indices) {
+            self.exclude_shared = true;
         }
         if self.shared_write(indices, semicolon) {
             return Ok(());
@@ -1732,7 +1847,7 @@ impl<'a> Instrumenter<'a> {
             && trace_insert
         {
             let (memory, access, subgroup) = if self.workgroup {
-                self.statement_metadata(indices)
+                self.statement_metadata(indices, true)
             } else {
                 (TraceMemory::Register, TraceAccess::Value, None)
             };
@@ -1741,27 +1856,53 @@ impl<'a> Instrumenter<'a> {
         Ok(())
     }
 
-    fn shared_write(&mut self, indices: &[usize], semicolon: usize) -> bool {
-        if !self.workgroup || indices.len() < 4 || self.tokens[indices[0]].kind != TokenKind::Ident
-        {
-            return false;
+    fn barrier_signature(&self, name: &str, args: &[&[usize]]) -> (Option<u32>, Option<u32>, u32) {
+        let simdgroup = name == "simdgroup_barrier";
+        let mut flags = 0u32;
+        let mut order = None;
+        let mut scope = None;
+        for arg in args {
+            let texts: Vec<&str> = arg.iter().map(|index| self.text(*index)).collect();
+            if arg.len() == 1 {
+                let index = arg[0];
+                if self.tokens[index].kind == TokenKind::Number
+                    && let Some(value) = parse_u32_literal(self.text(index))
+                {
+                    flags = value;
+                }
+            }
+            for text in &texts {
+                if let Some(bits) = memory_flag_bits(text) {
+                    flags |= bits;
+                }
+                if let Some(value) = memory_order_name(text) {
+                    order = Some(value);
+                }
+                if let Some(value) = thread_scope_name(text) {
+                    scope = Some(value);
+                }
+            }
         }
-        let name = self.text(indices[0]);
-        let Some(mut written) = self.shared.get(name).copied() else {
-            return false;
-        };
-        if self.text(indices[1]) != "[" {
-            return false;
+        let execution = if simdgroup { 4 } else { 1 };
+        let scope = scope.unwrap_or(execution);
+        let order = order.unwrap_or(5);
+        (Some(execution), Some(scope), flags | (order << 8))
+    }
+
+    fn parse_shared_target(&self, indices: &[usize], start: usize) -> Option<SharedTarget> {
+        let base = *indices.get(start)?;
+        if self.tokens[base].kind != TokenKind::Ident {
+            return None;
         }
-        let mut cursor = 1usize;
-        let mut indexed = false;
-        loop {
-            match indices.get(cursor).map(|index| self.text(*index)) {
-                Some("[") => {
+        let mut current = self.shared.get(self.text(base))?.clone();
+        let mut cursor = start + 1;
+        while let Some(&index) = indices.get(cursor) {
+            match self.text(index) {
+                "[" => {
                     let mut depth = 0i32;
                     let mut close = None;
-                    for (position, &index) in indices.iter().enumerate().skip(cursor) {
-                        match self.text(index) {
+                    for (position, &nested) in indices.iter().enumerate().skip(cursor) {
+                        match self.text(nested) {
                             "[" => depth += 1,
                             "]" => {
                                 depth -= 1;
@@ -1773,68 +1914,173 @@ impl<'a> Instrumenter<'a> {
                             _ => {}
                         }
                     }
-                    let Some(close) = close else {
-                        return false;
-                    };
-                    indexed = true;
-                    cursor = close + 1;
+                    cursor = close? + 1;
                 }
-                Some(".") => {
-                    let Some(&member_index) = indices.get(cursor + 1) else {
-                        return false;
-                    };
+                "." => {
+                    let member_index = *indices.get(cursor + 1)?;
                     if self.tokens[member_index].kind != TokenKind::Ident {
-                        return false;
+                        return None;
                     }
                     let member = self.text(member_index);
-                    if member.is_empty()
-                        || member.len() as u32 > written.components
-                        || !member
-                            .chars()
-                            .all(|ch| matches!(ch, 'x' | 'y' | 'z' | 'w' | 'r' | 'g' | 'b' | 'a'))
-                    {
-                        return false;
+                    match &current {
+                        SharedType::Value(value)
+                            if !member.is_empty()
+                                && member.len() as u32 <= value.components
+                                && member.chars().all(|ch| {
+                                    matches!(ch, 'x' | 'y' | 'z' | 'w' | 'r' | 'g' | 'b' | 'a')
+                                }) =>
+                        {
+                            current = SharedType::Value(ValueType {
+                                scalar: value.scalar,
+                                components: member.len() as u32,
+                            });
+                        }
+                        SharedType::Struct(name) => {
+                            let field = self
+                                .structs
+                                .get(name)?
+                                .fields
+                                .iter()
+                                .find(|field| field.name == member)?;
+                            current = SharedType::Value(field_value_type(field)?);
+                        }
+                        _ => return None,
                     }
-                    written.components = member.len() as u32;
                     cursor += 2;
                 }
                 _ => break,
             }
         }
-        if !indexed {
+        let value = match current {
+            SharedType::Value(value) => Some(value),
+            SharedType::Struct(_) => None,
+        };
+        Some(SharedTarget { value, end: cursor })
+    }
+
+    fn atomic_shared_access(&mut self, indices: &[usize]) -> bool {
+        let Some(atomic_position) = indices.iter().position(|&index| {
+            self.tokens[index].kind == TokenKind::Ident && self.text(index).starts_with("atomic_")
+        }) else {
+            return false;
+        };
+        let Some(open) = (atomic_position + 1..indices.len())
+            .find(|&position| self.text(indices[position]) == "(")
+        else {
+            return false;
+        };
+        let args = self.call_arguments(indices, open);
+        for arg in args {
+            let Some(shared_position) = arg.iter().position(|&index| {
+                self.tokens[index].kind == TokenKind::Ident
+                    && self.shared.contains_key(self.text(index))
+            }) else {
+                continue;
+            };
+            let Some(target) = self.parse_shared_target(arg, shared_position) else {
+                continue;
+            };
+            let Some(value) = target.value else {
+                continue;
+            };
+            let Some(end_index) = arg.get(target.end - 1) else {
+                continue;
+            };
+            let expression = self.source
+                [self.tokens[arg[shared_position]].start..self.tokens[*end_index].end]
+                .trim()
+                .to_owned();
+            if expression.is_empty() {
+                continue;
+            }
+            let point = self.points.len() as u32;
+            let variable = format!("__lampas_trace_atomic{point}");
+            let prelude = format!("auto {variable} = ({expression});");
+            self.push_point_with(
+                variable,
+                value,
+                self.current_offset,
+                Some(prelude),
+                self.current_instruction.clone(),
+                self.current_statement,
+                TraceMemory::Workgroup,
+                TraceAccess::Atomic,
+                None,
+            );
+            return true;
+        }
+        false
+    }
+
+    fn shared_write(&mut self, indices: &[usize], semicolon: usize) -> bool {
+        if !self.workgroup || indices.len() < 2 {
             return false;
         }
-        let Some(&operator_index) = indices.get(cursor) else {
+        let prefix = self.tokens[indices[0]].kind == TokenKind::Ident
+            && matches!(self.text(indices[0]), "++" | "--");
+        let start = usize::from(prefix);
+        let Some(target) = self.parse_shared_target(indices, start) else {
             return false;
         };
-        let operator = self.text(operator_index);
-        let expression = match operator {
-            "=" => {
-                let Some(&rhs_start) = indices.get(cursor + 1) else {
-                    return false;
-                };
-                if rhs_start >= semicolon {
-                    return false;
-                }
-                self.source[self.tokens[rhs_start].start..self.tokens[semicolon].start]
-                    .trim()
-                    .to_owned()
+        let cursor = target.end;
+        let operator = if prefix {
+            if cursor != indices.len() {
+                return false;
             }
-            "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => {
-                if cursor + 1 >= indices.len() {
-                    return false;
+            self.text(indices[0]).to_owned()
+        } else {
+            let Some(&operator_index) = indices.get(cursor) else {
+                return false;
+            };
+            let operator = self.text(operator_index).to_owned();
+            match operator.as_str() {
+                "=" => {
+                    if cursor + 1 >= indices.len() {
+                        return false;
+                    }
                 }
-                self.source[self.tokens[indices[0]].start..self.tokens[operator_index].start]
-                    .trim()
-                    .to_owned()
+                "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => {
+                    if cursor + 1 >= indices.len() {
+                        return false;
+                    }
+                }
+                "++" | "--" => {
+                    if cursor + 1 != indices.len() {
+                        return false;
+                    }
+                }
+                _ => return false,
             }
-            "++" | "--" if cursor + 1 == indices.len() => self.source
-                [self.tokens[indices[0]].start..self.tokens[operator_index].start]
-                .trim()
-                .to_owned(),
-            _ => return false,
+            operator
         };
-        if expression.is_empty() {
+        let Some(written) = target.value else {
+            return true;
+        };
+        if !matches!(
+            operator.as_str(),
+            "=" | "+="
+                | "-="
+                | "*="
+                | "/="
+                | "%="
+                | "&="
+                | "|="
+                | "^="
+                | "<<="
+                | ">>="
+                | "++"
+                | "--"
+        ) {
+            return false;
+        }
+        let Some(last_index) = indices.get(cursor.saturating_sub(1)) else {
+            return false;
+        };
+        let expression = self.source
+            [self.tokens[indices[start]].start..self.tokens[*last_index].end]
+            .trim()
+            .to_owned();
+        if expression.is_empty() || semicolon == 0 {
             return false;
         }
         let point = self.points.len() as u32;
@@ -1918,7 +2164,7 @@ impl<'a> Instrumenter<'a> {
             self.tokens[*index].kind == TokenKind::Ident && self.text(*index) == "threadgroup"
         });
         let Some((value, mut cursor)) = parse_type(self.source, self.tokens, start, end) else {
-            return Ok(false);
+            return self.analyze_shared_struct_declaration(indices);
         };
         let mut pointer = false;
         while cursor < end {
@@ -2053,8 +2299,8 @@ impl<'a> Instrumenter<'a> {
                 }
             }
         }
-        let metadata = if self.workgroup && !threadgroup_declaration {
-            self.statement_metadata(indices)
+        let metadata = if self.workgroup && !threadgroup_declaration && trace_insert {
+            self.statement_metadata(indices, trace_insert)
         } else {
             (TraceMemory::Register, TraceAccess::Value, None)
         };
@@ -2063,7 +2309,7 @@ impl<'a> Instrumenter<'a> {
         }
         if threadgroup_declaration {
             for (name, _) in &parsed {
-                self.shared.insert(name.clone(), value);
+                self.shared.insert(name.clone(), SharedType::Value(value));
             }
         }
         if trace_insert {
@@ -2072,6 +2318,81 @@ impl<'a> Instrumenter<'a> {
             }
         }
         Ok(true)
+    }
+
+    fn analyze_shared_struct_declaration(&mut self, indices: &[usize]) -> Result<bool> {
+        let mut cursor = 0usize;
+        let mut threadgroup = false;
+        while cursor < indices.len() {
+            let text = self.text(indices[cursor]);
+            if text == "threadgroup" {
+                threadgroup = true;
+                cursor += 1;
+            } else if is_qualifier(text) {
+                cursor += 1;
+            } else if text == "metal"
+                && indices
+                    .get(cursor + 1)
+                    .is_some_and(|index| self.text(*index) == "::")
+            {
+                cursor += 2;
+            } else {
+                break;
+            }
+        }
+        if !threadgroup
+            || cursor >= indices.len()
+            || self.tokens[indices[cursor]].kind != TokenKind::Ident
+        {
+            return Ok(false);
+        }
+        let type_name = self.text(indices[cursor]).to_owned();
+        if !self.structs.contains_key(&type_name) {
+            return Ok(false);
+        }
+        cursor += 1;
+        let mut declared = false;
+        while cursor < indices.len() {
+            if self.tokens[indices[cursor]].kind != TokenKind::Ident {
+                return Ok(declared);
+            }
+            let name = self.text(indices[cursor]).to_owned();
+            cursor += 1;
+            while cursor < indices.len() {
+                match self.text(indices[cursor]) {
+                    "*" | "&" | "&&" => cursor += 1,
+                    "[" => {
+                        let mut depth = 0i32;
+                        while cursor < indices.len() {
+                            match self.text(indices[cursor]) {
+                                "[" => depth += 1,
+                                "]" => {
+                                    depth -= 1;
+                                    cursor += 1;
+                                    if depth == 0 {
+                                        break;
+                                    }
+                                }
+                                _ => cursor += 1,
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            self.shared
+                .insert(name.clone(), SharedType::Struct(type_name.clone()));
+            self.insert_symbol(name, None);
+            declared = true;
+            if cursor >= indices.len() {
+                break;
+            }
+            if self.text(indices[cursor]) != "," {
+                break;
+            }
+            cursor += 1;
+        }
+        Ok(declared)
     }
 }
 
@@ -2209,8 +2530,14 @@ fn emit_barrier_code(
     emit_store(out, 0, &format!("{}u", BARRIER_TAG));
     emit_store(out, 1, workgroup.invocation);
     emit_store(out, 2, &format!("{}u", barrier.kind.wire()));
-    emit_store(out, 3, "0u");
-    emit_store(out, 4, "0u");
+    let execution = barrier
+        .execution_scope
+        .map_or(0, |scope| scope.wrapping_add(1));
+    let memory = barrier
+        .memory_scope
+        .map_or(0, |scope| scope.wrapping_add(1));
+    emit_store(out, 3, &format!("{execution}u"));
+    emit_store(out, 4, &format!("{memory}u"));
     emit_store(out, 5, &format!("{}u", barrier.semantics));
     let _ = writeln!(out, "  }}");
     let _ = writeln!(out, "}}");
@@ -2319,12 +2646,94 @@ fn simd_subgroup_op(name: &str) -> Option<SubgroupOp> {
         "simd_or" => SubgroupOp::BitOr,
         "simd_xor" => SubgroupOp::BitXor,
         "simd_broadcast" => SubgroupOp::Broadcast,
+        "simd_broadcast_first" => SubgroupOp::Broadcast,
         "simd_shuffle" => SubgroupOp::Shuffle,
         "simd_all" => SubgroupOp::All,
         "simd_any" => SubgroupOp::Any,
         "simd_ballot" => SubgroupOp::Ballot,
         name if name.starts_with("simd_prefix_") => SubgroupOp::Other,
         _ => SubgroupOp::Other,
+    })
+}
+
+fn number_literal_type(text: &str) -> Option<ValueType> {
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("0x") {
+        let scalar = if lower.ends_with('u') {
+            SourceScalar::UnsignedInt
+        } else if lower.ends_with('l') {
+            SourceScalar::Long
+        } else {
+            SourceScalar::SignedInt
+        };
+        return Some(ValueType {
+            scalar,
+            components: 1,
+        });
+    }
+    if lower.contains('.') || lower.contains('e') {
+        let scalar = if lower.ends_with('h') {
+            SourceScalar::Half
+        } else {
+            SourceScalar::Float
+        };
+        return Some(ValueType {
+            scalar,
+            components: 1,
+        });
+    }
+    let scalar = if lower.ends_with('u') {
+        if lower.ends_with("ul") || lower.ends_with("ull") {
+            SourceScalar::Ulong
+        } else {
+            SourceScalar::UnsignedInt
+        }
+    } else if lower.ends_with("ll") || lower.ends_with('l') {
+        SourceScalar::Long
+    } else if lower.ends_with('f') {
+        SourceScalar::Float
+    } else if lower.ends_with('h') {
+        SourceScalar::Half
+    } else {
+        SourceScalar::SignedInt
+    };
+    Some(ValueType {
+        scalar,
+        components: 1,
+    })
+}
+
+fn memory_order_name(text: &str) -> Option<u32> {
+    Some(match text {
+        "memory_order_relaxed" => 0,
+        "memory_order_consume" => 1,
+        "memory_order_acquire" => 2,
+        "memory_order_release" => 3,
+        "memory_order_acq_rel" => 4,
+        "memory_order_seq_cst" => 5,
+        _ => return None,
+    })
+}
+
+fn thread_scope_name(text: &str) -> Option<u32> {
+    Some(match text {
+        "thread_scope_thread" => 0,
+        "thread_scope_threadgroup" => 1,
+        "thread_scope_device" => 2,
+        "thread_scope_simdgroup" => 4,
+        _ => return None,
+    })
+}
+
+fn memory_flag_bits(text: &str) -> Option<u32> {
+    Some(match text {
+        "mem_none" => 0,
+        "mem_device" => 1,
+        "mem_threadgroup" => 2,
+        "mem_texture" => 4,
+        "mem_threadgroup_imageblock" => 8,
+        "mem_object_data" => 16,
+        _ => return None,
     })
 }
 
@@ -2587,17 +2996,28 @@ pub fn instrument(
             .iter()
             .any(|index| tokens[*index].text(source) == "threadgroup")
         {
-            let value = param
+            let parsed = param
                 .type_indices
                 .first()
                 .zip(param.type_indices.last())
                 .and_then(|(first, last)| parse_type(source, &tokens, *first, *last + 1))
-                .map(|(value, _)| value)
-                .unwrap_or(ValueType {
+                .map(|(value, _)| value);
+            let shared_type = if let Some(value) = parsed {
+                SharedType::Value(value)
+            } else if let Some(name) = param
+                .type_indices
+                .iter()
+                .map(|index| tokens[*index].text(source))
+                .find(|name| structs.contains_key(*name))
+            {
+                SharedType::Struct(name.to_owned())
+            } else {
+                SharedType::Value(ValueType {
                     scalar: SourceScalar::UnsignedInt,
                     components: 1,
-                });
-            shared.insert(param.name.clone(), value);
+                })
+            };
+            shared.insert(param.name.clone(), shared_type);
         }
     }
     let mut instrumenter = Instrumenter {
@@ -2610,14 +3030,30 @@ pub fn instrument(
         return_shape: return_type,
         scopes: vec![BTreeMap::new()],
         shared,
+        structs: &structs,
         workgroup: workgroup_scope.is_some(),
+        exclude_shared: false,
         points: Vec::new(),
         pending: Vec::new(),
         pending_barriers: Vec::new(),
         latest_points: BTreeMap::new(),
     };
     for param in &found.params {
-        instrumenter.insert_symbol(param.name.clone(), None);
+        let pointer = param
+            .type_indices
+            .iter()
+            .any(|index| matches!(tokens[*index].text(source), "*" | "&" | "&&"));
+        let value = if pointer {
+            None
+        } else {
+            param
+                .type_indices
+                .first()
+                .zip(param.type_indices.last())
+                .and_then(|(first, last)| parse_type(source, &tokens, *first, *last + 1))
+                .map(|(value, _)| value)
+        };
+        instrumenter.insert_symbol(param.name.clone(), value);
     }
     instrumenter.parse_range(found.body_open + 1, found.body_close)?;
     if instrumenter.points.is_empty()
@@ -2658,6 +3094,7 @@ pub fn instrument(
             },
             variable: "__lampas_trace_lane_value".to_owned(),
             prelude: Some(format!("auto __lampas_trace_lane_value = {lane};")),
+            prelude_offset: None,
         });
     }
     let points = instrumenter.points;
@@ -2668,10 +3105,16 @@ pub fn instrument(
             invocation,
         });
     let mut point_edits: Vec<(usize, u32, String)> = Vec::new();
+    let mut prelude_edits: Vec<(usize, String)> = Vec::new();
     for pending in &instrumenter.pending {
         let mut code = String::new();
         if let Some(prelude) = &pending.prelude {
-            code.push_str(prelude);
+            match pending.prelude_offset {
+                Some(offset) if offset != pending.offset => {
+                    prelude_edits.push((offset, prelude.clone()));
+                }
+                _ => code.push_str(prelude),
+            }
         }
         emit_point_code(
             &mut code,
@@ -2683,6 +3126,7 @@ pub fn instrument(
         )?;
         point_edits.push((pending.offset, pending.point_index, code));
     }
+    token_edits.extend(prelude_edits);
     point_edits.sort_by_key(|(offset, point_index, _)| (*offset, *point_index));
     let mut merged: Vec<(usize, String)> = Vec::new();
     for (offset, _, code) in point_edits {

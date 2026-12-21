@@ -289,6 +289,77 @@ fn vulkan_gpa_probe_captures_profile_counters_and_replays_hardware() {
 }
 
 #[test]
+fn vulkan_performance_query_probe_captures_profile_counters_and_replays_hardware() {
+    let directory = support::TempDir::new("vulkan-performance-query");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let target = match support::launch_env(
+        &registry,
+        "vulkan",
+        "performance-query-probe",
+        "vk_trace",
+        &[],
+        &[("LAMPAS_PROBE_MODE", "performance-query")],
+    ) {
+        Ok(target) => target,
+        Err(support::LaunchFailure::Unsupported(reason)) => {
+            eprintln!("skipping Vulkan performance query hardware test: {reason}");
+            return;
+        }
+        Err(support::LaunchFailure::Failed(reason)) => {
+            panic!("performance query probe launch failed: {reason}");
+        }
+    };
+    let capture_path = directory.path().join("performance-query.lcap");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if let Err(failure) = target.try_capture(&capture_path, 1, 30) {
+        match failure {
+            support::LaunchFailure::Unsupported(reason) => {
+                eprintln!("skipping Vulkan performance query hardware test: {reason}");
+                return;
+            }
+            support::LaunchFailure::Failed(message) => {
+                panic!("performance query capture failed: {message}");
+            }
+        }
+    }
+    drop(target);
+
+    support::run_ok(
+        &registry,
+        &["validate", &capture_arg],
+        "performance query validation",
+    );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &capture_arg, "--frame", "1", "--validate"],
+        "performance query replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validate active messages=0"),
+        "performance query replay is not clean:\n{replay}"
+    );
+    let profile = support::run_ok(
+        &registry,
+        &["profile", &capture_arg, "--counters", "--validate"],
+        "performance query profile counters",
+    );
+    assert!(
+        !profile.contains("found no counters") && !profile.contains("captured performance query"),
+        "profile omits the captured performance query counters:\n{profile}"
+    );
+    assert!(
+        profile.lines().any(|line| {
+            !line.starts_with("event ")
+                && !line.starts_with("gpu ")
+                && line.split_whitespace().count() >= 6
+                && line.contains('=')
+        }),
+        "profile has no span with performance query counter values:\n{profile}"
+    );
+}
+
+#[test]
 fn vulkan_maintenance_probe_captures_replays_and_reports_extended_sync_hardware() {
     let directory = support::TempDir::new("vulkan-maintenance");
     let registry = directory.path().join("registry");

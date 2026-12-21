@@ -475,6 +475,7 @@ pub struct SubgroupOperation {
     pub op: SubgroupOp,
     pub source: Option<u32>,
     pub lane: Option<u32>,
+    pub lane_source: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -906,29 +907,16 @@ impl Trace {
                 }
                 let mut source_values: Option<BTreeMap<u32, Vec<ScalarValue>>> = None;
                 if let Some(source) = operation.source {
-                    let source_point = source;
-                    let mut map: BTreeMap<u32, Vec<ScalarValue>> = BTreeMap::new();
-                    for record in &records {
-                        if !group_invocations.contains(&record.invocation) {
-                            continue;
-                        }
-                        if let TraceEvent::Point {
-                            point,
-                            values: recorded,
-                        } = &record.event
-                            && *point == source_point
-                            && recorded.len() == 1
-                            && let Some(value) = recorded.first().copied()
-                        {
-                            map.entry(record.invocation).or_default().push(value);
-                        }
-                    }
-                    if map.len() == group_invocations.len()
-                        && map.values().all(|entries| entries.len() == count)
-                    {
-                        source_values = Some(map);
-                    }
+                    source_values = point_values(&records, &group_invocations, source, count);
                 }
+                let lane_values: Option<BTreeMap<u32, Vec<ScalarValue>>> =
+                    if matches!(operation.op, SubgroupOp::Broadcast | SubgroupOp::Shuffle) {
+                        operation.lane_source.and_then(|source| {
+                            point_values(&records, &group_invocations, source, count)
+                        })
+                    } else {
+                        None
+                    };
                 let mut verified_operations = 0usize;
                 for occurrence in 0..count {
                     let actual: Vec<ScalarValue> = members
@@ -941,7 +929,44 @@ impl Trace {
                                 .iter()
                                 .map(|(invocation, _)| source[invocation][occurrence])
                                 .collect();
-                            (subgroup_expected(operation, &inputs, &members), true)
+                            if matches!(operation.op, SubgroupOp::Broadcast | SubgroupOp::Shuffle) {
+                                let lanes: Option<Vec<u32>> = if let Some(lanes) = &lane_values {
+                                    members
+                                        .iter()
+                                        .map(|(invocation, _)| {
+                                            scalar_u32(&lanes[invocation][occurrence])
+                                        })
+                                        .collect()
+                                } else {
+                                    operation.lane.map(|lane| vec![lane; members.len()])
+                                };
+                                let Some(lanes) = lanes else {
+                                    continue;
+                                };
+                                let mut expected = Vec::with_capacity(members.len());
+                                let mut complete = true;
+                                for lane in lanes {
+                                    let Some(position) = members
+                                        .iter()
+                                        .position(|(_, member_lane)| *member_lane == lane)
+                                    else {
+                                        complete = false;
+                                        break;
+                                    };
+                                    expected.push(inputs[position]);
+                                }
+                                if complete {
+                                    (Some(expected), true)
+                                } else {
+                                    (None, true)
+                                }
+                            } else {
+                                (
+                                    subgroup_expected(operation, &inputs)
+                                        .map(|value| vec![value; members.len()]),
+                                    true,
+                                )
+                            }
                         }
                         None => {
                             if matches!(
@@ -950,22 +975,24 @@ impl Trace {
                             ) {
                                 (None, false)
                             } else {
-                                (Some(actual[0]), false)
+                                (Some(vec![actual[0]; members.len()]), false)
                             }
                         }
                     };
                     let Some(expected) = expected else {
                         continue;
                     };
-                    let mut matched = true;
-                    for ((invocation, _), value) in members.iter().zip(actual.iter()) {
-                        if !scalar_equal(*value, expected) {
+                    let mut matched = expected.len() == actual.len();
+                    for (((invocation, _), value), expected) in
+                        members.iter().zip(actual.iter()).zip(expected.iter())
+                    {
+                        if !scalar_equal(*value, *expected) {
                             matched = false;
                             diagnostics.push(format!(
                                 "subgroup {id} point {point_index} ({}) occurrence {occurrence} invocation {invocation} recorded {} but data flow yields {}",
                                 operation.op.name(),
                                 scalar_text(*value),
-                                scalar_text(expected)
+                                scalar_text(*expected)
                             ));
                         }
                     }
@@ -1121,11 +1148,36 @@ fn scalar_from_bits(kind: ScalarKind, bits: u128) -> ScalarValue {
     }
 }
 
-fn subgroup_expected(
-    operation: SubgroupOperation,
-    inputs: &[ScalarValue],
-    members: &[(u32, u32)],
-) -> Option<ScalarValue> {
+fn point_values(
+    records: &[SimulationRecord],
+    invocations: &[u32],
+    point_index: u32,
+    count: usize,
+) -> Option<BTreeMap<u32, Vec<ScalarValue>>> {
+    let mut map: BTreeMap<u32, Vec<ScalarValue>> = BTreeMap::new();
+    for record in records {
+        if !invocations.contains(&record.invocation) {
+            continue;
+        }
+        if let TraceEvent::Point {
+            point,
+            values: recorded,
+        } = &record.event
+            && *point == point_index
+            && recorded.len() == 1
+            && let Some(value) = recorded.first().copied()
+        {
+            map.entry(record.invocation).or_default().push(value);
+        }
+    }
+    if map.len() == invocations.len() && map.values().all(|entries| entries.len() == count) {
+        Some(map)
+    } else {
+        None
+    }
+}
+
+fn subgroup_expected(operation: SubgroupOperation, inputs: &[ScalarValue]) -> Option<ScalarValue> {
     let first = *inputs.first()?;
     let float = scalar_float(first).is_some();
     match operation.op {
@@ -1204,14 +1256,7 @@ fn subgroup_expected(
             inputs.iter().filter(|value| scalar_truthy(**value)).count() % 2 == 1,
         )),
         SubgroupOp::Ballot => None,
-        SubgroupOp::Broadcast | SubgroupOp::Shuffle => {
-            let lane = operation.lane?;
-            let index = members
-                .iter()
-                .position(|(_, member_lane)| *member_lane == lane)?;
-            inputs.get(index).copied()
-        }
-        SubgroupOp::Other => None,
+        SubgroupOp::Broadcast | SubgroupOp::Shuffle | SubgroupOp::Other => None,
     }
 }
 
@@ -1332,6 +1377,7 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
     let mut pending = Vec::new();
     let mut barriers = Vec::new();
     let mut subgroup_sources: Vec<(usize, Word)> = Vec::new();
+    let mut subgroup_lanes: Vec<(usize, Word)> = Vec::new();
     for (function_index, function) in edit.module.functions.iter().enumerate() {
         let mut current = None;
         for (block_index, block) in function.blocks.iter().enumerate() {
@@ -1464,7 +1510,8 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
                 };
                 let subgroup = subgroup_metadata(opcode, instruction, &constants);
                 let point = points.len() as u32;
-                let source_id = subgroup.as_ref().and_then(|(_, source)| *source);
+                let source_id = subgroup.as_ref().and_then(|(_, source, _)| *source);
+                let lane_id = subgroup.as_ref().and_then(|(_, _, lane)| *lane);
                 points.push(TracePoint {
                     result_id,
                     instruction: edit
@@ -1475,11 +1522,14 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
                     memory,
                     access,
                     role,
-                    subgroup: subgroup.map(|(operation, _)| operation),
+                    subgroup: subgroup.map(|(operation, _, _)| operation),
                     source: current.clone(),
                 });
                 if let Some(source_id) = source_id {
                     subgroup_sources.push((point as usize, source_id));
+                }
+                if let Some(lane_id) = lane_id {
+                    subgroup_lanes.push((point as usize, lane_id));
                 }
                 let target = if opcode == Op::Phi {
                     (
@@ -1499,6 +1549,13 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
             && let Some(operation) = points[point_index].subgroup.as_mut()
         {
             operation.source = Some(source_index as u32);
+        }
+    }
+    for (point_index, lane_id) in subgroup_lanes {
+        if let Some(lane_index) = points.iter().position(|point| point.result_id == lane_id)
+            && let Some(operation) = points[point_index].subgroup.as_mut()
+        {
+            operation.lane_source = Some(lane_index as u32);
         }
     }
 
@@ -1741,7 +1798,7 @@ fn subgroup_metadata(
     opcode: Op,
     instruction: &Instruction,
     constants: &HashMap<Word, u32>,
-) -> Option<(SubgroupOperation, Option<Word>)> {
+) -> Option<(SubgroupOperation, Option<Word>, Option<Word>)> {
     let mut op = subgroup_opcode(opcode)?;
     let group_position = instruction
         .operands
@@ -1755,23 +1812,27 @@ fn subgroup_metadata(
     }
     let value_index = group_position.map_or(1, |position| position + 1);
     let source = instruction.operands.get(value_index).and_then(id_operand);
-    let lane = if opcode == Op::GroupNonUniformBroadcastFirst {
-        Some(0)
+    let mut lane = None;
+    let mut lane_source = None;
+    if opcode == Op::GroupNonUniformBroadcastFirst {
+        lane = Some(0);
     } else if matches!(op, SubgroupOp::Broadcast | SubgroupOp::Shuffle) {
-        instruction
-            .operands
-            .get(value_index + 1)
-            .and_then(|operand| constant_word(constants, operand))
-    } else {
-        None
-    };
+        let operand = instruction.operands.get(value_index + 1);
+        if let Some(value) = operand.and_then(|operand| constant_word(constants, operand)) {
+            lane = Some(value);
+        } else {
+            lane_source = operand.and_then(id_operand);
+        }
+    }
     Some((
         SubgroupOperation {
             op,
             source: None,
             lane,
+            lane_source: None,
         },
         source,
+        lane_source,
     ))
 }
 

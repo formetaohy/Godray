@@ -884,6 +884,10 @@ impl PreservedEdits {
         &self.capabilities
     }
 
+    pub(crate) fn execution_modes(&self) -> &[Vec<u32>] {
+        &self.execution_modes
+    }
+
     pub(crate) fn synthetic_types(&self) -> &HashSet<u32> {
         &self.synthetic_types
     }

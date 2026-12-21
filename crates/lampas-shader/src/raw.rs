@@ -4,6 +4,11 @@ use rspirv::spirv::Op;
 
 pub(crate) const CAPABILITY_COOPERATIVE_VECTOR_EXT: u32 = 5454;
 pub(crate) const CAPABILITY_COOPERATIVE_VECTOR_TRAINING_EXT: u32 = 5455;
+pub(crate) const CAPABILITY_COOPERATIVE_VECTOR_NV: u32 = 5394;
+pub(crate) const CAPABILITY_COOPERATIVE_VECTOR_TRAINING_NV: u32 = 5435;
+pub(crate) const CAPABILITY_SHADER_CLOCK_KHR: u32 = 5055;
+pub(crate) const CAPABILITY_UNTYPED_POINTERS_KHR: u32 = 4473;
+pub(crate) const CAPABILITY_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_EXT: u32 = 5453;
 pub(crate) const CAPABILITY_ABORT_KHR: u32 = 5120;
 pub(crate) const CAPABILITY_CONSTANT_DATA_KHR: u32 = 5146;
 pub(crate) const CAPABILITY_SPLIT_BARRIER_EXT: u32 = 6141;
@@ -699,6 +704,13 @@ pub(crate) fn capability_feature(
         CAPABILITY_ABORT_KHR => "AbortKHR",
         CAPABILITY_CONSTANT_DATA_KHR => "ConstantDataKHR",
         CAPABILITY_SPLIT_BARRIER_EXT => "SplitBarrierEXT",
+        CAPABILITY_SHADER_CLOCK_KHR => "ShaderClockKHR",
+        CAPABILITY_UNTYPED_POINTERS_KHR => "UntypedPointersKHR",
+        CAPABILITY_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_EXT => "ShaderEarlyAndLateFragmentTestsEXT",
+        CAPABILITY_COOPERATIVE_VECTOR_EXT => "CooperativeVectorEXT",
+        CAPABILITY_COOPERATIVE_VECTOR_TRAINING_EXT => "CooperativeVectorTrainingEXT",
+        CAPABILITY_COOPERATIVE_VECTOR_NV => "CooperativeVectorNV",
+        CAPABILITY_COOPERATIVE_VECTOR_TRAINING_NV => "CooperativeVectorTrainingNV",
         4201 => "CooperativeMatrixLayoutsARM",
         4212 => "Float8EXT",
         4213 => "Float8CooperativeMatrixEXT",

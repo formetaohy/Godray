@@ -57,6 +57,7 @@ fn stage_for_kind(kind: u32) -> Option<ShaderStage> {
         12 => ShaderStage::Callable,
         13 => ShaderStage::Mesh,
         14 => ShaderStage::Task,
+        15 => ShaderStage::Node,
         _ => return None,
     })
 }

@@ -698,6 +698,24 @@ fn collect_features(module: &Module, edits: &PreservedEdits) -> Vec<String> {
             "SPV_NV_tensor_addressing" => {
                 features.insert("TensorAddressingNV");
             }
+            "SPV_KHR_shader_clock" => {
+                features.insert("ShaderClockKHR");
+            }
+            "SPV_KHR_untyped_pointers" => {
+                features.insert("UntypedPointersKHR");
+            }
+            "SPV_EXT_shader_early_and_late_fragment_tests" => {
+                features.insert("ShaderEarlyAndLateFragmentTestsEXT");
+            }
+            "SPV_AMD_shader_early_and_late_fragment_tests" => {
+                features.insert("ShaderEarlyAndLateFragmentTestsAMD");
+            }
+            "SPV_EXT_cooperative_vector" => {
+                features.insert("CooperativeVectorEXT");
+            }
+            "SPV_NV_cooperative_vector" => {
+                features.insert("CooperativeVectorNV");
+            }
             _ => {}
         }
     }
@@ -752,7 +770,24 @@ fn collect_features(module: &Module, edits: &PreservedEdits) -> Vec<String> {
                         "SplitBarrierINTEL"
                     });
                 }
+                if instruction.class.opcode == Op::ExecutionMode
+                    && instruction.operands.iter().any(|operand| {
+                        matches!(
+                            operand,
+                            Operand::ExecutionMode(
+                                rspirv::spirv::ExecutionMode::EarlyAndLateFragmentTestsAMD
+                            )
+                        )
+                    })
+                {
+                    features.insert("ShaderEarlyAndLateFragmentTestsAMD");
+                }
             }
+        }
+    }
+    for instruction in edits.execution_modes() {
+        if instruction.get(2) == Some(&5452) {
+            features.insert("ShaderEarlyAndLateFragmentTestsEXT");
         }
     }
     features.into_iter().map(str::to_owned).collect()

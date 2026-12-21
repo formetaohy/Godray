@@ -230,6 +230,22 @@ impl VulkanCapabilityRule {
                 .any(|feature| feature == requirement.capability)
         })
     }
+
+    pub fn matches_extension(&self, extension: &str) -> bool {
+        self.extension == extension || extension_aliases(self.extension).contains(&extension)
+    }
+
+    pub fn extension_candidates(&self) -> impl Iterator<Item = &'static str> {
+        std::iter::once(self.extension).chain(extension_aliases(self.extension).iter().copied())
+    }
+}
+
+fn extension_aliases(extension: &str) -> &'static [&'static str] {
+    match extension {
+        "VK_KHR_robustness2" => &["VK_EXT_robustness2"],
+        "VK_EXT_robustness2" => &["VK_KHR_robustness2"],
+        _ => &[],
+    }
 }
 
 const fn requirement(
@@ -256,6 +272,13 @@ const COOPERATIVE_MATRIX_MAINTENANCE1_FEATURES: i32 = 1_000_659_000;
 const COOPERATIVE_MATRIX_LAYOUTS_FEATURES: i32 = 1_000_670_000;
 const COOPERATIVE_MATRIX2_FEATURES: i32 = 1_000_593_000;
 const COOPERATIVE_MATRIX_DECODE_VECTOR_FEATURES: i32 = 1_000_689_000;
+const SHADER_CLOCK_FEATURES: i32 = 1_000_181_000;
+const SHADER_EARLY_LATE_FRAGMENT_TESTS_EXT_FEATURES: i32 = 1_000_705_000;
+const SHADER_EARLY_LATE_FRAGMENT_TESTS_AMD_FEATURES: i32 = 1_000_321_000;
+const ROBUSTNESS2_FEATURES: i32 = 1_000_286_000;
+const COOPERATIVE_VECTOR_NV_FEATURES: i32 = 1_000_491_000;
+const COOPERATIVE_VECTOR_EXT_FEATURES: i32 = 1_000_699_000;
+const UNTYPED_POINTERS_FEATURES: i32 = 1_000_387_000;
 
 pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
     VulkanCapabilityRule {
@@ -437,6 +460,75 @@ pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
         requires: &["VK_NV_cooperative_matrix2"],
         requirements: &[requirement("CooperativeMatrixDecodeVectorNV", &[0])],
     },
+    VulkanCapabilityRule {
+        capability: "shader-clock",
+        extension: "VK_KHR_shader_clock",
+        feature_structure: SHADER_CLOCK_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_KHR_shader_clock, so replay clears shader clock features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[requirement("ShaderClockKHR", &[0, 1])],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-early-and-late-fragment-tests-ext",
+        extension: "VK_EXT_shader_early_and_late_fragment_tests",
+        feature_structure: SHADER_EARLY_LATE_FRAGMENT_TESTS_EXT_FEATURES,
+        action: CapabilityAction::LowerShader,
+        message: "the replay device does not support VK_EXT_shader_early_and_late_fragment_tests, so replay drops the early-and-late fragment test execution mode",
+        requires: &[],
+        requirements: &[requirement("ShaderEarlyAndLateFragmentTestsEXT", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-early-and-late-fragment-tests-amd",
+        extension: "VK_AMD_shader_early_and_late_fragment_tests",
+        feature_structure: SHADER_EARLY_LATE_FRAGMENT_TESTS_AMD_FEATURES,
+        action: CapabilityAction::LowerShader,
+        message: "the replay device does not support VK_AMD_shader_early_and_late_fragment_tests, so replay drops the early-and-late fragment test execution mode",
+        requires: &[],
+        requirements: &[requirement("ShaderEarlyAndLateFragmentTestsAMD", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "robustness2",
+        extension: "VK_KHR_robustness2",
+        feature_structure: ROBUSTNESS2_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_KHR_robustness2, so replay clears captured robustness2 feature bits and cannot preserve null-descriptor or robust access guarantees",
+        requires: &[],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "cooperative-vector-nv",
+        extension: "VK_NV_cooperative_vector",
+        feature_structure: COOPERATIVE_VECTOR_NV_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_NV_cooperative_vector, so replay clears cooperative vector features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[
+            requirement("CooperativeVectorNV", &[0]),
+            requirement("CooperativeVectorTrainingNV", &[1]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "cooperative-vector",
+        extension: "VK_EXT_cooperative_vector",
+        feature_structure: COOPERATIVE_VECTOR_EXT_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_EXT_cooperative_vector, so replay clears cooperative vector features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[
+            requirement("CooperativeVectorEXT", &[0]),
+            requirement("CooperativeVectorTrainingEXT", &[1]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-untyped-pointers",
+        extension: "VK_KHR_shader_untyped_pointers",
+        feature_structure: UNTYPED_POINTERS_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_KHR_shader_untyped_pointers, so replay clears untyped pointer features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[requirement("UntypedPointersKHR", &[0])],
+    },
 ];
 
 pub fn vulkan_capability_degraded(
@@ -468,7 +560,7 @@ pub fn vulkan_capability_required(
 pub fn vulkan_rule_by_extension(extension: &str) -> Option<&'static VulkanCapabilityRule> {
     VULKAN_CAPABILITY_RULES
         .iter()
-        .find(|rule| rule.extension == extension)
+        .find(|rule| rule.matches_extension(extension))
 }
 
 pub fn vulkan_shader_capability_risk(rule: &VulkanCapabilityRule) -> CapabilityDiagnostic {
@@ -503,7 +595,7 @@ pub fn vulkan_capture_capability_risks(extensions: &[String]) -> Vec<CapabilityD
         .filter(|rule| {
             extensions
                 .iter()
-                .any(|extension| extension == rule.extension)
+                .any(|extension| rule.extension == extension || rule.matches_extension(extension))
         })
         .map(|rule| {
             CapabilityDiagnostic::risk(

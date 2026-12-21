@@ -13,6 +13,10 @@ pub(crate) fn supports(context: &Context) -> Supports {
         constant_data: context.has_extension(SHADER_CONSTANT_DATA_EXTENSION),
         replicated_composites: context.has_extension("VK_EXT_shader_replicated_composites"),
         shader_fma: context.has_extension("VK_KHR_shader_fma"),
+        early_late_fragment_tests_ext: context
+            .has_extension("VK_EXT_shader_early_and_late_fragment_tests"),
+        early_late_fragment_tests_amd: context
+            .has_extension("VK_AMD_shader_early_and_late_fragment_tests"),
     }
 }
 

@@ -1043,7 +1043,7 @@ impl Profile {
             let state = states
                 .iter()
                 .find(|state| state.rule.extension == rule.extension);
-            if state.is_none() && !enabled.iter().any(|name| name == rule.extension) {
+            if state.is_none() && !enabled.iter().any(|name| rule.matches_extension(name)) {
                 return false;
             }
             if let Some(state) = state {
@@ -1136,7 +1136,7 @@ impl Profile {
                 }
                 Decision::Drop => {
                     self.enabled_extensions
-                        .retain(|name| name != rule.extension);
+                        .retain(|name| !rule.matches_extension(name));
                     self.blocks
                         .retain(|block| block.structure_type != structure);
                     self.capability_unavailable(warnings, diagnostics, rule);
@@ -1180,7 +1180,7 @@ impl Profile {
             let needed = self
                 .enabled_extensions
                 .iter()
-                .any(|name| name == rule.extension)
+                .any(|name| rule.matches_extension(name))
                 || self
                     .blocks
                     .iter()
@@ -1188,16 +1188,18 @@ impl Profile {
             if !needed {
                 continue;
             }
-            let available_rule = available_extension(rule.extension)
-                && rule
-                    .requires
-                    .iter()
-                    .all(|dependency| available_extension(dependency));
+            let available_rule = rule.extension_candidates().any(&available_extension)
+                && rule.requires.iter().all(|dependency| {
+                    vulkan_rule_by_extension(dependency).map_or_else(
+                        || available_extension(dependency),
+                        |dependency| dependency.extension_candidates().any(&available_extension),
+                    )
+                });
             if available_rule {
                 continue;
             }
             self.enabled_extensions
-                .retain(|name| name != rule.extension);
+                .retain(|name| !rule.matches_extension(name));
             self.blocks
                 .retain(|block| block.structure_type != feature_structure);
             self.capability_unavailable(warnings, diagnostics, rule);
@@ -1289,14 +1291,14 @@ impl Profile {
                 let needed = self
                     .enabled_extensions
                     .iter()
-                    .any(|name| name == rule.extension)
+                    .any(|name| rule.matches_extension(name))
                     || self
                         .blocks
                         .iter()
                         .any(|block| block.structure_type == feature_structure);
                 if needed {
                     self.enabled_extensions
-                        .retain(|name| name != rule.extension);
+                        .retain(|name| !rule.matches_extension(name));
                     self.blocks
                         .retain(|block| block.structure_type != feature_structure);
                     self.capability_unavailable(warnings, diagnostics, rule);

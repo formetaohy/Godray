@@ -244,6 +244,7 @@ fn wave_operation(code: &str, ssa: &BTreeMap<String, u32>) -> Option<SubgroupOpe
             op,
             source,
             lane: None,
+            lane_source: None,
         });
     }
     if let Some(arguments) = dx_call_arguments(code, "@dx.op.waveActiveBit.") {
@@ -258,13 +259,20 @@ fn wave_operation(code: &str, ssa: &BTreeMap<String, u32>) -> Option<SubgroupOpe
             op,
             source,
             lane: None,
+            lane_source: None,
         });
     }
     if let Some(arguments) = dx_call_arguments(code, "@dx.op.waveReadLaneAt.") {
+        let lane = dx_int_argument(&arguments, 2);
         return Some(SubgroupOperation {
             op: SubgroupOp::Shuffle,
             source: dx_ssa_argument(&arguments, 1, ssa),
-            lane: dx_int_argument(&arguments, 2),
+            lane,
+            lane_source: if lane.is_none() {
+                dx_ssa_argument(&arguments, 2, ssa)
+            } else {
+                None
+            },
         });
     }
     if let Some(arguments) = dx_call_arguments(code, "@dx.op.waveReadLaneFirst.") {
@@ -272,6 +280,7 @@ fn wave_operation(code: &str, ssa: &BTreeMap<String, u32>) -> Option<SubgroupOpe
             op: SubgroupOp::Broadcast,
             source: dx_ssa_argument(&arguments, 1, ssa),
             lane: Some(0),
+            lane_source: None,
         });
     }
     if let Some(arguments) = dx_call_arguments(code, "@dx.op.waveAllTrue") {
@@ -279,6 +288,7 @@ fn wave_operation(code: &str, ssa: &BTreeMap<String, u32>) -> Option<SubgroupOpe
             op: SubgroupOp::All,
             source: dx_ssa_argument(&arguments, 1, ssa),
             lane: None,
+            lane_source: None,
         });
     }
     if let Some(arguments) = dx_call_arguments(code, "@dx.op.waveAnyTrue") {
@@ -286,6 +296,7 @@ fn wave_operation(code: &str, ssa: &BTreeMap<String, u32>) -> Option<SubgroupOpe
             op: SubgroupOp::Any,
             source: dx_ssa_argument(&arguments, 1, ssa),
             lane: None,
+            lane_source: None,
         });
     }
     if let Some(arguments) = dx_call_arguments(code, "@dx.op.waveActiveBallot") {
@@ -293,6 +304,7 @@ fn wave_operation(code: &str, ssa: &BTreeMap<String, u32>) -> Option<SubgroupOpe
             op: SubgroupOp::Ballot,
             source: dx_ssa_argument(&arguments, 1, ssa),
             lane: None,
+            lane_source: None,
         });
     }
     None

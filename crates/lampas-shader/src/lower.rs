@@ -20,6 +20,9 @@ const OP_CONSTANT_COMPOSITE_REPLICATE_EXT: u16 = 4461;
 const OP_SPEC_CONSTANT_COMPOSITE_REPLICATE_EXT: u16 = 4462;
 const OP_COMPOSITE_CONSTRUCT_REPLICATE_EXT: u16 = 4463;
 const OP_FMA_KHR: u16 = 4427;
+const CAPABILITY_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_EXT: u32 = 5453;
+const EXECUTION_MODE_EARLY_AND_LATE_FRAGMENT_TESTS_EXT: u32 = 5452;
+const EXECUTION_MODE_EARLY_AND_LATE_FRAGMENT_TESTS_AMD: u32 = 5451;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Supports {
@@ -28,6 +31,8 @@ pub struct Supports {
     pub constant_data: bool,
     pub replicated_composites: bool,
     pub shader_fma: bool,
+    pub early_late_fragment_tests_ext: bool,
+    pub early_late_fragment_tests_amd: bool,
 }
 
 struct RawInstruction {
@@ -188,6 +193,8 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
     let mut lower_constant = false;
     let mut lower_replicated = false;
     let mut lower_fma = false;
+    let mut lower_early_late_ext = false;
+    let mut lower_early_late_amd = false;
     for instruction in &instructions {
         match instruction.opcode {
             opcode if is_opcode(opcode, Op::Capability) => match capability(&instruction.words) {
@@ -202,6 +209,11 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
                     lower_replicated = true;
                 }
                 Some(CAPABILITY_FMA_KHR) if !supports.shader_fma => lower_fma = true,
+                Some(CAPABILITY_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_EXT)
+                    if !supports.early_late_fragment_tests_ext =>
+                {
+                    lower_early_late_ext = true;
+                }
                 _ => {}
             },
             opcode if is_opcode(opcode, Op::Extension) => {
@@ -228,6 +240,36 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
                 if !supports.shader_fma && extension_matches(&instruction.words, &["SPV_KHR_fma"]) {
                     lower_fma = true;
                 }
+                if !supports.early_late_fragment_tests_ext
+                    && extension_matches(
+                        &instruction.words,
+                        &["SPV_EXT_shader_early_and_late_fragment_tests"],
+                    )
+                {
+                    lower_early_late_ext = true;
+                }
+                if !supports.early_late_fragment_tests_amd
+                    && extension_matches(
+                        &instruction.words,
+                        &["SPV_AMD_shader_early_and_late_fragment_tests"],
+                    )
+                {
+                    lower_early_late_amd = true;
+                }
+            }
+            opcode if is_opcode(opcode, Op::ExecutionMode) => {
+                if instruction.words.get(2)
+                    == Some(&EXECUTION_MODE_EARLY_AND_LATE_FRAGMENT_TESTS_EXT)
+                    && !supports.early_late_fragment_tests_ext
+                {
+                    lower_early_late_ext = true;
+                }
+                if instruction.words.get(2)
+                    == Some(&EXECUTION_MODE_EARLY_AND_LATE_FRAGMENT_TESTS_AMD)
+                    && !supports.early_late_fragment_tests_amd
+                {
+                    lower_early_late_amd = true;
+                }
             }
             OP_CONTROL_BARRIER_ARRIVE_EXT | OP_CONTROL_BARRIER_WAIT_EXT
                 if !supports.split_barrier =>
@@ -249,7 +291,14 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
             _ => {}
         }
     }
-    if !lower_split && !lower_abort && !lower_constant && !lower_replicated && !lower_fma {
+    if !lower_split
+        && !lower_abort
+        && !lower_constant
+        && !lower_replicated
+        && !lower_fma
+        && !lower_early_late_ext
+        && !lower_early_late_amd
+    {
         return Ok(None);
     }
 
@@ -346,6 +395,8 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
                         || (value == CAPABILITY_CONSTANT_DATA_KHR && lower_constant)
                         || (value == CAPABILITY_REPLICATED_COMPOSITES_EXT && lower_replicated)
                         || (value == CAPABILITY_FMA_KHR && lower_fma)
+                        || (value == CAPABILITY_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_EXT
+                            && lower_early_late_ext)
                 });
                 if skip {
                     continue;
@@ -362,10 +413,31 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
                             &instruction.words,
                             &["SPV_EXT_replicated_composites"],
                         ))
-                    || (lower_fma && extension_matches(&instruction.words, &["SPV_KHR_fma"]));
+                    || (lower_fma && extension_matches(&instruction.words, &["SPV_KHR_fma"]))
+                    || (lower_early_late_ext
+                        && extension_matches(
+                            &instruction.words,
+                            &["SPV_EXT_shader_early_and_late_fragment_tests"],
+                        ))
+                    || (lower_early_late_amd
+                        && extension_matches(
+                            &instruction.words,
+                            &["SPV_AMD_shader_early_and_late_fragment_tests"],
+                        ));
                 if skip {
                     continue;
                 }
+            }
+            opcode
+                if is_opcode(opcode, Op::ExecutionMode)
+                    && ((lower_early_late_ext
+                        && instruction.words.get(2)
+                            == Some(&EXECUTION_MODE_EARLY_AND_LATE_FRAGMENT_TESTS_EXT))
+                        || (lower_early_late_amd
+                            && instruction.words.get(2)
+                                == Some(&EXECUTION_MODE_EARLY_AND_LATE_FRAGMENT_TESTS_AMD))) =>
+            {
+                continue;
             }
             OP_CONTROL_BARRIER_ARRIVE_EXT if lower_split => {
                 output.extend_from_slice(&make_instruction(Op::Nop as u32, &[]));

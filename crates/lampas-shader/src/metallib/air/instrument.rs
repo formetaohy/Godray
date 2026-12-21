@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use crate::counts::Plan;
 use crate::error::{Error, Result};
 use crate::trace::{
-    BARRIER_TAG, BarrierKind, Invocation, MAX_CAPACITY, PAYLOAD_WORD, RECORD_WORDS, ScalarKind,
-    SubgroupOp, SubgroupOperation, TraceAccess, TraceMemory, TracePoint, TraceRole, TraceScope,
-    TraceStage,
+    BARRIER_TAG, BarrierKind, BarrierSignature, Invocation, MAX_CAPACITY, PAYLOAD_WORD,
+    RECORD_WORDS, ScalarKind, SubgroupOp, SubgroupOperation, TraceAccess, TraceMemory, TracePoint,
+    TraceRole, TraceScope, TraceStage,
 };
 
 use super::build::{BodyEditor, Code};
@@ -246,21 +246,67 @@ fn expect_scope(stage: TraceStage, scope: TraceScope) -> Result<()> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum TraceAction {
     Result(usize),
+    Operand {
+        point: usize,
+        value: u32,
+        element_ty: u32,
+    },
     Store(usize),
-    Barrier(BarrierKind, u32),
+    Barrier(BarrierKind, BarrierSignature),
 }
 
-fn barrier_metadata(name: &str) -> (BarrierKind, u32) {
-    let semantics = if name.contains("simdgroup") {
-        8
-    } else if name.contains("device") {
-        2
-    } else {
-        1
-    };
-    (BarrierKind::Control, semantics)
+struct AirSubgroupRef {
+    point: usize,
+    call: usize,
+    name: String,
+    source: Option<u32>,
+    lane: Option<u32>,
+    broadcast_first: bool,
+}
+
+fn synthetic_operand_point(
+    module: &Module,
+    snapshot: &FunctionBody,
+    call: usize,
+    value: u32,
+    label: String,
+    points: &mut Vec<TracePoint>,
+    actions: &mut Vec<(usize, TraceAction)>,
+    synthetic: &mut HashMap<u32, u32>,
+) -> Option<u32> {
+    if let Some(&point) = synthetic.get(&value) {
+        return Some(point);
+    }
+    let ty = module.value_type(Some(snapshot), value)?;
+    let (kind, components, element_ty) = traceable_type(module, ty)?;
+    if components != 1 {
+        return None;
+    }
+    let point = points.len() as u32;
+    points.push(TracePoint {
+        result_id: point,
+        instruction: label,
+        kind,
+        components,
+        memory: TraceMemory::Register,
+        access: TraceAccess::Value,
+        role: TraceRole::Value,
+        subgroup: None,
+        source: snapshot.instruction_sources.get(call).cloned().flatten(),
+    });
+    actions.push((
+        call,
+        TraceAction::Operand {
+            point: point as usize,
+            value,
+            element_ty,
+        },
+    ));
+    synthetic.insert(value, point);
+    Some(point)
 }
 
 fn constant_integer(module: &Module, body: &FunctionBody, id: u32) -> Option<i64> {
@@ -285,6 +331,59 @@ fn pointer_address_space(module: &Module, body: &FunctionBody, id: u32) -> Optio
         Type::TypedPointer { address_space, .. } => Some(*address_space),
         _ => None,
     }
+}
+
+fn air_barrier_signature(
+    module: &Module,
+    body: &FunctionBody,
+    name: &str,
+    args: &[u32],
+) -> Option<(BarrierKind, BarrierSignature)> {
+    if name.starts_with("air.mem.barrier") {
+        let memory_scope = if name.ends_with("device") {
+            Some(2)
+        } else if name.ends_with("threadgroup") {
+            Some(1)
+        } else {
+            None
+        };
+        return Some((
+            BarrierKind::Memory,
+            BarrierSignature {
+                execution_scope: None,
+                memory_scope,
+                semantics: 0,
+            },
+        ));
+    }
+    if !name.contains("barrier")
+        || !(name.contains("wg") || name.contains("simdgroup") || name.contains("threadgroup"))
+    {
+        return None;
+    }
+    let simdgroup = name.contains("simdgroup");
+    let execution = if simdgroup { 4 } else { 1 };
+    let constant = |index: usize| -> Option<u32> {
+        args.get(index)
+            .and_then(|arg| constant_integer(module, body, *arg))
+            .and_then(|value| u32::try_from(value).ok())
+    };
+    let flags = constant(0).unwrap_or(0);
+    let (order, scope) = if args.len() >= 3 {
+        (constant(1).unwrap_or(5), constant(2).unwrap_or(execution))
+    } else if args.len() == 2 {
+        (5, constant(1).unwrap_or(execution))
+    } else {
+        (5, execution)
+    };
+    Some((
+        BarrierKind::Control,
+        BarrierSignature {
+            execution_scope: Some(execution),
+            memory_scope: Some(scope),
+            semantics: flags | (order << 8),
+        },
+    ))
 }
 
 fn air_subgroup_op(name: &str) -> Option<SubgroupOp> {
@@ -619,6 +718,7 @@ pub fn instrument_trace(
     let types = prepare_types(&mut module);
 
     let mut point_specs: Vec<(usize, TracePoint)> = Vec::new();
+    let mut subgroup_refs: Vec<AirSubgroupRef> = Vec::new();
     let mut value_points: HashMap<u32, u32> = HashMap::new();
     for (index, instruction_value) in snapshot.instruction_values.iter().enumerate() {
         let Some(value) = instruction_value else {
@@ -635,12 +735,22 @@ pub fn instrument_trace(
             continue;
         };
         let instruction = snapshot.instructions.get(index);
+        let mut pending_subgroup = None;
         let (memory, access, subgroup) = match instruction {
-            Some(Instruction::Load { pointer, .. })
-                if workgroup_scope.is_some()
-                    && pointer_address_space(&module, &snapshot, *pointer) == Some(3) =>
+            Some(Instruction::Load {
+                pointer, ordering, ..
+            }) if workgroup_scope.is_some()
+                && pointer_address_space(&module, &snapshot, *pointer) == Some(3) =>
             {
-                (TraceMemory::Workgroup, TraceAccess::Read, None)
+                (
+                    TraceMemory::Workgroup,
+                    if *ordering == 0 {
+                        TraceAccess::Read
+                    } else {
+                        TraceAccess::Atomic
+                    },
+                    None,
+                )
             }
             Some(Instruction::AtomicRmw { pointer, .. })
             | Some(Instruction::CmpXchg { pointer, .. })
@@ -651,28 +761,58 @@ pub fn instrument_trace(
             }
             Some(Instruction::Call { callee, args, .. }) if workgroup_scope.is_some() => {
                 let name = super::emit::callee_name(&module, *callee).unwrap_or_default();
-                let subgroup = (components == 1).then(|| {
-                    air_subgroup_op(name).map(|op| {
-                        let source = args.first().and_then(|arg| value_points.get(arg).copied());
-                        let lane = if matches!(op, SubgroupOp::Broadcast | SubgroupOp::Shuffle) {
-                            args.get(1)
-                                .and_then(|arg| constant_integer(&module, &snapshot, *arg))
-                                .and_then(|lane| u32::try_from(lane).ok())
-                        } else {
-                            None
-                        };
-                        SubgroupOperation { op, source, lane }
-                    })
-                });
-                (
-                    TraceMemory::Register,
-                    TraceAccess::Value,
-                    subgroup.flatten(),
-                )
+                if name.starts_with("air.atomic.") {
+                    let memory = if name.contains(".local.") {
+                        TraceMemory::Workgroup
+                    } else {
+                        TraceMemory::Register
+                    };
+                    (memory, TraceAccess::Atomic, None)
+                } else {
+                    let subgroup = (components == 1).then(|| {
+                        air_subgroup_op(name).map(|op| {
+                            let broadcast_first = name.contains("broadcast_first");
+                            let lane = if matches!(op, SubgroupOp::Broadcast | SubgroupOp::Shuffle)
+                                && !broadcast_first
+                            {
+                                args.get(1).copied()
+                            } else {
+                                None
+                            };
+                            pending_subgroup = Some((
+                                name.to_owned(),
+                                args.first().copied(),
+                                lane,
+                                broadcast_first,
+                            ));
+                            SubgroupOperation {
+                                op,
+                                source: None,
+                                lane: broadcast_first.then_some(0),
+                                lane_source: None,
+                            }
+                        })
+                    });
+                    (
+                        TraceMemory::Register,
+                        TraceAccess::Value,
+                        subgroup.flatten(),
+                    )
+                }
             }
             _ => (TraceMemory::Register, TraceAccess::Value, None),
         };
         let result_id = point_specs.len() as u32;
+        if let Some((name, source, lane, broadcast_first)) = pending_subgroup {
+            subgroup_refs.push(AirSubgroupRef {
+                point: result_id as usize,
+                call: index,
+                name,
+                source,
+                lane,
+                broadcast_first,
+            });
+        }
         if let Some(value) = instruction_value {
             value_points.insert(*value, result_id);
         }
@@ -696,12 +836,64 @@ pub fn instrument_trace(
         .iter()
         .map(|(index, point)| (*index, TraceAction::Result(point.result_id as usize)))
         .collect();
+    let mut synthetic_values: HashMap<u32, u32> = HashMap::new();
+    for reference in subgroup_refs {
+        let mut source = reference
+            .source
+            .and_then(|arg| value_points.get(&arg).copied());
+        if source.is_none()
+            && let Some(arg) = reference.source
+        {
+            source = synthetic_operand_point(
+                &module,
+                &snapshot,
+                reference.call,
+                arg,
+                format!("{} source", reference.name),
+                &mut points,
+                &mut actions,
+                &mut synthetic_values,
+            );
+        }
+        let mut lane = reference.broadcast_first.then_some(0);
+        let mut lane_source = None;
+        if !reference.broadcast_first
+            && let Some(arg) = reference.lane
+        {
+            if let Some(value) = constant_integer(&module, &snapshot, arg)
+                && let Ok(value) = u32::try_from(value)
+            {
+                lane = Some(value);
+            } else if let Some(pointer) = value_points.get(&arg).copied() {
+                lane_source = Some(pointer);
+            } else {
+                lane_source = synthetic_operand_point(
+                    &module,
+                    &snapshot,
+                    reference.call,
+                    arg,
+                    format!("{} lane", reference.name),
+                    &mut points,
+                    &mut actions,
+                    &mut synthetic_values,
+                );
+            }
+        }
+        if let Some(operation) = points[reference.point].subgroup.as_mut() {
+            operation.source = source;
+            operation.lane = lane;
+            operation.lane_source = lane_source;
+        }
+    }
     if workgroup_scope.is_some() {
         for (index, instruction) in snapshot.instructions.iter().enumerate() {
             match instruction {
-                Instruction::Store { value, pointer, .. }
-                    if pointer_address_space(&module, &snapshot, *pointer) == Some(3) =>
-                {
+                Instruction::Store {
+                    value,
+                    pointer,
+                    ordering,
+                    ..
+                } if pointer_address_space(&module, &snapshot, *pointer) == Some(3) => {
                     let Some(value_ty) = module.value_type(Some(&snapshot), *value) else {
                         continue;
                     };
@@ -718,18 +910,36 @@ pub fn instrument_trace(
                         kind,
                         components,
                         memory: TraceMemory::Workgroup,
-                        access: TraceAccess::Write,
+                        access: if *ordering == 0 {
+                            TraceAccess::Write
+                        } else {
+                            TraceAccess::Atomic
+                        },
                         role: TraceRole::Value,
                         subgroup: None,
                         source: snapshot.instruction_sources.get(index).cloned().flatten(),
                     });
                     actions.push((index, TraceAction::Store(point)));
                 }
-                Instruction::Call { callee, .. } => {
+                Instruction::Fence { ordering, .. } => {
+                    actions.push((
+                        index,
+                        TraceAction::Barrier(
+                            BarrierKind::Memory,
+                            BarrierSignature {
+                                execution_scope: None,
+                                memory_scope: None,
+                                semantics: u32::try_from(*ordering).unwrap_or(0),
+                            },
+                        ),
+                    ));
+                }
+                Instruction::Call { callee, args, .. } => {
                     let name = super::emit::callee_name(&module, *callee).unwrap_or_default();
-                    if name.contains("barrier") {
-                        let (kind, semantics) = barrier_metadata(name);
-                        actions.push((index, TraceAction::Barrier(kind, semantics)));
+                    if let Some((kind, signature)) =
+                        air_barrier_signature(&module, &snapshot, name, args)
+                    {
+                        actions.push((index, TraceAction::Barrier(kind, signature)));
                     }
                 }
                 _ => {}
@@ -779,6 +989,22 @@ pub fn instrument_trace(
         int_values.push(i64::from(RECORD_WORDS));
         for word in 0..=RECORD_WORDS {
             int_values.push(i64::from(word));
+        }
+        for (_, action) in &actions {
+            if let TraceAction::Barrier(kind, signature) = *action {
+                int_values.push(i32_value(kind.wire()));
+                int_values.push(i32_value(
+                    signature
+                        .execution_scope
+                        .map_or(0, |scope| scope.wrapping_add(1)),
+                ));
+                int_values.push(i32_value(
+                    signature
+                        .memory_scope
+                        .map_or(0, |scope| scope.wrapping_add(1)),
+                ));
+                int_values.push(i32_value(signature.semantics));
+            }
         }
     }
     for point in &points {
@@ -1234,6 +1460,58 @@ pub fn instrument_trace(
                 }
                 editor.insert(current_index + 1, capture)?;
             }
+            TraceAction::Operand {
+                point: point_id,
+                value,
+                element_ty,
+            } => {
+                let point = points
+                    .get(point_id)
+                    .cloned()
+                    .ok_or_else(|| metal("trace point disappeared"))?;
+                let (base, cond) = record_base(&mut capture)?;
+                let writer = PointWriter {
+                    module: editor.module,
+                    i32_ty,
+                    i64_ty: types.i64,
+                    f32_ty: types.float,
+                    ptr1,
+                    buffer_arg,
+                    base,
+                    cond,
+                    scratch: scratch_id,
+                    shift32: shift32.unwrap_or(zero),
+                    kind: point.kind,
+                    value_ty: element_ty,
+                };
+                let point_index_id = i32_id(writer.module, i64::from(point.result_id))?;
+                writer.write_word(&mut capture, 0, point_index_id)?;
+                if let Some(invocation) = invocation_id {
+                    writer.write_word(&mut capture, 1, invocation)?;
+                }
+                let mut word = PAYLOAD_WORD;
+                if point.components == 1 {
+                    writer.component(&mut capture, &mut word, value)?;
+                } else {
+                    for component in 0..point.components {
+                        let index_id = i32_id(writer.module, i64::from(component))?;
+                        let element = capture.extract_element(value, index_id, element_ty);
+                        writer.component(&mut capture, &mut word, element)?;
+                    }
+                }
+                if word > RECORD_WORDS {
+                    return Err(metal(format!(
+                        "Metal trace point {} payload exceeds the record size",
+                        point.result_id
+                    )));
+                }
+                if let Some(counter_ptr) = local_counter_ptr {
+                    let count = capture.load(i32_ty, counter_ptr);
+                    let next_count = capture.binop(BinopKind::Add, i32_ty, count, one);
+                    capture.store(next_count, counter_ptr);
+                }
+                editor.insert(current_index + 1, capture)?;
+            }
             TraceAction::Store(point_id) => {
                 let point = points
                     .get(point_id)
@@ -1294,7 +1572,7 @@ pub fn instrument_trace(
                 }
                 editor.insert(current_index + 1, capture)?;
             }
-            TraceAction::Barrier(kind, semantics) => {
+            TraceAction::Barrier(kind, signature) => {
                 let (base, cond) = record_base(&mut capture)?;
                 let writer = PointWriter {
                     module: editor.module,
@@ -1312,14 +1590,30 @@ pub fn instrument_trace(
                 };
                 let tag = i32_id(writer.module, i32_value(BARRIER_TAG))?;
                 let kind_wire = i32_id(writer.module, i32_value(kind.wire()))?;
-                let semantics = i32_id(writer.module, i32_value(semantics))?;
+                let execution = i32_id(
+                    writer.module,
+                    i32_value(
+                        signature
+                            .execution_scope
+                            .map_or(0, |scope| scope.wrapping_add(1)),
+                    ),
+                )?;
+                let memory = i32_id(
+                    writer.module,
+                    i32_value(
+                        signature
+                            .memory_scope
+                            .map_or(0, |scope| scope.wrapping_add(1)),
+                    ),
+                )?;
+                let semantics = i32_id(writer.module, i32_value(signature.semantics))?;
                 writer.write_word(&mut capture, 0, tag)?;
                 if let Some(invocation) = invocation_id {
                     writer.write_word(&mut capture, 1, invocation)?;
                 }
                 writer.write_word(&mut capture, 2, kind_wire)?;
-                writer.write_word(&mut capture, 3, zero)?;
-                writer.write_word(&mut capture, 4, zero)?;
+                writer.write_word(&mut capture, 3, execution)?;
+                writer.write_word(&mut capture, 4, memory)?;
                 writer.write_word(&mut capture, 5, semantics)?;
                 editor.insert(current_index + 1, capture)?;
             }
