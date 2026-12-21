@@ -458,7 +458,7 @@ pub(crate) fn draw_text(report: &DrawReport) -> String {
             let _ = write!(out, " sampleMask={mask:#x}");
         }
         let _ = writeln!(out, " targets={}", blend.targets.len());
-        for target in &blend.targets {
+        for target in blend.targets.iter().filter(|target| target.enabled) {
             let _ = writeln!(
                 out,
                 "blend-target {} enabled={} src={} dst={} op={} srcAlpha={} dstAlpha={} opAlpha={} writeMask={:#x} logicOp={}",

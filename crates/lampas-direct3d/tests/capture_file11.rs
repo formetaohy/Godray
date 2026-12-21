@@ -207,7 +207,7 @@ fn direct3d11_capture_file_round_trips_and_summarizes() {
         (4 * 4 * 4 + 2 * 2 * 4) * 2
     );
     let summary = d3d11::summary(&capture);
-    assert!(summary.contains("graphics Direct3D 11"));
+    assert!(summary.contains("api Direct3D 11"));
     assert!(summary.contains("queries 1"));
     assert!(summary.contains("commandLists 1"));
     assert!(summary.contains("frame 2 commands 2"));

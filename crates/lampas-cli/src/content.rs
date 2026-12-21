@@ -23,6 +23,46 @@ pub struct ExportedSet {
     pub bytes: u64,
 }
 
+pub(crate) fn written_path(
+    path: &Path,
+    bytes: u64,
+    format: &str,
+    output: crate::OutputFormat,
+) -> Result<String, Error> {
+    match output {
+        crate::OutputFormat::Text => Ok(format!(
+            "wrote {} {} {format}\n",
+            path.display(),
+            crate::format::bytes(bytes)
+        )),
+        crate::OutputFormat::Json => crate::output::json(&serde_json::json!({
+            "path": path.display().to_string(),
+            "bytes": bytes,
+            "format": format,
+        })),
+    }
+}
+
+pub(crate) fn written_directory(
+    path: &Path,
+    files: usize,
+    bytes: u64,
+    output: crate::OutputFormat,
+) -> Result<String, Error> {
+    match output {
+        crate::OutputFormat::Text => Ok(format!(
+            "wrote {} files={files} size={}\n",
+            path.display(),
+            crate::format::bytes(bytes)
+        )),
+        crate::OutputFormat::Json => crate::output::json(&serde_json::json!({
+            "path": path.display().to_string(),
+            "files": files,
+            "bytes": bytes,
+        })),
+    }
+}
+
 pub(crate) fn aspect_choice(value: crate::AspectArg) -> AspectChoice {
     match value {
         crate::AspectArg::Color => AspectChoice::Aspect(ImageAspect::Color),

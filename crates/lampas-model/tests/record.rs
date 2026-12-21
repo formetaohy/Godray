@@ -1,7 +1,6 @@
 use lampas_core::binary::Writer;
 use lampas_core::{Architecture, CaptureEnvironment, DeviceIdentity, ObjectId, OperatingSystem};
 use lampas_format::ChunkId;
-use lampas_format::FormatVersion;
 use lampas_format::chunk::ids;
 use lampas_format::policy::Category;
 use lampas_model::record::CommandRun;
@@ -1099,23 +1098,6 @@ fn shader_instrumentation_values_and_extension_properties_round_trip() {
     let decoded = round_trip(&physical);
     assert_eq!(decoded.chunk_id(), ids::PHYSICAL_DEVICE);
     assert_eq!(format!("{decoded:?}"), format!("{physical:?}"));
-
-    let Record::PhysicalDevice(info) = &physical else {
-        panic!("expected physical device record");
-    };
-    for version in [FormatVersion::Legacy, FormatVersion::V1] {
-        let mut writer = Writer::new();
-        info.encode_versioned(&mut writer, version).unwrap();
-        let payload = writer.finish();
-        let decoded = Record::decode_versioned(ids::PHYSICAL_DEVICE, &payload, version).unwrap();
-        let Record::PhysicalDevice(decoded) = decoded else {
-            panic!("expected physical device record");
-        };
-        assert_eq!(decoded.ycbcr_image_mipmaps, None);
-        assert_eq!(decoded.ycbcr_image_mipmap_formats.len(), 1);
-        assert!(decoded.ycbcr_image_mipmap_formats[0].pnext.is_empty());
-        assert!(decoded.ycbcr_image_mipmap_formats[0].multi_level_views);
-    }
 }
 
 #[test]

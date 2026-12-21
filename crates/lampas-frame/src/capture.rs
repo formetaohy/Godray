@@ -789,7 +789,6 @@ impl Capture {
             chunks: 0,
             stats: lampas_format::CaptureStats {
                 api,
-                version: lampas_format::FormatVersion::LATEST,
                 chunks: 0,
                 stream: lampas_format::StreamStats::default(),
             },
@@ -1034,7 +1033,7 @@ impl Capture {
             data: flat,
             offset: chunk.offset,
         };
-        let Some(Record::Content(content)) = decode_record(&chunk, reader.header().version)? else {
+        let Some(Record::Content(content)) = decode_record(&chunk)? else {
             return Ok(None);
         };
         Ok(Some(content))
@@ -1060,7 +1059,6 @@ impl Capture {
         }
         reader.skip_command_payloads();
         let api = reader.api();
-        let version = reader.header().version;
         let recordings_section = reader
             .directory()
             .find(lampas_format::SectionKind::Recordings);
@@ -1077,7 +1075,7 @@ impl Capture {
                     .apply(&lampas_model::AnnotationRecord::decode(&chunk.data)?);
                 continue;
             }
-            let record = match Record::decode_versioned(chunk.id, &chunk.data, version) {
+            let record = match Record::decode(chunk.id, &chunk.data) {
                 Ok(record) => record,
                 Err(lampas_model::Error::UnknownChunk(id)) => {
                     capture.warnings.push(format!("skipped unknown chunk {id}"));
@@ -1672,8 +1670,7 @@ impl Capture {
         if let Some(commands) = self.command_cache.get(recording) {
             return Ok(crate::stream::CommandStream::cached(recording, commands));
         }
-        let mut stream =
-            crate::stream::CommandStream::open(&self.path, self.stats.version, recording, entry)?;
+        let mut stream = crate::stream::CommandStream::open(&self.path, recording, entry)?;
         let mut decoded: Vec<lampas_model::vulkan::Command> =
             Vec::with_capacity(stream.len() as usize);
         while let Some(command) = stream.next_command() {
@@ -2215,11 +2212,8 @@ impl lampas_format::ContentSink for ContentCheck {
     }
 }
 
-fn decode_record(
-    chunk: &lampas_format::Chunk,
-    version: lampas_format::FormatVersion,
-) -> Result<Option<Record>, Error> {
-    match Record::decode_versioned(chunk.id, &chunk.data, version) {
+fn decode_record(chunk: &lampas_format::Chunk) -> Result<Option<Record>, Error> {
+    match Record::decode(chunk.id, &chunk.data) {
         Ok(record) => Ok(Some(record)),
         Err(lampas_model::Error::UnknownChunk(id)) => Err(Error::UnknownRecord { chunk: id }),
         Err(source) => Err(Error::Record {

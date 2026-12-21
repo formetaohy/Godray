@@ -155,7 +155,7 @@ pub fn json(
     stack: Option<&CallStack>,
     symbols: &[PathBuf],
 ) -> Result<String, Error> {
-    crate::views::json(&view(kind, id, stack, symbols)?)
+    crate::output::json(&view(kind, id, stack, symbols)?)
 }
 
 pub fn output(

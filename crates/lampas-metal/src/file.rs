@@ -163,7 +163,6 @@ impl Capture {
             warnings: Vec::new(),
             stats: CaptureStats {
                 api,
-                version: lampas_format::FormatVersion::LATEST,
                 chunks: 0,
                 stream: lampas_format::StreamStats::default(),
             },
@@ -4375,64 +4374,72 @@ pub fn write(path: &Path, records: &[md::Record]) -> Result<lampas_format::Writt
     .map_err(Error::from)
 }
 
+fn push_count(out: &mut String, name: &str, count: usize) {
+    use std::fmt::Write as _;
+    if count > 0 {
+        let _ = writeln!(out, "{name} {count}");
+    }
+}
+
 pub fn summary(capture: &Capture) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
-    let _ = writeln!(out, "capture {}\n", capture.path.display());
-    let _ = writeln!(out, "graphics {}\n", GraphicsApi::Metal);
-    let _ = writeln!(out, "formatVersion {}\n", capture.stats.version.code());
+    let _ = writeln!(out, "file {}", capture.path.display());
+    let _ = writeln!(out, "size {} chunks={}", capture.file_bytes, capture.chunks);
+    let _ = writeln!(out, "api {}", GraphicsApi::Metal);
+    let _ = writeln!(out, "origin {}", capture.environment.describe());
     if let Some(info) = &capture.info {
-        let _ = writeln!(out, "executable {}\n", info.executable);
+        let _ = writeln!(out, "executable {}", info.executable);
     }
     if let Some(device) = &capture.device {
-        let _ = writeln!(out, "device {}\n", device.name);
-        let _ = writeln!(out, "registryId 0x{:016x}\n", device.registry_id);
+        let _ = writeln!(out, "device {}", device.name);
+        let _ = writeln!(out, "registryId 0x{:016x}", device.registry_id);
     }
-    let _ = writeln!(out, "resources {}\n", capture.resources.len());
-    let _ = writeln!(out, "libraries {}\n", capture.libraries.len());
-    let _ = writeln!(
-        out,
-        "dynamicLibraries {}\n",
-        capture.dynamic_libraries.len()
+    push_count(&mut out, "resources", capture.resources.len());
+    push_count(&mut out, "libraries", capture.libraries.len());
+    push_count(
+        &mut out,
+        "dynamicLibraries",
+        capture.dynamic_libraries.len(),
     );
-    let _ = writeln!(out, "functions {}\n", capture.functions.len());
-    let _ = writeln!(
-        out,
-        "functionDescriptors {}\n",
-        capture.function_descriptors.len()
+    push_count(&mut out, "functions", capture.functions.len());
+    push_count(
+        &mut out,
+        "functionDescriptors",
+        capture.function_descriptors.len(),
     );
-    let _ = writeln!(out, "binaryFunctions {}\n", capture.binary_functions.len());
-    let _ = writeln!(out, "functionHandles {}\n", capture.function_handles.len());
-    let _ = writeln!(
-        out,
-        "pipelineSpecializations {}\n",
-        capture.pipeline_specializations.len()
+    push_count(&mut out, "binaryFunctions", capture.binary_functions.len());
+    push_count(&mut out, "functionHandles", capture.function_handles.len());
+    push_count(
+        &mut out,
+        "pipelineSpecializations",
+        capture.pipeline_specializations.len(),
     );
-    let _ = writeln!(out, "pipelineLinking {}\n", capture.pipeline_linking.len());
-    let _ = writeln!(out, "renderPipelines {}\n", capture.render_pipelines.len());
-    let _ = writeln!(
-        out,
-        "computePipelines {}\n",
-        capture.compute_pipelines.len()
+    push_count(&mut out, "pipelineLinking", capture.pipeline_linking.len());
+    push_count(&mut out, "renderPipelines", capture.render_pipelines.len());
+    push_count(
+        &mut out,
+        "computePipelines",
+        capture.compute_pipelines.len(),
     );
-    let _ = writeln!(
-        out,
-        "machineLearningPipelines {}\n",
-        capture.machine_learning_pipelines.len()
+    push_count(
+        &mut out,
+        "machineLearningPipelines",
+        capture.machine_learning_pipelines.len(),
     );
-    let _ = writeln!(out, "heapPlacements {}\n", capture.heap_placements.len());
-    let _ = writeln!(
-        out,
-        "textureViewPools {}\n",
-        capture.texture_view_pools.len()
+    push_count(&mut out, "heapPlacements", capture.heap_placements.len());
+    push_count(
+        &mut out,
+        "textureViewPools",
+        capture.texture_view_pools.len(),
     );
-    let _ = writeln!(out, "textureViews {}\n", capture.texture_views.len());
-    let _ = writeln!(out, "residencySets {}\n", capture.residency_sets.len());
+    push_count(&mut out, "textureViews", capture.texture_views.len());
+    push_count(&mut out, "residencySets", capture.residency_sets.len());
     for (&set, desc) in &capture.residency_sets {
         let state = capture.residency_set_states.get(&set);
         let _ = writeln!(
             out,
-            "residencySet {set} capacity {} resources {} committed {} requested {} attached {}\n",
+            "residencySet {set} capacity {} resources {} committed {} requested {} attached {}",
             desc.initial_capacity,
             state.map_or(0, |state| state.resources.len()),
             state.is_some_and(|state| state.committed),
@@ -4440,18 +4447,18 @@ pub fn summary(capture: &Capture) -> String {
             capture.residency_set_attached.contains(&set)
         );
     }
-    let _ = writeln!(
-        out,
-        "depthStencilStates {}\n",
-        capture.depth_stencil_states.len()
+    push_count(
+        &mut out,
+        "depthStencilStates",
+        capture.depth_stencil_states.len(),
     );
-    let _ = writeln!(out, "samplers {}\n", capture.samplers.len());
-    let _ = writeln!(out, "argumentTables {}\n", capture.argument_tables.len());
-    let _ = writeln!(out, "frames {}\n", capture.frames.len());
+    push_count(&mut out, "samplers", capture.samplers.len());
+    push_count(&mut out, "argumentTables", capture.argument_tables.len());
+    let _ = writeln!(out, "frames {}", capture.frames.len());
     for (&frame, entry) in &capture.frames {
-        let _ = writeln!(out, "frame {frame} commands {}\n", entry.commands.len());
+        let _ = writeln!(out, "frame {frame} commands {}", entry.commands.len());
         if let Some(image) = entry.present {
-            let _ = writeln!(out, "frame {frame} present image {}\n", image.raw());
+            let _ = writeln!(out, "frame {frame} present image {}", image.raw());
         }
     }
     let content_bytes: u64 = capture
@@ -4459,19 +4466,33 @@ pub fn summary(capture: &Capture) -> String {
         .values()
         .map(|data| data.len() as u64)
         .sum();
-    let _ = writeln!(out, "contentBytes {content_bytes}\n");
-    let stats = content_capture_stats(capture);
-    let _ = writeln!(out, "contentCapture {}\n", stats.summary());
-    let _ = writeln!(
-        out,
-        "contentDedup {}\n",
-        capture.stats.stream.dedup_summary(content_bytes)
-    );
-    for warning in &capture.warnings {
-        let _ = writeln!(out, "warning {warning}\n");
+    if content_bytes > 0 {
+        let _ = writeln!(out, "contentBytes {content_bytes}");
     }
-    for blocker in &capture.blockers {
-        let _ = writeln!(out, "blocker {blocker}\n");
+    let stats = content_capture_stats(capture);
+    if stats != ContentCaptureStats::default() {
+        let _ = writeln!(out, "contentCapture {}", stats.summary());
+    }
+    let stream = capture.stats.stream;
+    if stream.dedup_blocks > 0
+        || stream.dedup_references > 0
+        || stream.dedup_raw_bytes > 0
+        || stream.dedup_stored_bytes > 0
+        || stream.dedup_reused_blocks > 0
+    {
+        let _ = writeln!(out, "contentDedup {}", stream.dedup_summary(content_bytes));
+    }
+    if !capture.warnings.is_empty() {
+        let _ = writeln!(out, "warnings {}", capture.warnings.len());
+        for warning in &capture.warnings {
+            let _ = writeln!(out, "warning {warning}");
+        }
+    }
+    if !capture.blockers.is_empty() {
+        let _ = writeln!(out, "blockers {}", capture.blockers.len());
+        for blocker in &capture.blockers {
+            let _ = writeln!(out, "blocker {blocker}");
+        }
     }
     out
 }
@@ -4522,60 +4543,59 @@ pub fn content_capture_stats(capture: &Capture) -> ContentCaptureStats {
 pub fn validate_text(capture: &Capture) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
-    let _ = writeln!(out, "valid {}\n", capture.path.display());
-    let _ = writeln!(out, "api {}\n", GraphicsApi::Metal);
-    let _ = writeln!(out, "formatVersion {}\n", capture.stats.version.code());
-    let _ = writeln!(out, "chunks {}\n", capture.chunks);
+    let _ = writeln!(out, "valid {}", capture.path.display());
+    let _ = writeln!(out, "api {}", GraphicsApi::Metal);
+    let _ = writeln!(out, "chunks {}", capture.chunks);
     let _ = writeln!(
         out,
-        "raw {} stored {}\n",
+        "raw {} stored {}",
         capture.stats.stream.raw_bytes, capture.stored_bytes
     );
-    let _ = writeln!(out, "resources {}\n", capture.resources.len());
-    let _ = writeln!(out, "libraries {}\n", capture.libraries.len());
-    let _ = writeln!(
-        out,
-        "dynamicLibraries {}\n",
-        capture.dynamic_libraries.len()
+    push_count(&mut out, "resources", capture.resources.len());
+    push_count(&mut out, "libraries", capture.libraries.len());
+    push_count(
+        &mut out,
+        "dynamicLibraries",
+        capture.dynamic_libraries.len(),
     );
-    let _ = writeln!(out, "functions {}\n", capture.functions.len());
-    let _ = writeln!(
-        out,
-        "functionDescriptors {}\n",
-        capture.function_descriptors.len()
+    push_count(&mut out, "functions", capture.functions.len());
+    push_count(
+        &mut out,
+        "functionDescriptors",
+        capture.function_descriptors.len(),
     );
-    let _ = writeln!(out, "binaryFunctions {}\n", capture.binary_functions.len());
-    let _ = writeln!(out, "functionHandles {}\n", capture.function_handles.len());
-    let _ = writeln!(
-        out,
-        "pipelineSpecializations {}\n",
-        capture.pipeline_specializations.len()
+    push_count(&mut out, "binaryFunctions", capture.binary_functions.len());
+    push_count(&mut out, "functionHandles", capture.function_handles.len());
+    push_count(
+        &mut out,
+        "pipelineSpecializations",
+        capture.pipeline_specializations.len(),
     );
-    let _ = writeln!(out, "pipelineLinking {}\n", capture.pipeline_linking.len());
-    let _ = writeln!(out, "renderPipelines {}\n", capture.render_pipelines.len());
-    let _ = writeln!(
-        out,
-        "computePipelines {}\n",
-        capture.compute_pipelines.len()
+    push_count(&mut out, "pipelineLinking", capture.pipeline_linking.len());
+    push_count(&mut out, "renderPipelines", capture.render_pipelines.len());
+    push_count(
+        &mut out,
+        "computePipelines",
+        capture.compute_pipelines.len(),
     );
-    let _ = writeln!(
-        out,
-        "machineLearningPipelines {}\n",
-        capture.machine_learning_pipelines.len()
+    push_count(
+        &mut out,
+        "machineLearningPipelines",
+        capture.machine_learning_pipelines.len(),
     );
-    let _ = writeln!(out, "heapPlacements {}\n", capture.heap_placements.len());
-    let _ = writeln!(
-        out,
-        "textureViewPools {}\n",
-        capture.texture_view_pools.len()
+    push_count(&mut out, "heapPlacements", capture.heap_placements.len());
+    push_count(
+        &mut out,
+        "textureViewPools",
+        capture.texture_view_pools.len(),
     );
-    let _ = writeln!(out, "textureViews {}\n", capture.texture_views.len());
-    let _ = writeln!(out, "residencySets {}\n", capture.residency_sets.len());
+    push_count(&mut out, "textureViews", capture.texture_views.len());
+    push_count(&mut out, "residencySets", capture.residency_sets.len());
     for (&set, desc) in &capture.residency_sets {
         let state = capture.residency_set_states.get(&set);
         let _ = writeln!(
             out,
-            "residencySet {set} capacity {} resources {} committed {} requested {} attached {}\n",
+            "residencySet {set} capacity {} resources {} committed {} requested {} attached {}",
             desc.initial_capacity,
             state.map_or(0, |state| state.resources.len()),
             state.is_some_and(|state| state.committed),
@@ -4583,31 +4603,37 @@ pub fn validate_text(capture: &Capture) -> String {
             capture.residency_set_attached.contains(&set)
         );
     }
-    let _ = writeln!(out, "samplers {}\n", capture.samplers.len());
-    let _ = writeln!(out, "argumentTables {}\n", capture.argument_tables.len());
+    push_count(&mut out, "samplers", capture.samplers.len());
+    push_count(&mut out, "argumentTables", capture.argument_tables.len());
     let content_bytes: u64 = capture
         .contents
         .values()
         .map(|data| data.len() as u64)
         .sum();
     let content_stats = content_capture_stats(capture);
-    let _ = writeln!(out, "contentCapture {}\n", content_stats.summary());
-    let _ = writeln!(
-        out,
-        "contentDedup {}\n",
-        capture.stats.stream.dedup_summary(content_bytes)
-    );
-    let _ = writeln!(out, "frames {}\n", capture.frames.len());
+    if content_stats != ContentCaptureStats::default() {
+        let _ = writeln!(out, "contentCapture {}", content_stats.summary());
+    }
+    let stream = capture.stats.stream;
+    if stream.dedup_blocks > 0
+        || stream.dedup_references > 0
+        || stream.dedup_raw_bytes > 0
+        || stream.dedup_stored_bytes > 0
+        || stream.dedup_reused_blocks > 0
+    {
+        let _ = writeln!(out, "contentDedup {}", stream.dedup_summary(content_bytes));
+    }
+    let _ = writeln!(out, "frames {}", capture.frames.len());
     if !capture.blockers.is_empty() {
-        let _ = writeln!(out, "blockers {}\n", capture.blockers.len());
+        let _ = writeln!(out, "blockers {}", capture.blockers.len());
         for blocker in &capture.blockers {
-            let _ = writeln!(out, "blocker {blocker}\n");
+            let _ = writeln!(out, "blocker {blocker}");
         }
     }
     if !capture.warnings.is_empty() {
-        let _ = writeln!(out, "warnings {}\n", capture.warnings.len());
+        let _ = writeln!(out, "warnings {}", capture.warnings.len());
         for warning in &capture.warnings {
-            let _ = writeln!(out, "warning {warning}\n");
+            let _ = writeln!(out, "warning {warning}");
         }
     }
     out

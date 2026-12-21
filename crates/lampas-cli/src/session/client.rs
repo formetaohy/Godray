@@ -101,7 +101,13 @@ fn probe(endpoint: &Endpoint) -> bool {
     true
 }
 
-pub fn start(directory: &Path, requested: Option<&str>) -> Result<String, Error> {
+pub struct SessionEndpoint {
+    pub name: String,
+    pub pid: u32,
+    pub port: u16,
+}
+
+pub fn start(directory: &Path, requested: Option<&str>) -> Result<SessionEndpoint, Error> {
     let name = match requested {
         Some(name) => {
             endpoint::validate_name(name).map_err(Error::Session)?;
@@ -138,10 +144,11 @@ pub fn start(directory: &Path, requested: Option<&str>) -> Result<String, Error>
             && endpoint.pid == child.id()
         {
             drop(child);
-            return Ok(format!(
-                "session {name} pid {} port {}\n",
-                endpoint.pid, endpoint.port
-            ));
+            return Ok(SessionEndpoint {
+                name,
+                pid: endpoint.pid,
+                port: endpoint.port,
+            });
         }
         if child.exited() {
             Endpoint::remove(directory, &name);
@@ -440,7 +447,7 @@ mod detached {
     }
 }
 
-pub fn list(directory: &Path) -> Result<String, Error> {
+pub fn list(directory: &Path) -> Result<Vec<SessionEndpoint>, Error> {
     let mut endpoints = Vec::new();
     if directory.exists() {
         for entry in std::fs::read_dir(directory)? {
@@ -460,17 +467,14 @@ pub fn list(directory: &Path) -> Result<String, Error> {
         }
     }
     endpoints.sort_by(|left, right| left.name.cmp(&right.name));
-    let mut output = String::new();
-    for endpoint in &endpoints {
-        output.push_str(&format!(
-            "session {} pid {} port {}\n",
-            endpoint.name, endpoint.pid, endpoint.port
-        ));
-    }
-    if endpoints.is_empty() {
-        output.push_str("sessions 0\n");
-    }
-    Ok(output)
+    Ok(endpoints
+        .into_iter()
+        .map(|endpoint| SessionEndpoint {
+            name: endpoint.name,
+            pid: endpoint.pid,
+            port: endpoint.port,
+        })
+        .collect())
 }
 
 pub fn run(directory: &Path, name: &str, arguments: &[String]) -> Result<(String, i32), Error> {
@@ -507,7 +511,7 @@ fn command_line(arguments: &[String]) -> Result<String, Error> {
     Ok(parts.join(" "))
 }
 
-pub fn stop(directory: &Path, name: &str) -> Result<String, Error> {
+pub fn stop(directory: &Path, name: &str) -> Result<(), Error> {
     let destination = endpoint::path(directory, name);
     if !destination.exists() {
         return Err(Error::Session(format!("session {name} is not running")));
@@ -528,7 +532,7 @@ pub fn stop(directory: &Path, name: &str) -> Result<String, Error> {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    Ok(format!("session {name} stopped\n"))
+    Ok(())
 }
 
 #[cfg(test)]

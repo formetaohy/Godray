@@ -123,7 +123,6 @@ impl Capture {
             warnings: Vec::new(),
             stats: CaptureStats {
                 api,
-                version: lampas_format::FormatVersion::LATEST,
                 chunks: 0,
                 stream: lampas_format::StreamStats::default(),
             },
@@ -1058,44 +1057,52 @@ pub fn write(path: &Path, records: &[md::Record]) -> Result<lampas_format::Writt
     .map_err(Error::from)
 }
 
+fn push_count(out: &mut String, name: &str, count: usize) {
+    use std::fmt::Write as _;
+    if count > 0 {
+        let _ = writeln!(out, "{name} {count}");
+    }
+}
+
 pub fn summary(capture: &Capture) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
-    let _ = writeln!(out, "capture {}\n", capture.path.display());
-    let _ = writeln!(out, "graphics {}\n", GraphicsApi::Direct3D11);
-    let _ = writeln!(out, "formatVersion {}\n", capture.stats.version.code());
+    let _ = writeln!(out, "file {}", capture.path.display());
+    let _ = writeln!(out, "size {} chunks={}", capture.file_bytes, capture.chunks);
+    let _ = writeln!(out, "api {}", GraphicsApi::Direct3D11);
+    let _ = writeln!(out, "origin {}", capture.environment.describe());
     if let Some(info) = &capture.info {
-        let _ = writeln!(out, "executable {}\n", info.executable);
-        let _ = writeln!(out, "featureLevel 0x{:x}\n", info.feature_level);
+        let _ = writeln!(out, "executable {}", info.executable);
+        let _ = writeln!(out, "featureLevel 0x{:x}", info.feature_level);
     }
     if let Some(device) = &capture.device {
-        let _ = writeln!(out, "device {}\n", device.name);
-        let _ = writeln!(out, "adapterLuid 0x{:016x}\n", device.adapter_luid);
+        let _ = writeln!(out, "device {}", device.name);
+        let _ = writeln!(out, "adapterLuid 0x{:016x}", device.adapter_luid);
     }
-    let _ = writeln!(out, "resources {}\n", capture.resources.len());
-    let _ = writeln!(out, "shaders {}\n", capture.shaders.len());
-    let _ = writeln!(out, "classLinkages {}\n", capture.class_linkages.len());
-    let _ = writeln!(out, "classInstances {}\n", capture.class_instances.len());
-    let _ = writeln!(out, "inputLayouts {}\n", capture.input_layouts.len());
-    let _ = writeln!(out, "views {}\n", capture.views.len());
-    let _ = writeln!(out, "states {}\n", capture.states.len());
-    let _ = writeln!(out, "queries {}\n", capture.queries.len());
-    let _ = writeln!(out, "counters {}\n", capture.counters.len());
-    let _ = writeln!(out, "contextStates {}\n", capture.context_states.len());
-    let _ = writeln!(out, "fences {}\n", capture.fences.len());
-    let _ = writeln!(out, "video {}\n", capture.video_objects.len());
-    let _ = writeln!(out, "tileOperations {}\n", capture.tile_operations.len());
-    let _ = writeln!(out, "commandLists {}\n", capture.command_lists.len());
-    let _ = writeln!(out, "diagnostics {}\n", capture.diagnostics.len());
-    let _ = writeln!(out, "faults {}\n", capture.faults.len());
-    let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
-    let _ = writeln!(out, "frames {}\n", capture.frames.len());
+    push_count(&mut out, "resources", capture.resources.len());
+    push_count(&mut out, "shaders", capture.shaders.len());
+    push_count(&mut out, "classLinkages", capture.class_linkages.len());
+    push_count(&mut out, "classInstances", capture.class_instances.len());
+    push_count(&mut out, "inputLayouts", capture.input_layouts.len());
+    push_count(&mut out, "views", capture.views.len());
+    push_count(&mut out, "states", capture.states.len());
+    push_count(&mut out, "queries", capture.queries.len());
+    push_count(&mut out, "counters", capture.counters.len());
+    push_count(&mut out, "contextStates", capture.context_states.len());
+    push_count(&mut out, "fences", capture.fences.len());
+    push_count(&mut out, "video", capture.video_objects.len());
+    push_count(&mut out, "tileOperations", capture.tile_operations.len());
+    push_count(&mut out, "commandLists", capture.command_lists.len());
+    push_count(&mut out, "diagnostics", capture.diagnostics.len());
+    push_count(&mut out, "faults", capture.faults.len());
+    push_count(&mut out, "swapchains", capture.swapchains.len());
+    let _ = writeln!(out, "frames {}", capture.frames.len());
     for (&frame, entry) in &capture.frames {
-        let _ = writeln!(out, "frame {frame} commands {}\n", entry.commands.len());
+        let _ = writeln!(out, "frame {frame} commands {}", entry.commands.len());
         if let Some(present) = entry.present {
             let _ = writeln!(
                 out,
-                "frame {frame} present {} image {}\n",
+                "frame {frame} present {} image {}",
                 present.swapchain.raw(),
                 present.image.raw()
             );
@@ -1106,19 +1113,33 @@ pub fn summary(capture: &Capture) -> String {
         .values()
         .map(|data| data.len() as u64)
         .sum();
-    let _ = writeln!(out, "contentBytes {content_bytes}\n");
-    let stats = content_capture_stats(capture);
-    let _ = writeln!(out, "contentCapture {}\n", stats.summary());
-    let _ = writeln!(
-        out,
-        "contentDedup {}\n",
-        capture.stats.stream.dedup_summary(content_bytes)
-    );
-    for warning in &capture.warnings {
-        let _ = writeln!(out, "warning {warning}\n");
+    if content_bytes > 0 {
+        let _ = writeln!(out, "contentBytes {content_bytes}");
     }
-    for blocker in &capture.blockers {
-        let _ = writeln!(out, "blocker {blocker}\n");
+    let stats = content_capture_stats(capture);
+    if stats != ContentCaptureStats::default() {
+        let _ = writeln!(out, "contentCapture {}", stats.summary());
+    }
+    let stream = capture.stats.stream;
+    if stream.dedup_blocks > 0
+        || stream.dedup_references > 0
+        || stream.dedup_raw_bytes > 0
+        || stream.dedup_stored_bytes > 0
+        || stream.dedup_reused_blocks > 0
+    {
+        let _ = writeln!(out, "contentDedup {}", stream.dedup_summary(content_bytes));
+    }
+    if !capture.warnings.is_empty() {
+        let _ = writeln!(out, "warnings {}", capture.warnings.len());
+        for warning in &capture.warnings {
+            let _ = writeln!(out, "warning {warning}");
+        }
+    }
+    if !capture.blockers.is_empty() {
+        let _ = writeln!(out, "blockers {}", capture.blockers.len());
+        for blocker in &capture.blockers {
+            let _ = writeln!(out, "blocker {blocker}");
+        }
     }
     out
 }
@@ -1126,54 +1147,59 @@ pub fn summary(capture: &Capture) -> String {
 pub fn validate_text(capture: &Capture) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
-    let _ = writeln!(out, "valid {}\n", capture.path.display());
-    let _ = writeln!(out, "api {}\n", GraphicsApi::Direct3D11);
-    let _ = writeln!(out, "formatVersion {}\n", capture.stats.version.code());
-    let _ = writeln!(out, "chunks {}\n", capture.chunks);
+    let _ = writeln!(out, "valid {}", capture.path.display());
+    let _ = writeln!(out, "api {}", GraphicsApi::Direct3D11);
+    let _ = writeln!(out, "chunks {}", capture.chunks);
     let _ = writeln!(
         out,
-        "raw {} stored {}\n",
+        "raw {} stored {}",
         capture.stats.stream.raw_bytes, capture.stored_bytes
     );
-    let _ = writeln!(out, "resources {}\n", capture.resources.len());
-    let _ = writeln!(out, "shaders {}\n", capture.shaders.len());
-    let _ = writeln!(out, "classLinkages {}\n", capture.class_linkages.len());
-    let _ = writeln!(out, "classInstances {}\n", capture.class_instances.len());
-    let _ = writeln!(out, "inputLayouts {}\n", capture.input_layouts.len());
-    let _ = writeln!(out, "views {}\n", capture.views.len());
-    let _ = writeln!(out, "states {}\n", capture.states.len());
-    let _ = writeln!(out, "queries {}\n", capture.queries.len());
-    let _ = writeln!(out, "counters {}\n", capture.counters.len());
-    let _ = writeln!(out, "contextStates {}\n", capture.context_states.len());
-    let _ = writeln!(out, "fences {}\n", capture.fences.len());
-    let _ = writeln!(out, "video {}\n", capture.video_objects.len());
-    let _ = writeln!(out, "tileOperations {}\n", capture.tile_operations.len());
-    let _ = writeln!(out, "commandLists {}\n", capture.command_lists.len());
-    let _ = writeln!(out, "diagnostics {}\n", capture.diagnostics.len());
-    let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
+    push_count(&mut out, "resources", capture.resources.len());
+    push_count(&mut out, "shaders", capture.shaders.len());
+    push_count(&mut out, "classLinkages", capture.class_linkages.len());
+    push_count(&mut out, "classInstances", capture.class_instances.len());
+    push_count(&mut out, "inputLayouts", capture.input_layouts.len());
+    push_count(&mut out, "views", capture.views.len());
+    push_count(&mut out, "states", capture.states.len());
+    push_count(&mut out, "queries", capture.queries.len());
+    push_count(&mut out, "counters", capture.counters.len());
+    push_count(&mut out, "contextStates", capture.context_states.len());
+    push_count(&mut out, "fences", capture.fences.len());
+    push_count(&mut out, "video", capture.video_objects.len());
+    push_count(&mut out, "tileOperations", capture.tile_operations.len());
+    push_count(&mut out, "commandLists", capture.command_lists.len());
+    push_count(&mut out, "diagnostics", capture.diagnostics.len());
+    push_count(&mut out, "swapchains", capture.swapchains.len());
     let content_bytes: u64 = capture
         .contents
         .values()
         .map(|data| data.len() as u64)
         .sum();
     let content_stats = content_capture_stats(capture);
-    let _ = writeln!(out, "contentCapture {}\n", content_stats.summary());
-    let _ = writeln!(
-        out,
-        "contentDedup {}\n",
-        capture.stats.stream.dedup_summary(content_bytes)
-    );
-    let _ = writeln!(out, "frames {}\n", capture.frames.len());
+    if content_stats != ContentCaptureStats::default() {
+        let _ = writeln!(out, "contentCapture {}", content_stats.summary());
+    }
+    let stream = capture.stats.stream;
+    if stream.dedup_blocks > 0
+        || stream.dedup_references > 0
+        || stream.dedup_raw_bytes > 0
+        || stream.dedup_stored_bytes > 0
+        || stream.dedup_reused_blocks > 0
+    {
+        let _ = writeln!(out, "contentDedup {}", stream.dedup_summary(content_bytes));
+    }
+    let _ = writeln!(out, "frames {}", capture.frames.len());
     if !capture.blockers.is_empty() {
-        let _ = writeln!(out, "blockers {}\n", capture.blockers.len());
+        let _ = writeln!(out, "blockers {}", capture.blockers.len());
         for blocker in &capture.blockers {
-            let _ = writeln!(out, "blocker {blocker}\n");
+            let _ = writeln!(out, "blocker {blocker}");
         }
     }
     if !capture.warnings.is_empty() {
-        let _ = writeln!(out, "warnings {}\n", capture.warnings.len());
+        let _ = writeln!(out, "warnings {}", capture.warnings.len());
         for warning in &capture.warnings {
-            let _ = writeln!(out, "warning {warning}\n");
+            let _ = writeln!(out, "warning {warning}");
         }
     }
     out

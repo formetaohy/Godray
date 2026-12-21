@@ -15,7 +15,6 @@ use lampas_model::vulkan::{
 fn validation() -> Validation {
     Validation {
         api: "Vulkan",
-        format_version: lampas_format::FormatVersion::LATEST,
         chunks: 0,
         raw_bytes: 0,
         stored_bytes: 0,
@@ -97,14 +96,11 @@ fn validate_reports_complete_and_minimal_contracts() {
     let expected = "\
 valid capture.lcap
 api Vulkan
-formatVersion 2
 chunks 12
 raw 1KiB stored 512B ratio 50%
 compressed 5
 resources 9
 content 3 2KiB
-contentCapture captured=0 capturedBytes=0 skipped=0 skippedBytes=0 reused=0 reusedBytes=0
-contentDedup blocks=0 references=0 reusedBlocks=0 rawBytes=0 storedBytes=0 savedBytes=0
 events 7
 submits 11 presents 2
 warnings 4
@@ -115,19 +111,14 @@ blocker \"bad thing\"
 warning plain
 ";
     assert_eq!(text, expected);
-    let mut legacy = validation();
-    legacy.format_version = lampas_format::FormatVersion::Legacy;
-    assert!(
-        validate(&legacy, Path::new("legacy.lcap")).contains("\nformatVersion 0\n"),
-        "legacy capture validation should report format version 0"
-    );
     let mut fractional = validation();
     fractional.ratio = 0.125;
     assert!(validate(&fractional, Path::new("c")).contains("ratio 12.5%"));
     let minimal = validation();
     let text = validate(&minimal, Path::new("minimal.lcap"));
     assert!(text.starts_with("valid minimal.lcap\napi Vulkan\n"));
-    assert!(text.ends_with("categories \n"));
+    assert!(text.ends_with("resources 0\n"));
+    assert!(!text.contains("categories"));
     assert!(!text.contains("unverifiableFeatures"));
     assert!(!text.contains("blocker "));
     assert!(!text.contains("warning "));
@@ -218,14 +209,11 @@ fn report_summary_and_resources_expose_capture_structure() {
         "file capture.lcap\n",
         "size 4KiB chunks=3\n",
         "api Vulkan\n",
-        "formatVersion 2\n",
         "frames 1..2\n",
-        "events 0 draw=0 dispatch=0 copy=0 clear=0 pass=0 barrier=0 query=0 marker=0\n",
+        "events 0\n",
         "objects 2 buffer=1 shader=1\n",
         "shaders 1 16B\n",
-        "content 0 start=0 end=0 size=0B\n",
         "contentCapture captured=2 capturedBytes=16 skipped=1 skippedBytes=8 reused=1 reusedBytes=8\n",
-        "submits 0 presents=0\n",
         "driverState physical=0 bytes=12B uuid=abababababababababababababababab\n",
         "warnings 1\nw warn\n",
     ] {

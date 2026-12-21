@@ -518,7 +518,6 @@ impl Capture {
             warnings: Vec::new(),
             stats: CaptureStats {
                 api,
-                version: lampas_format::FormatVersion::LATEST,
                 chunks: 0,
                 stream: lampas_format::StreamStats::default(),
             },
@@ -3784,27 +3783,35 @@ pub fn write(path: &Path, records: &[md::Record]) -> Result<lampas_format::Writt
     )?)
 }
 
+fn push_count(out: &mut String, name: &str, count: usize) {
+    use std::fmt::Write as _;
+    if count > 0 {
+        let _ = writeln!(out, "{name} {count}");
+    }
+}
+
 pub fn summary(capture: &Capture) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
-    let _ = writeln!(out, "capture {}\n", capture.path.display());
-    let _ = writeln!(out, "graphics {}\n", GraphicsApi::Direct3D12);
-    let _ = writeln!(out, "formatVersion {}\n", capture.stats.version.code());
+    let _ = writeln!(out, "file {}", capture.path.display());
+    let _ = writeln!(out, "size {} chunks={}", capture.file_bytes, capture.chunks);
+    let _ = writeln!(out, "api {}", GraphicsApi::Direct3D12);
+    let _ = writeln!(out, "origin {}", capture.environment.describe());
     if let Some(info) = &capture.info {
-        let _ = writeln!(out, "executable {}\n", info.executable);
-        let _ = writeln!(out, "featureLevel 0x{:x}\n", info.feature_level);
+        let _ = writeln!(out, "executable {}", info.executable);
+        let _ = writeln!(out, "featureLevel 0x{:x}", info.feature_level);
     }
     if let Some(device) = &capture.device {
-        let _ = writeln!(out, "device {}\n", device.name);
-        let _ = writeln!(out, "adapterLuid 0x{:016x}\n", device.adapter_luid);
+        let _ = writeln!(out, "device {}", device.name);
+        let _ = writeln!(out, "adapterLuid 0x{:016x}", device.adapter_luid);
     }
     if let Some(runtime) = &capture.runtime {
-        let _ = writeln!(out, "runtimeSdkVersion {}\n", runtime.sdk_version);
+        let _ = writeln!(out, "runtimeSdkVersion {}", runtime.sdk_version);
     }
     if let Some(depth) = capture.depth_uav {
         let _ = writeln!(
             out,
-            "depthUav {} d32s8Layout {}\n",
+            "depthUav {} d32s8Layout {}",
             if depth.supported {
                 "supported"
             } else {
@@ -3820,7 +3827,7 @@ pub fn summary(capture: &Capture) -> String {
     if let Some(debug_break) = capture.debug_break {
         let _ = writeln!(
             out,
-            "debugBreak halt={} liveDebugging={} cpu={}\n",
+            "debugBreak halt={} liveDebugging={} cpu={}",
             debug_break.halt_supported,
             debug_break.live_debugging_supported,
             debug_break.cpu_supported
@@ -3829,7 +3836,7 @@ pub fn summary(capture: &Capture) -> String {
     if let Some(byte_offset) = capture.byte_offset_views {
         let _ = writeln!(
             out,
-            "byteOffsetViews {}\n",
+            "byteOffsetViews {}",
             if byte_offset.supported {
                 "supported"
             } else {
@@ -3840,14 +3847,14 @@ pub fn summary(capture: &Capture) -> String {
     if let Some(limits) = capture.variable_group_shared {
         let _ = writeln!(
             out,
-            "variableGroupShared cs={} as={} ms={}\n",
+            "variableGroupShared cs={} as={} ms={}",
             limits.compute, limits.amplification, limits.mesh
         );
     }
     if let Some(support) = capture.raytracing2 {
         let _ = writeln!(
             out,
-            "raytracing2 clusters={} compressedTemplate={}\n",
+            "raytracing2 clusters={} compressedTemplate={}",
             support.clusters_and_ptlas_supported, support.template_instance_prefers_compressed1
         );
     }
@@ -3856,49 +3863,52 @@ pub fn summary(capture: &Capture) -> String {
         .values()
         .map(|database| database.operations.len())
         .sum();
-    let _ = writeln!(out, "resources {}\n", capture.resources.len());
-    let _ = writeln!(out, "rootSignatures {}\n", capture.root_signatures.len());
-    let _ = writeln!(out, "pipelines {}\n", capture.pipelines.len());
-    let _ = writeln!(out, "descriptorHeaps {}\n", capture.descriptor_heaps.len());
-    let _ = writeln!(out, "queues {}\n", capture.queues.len());
-    let _ = writeln!(out, "fences {}\n", capture.fences.len());
-    let _ = writeln!(out, "heaps {}\n", capture.heaps.len());
-    let _ = writeln!(out, "queryHeaps {}\n", capture.query_heaps.len());
-    let _ = writeln!(
-        out,
-        "commandSignatures {}\n",
-        capture.command_signatures.len()
+    push_count(&mut out, "resources", capture.resources.len());
+    push_count(&mut out, "rootSignatures", capture.root_signatures.len());
+    push_count(&mut out, "pipelines", capture.pipelines.len());
+    push_count(&mut out, "descriptorHeaps", capture.descriptor_heaps.len());
+    push_count(&mut out, "queues", capture.queues.len());
+    push_count(&mut out, "fences", capture.fences.len());
+    push_count(&mut out, "heaps", capture.heaps.len());
+    push_count(&mut out, "queryHeaps", capture.query_heaps.len());
+    push_count(
+        &mut out,
+        "commandSignatures",
+        capture.command_signatures.len(),
     );
-    let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
-    let _ = writeln!(out, "stateObjects {}\n", capture.state_objects.len());
-    let _ = writeln!(out, "metaCommands {}\n", capture.meta_commands.len());
-    let _ = writeln!(out, "video {}\n", capture.video_objects.len());
-    let _ = writeln!(
-        out,
-        "stateObjectDatabases {}\n",
-        capture.state_object_databases.len()
+    push_count(&mut out, "swapchains", capture.swapchains.len());
+    push_count(&mut out, "stateObjects", capture.state_objects.len());
+    push_count(&mut out, "metaCommands", capture.meta_commands.len());
+    push_count(&mut out, "video", capture.video_objects.len());
+    push_count(
+        &mut out,
+        "stateObjectDatabases",
+        capture.state_object_databases.len(),
     );
-    let _ = writeln!(out, "stateObjectDatabaseOperations {database_operations}\n");
-    let _ = writeln!(
-        out,
-        "shaderCacheSessions {}\n",
-        capture.shader_cache_sessions.len()
+    push_count(
+        &mut out,
+        "stateObjectDatabaseOperations",
+        database_operations,
     );
-    let _ = writeln!(
-        out,
-        "stateObjectIdentifiers {}\n",
-        capture.state_object_identifiers.len()
+    push_count(
+        &mut out,
+        "shaderCacheSessions",
+        capture.shader_cache_sessions.len(),
     );
-    let _ = writeln!(out, "bufferAddresses {}\n", capture.buffer_addresses.len());
-    let _ = writeln!(out, "faults {}\n", capture.faults.len());
-    let _ = writeln!(out, "frames {}\n", capture.frames.len());
+    push_count(
+        &mut out,
+        "stateObjectIdentifiers",
+        capture.state_object_identifiers.len(),
+    );
+    push_count(&mut out, "bufferAddresses", capture.buffer_addresses.len());
+    push_count(&mut out, "faults", capture.faults.len());
+    let _ = writeln!(out, "frames {}", capture.frames.len());
     for (&frame, entry) in &capture.frames {
-        let count = entry.commands().count();
-        let _ = writeln!(out, "frame {frame} commands {count}\n");
+        let _ = writeln!(out, "frame {frame} commands {}", entry.commands().count());
         if let Some(present) = entry.present {
             let _ = writeln!(
                 out,
-                "frame {frame} present {}#{} image {}\n",
+                "frame {frame} present {}#{} image {}",
                 present.swapchain.raw(),
                 present.image_index,
                 present.image.raw()
@@ -3910,19 +3920,33 @@ pub fn summary(capture: &Capture) -> String {
         .values()
         .map(|data| data.len() as u64)
         .sum();
-    let _ = writeln!(out, "contentBytes {}\n", content_bytes);
-    let capture_stats = content_capture_stats(capture);
-    let _ = writeln!(out, "contentCapture {}\n", capture_stats.summary());
-    let _ = writeln!(
-        out,
-        "contentDedup {}\n",
-        capture.stats.stream.dedup_summary(content_bytes)
-    );
-    for warning in &capture.warnings {
-        let _ = writeln!(out, "warning {warning}\n");
+    if content_bytes > 0 {
+        let _ = writeln!(out, "contentBytes {content_bytes}");
     }
-    for blocker in &capture.blockers {
-        let _ = writeln!(out, "blocker {blocker}\n");
+    let capture_stats = content_capture_stats(capture);
+    if capture_stats != ContentCaptureStats::default() {
+        let _ = writeln!(out, "contentCapture {}", capture_stats.summary());
+    }
+    let stream = capture.stats.stream;
+    if stream.dedup_blocks > 0
+        || stream.dedup_references > 0
+        || stream.dedup_raw_bytes > 0
+        || stream.dedup_stored_bytes > 0
+        || stream.dedup_reused_blocks > 0
+    {
+        let _ = writeln!(out, "contentDedup {}", stream.dedup_summary(content_bytes));
+    }
+    if !capture.blockers.is_empty() {
+        let _ = writeln!(out, "blockers {}", capture.blockers.len());
+        for blocker in &capture.blockers {
+            let _ = writeln!(out, "blocker {blocker}");
+        }
+    }
+    if !capture.warnings.is_empty() {
+        let _ = writeln!(out, "warnings {}", capture.warnings.len());
+        for warning in &capture.warnings {
+            let _ = writeln!(out, "warning {warning}");
+        }
     }
     out
 }
@@ -3930,22 +3954,21 @@ pub fn summary(capture: &Capture) -> String {
 pub fn validate_text(capture: &Capture) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
-    let _ = writeln!(out, "valid {}\n", capture.path.display());
-    let _ = writeln!(out, "api {}\n", GraphicsApi::Direct3D12);
-    let _ = writeln!(out, "formatVersion {}\n", capture.stats.version.code());
-    let _ = writeln!(out, "chunks {}\n", capture.chunks);
+    let _ = writeln!(out, "valid {}", capture.path.display());
+    let _ = writeln!(out, "api {}", GraphicsApi::Direct3D12);
+    let _ = writeln!(out, "chunks {}", capture.chunks);
     let _ = writeln!(
         out,
-        "raw {} stored {}\n",
+        "raw {} stored {}",
         capture.stats.stream.raw_bytes, capture.stored_bytes
     );
     if let Some(runtime) = &capture.runtime {
-        let _ = writeln!(out, "runtimeSdkVersion {}\n", runtime.sdk_version);
+        let _ = writeln!(out, "runtimeSdkVersion {}", runtime.sdk_version);
     }
     if let Some(depth) = capture.depth_uav {
         let _ = writeln!(
             out,
-            "depthUav {} d32s8Layout {}\n",
+            "depthUav {} d32s8Layout {}",
             if depth.supported {
                 "supported"
             } else {
@@ -3961,7 +3984,7 @@ pub fn validate_text(capture: &Capture) -> String {
     if let Some(debug_break) = capture.debug_break {
         let _ = writeln!(
             out,
-            "debugBreak halt={} liveDebugging={} cpu={}\n",
+            "debugBreak halt={} liveDebugging={} cpu={}",
             debug_break.halt_supported,
             debug_break.live_debugging_supported,
             debug_break.cpu_supported
@@ -3970,7 +3993,7 @@ pub fn validate_text(capture: &Capture) -> String {
     if let Some(byte_offset) = capture.byte_offset_views {
         let _ = writeln!(
             out,
-            "byteOffsetViews {}\n",
+            "byteOffsetViews {}",
             if byte_offset.supported {
                 "supported"
             } else {
@@ -3981,87 +4004,97 @@ pub fn validate_text(capture: &Capture) -> String {
     if let Some(limits) = capture.variable_group_shared {
         let _ = writeln!(
             out,
-            "variableGroupShared cs={} as={} ms={}\n",
+            "variableGroupShared cs={} as={} ms={}",
             limits.compute, limits.amplification, limits.mesh
         );
     }
     if let Some(support) = capture.raytracing2 {
         let _ = writeln!(
             out,
-            "raytracing2 clusters={} compressedTemplate={}\n",
+            "raytracing2 clusters={} compressedTemplate={}",
             support.clusters_and_ptlas_supported, support.template_instance_prefers_compressed1
         );
     }
-    let _ = writeln!(out, "resources {}\n", capture.resources.len());
-    let _ = writeln!(out, "rootSignatures {}\n", capture.root_signatures.len());
-    let _ = writeln!(out, "pipelines {}\n", capture.pipelines.len());
-    let _ = writeln!(out, "descriptorHeaps {}\n", capture.descriptor_heaps.len());
-    let _ = writeln!(out, "queues {}\n", capture.queues.len());
-    let _ = writeln!(out, "fences {}\n", capture.fences.len());
-    let _ = writeln!(out, "heaps {}\n", capture.heaps.len());
-    let _ = writeln!(out, "queryHeaps {}\n", capture.query_heaps.len());
-    let _ = writeln!(
-        out,
-        "commandSignatures {}\n",
-        capture.command_signatures.len()
+    push_count(&mut out, "resources", capture.resources.len());
+    push_count(&mut out, "rootSignatures", capture.root_signatures.len());
+    push_count(&mut out, "pipelines", capture.pipelines.len());
+    push_count(&mut out, "descriptorHeaps", capture.descriptor_heaps.len());
+    push_count(&mut out, "queues", capture.queues.len());
+    push_count(&mut out, "fences", capture.fences.len());
+    push_count(&mut out, "heaps", capture.heaps.len());
+    push_count(&mut out, "queryHeaps", capture.query_heaps.len());
+    push_count(
+        &mut out,
+        "commandSignatures",
+        capture.command_signatures.len(),
     );
-    let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
-    let _ = writeln!(out, "stateObjects {}\n", capture.state_objects.len());
-    let _ = writeln!(out, "metaCommands {}\n", capture.meta_commands.len());
-    let _ = writeln!(out, "video {}\n", capture.video_objects.len());
+    push_count(&mut out, "swapchains", capture.swapchains.len());
+    push_count(&mut out, "stateObjects", capture.state_objects.len());
+    push_count(&mut out, "metaCommands", capture.meta_commands.len());
+    push_count(&mut out, "video", capture.video_objects.len());
     let database_operations: usize = capture
         .state_object_databases
         .values()
         .map(|database| database.operations.len())
         .sum();
-    let _ = writeln!(
-        out,
-        "stateObjectDatabases {}\n",
-        capture.state_object_databases.len()
+    push_count(
+        &mut out,
+        "stateObjectDatabases",
+        capture.state_object_databases.len(),
     );
-    let _ = writeln!(out, "stateObjectDatabaseOperations {database_operations}\n");
-    let _ = writeln!(
-        out,
-        "shaderCacheSessions {}\n",
-        capture.shader_cache_sessions.len()
+    push_count(
+        &mut out,
+        "stateObjectDatabaseOperations",
+        database_operations,
     );
-    let _ = writeln!(
-        out,
-        "stateObjectIdentifiers {}\n",
-        capture.state_object_identifiers.len()
+    push_count(
+        &mut out,
+        "shaderCacheSessions",
+        capture.shader_cache_sessions.len(),
     );
-    let _ = writeln!(out, "bufferAddresses {}\n", capture.buffer_addresses.len());
+    push_count(
+        &mut out,
+        "stateObjectIdentifiers",
+        capture.state_object_identifiers.len(),
+    );
+    push_count(&mut out, "bufferAddresses", capture.buffer_addresses.len());
     let query_results: usize = capture
         .frames
         .values()
         .map(|entry| entry.query_results.len())
         .sum();
-    let _ = writeln!(out, "queryResults {}\n", query_results);
-    let _ = writeln!(out, "tileMappings {}\n", capture.tile_mappings.len());
-    let _ = writeln!(out, "descriptors {}\n", capture.descriptors.len());
+    push_count(&mut out, "queryResults", query_results);
+    push_count(&mut out, "tileMappings", capture.tile_mappings.len());
+    push_count(&mut out, "descriptors", capture.descriptors.len());
     let content_bytes: u64 = capture
         .contents
         .values()
         .map(|data| data.len() as u64)
         .sum();
     let content_stats = content_capture_stats(capture);
-    let _ = writeln!(out, "contentCapture {}\n", content_stats.summary());
-    let _ = writeln!(
-        out,
-        "contentDedup {}\n",
-        capture.stats.stream.dedup_summary(content_bytes)
-    );
-    let _ = writeln!(out, "frames {}\n", capture.frames.len());
+    if content_stats != ContentCaptureStats::default() {
+        let _ = writeln!(out, "contentCapture {}", content_stats.summary());
+    }
+    let stream = capture.stats.stream;
+    if stream.dedup_blocks > 0
+        || stream.dedup_references > 0
+        || stream.dedup_raw_bytes > 0
+        || stream.dedup_stored_bytes > 0
+        || stream.dedup_reused_blocks > 0
+    {
+        let _ = writeln!(out, "contentDedup {}", stream.dedup_summary(content_bytes));
+    }
+    let _ = writeln!(out, "frames {}", capture.frames.len());
     if !capture.blockers.is_empty() {
-        let _ = writeln!(out, "blockers {}\n", capture.blockers.len());
+        let _ = writeln!(out, "blockers {}", capture.blockers.len());
         for blocker in &capture.blockers {
-            let _ = writeln!(out, "blocker {blocker}\n");
+            let _ = writeln!(out, "blocker {blocker}");
         }
     }
     if !capture.warnings.is_empty() {
-        let _ = writeln!(out, "warnings {}\n", capture.warnings.len());
+        let _ = writeln!(out, "warnings {}", capture.warnings.len());
         for warning in &capture.warnings {
-            let _ = writeln!(out, "warning {warning}\n");
+            let _ = writeln!(out, "warning {warning}");
         }
     }
     out

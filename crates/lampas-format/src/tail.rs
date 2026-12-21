@@ -32,7 +32,7 @@ impl TailCursor {
     pub fn open(path: &Path) -> Result<Self, Error> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
-        let (header, _) = read_file_header(&mut reader, None)?;
+        let header = read_file_header(&mut reader, None)?;
         let mut hasher = Xxh3::new();
         let (directory, cursor, file_len) =
             read_directory_checked(&mut reader, &mut hasher, false, &header)?;

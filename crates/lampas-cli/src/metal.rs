@@ -75,8 +75,10 @@ pub(crate) fn texture_type_name(texture_type: u32) -> &'static str {
 pub(crate) fn dispatch(
     command: &Command,
     frame: Option<u32>,
+    output: crate::OutputFormat,
     session: &mut crate::session::Session,
 ) -> Result<Option<String>, Error> {
+    let emit_json = output.json();
     match command {
         Command::Summary { capture, .. } => {
             if !is_metal(capture)? {
@@ -130,7 +132,6 @@ pub(crate) fn dispatch(
             event,
             resource,
             symbols,
-            json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -155,7 +156,7 @@ pub(crate) fn dispatch(
                     .get(event_id)
                     .and_then(|stack| data.stacks.get(stack));
                 Ok(Some(crate::stack::output(
-                    "event", *event_id, stack, symbols, *json,
+                    "event", *event_id, stack, symbols, emit_json,
                 )?))
             } else {
                 let resource =
@@ -170,7 +171,7 @@ pub(crate) fn dispatch(
                     resource.raw(),
                     stack,
                     symbols,
-                    *json,
+                    emit_json,
                 )?))
             }
         }
@@ -238,6 +239,7 @@ pub(crate) fn dispatch(
                 dir.as_deref(),
                 out.as_deref(),
                 *force,
+                output,
             )?;
             Ok(Some(text))
         }
@@ -252,7 +254,6 @@ pub(crate) fn dispatch(
             slice,
             event,
             validate,
-            json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -295,8 +296,8 @@ pub(crate) fn dispatch(
                 }
             };
             let statistics = statistics_data(&data, resource, content, stage, *event, selection)?;
-            Ok(Some(if *json {
-                crate::views::json(&lampas_query::statistics::StatisticsView::new(
+            Ok(Some(if emit_json {
+                crate::output::json(&lampas_query::statistics::StatisticsView::new(
                     index,
                     &statistics,
                 ))?
@@ -318,7 +319,6 @@ pub(crate) fn dispatch(
             edit,
             state,
             image_compare,
-            json: emit_json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -558,7 +558,7 @@ pub(crate) fn dispatch(
                 failure =
                     crate::replay_compare::failure(unresolved, comparison.bytes, comparison.proven);
             }
-            let text = if *emit_json {
+            let text = if emit_json {
                 let state = crate::replay_compare::state(
                     boundary.is_some(),
                     *no_compare || !override_lines.is_empty(),
@@ -636,7 +636,7 @@ pub(crate) fn dispatch(
                         .collect(),
                 )
                 .with_output(out.as_ref().map(|path| path.display().to_string()));
-                crate::views::json(&view)?
+                crate::output::json(&view)?
             } else {
                 text
             };
@@ -667,7 +667,6 @@ pub(crate) fn dispatch(
             find,
             stage,
             limit,
-            json,
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
@@ -677,15 +676,15 @@ pub(crate) fn dispatch(
                 let written = disassemble_libraries(&data, directory, *force)?;
                 crate::note(format!("ll {} files={written}", directory.display()));
                 let text = shaders_text(&data, dump.as_deref(), *force)?;
-                return Ok(Some(if *json {
-                    crate::views::json(&lampas_query::adapter::metal::shaders_view(&data))?
+                return Ok(Some(if emit_json {
+                    crate::output::json(&lampas_query::adapter::metal::shaders_view(&data))?
                 } else {
                     text
                 }));
             }
             if let Some(pattern) = find {
                 let shaders = shader_disassembly(&data)?;
-                return Ok(Some(if *json {
+                return Ok(Some(if emit_json {
                     crate::search::json(
                         pattern,
                         *limit,
@@ -702,8 +701,8 @@ pub(crate) fn dispatch(
                 }));
             }
             let text = shaders_text(&data, dump.as_deref(), *force)?;
-            Ok(Some(if *json {
-                crate::views::json(&lampas_query::adapter::metal::shaders_view(&data))?
+            Ok(Some(if emit_json {
+                crate::output::json(&lampas_query::adapter::metal::shaders_view(&data))?
             } else {
                 text
             }))
@@ -711,19 +710,18 @@ pub(crate) fn dispatch(
         Command::Reflection {
             capture,
             shader,
-            json,
             debug: _,
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
-            Ok(Some(if *json {
+            Ok(Some(if emit_json {
                 let shaders = lampas_query::reflection::filtered(
                     lampas_query::adapter::metal::reflection::reflection(&data),
                     shader.as_deref(),
                 );
-                crate::views::json(&lampas_query::view::ReflectionView::new(&shaders))?
+                crate::output::json(&lampas_query::view::ReflectionView::new(&shaders))?
             } else {
                 lampas_query::adapter::metal::reflection_text(&data, shader.as_deref())
             }))
@@ -732,7 +730,6 @@ pub(crate) fn dispatch(
             capture,
             event,
             stage,
-            json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -746,8 +743,8 @@ pub(crate) fn dispatch(
                 *event,
                 stage.map(crate::search::trace_stage),
             )?;
-            Ok(Some(if *json {
-                crate::views::json(&report)?
+            Ok(Some(if emit_json {
+                crate::output::json(&report)?
             } else {
                 lampas_query::constants::constants_text(&report)
             }))
@@ -788,7 +785,6 @@ pub(crate) fn dispatch(
             stage,
             force,
             validate,
-            json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -796,7 +792,7 @@ pub(crate) fn dispatch(
             }
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(if *json {
+            Ok(Some(if emit_json {
                 lampas_query::adapter::metal::geometry_json(
                     &data,
                     index,
@@ -842,7 +838,6 @@ pub(crate) fn dispatch(
             layer,
             events,
             validate,
-            json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -850,7 +845,7 @@ pub(crate) fn dispatch(
             }
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
-            let output = if *json {
+            let output = if emit_json {
                 lampas_query::adapter::metal::history_json(
                     &data,
                     index,
@@ -879,12 +874,12 @@ pub(crate) fn dispatch(
             };
             Ok(Some(output))
         }
-        Command::Pipelines { capture, json } => {
+        Command::Pipelines { capture, .. } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
-            Ok(Some(if *json {
+            Ok(Some(if emit_json {
                 crate::views::pipelines_json(lampas_query::adapter::metal::pipelines(&data))?
             } else {
                 lampas_query::adapter::metal::pipelines_text(&data)
@@ -906,7 +901,6 @@ pub(crate) fn dispatch(
             export,
             records,
             validate,
-            json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -997,7 +991,7 @@ pub(crate) fn dispatch(
                         trace_stage,
                         *validate,
                     )?;
-                    if *json {
+                    if emit_json {
                         let mut view = lampas_query::adapter::metal::shader_instrumentation_view(
                             index, *event, &report,
                         );
@@ -1015,7 +1009,7 @@ pub(crate) fn dispatch(
                                 messages: validation.messages,
                             }));
                         }
-                        return Ok(Some(crate::views::json(&view)?));
+                        return Ok(Some(crate::output::json(&view)?));
                     }
                     let mut text = lampas_query::adapter::metal::shader_instrumentation_text(
                         index, *event, &report,
@@ -1036,13 +1030,13 @@ pub(crate) fn dispatch(
                 )),
             }
         }
-        Command::Submissions { capture, json, .. } => {
+        Command::Submissions { capture, .. } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(if *json {
+            Ok(Some(if emit_json {
                 crate::views::submissions_json(
                     index,
                     lampas_query::adapter::metal::submissions(&data, index),
@@ -1051,13 +1045,13 @@ pub(crate) fn dispatch(
                 lampas_query::adapter::metal::submissions_text(&data, index)
             }))
         }
-        Command::Fault { capture, json } => {
+        Command::Fault { capture, .. } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let _ = session.metal(capture)?;
-            Ok(Some(if *json {
-                crate::views::json(&serde_json::json!({ "faults": [] }))?
+            Ok(Some(if emit_json {
+                crate::output::json(&serde_json::json!({ "faults": [] }))?
             } else {
                 "faults 0\n".to_owned()
             }))
@@ -1076,7 +1070,6 @@ pub(crate) fn dispatch(
             capture,
             validate,
             counters,
-            json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -1085,8 +1078,8 @@ pub(crate) fn dispatch(
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             let profile = lampas_metal::profile(&data, index, *validate, *counters)?;
-            let text = if *json {
-                crate::views::json(&lampas_query::adapter::metal::profile_view(
+            let text = if emit_json {
+                crate::output::json(&lampas_query::adapter::metal::profile_view(
                     &data, index, &profile,
                 ))?
             } else {
@@ -1120,7 +1113,6 @@ pub(crate) fn dispatch(
             records,
             source,
             validate,
-            json,
             out,
             force,
             ..
@@ -1186,14 +1178,14 @@ pub(crate) fn dispatch(
                 .with_source_filter(&filters);
             if let Some(out) = out {
                 let note = crate::trace_export(out, &view, *force)?;
-                return Ok(Some(if *json {
-                    crate::views::json(&view)?
+                return Ok(Some(if emit_json {
+                    crate::output::json(&view)?
                 } else {
                     note
                 }));
             }
-            if *json {
-                return Ok(Some(crate::views::json(&view)?));
+            if emit_json {
+                return Ok(Some(crate::output::json(&view)?));
             }
             let mut text = crate::report::shader_trace_filtered(&trace, &filters);
             if let Some(validation) = validation {
@@ -1207,7 +1199,6 @@ pub(crate) fn dispatch(
             resource,
             out,
             force,
-            json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -1215,7 +1206,7 @@ pub(crate) fn dispatch(
             }
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(if *json {
+            Ok(Some(if emit_json {
                 lampas_query::adapter::metal::acceleration_json(
                     &data,
                     index,
@@ -1243,7 +1234,6 @@ pub(crate) fn dispatch(
             export,
             limit,
             validate,
-            json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -1276,7 +1266,7 @@ pub(crate) fn dispatch(
             };
             let messages =
                 lampas_metal::message::collect(&data, index, *event, stage, *validate, *limit)?;
-            if *json {
+            if emit_json {
                 let view = lampas_query::view::MessagesView::new(
                     messages.event,
                     messages.pipeline.raw(),
@@ -1294,7 +1284,7 @@ pub(crate) fn dispatch(
                         messages: validation.messages.clone(),
                     }
                 }));
-                return Ok(Some(crate::views::json(&view)?));
+                return Ok(Some(crate::output::json(&view)?));
             }
             let mut text = crate::report::messages_text(
                 messages.event,
@@ -1561,6 +1551,7 @@ fn export_content(
     dir: Option<&Path>,
     out: Option<&Path>,
     force: bool,
+    output: crate::OutputFormat,
 ) -> Result<String, Error> {
     metal_check_resource_content(capture, resource)?;
     let entry = capture.resource(resource)?;
@@ -1575,20 +1566,12 @@ fn export_content(
                 std::fs::create_dir_all(directory)?;
                 let path = directory.join(format!("{}-buffer.raw", resource.raw()));
                 crate::content::write_file(&path, content, force)?;
-                Ok(format!(
-                    "wrote {} files=1 size={}\n",
-                    directory.display(),
-                    crate::format::bytes(content.len() as u64)
-                ))
+                crate::content::written_directory(directory, 1, content.len() as u64, output)
             } else {
                 let out = out.ok_or(Error::MissingDestination)?;
                 crate::content::require_raw_extension(out)?;
                 crate::content::write_file(out, content, force)?;
-                Ok(format!(
-                    "wrote {} {} buffer\n",
-                    out.display(),
-                    crate::format::bytes(content.len() as u64)
-                ))
+                crate::content::written_path(out, content.len() as u64, "buffer", output)
             }
         }
         md::ResourceKind::Texture(texture) => {
@@ -1697,11 +1680,7 @@ fn export_content(
                         bytes += data.len() as u64;
                     }
                 }
-                Ok(format!(
-                    "wrote {} files={files} size={}\n",
-                    directory.display(),
-                    crate::format::bytes(bytes)
-                ))
+                crate::content::written_directory(directory, files, bytes, output)
             } else {
                 let selected = if multisample {
                     slices
@@ -1774,12 +1753,7 @@ fn export_content(
                         out,
                         force,
                     )?;
-                    Ok(format!(
-                        "wrote {} {} {}\n",
-                        out.display(),
-                        crate::format::bytes(exported.bytes),
-                        exported.format
-                    ))
+                    crate::content::written_path(out, exported.bytes, exported.format, output)
                 } else {
                     let extension = out
                         .extension()
@@ -1788,12 +1762,12 @@ fn export_content(
                         .unwrap_or_default();
                     if extension == "raw" {
                         crate::content::write_file(out, data, force)?;
-                        Ok(format!(
-                            "wrote {} {} {}\n",
-                            out.display(),
-                            crate::format::bytes(data.len() as u64),
-                            texture_type_name(texture.texture_type)
-                        ))
+                        crate::content::written_path(
+                            out,
+                            data.len() as u64,
+                            texture_type_name(texture.texture_type),
+                            output,
+                        )
                     } else {
                         if selected.slices > 1 && extension != "dds" {
                             return Err(Error::MultiSlice {
@@ -1812,12 +1786,7 @@ fn export_content(
                             out,
                             force,
                         )?;
-                        Ok(format!(
-                            "wrote {} {} {}\n",
-                            out.display(),
-                            crate::format::bytes(exported.bytes),
-                            exported.format
-                        ))
+                        crate::content::written_path(out, exported.bytes, exported.format, output)
                     }
                 }
             }
@@ -1848,20 +1817,12 @@ fn export_content(
                 std::fs::create_dir_all(directory)?;
                 let path = directory.join(format!("{}-tensor.raw", resource.raw()));
                 crate::content::write_file(&path, content, force)?;
-                Ok(format!(
-                    "wrote {} files=1 size={}\n",
-                    directory.display(),
-                    crate::format::bytes(content.len() as u64)
-                ))
+                crate::content::written_directory(directory, 1, content.len() as u64, output)
             } else {
                 let out = out.ok_or(Error::MissingDestination)?;
                 crate::content::require_raw_extension(out)?;
                 crate::content::write_file(out, content, force)?;
-                Ok(format!(
-                    "wrote {} {} tensor\n",
-                    out.display(),
-                    crate::format::bytes(content.len() as u64)
-                ))
+                crate::content::written_path(out, content.len() as u64, "tensor", output)
             }
         }
     }

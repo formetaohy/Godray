@@ -1637,7 +1637,7 @@ fn geometry_output(
             let view = crate::view::GeometryView::export(event, result.value.1)
                 .with_stages(stages)
                 .with_validation(validation.as_ref().map(crate::view::validation_view));
-            crate::serde_support::pretty_json(&view)?
+            crate::serde_support::json(&view)?
         } else {
             format!(
                 "{}{}",
@@ -1656,7 +1656,7 @@ fn geometry_output(
                 .value
                 .1
                 .with_validation(validation.as_ref().map(crate::view::validation_view));
-            crate::serde_support::pretty_json(&view)?
+            crate::serde_support::json(&view)?
         } else {
             result.value.0
         };
@@ -1773,7 +1773,7 @@ fn geometry_output(
     view = view.with_stages(stages);
     let value = if json {
         let view = view.with_validation(validation.as_ref().map(crate::view::validation_view));
-        crate::serde_support::pretty_json(&view)?
+        crate::serde_support::json(&view)?
     } else {
         text
     };

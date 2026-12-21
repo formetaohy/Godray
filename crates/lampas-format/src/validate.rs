@@ -1,13 +1,11 @@
 use lampas_core::GraphicsApi;
 
-use crate::header::FormatVersion;
 use crate::policy::Category;
 use crate::stream::StreamStats;
 
 #[derive(Clone, Copy, Debug)]
 pub struct CaptureStats {
     pub api: GraphicsApi,
-    pub version: FormatVersion,
     pub chunks: u64,
     pub stream: StreamStats,
 }

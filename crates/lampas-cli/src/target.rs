@@ -135,7 +135,7 @@ fn uninherit_standard_handles() {
 #[cfg(not(windows))]
 fn uninherit_standard_handles() {}
 
-pub fn launch(args: LaunchArgs) -> Result<String, Error> {
+pub fn launch(args: LaunchArgs, format: crate::OutputFormat) -> Result<String, Error> {
     let program = args.program.split_first().ok_or(Error::MissingProgram)?;
     let executable = PathBuf::from(program.0);
     let registry = lampas_control::registry_directory();
@@ -265,15 +265,22 @@ pub fn launch(args: LaunchArgs) -> Result<String, Error> {
         return Err(control_error(error));
     }
     drop(child);
-    Ok(format!(
-        "launch {} pid {} log {}\n",
-        name,
-        pid,
-        log.display()
-    ))
+    match format {
+        crate::OutputFormat::Text => Ok(format!(
+            "launch {} pid {} log {}\n",
+            name,
+            pid,
+            log.display()
+        )),
+        crate::OutputFormat::Json => crate::output::json(&serde_json::json!({
+            "name": name,
+            "pid": pid,
+            "log": log.display().to_string(),
+        })),
+    }
 }
 
-pub fn capture(args: CaptureArgs) -> Result<String, Error> {
+pub fn capture(args: CaptureArgs, format: crate::OutputFormat) -> Result<String, Error> {
     if args.frames == 0 {
         return Err(Error::Target(
             "capture frame count must be positive".to_owned(),
@@ -331,7 +338,12 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
         if !args.pdb_dir.is_empty() {
             lampas_direct3d::debug::embed_in_capture(path, &args.pdb_dir)?;
         }
-        Ok(format!("capture {}\n", path.display()))
+        match format {
+            crate::OutputFormat::Text => Ok(format!("capture {}\n", path.display())),
+            crate::OutputFormat::Json => crate::output::json(&serde_json::json!({
+                "path": path.display().to_string(),
+            })),
+        }
     };
     let deadline = Instant::now() + Duration::from_secs(args.timeout);
     loop {
@@ -399,9 +411,36 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
     }
 }
 
-pub fn targets() -> Result<String, Error> {
+pub fn targets(format: crate::OutputFormat) -> Result<String, Error> {
     let registry = lampas_control::registry_directory();
     let live = prune_dead(&registry)?;
+    if format.json() {
+        let targets = live
+            .iter()
+            .map(|(record, directory)| {
+                let state = lampas_control::read_status(directory);
+                match &state {
+                    TargetState::Failed(message) => serde_json::json!({
+                        "name": record.name,
+                        "pid": record.pid,
+                        "state": "failed",
+                        "message": message,
+                        "log": record.log.display().to_string(),
+                    }),
+                    _ => serde_json::json!({
+                        "name": record.name,
+                        "pid": record.pid,
+                        "state": state.name(),
+                        "log": record.log.display().to_string(),
+                    }),
+                }
+            })
+            .collect::<Vec<_>>();
+        return crate::output::json(&serde_json::json!({
+            "count": targets.len(),
+            "targets": targets,
+        }));
+    }
     let mut out = String::new();
     for (record, directory) in &live {
         let state = lampas_control::read_status(directory);
@@ -442,7 +481,7 @@ fn cleanup_control_files(directory: &Path) {
     }
 }
 
-pub fn stop(args: StopArgs) -> Result<String, Error> {
+pub fn stop(args: StopArgs, format: crate::OutputFormat) -> Result<String, Error> {
     if args.timeout == 0 {
         return Err(Error::Target("stop timeout must be positive".to_owned()));
     }
@@ -504,5 +543,11 @@ pub fn stop(args: StopArgs) -> Result<String, Error> {
         }
     }
     cleanup_control_files(&directory);
-    Ok(format!("stop {} pid {}\n", record.name, record.pid))
+    match format {
+        crate::OutputFormat::Text => Ok(format!("stop {} pid {}\n", record.name, record.pid)),
+        crate::OutputFormat::Json => crate::output::json(&serde_json::json!({
+            "name": record.name,
+            "pid": record.pid,
+        })),
+    }
 }

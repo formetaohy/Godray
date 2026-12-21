@@ -4,7 +4,7 @@ use std::path::Path;
 use lampas_core::{GraphicsApi, ObjectId};
 use lampas_format::{
     Category, ChunkId, ChunkSpool, OwnedSection, RawFile, SectionKind, SpoolTarget, ids,
-    write_owned_limited_version,
+    write_owned_limited,
 };
 use lampas_model::{ContentPartReuse, ContentReuse, ContentSource, ContentStage};
 
@@ -33,7 +33,6 @@ impl Spools {
         self,
         output: &Path,
         api: GraphicsApi,
-        version: lampas_format::FormatVersion,
         original: u64,
         recordings_kept: usize,
         recordings_total: usize,
@@ -57,7 +56,7 @@ impl Spools {
                 spool: self.frames,
             },
         ];
-        let written = write_owned_limited_version(output, api, version, sections, max_bytes)?;
+        let written = write_owned_limited(output, api, sections, max_bytes)?;
         Ok(Rewrite {
             written: written.stats.stored_bytes,
             original,

@@ -20,7 +20,7 @@ pub use append::{append_record, append_records};
 pub use chunk::{ChunkId, END_PAYLOAD_LEN, MAX_CHUNK_BYTES, chunk_id, ids};
 pub use cursor::RecordCursor;
 pub use error::Error;
-pub use header::{BASE_HEADER_LEN, FormatVersion, HEADER_LEN, Header, MAGIC};
+pub use header::{HEADER_LEN, Header, MAGIC};
 pub use live::{ContentStream, LiveWriter};
 pub use policy::{Category, Policy};
 pub use raw::{RawChunk, RawFile};
@@ -34,5 +34,4 @@ pub use tail::{TailCursor, TailStatus};
 pub use validate::CaptureStats;
 pub use writer::{
     CAPTURE_MAX_BYTES_ENV, OwnedSection, Section, Written, write, write_owned, write_owned_limited,
-    write_owned_limited_version,
 };

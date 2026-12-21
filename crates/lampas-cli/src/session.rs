@@ -265,9 +265,10 @@ pub(crate) fn process_line<W: Write + ?Sized>(
                 )?;
                 return Ok(LineOutcome::Continue);
             }
+            let format = arguments.output();
             let (result, notes) = crate::capture_notes(|| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::execute(arguments.command, session)
+                    crate::execute(arguments.command, format, session)
                 }))
             });
             match result {
@@ -335,12 +336,59 @@ pub fn run_session<R: BufRead, W: Write>(
     Ok(())
 }
 
-pub fn dispatch(command: crate::SessionCommand) -> Result<String, crate::Error> {
+pub(crate) fn dispatch(
+    command: crate::SessionCommand,
+    format: crate::OutputFormat,
+) -> Result<String, crate::Error> {
     let directory = endpoint::directory();
     match command {
-        crate::SessionCommand::Start { name } => client::start(&directory, name.as_deref()),
-        crate::SessionCommand::List => client::list(&directory),
-        crate::SessionCommand::Run { name, command } => {
+        crate::SessionCommand::Start { name } => {
+            let started = client::start(&directory, name.as_deref())?;
+            if format.json() {
+                crate::output::json(&serde_json::json!({
+                    "name": started.name,
+                    "pid": started.pid,
+                    "port": started.port,
+                }))
+            } else {
+                Ok(format!(
+                    "session {} pid {} port {}\n",
+                    started.name, started.pid, started.port
+                ))
+            }
+        }
+        crate::SessionCommand::List => {
+            let endpoints = client::list(&directory)?;
+            if format.json() {
+                let sessions = endpoints
+                    .iter()
+                    .map(|endpoint| {
+                        serde_json::json!({
+                            "name": endpoint.name,
+                            "pid": endpoint.pid,
+                            "port": endpoint.port,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                crate::output::json(&serde_json::json!({ "sessions": sessions }))
+            } else {
+                let mut output = String::new();
+                for endpoint in &endpoints {
+                    output.push_str(&format!(
+                        "session {} pid {} port {}\n",
+                        endpoint.name, endpoint.pid, endpoint.port
+                    ));
+                }
+                if endpoints.is_empty() {
+                    output.push_str("sessions 0\n");
+                }
+                Ok(output)
+            }
+        }
+        crate::SessionCommand::Run { name, mut command } => {
+            if format.json() && !command.iter().any(|argument| argument == "--json") {
+                command.push("--json".to_owned());
+            }
             let (text, code) = client::run(&directory, &name, &command)?;
             let stdout = std::io::stdout();
             let mut lock = stdout.lock();
@@ -352,7 +400,17 @@ pub fn dispatch(command: crate::SessionCommand) -> Result<String, crate::Error> 
             }
             Ok(String::new())
         }
-        crate::SessionCommand::Stop { name } => client::stop(&directory, &name),
+        crate::SessionCommand::Stop { name } => {
+            client::stop(&directory, &name)?;
+            if format.json() {
+                crate::output::json(&serde_json::json!({
+                    "name": name,
+                    "stopped": true,
+                }))
+            } else {
+                Ok(format!("session {name} stopped\n"))
+            }
+        }
         crate::SessionCommand::Serve { name } => {
             daemon::serve(&name)?;
             Ok(String::new())

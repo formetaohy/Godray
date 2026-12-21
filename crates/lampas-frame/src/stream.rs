@@ -32,12 +32,7 @@ pub struct CommandStream {
 }
 
 impl CommandStream {
-    pub fn open(
-        path: &Path,
-        version: lampas_format::FormatVersion,
-        recording: u32,
-        entry: CommandRunEntry,
-    ) -> Result<Self, Error> {
+    pub fn open(path: &Path, recording: u32, entry: CommandRunEntry) -> Result<Self, Error> {
         let cursor = RecordCursor::open(path, entry.offset, u64::MAX)?;
         let mut stream = Self {
             source: Source::File {
@@ -47,7 +42,7 @@ impl CommandStream {
             recording,
             remaining: entry.commands,
         };
-        stream.expect_header(version)?;
+        stream.expect_header()?;
         Ok(stream)
     }
 
@@ -75,7 +70,7 @@ impl CommandStream {
         self.remaining == 0
     }
 
-    fn expect_header(&mut self, version: lampas_format::FormatVersion) -> Result<(), Error> {
+    fn expect_header(&mut self) -> Result<(), Error> {
         let Source::File { cursor, .. } = &mut self.source else {
             return Ok(());
         };
@@ -88,7 +83,7 @@ impl CommandStream {
                 chunk: chunk.id,
             });
         }
-        let record = lampas_model::Record::decode_versioned(chunk.id, &chunk.data, version)?;
+        let record = lampas_model::Record::decode(chunk.id, &chunk.data)?;
         let lampas_model::Record::CommandBuffer { recording, .. } = record else {
             return Err(Error::StreamOrder {
                 recording: self.recording,

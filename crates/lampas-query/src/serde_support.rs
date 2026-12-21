@@ -3,8 +3,8 @@ use lampas_image::{ClearValue, ImageAspect, TexelWindow};
 use serde::ser::{SerializeMap, SerializeStruct};
 use serde::{Serialize, Serializer};
 
-pub fn pretty_json<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
-    let mut text = serde_json::to_string_pretty(value)?;
+pub fn json<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
+    let mut text = serde_json::to_string(value)?;
     text.push('\n');
     Ok(text)
 }

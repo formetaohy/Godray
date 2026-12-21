@@ -1,5 +1,4 @@
 use lampas_core::binary::{Reader, Writer};
-use lampas_format::FormatVersion;
 
 use crate::codec::{get_strings, put_option_u32, put_strings};
 use crate::error::{Error, Result};
@@ -164,10 +163,6 @@ pub struct PhysicalDeviceInfo {
 
 impl PhysicalDeviceInfo {
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
-        self.encode_versioned(writer, FormatVersion::LATEST)
-    }
-
-    pub fn encode_versioned(&self, writer: &mut Writer, version: FormatVersion) -> Result<()> {
         writer.u32(self.index);
         writer.string(&self.name)?;
         writer.u32(self.vendor_id);
@@ -258,21 +253,19 @@ impl PhysicalDeviceInfo {
             None => writer.bool(false),
         }
         crate::codec::put_vec(writer, &self.ycbcr_image_mipmap_formats, |writer, entry| {
-            entry.encode_versioned(writer, version)
+            entry.encode(writer)
         })?;
-        if version >= FormatVersion::V2 {
-            match &self.ycbcr_image_mipmaps {
-                Some(feature) => {
-                    writer.bool(true);
-                    feature.encode(writer);
-                }
-                None => writer.bool(false),
+        match &self.ycbcr_image_mipmaps {
+            Some(feature) => {
+                writer.bool(true);
+                feature.encode(writer);
             }
+            None => writer.bool(false),
         }
         Ok(())
     }
 
-    pub fn decode(reader: &mut Reader<'_>, version: FormatVersion) -> Result<Self> {
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let index = reader.u32()?;
         let name = reader.string()?;
         let vendor_id = reader.u32()?;
@@ -360,10 +353,9 @@ impl PhysicalDeviceInfo {
         } else {
             None
         };
-        let ycbcr_image_mipmap_formats = crate::codec::get_vec(reader, |reader| {
-            crate::vulkan::YcbcrImageMipmapFormat::decode(reader, version)
-        })?;
-        let ycbcr_image_mipmaps = if version >= FormatVersion::V2 && reader.bool()? {
+        let ycbcr_image_mipmap_formats =
+            crate::codec::get_vec(reader, crate::vulkan::YcbcrImageMipmapFormat::decode)?;
+        let ycbcr_image_mipmaps = if reader.bool()? {
             Some(crate::vulkan::YcbcrImageMipmapsFeature::decode(reader)?)
         } else {
             None

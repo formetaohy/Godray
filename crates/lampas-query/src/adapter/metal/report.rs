@@ -2324,7 +2324,7 @@ fn history_output(
         }
     }
     let mut out = if json {
-        crate::serde_support::pretty_json(&history)?
+        crate::serde_support::json(&history)?
     } else {
         crate::adapter::query_report::history_text(&history)
     };
@@ -3017,7 +3017,7 @@ fn geometry_output(
             export_obj_text(capture, frame, event, instance, out, force, cage, stage)?;
         if json {
             let view = crate::view::GeometryView::export(event, export).with_stages(stages);
-            return Ok(crate::serde_support::pretty_json(&view)?);
+            return Ok(crate::serde_support::json(&view)?);
         }
         return Ok(format!(
             "{text}{}",
@@ -3066,7 +3066,7 @@ fn geometry_output(
                 columns,
             )
             .with_stages(stages);
-            return Ok(crate::serde_support::pretty_json(&view)?);
+            return Ok(crate::serde_support::json(&view)?);
         }
         return Ok(text);
     }
@@ -3076,7 +3076,7 @@ fn geometry_output(
         text.push_str(&crate::adapter::query_report::geometry_stages_text(&stages));
         let view = view.with_stages(stages);
         if json {
-            return Ok(crate::serde_support::pretty_json(&view)?);
+            return Ok(crate::serde_support::json(&view)?);
         }
         return Ok(text);
     }
@@ -3160,7 +3160,7 @@ fn geometry_output(
                 messages: validation.messages.clone(),
             }
         }));
-        let output = crate::serde_support::pretty_json(&view)?;
+        let output = crate::serde_support::json(&view)?;
         if let Some(validation) = &metal_validation
             && validation.errors > 0
         {

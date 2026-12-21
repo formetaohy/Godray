@@ -2165,7 +2165,7 @@ fn geometry_output(
         )?;
         if json {
             let view = crate::view::GeometryView::export(event, export).with_stages(stages);
-            return Ok(crate::serde_support::pretty_json(&view)?);
+            return Ok(crate::serde_support::json(&view)?);
         }
         return Ok(format!(
             "{text}{}",
@@ -2224,7 +2224,7 @@ fn geometry_output(
     text.push_str(&crate::adapter::query_report::geometry_stages_text(&stages));
     view = view.with_stages(stages);
     if json {
-        Ok(crate::serde_support::pretty_json(&view)?)
+        Ok(crate::serde_support::json(&view)?)
     } else {
         Ok(text)
     }

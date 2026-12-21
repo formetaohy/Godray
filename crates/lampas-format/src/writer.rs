@@ -158,22 +158,6 @@ pub fn write_owned_limited(
     sections: Vec<OwnedSection>,
     budget_bytes: Option<u64>,
 ) -> Result<Written, Error> {
-    write_owned_limited_version(
-        destination,
-        api,
-        crate::header::FormatVersion::LATEST,
-        sections,
-        budget_bytes,
-    )
-}
-
-pub fn write_owned_limited_version(
-    destination: &Path,
-    api: GraphicsApi,
-    version: crate::header::FormatVersion,
-    sections: Vec<OwnedSection>,
-    budget_bytes: Option<u64>,
-) -> Result<Written, Error> {
     let limits = Limits::with_budget(budget_bytes)?;
     let borrowed: Vec<Section<'_>> = sections
         .iter()
@@ -182,7 +166,7 @@ pub fn write_owned_limited_version(
             spool: &section.spool,
         })
         .collect();
-    write_with_limits_version(destination, api, version, &borrowed, limits)
+    write_with_limits(destination, api, &borrowed, limits)
 }
 
 fn write_with_limits(
@@ -191,34 +175,17 @@ fn write_with_limits(
     sections: &[Section<'_>],
     limits: Limits,
 ) -> Result<Written, Error> {
-    write_with_limits_version(
-        destination,
-        api,
-        crate::header::FormatVersion::LATEST,
-        sections,
-        limits,
-    )
-}
-
-fn write_with_limits_version(
-    destination: &Path,
-    api: GraphicsApi,
-    version: crate::header::FormatVersion,
-    sections: &[Section<'_>],
-    limits: Limits,
-) -> Result<Written, Error> {
     if sections.is_empty() {
         return Err(Error::EmptyDirectory);
     }
     let kinds: Vec<SectionKind> = sections.iter().map(|section| section.kind).collect();
-    let writer = crate::live::LiveWriter::with_limits_version(
+    let writer = crate::live::LiveWriter::with_limits(
         destination,
         api,
         &kinds,
         None,
         Some(limits),
         limits.budget_bytes,
-        version,
     );
     writer.finish(sections)
 }

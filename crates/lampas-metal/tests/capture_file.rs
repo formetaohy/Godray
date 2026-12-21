@@ -363,7 +363,7 @@ fn metal_capture_file_round_trips_and_validates() {
     assert!(residency.requested);
     assert!(capture.residency_set_attached.contains(&id(203)));
     let summary = file::summary(&capture);
-    assert!(summary.contains("graphics Metal"));
+    assert!(summary.contains("api Metal"));
     assert!(summary.contains("resources 2"));
     assert!(summary.contains("textureViewPools 1"));
     assert!(summary.contains("textureViews 2"));

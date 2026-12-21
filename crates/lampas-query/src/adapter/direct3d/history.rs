@@ -821,7 +821,7 @@ fn history_output(
         }
     }
     let mut out = if json {
-        crate::serde_support::pretty_json(&history)?
+        crate::serde_support::json(&history)?
     } else {
         crate::adapter::query_report::history_text(&history)
     };

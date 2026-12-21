@@ -402,7 +402,7 @@ fn metal_capture_reports_summary_resources_events_and_validation() {
 
     let summary = run_command(format!("summary {quoted_capture}"));
     assert_eq!(summary.code, 0, "{}", summary.text);
-    assert!(summary.text.contains("graphics Metal"));
+    assert!(summary.text.contains("api Metal"));
     assert!(summary.text.contains("device Apple GPU"));
     assert!(summary.text.contains("resources 2"));
     assert!(summary.text.contains("frame 1 commands 6"));

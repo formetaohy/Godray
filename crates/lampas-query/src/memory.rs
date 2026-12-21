@@ -177,17 +177,31 @@ impl MemoryTotals {
     fn write_fields(&self, out: &mut String) {
         let _ = write!(
             out,
-            "resources={} bytes={} unknown={} backed={} backed_bytes={} allocations={} allocated={} occupied={} aliased={}",
+            "resources={} bytes={}",
             self.resources,
-            bytes(self.bytes),
-            self.unknown,
-            self.backed,
-            bytes(self.backed_bytes),
-            self.allocations,
-            bytes(self.allocated_bytes),
-            bytes(self.occupied_bytes),
-            bytes(self.aliased_bytes),
+            bytes(self.bytes)
         );
+        if self.unknown > 0 {
+            let _ = write!(out, " unknown={}", self.unknown);
+        }
+        if self.backed > 0 {
+            let _ = write!(
+                out,
+                " backed={} backed_bytes={}",
+                self.backed,
+                bytes(self.backed_bytes)
+            );
+        }
+        if self.allocations > 0 {
+            let _ = write!(
+                out,
+                " allocations={} allocated={} occupied={} aliased={}",
+                self.allocations,
+                bytes(self.allocated_bytes),
+                bytes(self.occupied_bytes),
+                bytes(self.aliased_bytes),
+            );
+        }
         if self.unlocated > 0 {
             let _ = write!(
                 out,

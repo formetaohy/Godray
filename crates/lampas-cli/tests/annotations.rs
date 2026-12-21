@@ -234,11 +234,15 @@ fn annotations_json_exposes_entries_and_renames() {
     write_capture(&capture);
     let quoted_capture = quoted(&capture);
     let replies = run_lines(&[
-        format!("annotate {quoted_capture} --event 1 --bookmark --note \"first draw\""),
+        format!("annotate {quoted_capture} --event 1 --bookmark --note \"first draw\" --json"),
         format!("annotate {quoted_capture} --resource 1 --rename \"main output\""),
         format!("annotations {quoted_capture} --json"),
     ]);
     assert_eq!(replies[0].code, 0, "{}", replies[0].text);
+    let added: serde_json::Value = serde_json::from_str(&replies[0].text).unwrap();
+    assert_eq!(added["target"], "event:1:1");
+    assert_eq!(added["bookmark"], true);
+    assert_eq!(added["note"], "first draw");
     assert_eq!(replies[1].code, 0, "{}", replies[1].text);
     assert_eq!(replies[2].code, 0, "{}", replies[2].text);
     let parsed: serde_json::Value = serde_json::from_str(&replies[2].text).unwrap();

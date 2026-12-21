@@ -549,5 +549,5 @@ pub fn finish_json(
         let bytes = write_obj(scene, selection, path, force)?;
         view = view.with_export(path, bytes);
     }
-    Ok(crate::serde_support::pretty_json(&view)?)
+    Ok(crate::serde_support::json(&view)?)
 }

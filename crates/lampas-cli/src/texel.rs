@@ -33,7 +33,7 @@ fn render(
 ) -> Result<String, Error> {
     let view = TexelView::new(frame, resource, kind, name, stage, event, selection, data);
     if json {
-        crate::views::json(&view)
+        crate::output::json(&view)
     } else {
         Ok(lampas_query::texel_text(&view))
     }
@@ -419,8 +419,10 @@ fn metal(
 pub(crate) fn dispatch(
     command: &Command,
     frame: Option<u32>,
+    output: crate::OutputFormat,
     session: &mut Session,
 ) -> Result<Option<String>, Error> {
+    let emit_json = output.json();
     let Command::Texel {
         capture,
         resource,
@@ -435,7 +437,6 @@ pub(crate) fn dispatch(
         y,
         region: rect,
         validate,
-        json,
         ..
     } = command
     else {
@@ -453,19 +454,23 @@ pub(crate) fn dispatch(
     };
     let region = region(*x, *y, rect.as_deref())?;
     let api = lampas_format::RawFile::open(capture)?.api;
-    let output = match api {
+    let text = match api {
         lampas_core::GraphicsApi::Vulkan => vulkan(
-            capture, frame, *resource, stage, *event, selection, region, *validate, *json, session,
+            capture, frame, *resource, stage, *event, selection, region, *validate, emit_json,
+            session,
         )?,
         lampas_core::GraphicsApi::Direct3D12 => direct3d(
-            capture, frame, *resource, stage, *event, selection, region, *validate, *json, session,
+            capture, frame, *resource, stage, *event, selection, region, *validate, emit_json,
+            session,
         )?,
         lampas_core::GraphicsApi::Direct3D11 => direct3d11(
-            capture, frame, *resource, stage, *event, selection, region, *validate, *json, session,
+            capture, frame, *resource, stage, *event, selection, region, *validate, emit_json,
+            session,
         )?,
         lampas_core::GraphicsApi::Metal => metal(
-            capture, frame, *resource, stage, *event, selection, region, *validate, *json, session,
+            capture, frame, *resource, stage, *event, selection, region, *validate, emit_json,
+            session,
         )?,
     };
-    Ok(Some(output))
+    Ok(Some(text))
 }

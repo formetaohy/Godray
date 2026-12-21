@@ -344,11 +344,10 @@ fn capture_file_round_trips_records_and_exposes_queries() {
     ));
     let summary = summary(&capture);
     for expected in [
-        "graphics Direct3D 12",
+        "api Direct3D 12",
         "runtimeSdkVersion 621",
         "resources 3",
         "rootSignatures 1",
-        "pipelines 0",
         "descriptorHeaps 1",
         "frame 1 commands 4",
         "contentBytes 128",

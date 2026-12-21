@@ -140,7 +140,7 @@ pub fn view(
 }
 
 pub fn json(capture: &Capture, frame: u32) -> Result<String, crate::Error> {
-    crate::views::json(&view(capture, frame)?)
+    crate::output::json(&view(capture, frame)?)
 }
 
 pub fn text(capture: &Capture, frame: u32) -> Result<String, lampas_frame::Error> {

@@ -2,7 +2,6 @@ use lampas_core::binary::{Reader, Writer};
 use lampas_core::{CallStack, CaptureEnvironment, ObjectId};
 use lampas_format::Category;
 use lampas_format::ChunkId;
-use lampas_format::FormatVersion;
 use lampas_format::ids;
 
 use crate::codec::{get_vec, put_vec};
@@ -646,10 +645,6 @@ impl Record {
     }
 
     pub fn decode(id: ChunkId, data: &[u8]) -> Result<Self> {
-        Self::decode_versioned(id, data, FormatVersion::LATEST)
-    }
-
-    pub fn decode_versioned(id: ChunkId, data: &[u8], version: FormatVersion) -> Result<Self> {
         let mut reader = Reader::new(data);
         let record = if id == ids::CAPTURE_INFO {
             Self::CaptureInfo(CaptureInfo::decode(&mut reader)?)
@@ -658,7 +653,7 @@ impl Record {
         } else if id == ids::INSTANCE {
             Self::Instance(InstanceInfo::decode(&mut reader)?)
         } else if id == ids::PHYSICAL_DEVICE {
-            Self::PhysicalDevice(PhysicalDeviceInfo::decode(&mut reader, version)?)
+            Self::PhysicalDevice(PhysicalDeviceInfo::decode(&mut reader)?)
         } else if id == ids::DRIVER_STATE {
             Self::DriverState(DriverState::decode(&mut reader)?)
         } else if id == ids::DEVICE {

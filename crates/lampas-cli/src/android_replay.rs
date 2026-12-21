@@ -233,7 +233,12 @@ fn push_numbers<T: ToString>(builder: &mut Builder, flag: &str, values: &[T]) {
 }
 
 impl Plan {
-    fn of(command: &crate::Command, frame: Option<u32>, token: &str) -> Result<Self, Error> {
+    fn of(
+        command: &crate::Command,
+        frame: Option<u32>,
+        token: &str,
+        emit_json: bool,
+    ) -> Result<Self, Error> {
         let capture =
             crate::replay_target::capture_path(command).expect("replay command carries a capture");
         let mut builder = Builder::new(token, capture);
@@ -252,7 +257,6 @@ impl Plan {
                 edit,
                 state,
                 image_compare,
-                json,
                 ..
             } => {
                 builder.arg("replay");
@@ -260,7 +264,7 @@ impl Plan {
                 builder.frame(frame);
                 builder.flag(*no_compare, "--no-compare");
                 builder.flag(*validate, "--validate");
-                builder.flag(*json, "--json");
+                builder.flag(emit_json, "--json");
                 builder.value("--event", *event);
                 builder.value("--image", *image);
                 if image_compare.image_tolerance != 0.0 {
@@ -320,17 +324,14 @@ impl Plan {
                 }
             }
             crate::Command::Profile {
-                validate,
-                counters,
-                json,
-                ..
+                validate, counters, ..
             } => {
                 builder.arg("profile");
                 builder.arg(capture_remote);
                 builder.frame(frame);
                 builder.flag(*validate, "--validate");
                 builder.flag(*counters, "--counters");
-                builder.flag(*json, "--json");
+                builder.flag(emit_json, "--json");
             }
             crate::Command::Geometry {
                 event,
@@ -343,7 +344,6 @@ impl Plan {
                 cage,
                 stage,
                 force,
-                json,
                 ..
             } => {
                 builder.arg("geometry");
@@ -373,14 +373,13 @@ impl Plan {
                 } else {
                     builder.flag(*force, "--force");
                 }
-                builder.flag(*json, "--json");
+                builder.flag(emit_json, "--json");
             }
             crate::Command::Acceleration {
                 event,
                 resource,
                 out,
                 force,
-                json,
                 ..
             } => {
                 builder.arg("acceleration");
@@ -396,7 +395,7 @@ impl Plan {
                 } else {
                     builder.flag(*force, "--force");
                 }
-                builder.flag(*json, "--json");
+                builder.flag(emit_json, "--json");
             }
             crate::Command::History {
                 x,
@@ -408,7 +407,6 @@ impl Plan {
                 events,
                 validate,
                 dynamic,
-                json,
                 ..
             } => {
                 builder.arg("history");
@@ -427,7 +425,7 @@ impl Plan {
                 builder.arg(events.to_string());
                 builder.flag(*dynamic, "--dynamic");
                 builder.flag(*validate, "--validate");
-                builder.flag(*json, "--json");
+                builder.flag(emit_json, "--json");
             }
             crate::Command::Trace {
                 event,
@@ -445,7 +443,6 @@ impl Plan {
                 records,
                 source,
                 validate,
-                json,
                 out,
                 force,
                 ..
@@ -488,7 +485,7 @@ impl Plan {
                     builder.arg(value.clone());
                 }
                 builder.flag(*validate, "--validate");
-                builder.flag(*json, "--json");
+                builder.flag(emit_json, "--json");
                 if let Some(out) = out {
                     let remote = builder.output(out, *force);
                     builder.arg("--out");
@@ -503,7 +500,6 @@ impl Plan {
                 export,
                 limit,
                 validate,
-                json,
                 ..
             } => {
                 builder.arg("messages");
@@ -525,13 +521,10 @@ impl Plan {
                 builder.arg("--limit");
                 builder.arg(limit.to_string());
                 builder.flag(*validate, "--validate");
-                builder.flag(*json, "--json");
+                builder.flag(emit_json, "--json");
             }
             crate::Command::Usage {
-                resource,
-                dynamic,
-                json,
-                ..
+                resource, dynamic, ..
             } => {
                 builder.arg("usage");
                 builder.arg(capture_remote);
@@ -539,14 +532,13 @@ impl Plan {
                 builder.arg("--resource");
                 builder.arg(resource.to_string());
                 builder.flag(*dynamic, "--dynamic");
-                builder.flag(*json, "--json");
+                builder.flag(emit_json, "--json");
             }
             crate::Command::Flow {
                 event,
                 resource,
                 depth,
                 dynamic,
-                json,
                 ..
             } => {
                 builder.arg("flow");
@@ -557,13 +549,12 @@ impl Plan {
                 builder.arg("--depth");
                 builder.arg(depth.to_string());
                 builder.flag(*dynamic, "--dynamic");
-                builder.flag(*json, "--json");
+                builder.flag(emit_json, "--json");
             }
             crate::Command::Constants {
                 event,
                 stage,
                 dynamic,
-                json,
                 ..
             } => {
                 builder.arg("constants");
@@ -575,7 +566,7 @@ impl Plan {
                     builder.arg(shader_trace_arg_name(*stage));
                 }
                 builder.flag(*dynamic, "--dynamic");
-                builder.flag(*json, "--json");
+                builder.flag(emit_json, "--json");
             }
             crate::Command::Content {
                 resource,
@@ -621,6 +612,7 @@ impl Plan {
                 } else {
                     builder.flag(*force, "--force");
                 }
+                builder.flag(emit_json, "--json");
             }
             crate::Command::Buffer(arguments) => {
                 builder.arg("buffer");
@@ -652,7 +644,7 @@ impl Plan {
                 } else {
                     builder.flag(arguments.force, "--force");
                 }
-                builder.flag(arguments.json, "--json");
+                builder.flag(emit_json, "--json");
             }
             crate::Command::Stats {
                 resource,
@@ -664,7 +656,6 @@ impl Plan {
                 sample,
                 aspect,
                 slice,
-                json,
                 ..
             } => {
                 builder.arg("stats");
@@ -683,7 +674,7 @@ impl Plan {
                 builder.arg(sample.to_string());
                 builder.value("--aspect", aspect.map(image_aspect_arg_name));
                 builder.value("--slice", *slice);
-                builder.flag(*json, "--json");
+                builder.flag(emit_json, "--json");
             }
             crate::Command::Texel {
                 resource,
@@ -698,7 +689,6 @@ impl Plan {
                 y,
                 region,
                 validate,
-                json,
                 ..
             } => {
                 builder.arg("texel");
@@ -731,7 +721,7 @@ impl Plan {
                         builder.arg(value.to_string());
                     }
                 }
-                builder.flag(*json, "--json");
+                builder.flag(emit_json, "--json");
             }
             crate::Command::Instrumentation {
                 event: Some(event),
@@ -748,7 +738,6 @@ impl Plan {
                 export,
                 records,
                 validate,
-                json,
                 ..
             } => {
                 builder.arg("instrumentation");
@@ -785,7 +774,7 @@ impl Plan {
                 builder.arg("--records");
                 builder.arg(records.to_string());
                 builder.flag(*validate, "--validate");
-                builder.flag(*json, "--json");
+                builder.flag(emit_json, "--json");
             }
             crate::Command::Minimize {
                 out,
@@ -811,6 +800,7 @@ impl Plan {
                 builder.arg("--property");
                 builder.arg(property_arg_name(*property));
                 builder.flag(*no_validate, "--no-validate");
+                builder.flag(emit_json, "--json");
             }
             _ => unreachable!("replay target dispatch reached a non replay command"),
         }
@@ -824,8 +814,11 @@ pub(crate) fn execute_with_transport<T: AdbTransport + ?Sized>(
     command: &crate::Command,
     frame: Option<u32>,
     requested: Option<&str>,
+    emit_json: bool,
 ) -> Result<String, Error> {
-    execute_inner(transport, recorded, command, frame, requested, None)
+    execute_inner(
+        transport, recorded, command, frame, requested, None, emit_json,
+    )
 }
 
 #[cfg(test)]
@@ -836,8 +829,17 @@ fn execute_with_apk<T: AdbTransport + ?Sized>(
     frame: Option<u32>,
     requested: Option<&str>,
     apk: &Path,
+    emit_json: bool,
 ) -> Result<String, Error> {
-    execute_inner(transport, recorded, command, frame, requested, Some(apk))
+    execute_inner(
+        transport,
+        recorded,
+        command,
+        frame,
+        requested,
+        Some(apk),
+        emit_json,
+    )
 }
 
 fn execute_inner<T: AdbTransport + ?Sized>(
@@ -847,6 +849,7 @@ fn execute_inner<T: AdbTransport + ?Sized>(
     frame: Option<u32>,
     requested: Option<&str>,
     apk: Option<&Path>,
+    emit_json: bool,
 ) -> Result<String, Error> {
     let serial = resolve_device(transport, requested, recorded)?;
     let abi = device_abi(transport, &serial)?;
@@ -860,7 +863,7 @@ fn execute_inner<T: AdbTransport + ?Sized>(
         std::process::id(),
         SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
-    let plan = Plan::of(command, frame, &token)?;
+    let plan = Plan::of(command, frame, &token, emit_json)?;
     for pull in &plan.pulls {
         if !pull.force && pull.host.exists() {
             return Err(Error::DestinationExists {
@@ -2053,8 +2056,16 @@ mod tests {
             "--frame",
             "2",
         ]);
-        let result = execute_with_apk(&mut fake, &environment(), &parsed, Some(2), None, &apk)
-            .expect("remote replay succeeds");
+        let result = execute_with_apk(
+            &mut fake,
+            &environment(),
+            &parsed,
+            Some(2),
+            None,
+            &apk,
+            false,
+        )
+        .expect("remote replay succeeds");
         assert_eq!(result, "replay device\n");
         assert_eq!(std::fs::read(&output).unwrap(), b"png-bytes");
         let executed = fake.executed.borrow().clone().expect("helper executed");
@@ -2125,7 +2136,7 @@ mod tests {
             &heatmaps_text,
             "--force",
         ]);
-        let result = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk)
+        let result = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk, false)
             .expect("remote replay succeeds");
         assert_eq!(result, "heatmaps remote files=1\n");
         assert_eq!(
@@ -2176,6 +2187,7 @@ mod tests {
             None,
             Some("emulator-5554"),
             &apk,
+            false,
         )
         .expect_err("remote failure must fail");
         match error {
@@ -2199,7 +2211,7 @@ mod tests {
         let parsed = command(&["lampas", "profile", &capture_text, "--counters"]);
         let mut fake = FakeAdb::new();
         fake.run_stdout = "gpu total=1us\n".to_owned();
-        let result = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk)
+        let result = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk, false)
             .expect("matching device is selected");
         assert_eq!(result, "gpu total=1us\n");
         let executed = fake.executed.borrow().clone().expect("helper executed");
@@ -2215,7 +2227,7 @@ mod tests {
 
         let mut other = FakeAdb::new();
         other.properties.model = "Different_Device".to_owned();
-        let error = execute_with_apk(&mut other, &environment(), &parsed, None, None, &apk)
+        let error = execute_with_apk(&mut other, &environment(), &parsed, None, None, &apk, false)
             .expect_err("mismatched device must not replay");
         assert!(
             error
@@ -2236,9 +2248,10 @@ mod tests {
         let capture_text = capture.display().to_string();
         let parsed = command(&["lampas", "profile", &capture_text]);
         let mut fake = FakeAdb::new();
-        let first = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk).unwrap();
+        let first =
+            execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk, false).unwrap();
         let second =
-            execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk).unwrap();
+            execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk, false).unwrap();
         assert_eq!(first, second);
         assert_eq!(fake.installs, 1);
         let init = fake
@@ -2259,7 +2272,7 @@ mod tests {
         let parsed = command(&["lampas", "profile", &capture_text]);
         let mut fake = FakeAdb::new();
         fake.first_install_fails = true;
-        execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk)
+        execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk, false)
             .expect("signature conflict uninstalls and installs again");
         assert_eq!(fake.installs, 2);
         assert_eq!(fake.uninstalls, 1);
@@ -2275,7 +2288,7 @@ mod tests {
         let parsed = command(&["lampas", "profile", &capture_text]);
         let mut fake = FakeAdb::new();
         fake.instrumentation_failure = true;
-        let error = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk)
+        let error = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk, false)
             .expect_err("crashed helper must fail");
         assert!(
             error.to_string().contains("Android replay helper crashed"),
@@ -2301,7 +2314,7 @@ mod tests {
         let parsed = command(&["lampas", "profile", &capture_text]);
         let mut fake = FakeAdb::new();
         fake.error_marker_failure = true;
-        let error = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk)
+        let error = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk, false)
             .expect_err("helper error marker must fail");
         assert!(
             error
@@ -2602,7 +2615,8 @@ mod tests {
                 crate::Command::Buffer(arguments) => arguments.frame.frame,
                 _ => None,
             };
-            let plan = Plan::of(&parsed, frame, "r123-1").expect("plan builds");
+            let plan = Plan::of(&parsed, frame, "r123-1", arguments.contains(&"--json"))
+                .expect("plan builds");
             assert_eq!(plan.arguments[0], name);
             assert_eq!(
                 plan.arguments[1],
@@ -2626,7 +2640,7 @@ mod tests {
             "cull=back",
             "--json",
         ]);
-        let plan = Plan::of(&parsed, None, "r123-1").expect("replay plan builds");
+        let plan = Plan::of(&parsed, None, "r123-1", true).expect("replay plan builds");
         assert!(
             plan.arguments
                 .windows(2)
@@ -2648,7 +2662,7 @@ mod tests {
             "--source",
             "probe.glsl:12",
         ]);
-        let plan = Plan::of(&parsed, None, "r123-1").expect("trace plan builds");
+        let plan = Plan::of(&parsed, None, "r123-1", false).expect("trace plan builds");
         assert!(
             plan.arguments
                 .windows(2)
@@ -2665,7 +2679,7 @@ mod tests {
             "--oracle",
             "runner",
         ]);
-        let error = match Plan::of(&parsed, None, "r123-1") {
+        let error = match Plan::of(&parsed, None, "r123-1", false) {
             Ok(_) => panic!("custom oracle must be rejected"),
             Err(error) => error,
         };
@@ -2711,6 +2725,7 @@ mod tests {
             Some(2),
             Some("emulator-5554"),
             &apk,
+            false,
         )
         .expect("remote directory export succeeds");
         assert_eq!(
@@ -2796,7 +2811,7 @@ mod tests {
             "--slice",
             "4",
         ]);
-        let output = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk)
+        let output = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk, false)
             .expect("remote stats succeeds");
         assert_eq!(output, "event 9 resource 5 buffer bytes=16\n");
         let executed = fake.executed.borrow().clone().expect("helper executed");
@@ -2856,7 +2871,7 @@ mod tests {
             "--validate",
             "--json",
         ]);
-        let output = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk)
+        let output = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk, true)
             .expect("remote texel succeeds");
         assert_eq!(output, "texel frame=1 resource=5 texture2d\n");
         let executed = fake.executed.borrow().clone().expect("helper executed");

@@ -395,7 +395,7 @@ pub(crate) fn run(
         export_heatmaps(directory, &difference, force)?;
     }
     let text = if json {
-        crate::views::json(&DiffView::from(&difference))?
+        crate::output::json(&DiffView::from(&difference))?
     } else {
         crate::report::diff(
             left,

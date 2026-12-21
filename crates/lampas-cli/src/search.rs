@@ -46,7 +46,7 @@ pub fn json(
     stage: Option<ShaderStage>,
     shaders: &[ShaderText],
 ) -> Result<String, crate::Error> {
-    crate::views::json(&view(pattern, limit, stage, shaders))
+    crate::output::json(&view(pattern, limit, stage, shaders))
 }
 
 pub fn text(

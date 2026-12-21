@@ -9,7 +9,7 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::chunk::{ChunkId, END_PAYLOAD_LEN, MAX_CHUNK_BYTES, ids};
 use crate::error::Error;
-use crate::header::{BASE_HEADER_LEN, Header};
+use crate::header::{HEADER_LEN, Header};
 use crate::policy::Category;
 use crate::section::{SectionDirectory, SectionKind};
 use crate::stream::{
@@ -202,7 +202,6 @@ enum Assembled {
 
 pub struct CaptureReader {
     file: BufReader<File>,
-    header: Header,
     api: GraphicsApi,
     directory: SectionDirectory,
     verification: Verification,
@@ -255,13 +254,13 @@ impl CaptureReader {
     ) -> Result<Self, Error> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
-        let (header, header_bytes) = read_file_header(&mut reader, None)?;
+        let header = read_file_header(&mut reader, None)?;
         let digest = header.digest;
         let hashing =
             verification == Verification::Complete && digest == crate::header::DigestScheme::Whole;
         let mut hasher = Xxh3::new();
         if hashing {
-            hasher.update(&header_bytes);
+            hasher.update(&header.encode());
         }
         let api = header.api;
         let (directory, cursor, file_len) =
@@ -273,7 +272,7 @@ impl CaptureReader {
             if payload.len() != header.directory_len as usize {
                 return Err(Error::SectionCount(payload.len()));
             }
-            let mut prefix = header_bytes;
+            let mut prefix = header.encode().to_vec();
             prefix.extend_from_slice(&crate::writer::chunk_record(
                 ids::SECTION_DIRECTORY,
                 &payload,
@@ -285,7 +284,6 @@ impl CaptureReader {
         let end = directory.end();
         Ok(Self {
             file: reader,
-            header,
             api,
             directory,
             verification,
@@ -330,10 +328,6 @@ impl CaptureReader {
         self.api
     }
 
-    pub fn header(&self) -> Header {
-        self.header
-    }
-
     pub fn directory(&self) -> &SectionDirectory {
         &self.directory
     }
@@ -341,7 +335,6 @@ impl CaptureReader {
     pub fn stats(&self) -> CaptureStats {
         CaptureStats {
             api: self.api,
-            version: self.header.version,
             chunks: self.chunks,
             stream: self.stats,
         }
@@ -1037,20 +1030,14 @@ impl CaptureReader {
 pub(crate) fn read_file_header(
     reader: &mut BufReader<File>,
     hasher: Option<&mut Xxh3>,
-) -> Result<(Header, Vec<u8>), Error> {
-    let mut prefix = [0u8; BASE_HEADER_LEN];
-    read_exact(reader, &mut prefix)?;
-    let (_, len) = Header::layout(&prefix)?;
-    let mut bytes = prefix.to_vec();
-    if len > BASE_HEADER_LEN {
-        bytes.resize(len, 0);
-        read_exact(reader, &mut bytes[BASE_HEADER_LEN..])?;
-    }
+) -> Result<Header, Error> {
+    let mut bytes = [0u8; HEADER_LEN];
+    read_exact(reader, &mut bytes)?;
     let header = Header::decode(&bytes)?;
     if let Some(hasher) = hasher {
         hasher.update(&bytes);
     }
-    Ok((header, bytes))
+    Ok(header)
 }
 
 pub(crate) fn read_directory_checked(
@@ -1115,7 +1102,7 @@ fn read_directory(
     body.finish()?;
     Ok((
         directory,
-        header.encoded_len() as u64 + (CHUNK_HEADER_LEN + length as usize) as u64,
+        HEADER_LEN as u64 + (CHUNK_HEADER_LEN + length as usize) as u64,
     ))
 }
 

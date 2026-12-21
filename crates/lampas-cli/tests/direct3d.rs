@@ -571,7 +571,7 @@ fn direct3d_capture_reports_summary_resources_events_and_validation() {
     let replies = run_lines(&lines);
     assert_eq!(replies.len(), lines.len());
     for expected in [
-        "graphics Direct3D 12",
+        "api Direct3D 12",
         "executable probe.exe",
         "featureLevel 0xc000",
         "device adapter",

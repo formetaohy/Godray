@@ -143,7 +143,11 @@ fn target_text(target: AnnotationTarget) -> String {
     }
 }
 
-pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Option<String>, Error> {
+pub(crate) fn dispatch(
+    command: &Command,
+    output: crate::OutputFormat,
+    session: &mut Session,
+) -> Result<Option<String>, Error> {
     match command {
         Command::Annotate {
             capture,
@@ -264,6 +268,35 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
                 .map(|(id, category, payload)| (*id, *category, payload.as_slice()))
                 .collect();
             lampas_format::append_records(capture, SectionKind::Objects, &records)?;
+            if output.json() {
+                let mut result = serde_json::Map::new();
+                result.insert(
+                    "path".to_owned(),
+                    serde_json::Value::String(capture.display().to_string()),
+                );
+                result.insert(
+                    "target".to_owned(),
+                    serde_json::Value::String(target_text(target)),
+                );
+                if *clear {
+                    result.insert("clear".to_owned(), serde_json::Value::Bool(true));
+                }
+                if *bookmark {
+                    result.insert("bookmark".to_owned(), serde_json::Value::Bool(true));
+                }
+                if *unbookmark {
+                    result.insert("bookmark".to_owned(), serde_json::Value::Bool(false));
+                }
+                if let Some(note) = note {
+                    result.insert("note".to_owned(), serde_json::Value::String(note.clone()));
+                }
+                if let Some(name) = rename {
+                    result.insert("name".to_owned(), serde_json::Value::String(name.clone()));
+                }
+                return Ok(Some(crate::output::json(&serde_json::Value::Object(
+                    result,
+                ))?));
+            }
             let mut detail = String::new();
             if *clear {
                 detail.push_str(" clear=1");
@@ -286,10 +319,10 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
                 target_text(target)
             )))
         }
-        Command::Annotations { capture, json } => {
+        Command::Annotations { capture } => {
             let api = capture_api(capture)?;
             let annotations = annotations_of(api, capture, session)?;
-            if *json {
+            if output.json() {
                 let view = AnnotationsView {
                     entries: annotations
                         .entries()
@@ -311,7 +344,7 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
                     count: annotations.entries().len(),
                     rename_count: annotations.renames().len(),
                 };
-                return Ok(Some(crate::views::json(&view)?));
+                return Ok(Some(crate::output::json(&view)?));
             }
             let mut out = String::from("target bookmark note\n");
             for (target, entry) in annotations.entries() {

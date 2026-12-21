@@ -73,6 +73,24 @@ fn accepts_view_commands_and_json_output() {
         "RENDER_TARGET",
         "--json",
     ]);
+    accepted(&["lampas", "--json", "summary", "capture.lcap"]);
+    accepted(&["lampas", "summary", "capture.lcap", "--json"]);
+    accepted(&[
+        "lampas",
+        "content",
+        "capture.lcap",
+        "--out",
+        "x.png",
+        "--json",
+    ]);
+    accepted(&[
+        "lampas",
+        "minimize",
+        "capture.lcap",
+        "--out",
+        "small.lcap",
+        "--json",
+    ]);
     accepted(&["lampas", "frames", "capture.lcap"]);
     accepted(&["lampas", "frames", "capture.lcap", "--json"]);
     accepted(&["lampas", "passes", "capture.lcap", "--frame", "2"]);

@@ -177,6 +177,7 @@ fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
 
     let events = run_command(format!("events {path} --draws --json"));
     assert_eq!(events.code, 0, "{}", events.text);
+    assert_eq!(events.text.lines().count(), 1);
     let parsed: serde_json::Value = serde_json::from_str(&events.text).unwrap();
     assert_eq!(parsed["frame"], 1);
     assert_eq!(parsed["total"], 1);
@@ -314,7 +315,6 @@ fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
     assert_eq!(summary.code, 0, "{}", summary.text);
     let parsed: serde_json::Value = serde_json::from_str(&summary.text).unwrap();
     assert_eq!(parsed["api"], "Direct3D 11");
-    assert_eq!(parsed["format_version"], 2);
     assert_eq!(parsed["frame"], 1);
     assert_eq!(parsed["content_resources"], 1);
     assert_eq!(parsed["content_bytes"], 64);
@@ -336,9 +336,7 @@ fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
     let summary_text = run_command(format!("summary {path}"));
     assert_eq!(summary_text.code, 0, "{}", summary_text.text);
     assert!(
-        summary_text.text.contains(
-            "memory resources=1 bytes=64B unknown=0 backed=0 backed_bytes=0B allocations=0 allocated=0B occupied=0B aliased=0B"
-        ),
+        summary_text.text.contains("memory resources=1 bytes=64B"),
         "{}",
         summary_text.text
     );
@@ -347,7 +345,6 @@ fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
     assert_eq!(validate.code, 0, "{}", validate.text);
     let parsed: serde_json::Value = serde_json::from_str(&validate.text).unwrap();
     assert_eq!(parsed["valid"], true);
-    assert_eq!(parsed["format_version"], 2);
     assert_eq!(parsed["content_capture"]["captured"], 1);
     assert_eq!(parsed["content_capture"]["reused"], 1);
     assert_eq!(parsed["content_dedup"]["blocks"], 1);
@@ -364,9 +361,7 @@ fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
         validate_text.text
     );
     assert!(
-        validate_text.text.contains(
-            "memory resources=1 bytes=64B unknown=0 backed=0 backed_bytes=0B allocations=0 allocated=0B occupied=0B aliased=0B"
-        ),
+        validate_text.text.contains("memory resources=1 bytes=64B"),
         "{}",
         validate_text.text
     );
@@ -894,9 +889,7 @@ fn direct3d11_memory_cli_reports_footprints_and_limits() {
     let text = run_command(format!("memory {path}"));
     assert_eq!(text.code, 0, "{}", text.text);
     assert!(
-        text.text.contains(
-            "memory frame=1 resources=2 bytes=128B unknown=0 backed=0 backed_bytes=0B allocations=0 allocated=0B occupied=0B aliased=0B"
-        ),
+        text.text.contains("memory frame=1 resources=2 bytes=128B"),
         "{}",
         text.text
     );
@@ -1052,7 +1045,7 @@ fn vulkan_memory_cli_reports_allocations_placements_and_json() {
     assert_eq!(text.code, 0, "{}", text.text);
     assert!(
         text.text.contains(
-            "memory frame=1 resources=1 bytes=512B unknown=0 backed=0 backed_bytes=0B allocations=1 allocated=4KiB occupied=512B aliased=0B"
+            "memory frame=1 resources=1 bytes=512B allocations=1 allocated=4KiB occupied=512B aliased=0B"
         ),
         "{}",
         text.text

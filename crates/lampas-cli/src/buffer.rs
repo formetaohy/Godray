@@ -114,7 +114,7 @@ fn render(view: &BufferView, output: &Output) -> Result<String, Error> {
     if let (Some(path), Some(export)) = (&output.out, output.export) {
         let (text, name) = match export {
             ExportKind::Csv => (view.csv(), "csv"),
-            ExportKind::Json => (crate::views::json(view)?, "json"),
+            ExportKind::Json => (crate::output::json(view)?, "json"),
         };
         crate::content::write_file(path, text.as_bytes(), output.force)?;
         return Ok(format!(
@@ -125,7 +125,7 @@ fn render(view: &BufferView, output: &Output) -> Result<String, Error> {
         ));
     }
     if output.json {
-        crate::views::json(view)
+        crate::output::json(view)
     } else {
         Ok(view.text())
     }
@@ -501,6 +501,7 @@ fn metal(parameters: &Parameters<'_>, session: &mut Session) -> Result<String, E
 pub(crate) fn dispatch(
     command: &Command,
     frame: Option<u32>,
+    output: crate::OutputFormat,
     session: &mut Session,
 ) -> Result<Option<String>, Error> {
     let Command::Buffer(arguments) = command else {
@@ -554,7 +555,7 @@ pub(crate) fn dispatch(
             out: arguments.out.clone(),
             export,
             force: arguments.force,
-            json: arguments.json,
+            json: output.json(),
         },
     };
     let text = match RawFile::open(&arguments.capture)?.api {
