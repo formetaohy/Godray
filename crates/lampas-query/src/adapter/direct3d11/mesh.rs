@@ -1,4 +1,3 @@
-#[cfg(windows)]
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -6,11 +5,10 @@ use lampas_direct3d::d3d11::Capture;
 
 use super::super::Error;
 
-#[cfg(windows)]
 fn stream_topology(
-    primitive: lampas_direct3d::windows::mesh_d3d11::StreamPrimitiveKind,
+    primitive: lampas_direct3d::windows::StreamPrimitiveKind,
 ) -> lampas_frame::streamgeom::StreamTopology {
-    use lampas_direct3d::windows::mesh_d3d11::StreamPrimitiveKind;
+    use lampas_direct3d::windows::StreamPrimitiveKind;
     use lampas_frame::streamgeom::StreamTopology;
     match primitive {
         StreamPrimitiveKind::Point => StreamTopology::PointList,
@@ -19,25 +17,6 @@ fn stream_topology(
     }
 }
 
-#[cfg(not(windows))]
-#[allow(clippy::too_many_arguments)]
-pub fn export_obj_text(
-    _capture: &Capture,
-    _frame: u32,
-    _event: u32,
-    _validate: bool,
-    _instance: u32,
-    _out: &Path,
-    _stage: crate::geometry::ExportStage,
-    _cage: bool,
-    _force: bool,
-) -> Result<(String, crate::view::GeometryExportView), Error> {
-    Err(Error::UnsupportedQuery(
-        "Direct3D 11 post-transform mesh export requires a Windows device".to_owned(),
-    ))
-}
-
-#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 pub fn export_obj_text(
     capture: &Capture,
@@ -66,7 +45,7 @@ pub fn export_obj_text(
     }
     let draw_count = extractions.len();
     let mut merged: Option<lampas_frame::vsgeom::ExportMesh> = None;
-    let mut kind: Option<lampas_direct3d::windows::mesh_d3d11::StreamPrimitiveKind> = None;
+    let mut kind: Option<lampas_direct3d::windows::StreamPrimitiveKind> = None;
     let mut mixed = false;
     let mut instances = 0u32;
     let mut export_stage: Option<&'static str> = None;
@@ -134,9 +113,9 @@ pub fn export_obj_text(
         "mixed"
     } else {
         match kind.expect("mesh captures carry a primitive kind") {
-            lampas_direct3d::windows::mesh_d3d11::StreamPrimitiveKind::Point => "point",
-            lampas_direct3d::windows::mesh_d3d11::StreamPrimitiveKind::Line => "line",
-            lampas_direct3d::windows::mesh_d3d11::StreamPrimitiveKind::Triangle => "triangle",
+            lampas_direct3d::windows::StreamPrimitiveKind::Point => "point",
+            lampas_direct3d::windows::StreamPrimitiveKind::Line => "line",
+            lampas_direct3d::windows::StreamPrimitiveKind::Triangle => "triangle",
         }
     };
     let mode = if cage { "cage" } else { "mesh" };

@@ -1523,14 +1523,6 @@ pub fn usage_text(capture: &Capture, frame: u32, resource: ObjectId) -> Result<S
     Ok(crate::adapter::query_report::usage_text(&usage))
 }
 
-#[cfg(windows)]
-fn stage_missing(event: u32, stage: lampas_shader::reflect::ShaderStage) -> Error {
-    d3d12_error(format!(
-        "event {event} has no {} shader stage",
-        stage.name()
-    ))
-}
-
 fn geometry_stage_rank(stage: lampas_shader::reflect::ShaderStage) -> Option<u8> {
     Some(match stage {
         lampas_shader::reflect::ShaderStage::Vertex => 0,
@@ -1749,7 +1741,10 @@ fn export_obj_text(
         if let Some(requested) = requested
             && requested != lampas_shader::reflect::ShaderStage::Mesh
         {
-            return Err(stage_missing(event, requested));
+            return Err(d3d12_error(format!(
+                "event {event} has no {} shader stage",
+                requested.name()
+            )));
         }
         return export_mesh_pipeline_obj(capture, frame, event, out, force);
     }

@@ -2,7 +2,7 @@ mod access;
 mod capture;
 mod content;
 mod instrumentation;
-pub mod mesh;
+mod mesh;
 mod message;
 mod msaa;
 mod query;

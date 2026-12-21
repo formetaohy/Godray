@@ -2,7 +2,7 @@ use std::ffi::CString;
 
 use lampas_core::ObjectId;
 use lampas_model::direct3d11 as md;
-use lampas_shader::dxbc::signature::{StreamOutputLayout, stream_output_layout};
+use lampas_shader::dxbc::signature::stream_output_layout;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::core::{Interface, PCSTR};
 
@@ -11,49 +11,11 @@ use super::replay::{
 };
 use crate::d3d11::Capture;
 use crate::file::Error;
+use crate::windows::{MeshCapture, StreamPrimitive, StreamPrimitiveKind};
 
 pub const TOPOLOGY_CONTROL_POINT_PATCH_LIST_BASE: u32 = 33;
 
 const VERTEX_CAPACITY_LIMIT: u64 = 1 << 24;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum StreamPrimitiveKind {
-    Point,
-    Line,
-    Triangle,
-}
-
-impl StreamPrimitiveKind {
-    pub fn vertices(self) -> u32 {
-        match self {
-            StreamPrimitiveKind::Point => 1,
-            StreamPrimitiveKind::Line => 2,
-            StreamPrimitiveKind::Triangle => 3,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct StreamPrimitive {
-    pub kind: StreamPrimitiveKind,
-    pub strip: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct MeshCapture {
-    pub stride: u32,
-    pub vertices: u32,
-    pub bytes: Vec<u8>,
-    pub signature: lampas_shader::dxbc::signature::Signature,
-    pub layout: StreamOutputLayout,
-    pub primitive: StreamPrimitive,
-    pub vertices_per_instance: u64,
-    pub instances: u32,
-    pub topology: u32,
-    pub tessellated: bool,
-    pub stage: &'static str,
-    pub cage_control_points: Option<u32>,
-}
 
 #[derive(Clone, Default)]
 struct ScanState {

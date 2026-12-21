@@ -66,10 +66,16 @@ fn output_log(registry: &Path, name: &str) -> Option<String> {
     std::fs::read_to_string(registry.join(name).join("output.log")).ok()
 }
 
-fn launch(registry: &Path, name: &str, probe: &Path) -> Result<Target, String> {
+fn launch(
+    registry: &Path,
+    name: &str,
+    probe: &Path,
+    probe_arguments: &[&str],
+) -> Result<Target, String> {
     let output = Command::new(env!("CARGO_BIN_EXE_lampas"))
         .args(["launch", "--name", name, "--apis", "vulkan", "--"])
         .arg(probe)
+        .args(probe_arguments)
         .env("LAMPAS_TARGET_DIR", registry)
         .output()
         .unwrap();
@@ -149,8 +155,8 @@ fn vulkan_host_write_between_frames_capture_replay_hardware() {
     let directory = TempDir::new("between");
     let registry = directory.path().join("registry");
     std::fs::create_dir_all(&registry).unwrap();
-    let probe = PathBuf::from(env!("CARGO_BIN_EXE_lampas_vk_host_write_probe"));
-    let target = match launch(&registry, "host-write-probe", &probe) {
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_lampas-probe"));
+    let target = match launch(&registry, "host-write-probe", &probe, &["vk_host_write"]) {
         Ok(target) => target,
         Err(reason) if skip(&reason) => {
             eprintln!("skipping Vulkan host write hardware test: {reason}");

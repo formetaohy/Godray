@@ -61,10 +61,16 @@ fn output_log(registry: &Path, name: &str) -> Option<String> {
     std::fs::read_to_string(registry.join(name).join("output.log")).ok()
 }
 
-fn launch(registry: &Path, name: &str, probe: &Path) -> Result<Target, String> {
+fn launch(
+    registry: &Path,
+    name: &str,
+    probe: &Path,
+    probe_arguments: &[&str],
+) -> Result<Target, String> {
     let output = Command::new(env!("CARGO_BIN_EXE_lampas"))
         .args(["launch", "--name", name, "--apis", "direct3d", "--"])
         .arg(probe)
+        .args(probe_arguments)
         .env("LAMPAS_TARGET_DIR", registry)
         .output()
         .unwrap();
@@ -111,8 +117,8 @@ fn persistent_mapped_buffer_changes_between_frames_replay_identically_hardware()
     let directory = TempDir::new("persistent");
     let registry = directory.path().join("registry");
     std::fs::create_dir_all(&registry).unwrap();
-    let probe = PathBuf::from(env!("CARGO_BIN_EXE_lampas_d3d11_mapped_probe"));
-    let target = match launch(&registry, "mapped-probe", &probe) {
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_lampas-probe"));
+    let target = match launch(&registry, "mapped-probe", &probe, &["d3d11_mapped"]) {
         Ok(target) => target,
         Err(reason) if skip(&reason) => {
             eprintln!("skipping Direct3D 11 mapped buffer hardware test: {reason}");

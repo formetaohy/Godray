@@ -29,58 +29,10 @@ use crate::windows::texture::{canonical_size, pack_canonical, texture_layouts, u
 use crate::windows::trace as d3d_trace;
 use crate::windows::translate::{pipeline, resource, signature, state_object, view};
 use crate::windows::{
-    InstrumentationEvent, InstrumentationReport, ReplayOptions, ReplayOutcome, ReplayVariantKind,
+    Comparison, ComparisonDifference, InstrumentationEvent, InstrumentationReport, Profile,
+    ProfilePhase, ReplayOptions, ReplayOutcome, ReplayVariantKind, ShaderInstrumentationReport,
+    ValidationReport,
 };
-
-#[derive(Clone, Debug, Default)]
-pub struct ValidationReport {
-    pub messages: Vec<String>,
-    pub errors: usize,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct ComparisonDifference {
-    pub resource: u32,
-    pub differing: u64,
-    pub compared: u64,
-    pub max_difference: u8,
-    pub first_difference: u64,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Comparison {
-    pub resources: usize,
-    pub bytes: u64,
-    pub differing: u64,
-    pub tolerated: u64,
-    pub differing_resources: Vec<u32>,
-    pub differences: Vec<ComparisonDifference>,
-    pub images: Vec<lampas_image::ImageDifferenceRecord>,
-    pub identical: bool,
-    pub proven: bool,
-    pub validation: Option<ValidationReport>,
-    pub warnings: Vec<String>,
-    pub capabilities: Vec<CapabilityDiagnostic>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct ProfilePhase {
-    pub name: &'static str,
-    pub nanos: u64,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Profile {
-    pub frame: u32,
-    pub phases: Vec<ProfilePhase>,
-    pub commands: usize,
-    pub resources: usize,
-    pub submissions: usize,
-    pub total_nanos: u64,
-    pub validation: Option<ValidationReport>,
-    pub samples: Option<Vec<ProfileSample>>,
-    pub diagnostics: Vec<String>,
-}
 
 #[derive(Clone, Copy)]
 struct ProfileWrite {
@@ -496,14 +448,6 @@ struct InstrumentationState {
     capacity: u32,
     next: u32,
     events: Vec<(u32, &'static str, u32)>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShaderInstrumentationReport {
-    pub pipeline: ObjectId,
-    pub stage: TraceStage,
-    pub layout: lampas_shader::counts::Plan,
-    pub counters: lampas_shader::counts::Counters,
 }
 
 struct TraceState {

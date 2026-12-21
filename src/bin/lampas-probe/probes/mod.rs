@@ -1,0 +1,130 @@
+use std::process::ExitCode;
+
+mod d3d11_access;
+mod d3d11_geometry;
+mod d3d11_mapped;
+mod d3d11_reuse;
+mod d3d11_sparse;
+mod d3d11_state;
+mod d3d11_trace;
+mod d3d12_access;
+mod d3d12_async;
+mod d3d12_byte_offset;
+mod d3d12_cbuffer;
+mod d3d12_debug_break;
+mod d3d12_depth_uav;
+mod d3d12_geometry;
+mod d3d12_mapped;
+mod d3d12_multi_adapter;
+mod d3d12_omm;
+mod d3d12_query;
+mod d3d12_ray_tracing;
+mod d3d12_sm610;
+mod d3d12_state;
+mod d3d12_swizzle;
+mod d3d12_trace;
+mod d3d12_video_decode;
+mod d3d12_write;
+mod d3d_mesh;
+mod mesh;
+mod vk_access;
+mod vk_dense_geometry;
+mod vk_descriptor_heap;
+mod vk_device_group;
+mod vk_dgc;
+mod vk_external_compute_queue;
+mod vk_host_write;
+mod vk_maintenance;
+mod vk_maintenance5;
+mod vk_opacity_micromap;
+mod vk_opacity_micromap_khr;
+mod vk_presentation;
+mod vk_ray_tracing;
+mod vk_ray_tracing_lss;
+mod vk_ray_tracing_nv;
+mod vk_shader_abort;
+mod vk_shader_object;
+mod vk_shader_object_graphics;
+mod vk_state;
+mod vk_timeline;
+mod vk_trace;
+
+type Probe = (&'static str, fn() -> ExitCode);
+
+const PROBES: &[Probe] = &[
+    ("d3d11_access", d3d11_access::main),
+    ("d3d11_geometry", d3d11_geometry::main),
+    ("d3d11_mapped", d3d11_mapped::main),
+    ("d3d11_reuse", d3d11_reuse::main),
+    ("d3d11_sparse", d3d11_sparse::main),
+    ("d3d11_state", d3d11_state::main),
+    ("d3d11_trace", d3d11_trace::main),
+    ("d3d12_access", d3d12_access::main),
+    ("d3d12_async", d3d12_async::main),
+    ("d3d12_byte_offset", d3d12_byte_offset::main),
+    ("d3d12_cbuffer", d3d12_cbuffer::main),
+    ("d3d12_debug_break", d3d12_debug_break::main),
+    ("d3d12_depth_uav", d3d12_depth_uav::main),
+    ("d3d12_geometry", d3d12_geometry::main),
+    ("d3d12_mapped", d3d12_mapped::main),
+    ("d3d12_multi_adapter", d3d12_multi_adapter::main),
+    ("d3d12_omm", d3d12_omm::main),
+    ("d3d12_query", d3d12_query::main),
+    ("d3d12_ray_tracing", d3d12_ray_tracing::main),
+    ("d3d12_sm610", d3d12_sm610::main),
+    ("d3d12_state", d3d12_state::main),
+    ("d3d12_swizzle", d3d12_swizzle::main),
+    ("d3d12_trace", d3d12_trace::main),
+    ("d3d12_video_decode", d3d12_video_decode::main),
+    ("d3d12_write", d3d12_write::main),
+    ("d3d_mesh", d3d_mesh::main),
+    ("mesh", mesh::main),
+    ("vk_access", vk_access::main),
+    ("vk_dense_geometry", vk_dense_geometry::main),
+    ("vk_descriptor_heap", vk_descriptor_heap::main),
+    ("vk_device_group", vk_device_group::main),
+    ("vk_dgc", vk_dgc::main),
+    ("vk_external_compute_queue", vk_external_compute_queue::main),
+    ("vk_host_write", vk_host_write::main),
+    ("vk_maintenance5", vk_maintenance5::main),
+    ("vk_maintenance", vk_maintenance::main),
+    ("vk_opacity_micromap_khr", vk_opacity_micromap_khr::main),
+    ("vk_opacity_micromap", vk_opacity_micromap::main),
+    ("vk_presentation", vk_presentation::main),
+    ("vk_ray_tracing_lss", vk_ray_tracing_lss::main),
+    ("vk_ray_tracing_nv", vk_ray_tracing_nv::main),
+    ("vk_ray_tracing", vk_ray_tracing::main),
+    ("vk_shader_abort", vk_shader_abort::main),
+    ("vk_shader_object_graphics", vk_shader_object_graphics::main),
+    ("vk_shader_object", vk_shader_object::main),
+    ("vk_state", vk_state::main),
+    ("vk_timeline", vk_timeline::main),
+    ("vk_trace", vk_trace::main),
+];
+
+pub(super) fn run() -> ExitCode {
+    let mut arguments = std::env::args().skip(1);
+    let Some(name) = arguments.next() else {
+        list();
+        return ExitCode::FAILURE;
+    };
+    if arguments.next().is_some() {
+        eprintln!("probe error: unexpected arguments");
+        return ExitCode::FAILURE;
+    }
+    match PROBES.iter().find(|(probe, _)| *probe == name) {
+        Some((_, run)) => run(),
+        None => {
+            eprintln!("probe error: unknown probe {name}");
+            list();
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn list() {
+    eprintln!("available probes:");
+    for (name, _) in PROBES {
+        eprintln!("  {name}");
+    }
+}
