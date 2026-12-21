@@ -263,6 +263,18 @@ fn barrier(
     }
 }
 
+fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: ManuallyDrop::new(Some(resource.clone())),
+            }),
+        },
+    }
+}
+
 fn add_gpu(
     handle: D3D12_GPU_DESCRIPTOR_HANDLE,
     offset: u32,
@@ -537,10 +549,13 @@ fn run() -> Result<(), String> {
                 }
                 list.SetComputeRoot32BitConstant(3, 0, 0);
                 list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[uav_barrier(&output)]);
                 list.SetComputeRoot32BitConstant(3, 1, 0);
                 list.Dispatch(1, 1, 1);
                 list.SetPipelineState(&heap_pipeline);
+                list.SetComputeRootSignature(None::<&ID3D12RootSignature>);
                 list.SetDescriptorHeaps(&[Some(heap_probe_heap.clone())]);
+                list.SetComputeRootSignature(&root);
                 let heap_base = heap_probe_heap.GetGPUDescriptorHandleForHeapStart();
                 list.SetComputeRootDescriptorTable(2, add_gpu(heap_base, 4, increment));
                 list.Dispatch(3, 1, 1);

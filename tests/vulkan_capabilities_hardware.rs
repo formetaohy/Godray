@@ -8,6 +8,9 @@ struct CapabilityCase {
     mode: &'static str,
     features: &'static [&'static str],
     components: &'static [&'static str],
+    output: Option<u32>,
+    risk: Option<&'static str>,
+    trace: bool,
 }
 
 const CAPABILITY_CASES: &[CapabilityCase] = &[
@@ -15,6 +18,9 @@ const CAPABILITY_CASES: &[CapabilityCase] = &[
         mode: "extensions",
         features: &["SplitBarrierEXT", "ConstantDataKHR"],
         components: &[],
+        output: None,
+        risk: None,
+        trace: false,
     },
     CapabilityCase {
         mode: "spirv-types",
@@ -41,6 +47,9 @@ const CAPABILITY_CASES: &[CapabilityCase] = &[
             "float8_e8m0",
             "mxint8",
         ],
+        output: None,
+        risk: None,
+        trace: false,
     },
     CapabilityCase {
         mode: "cooperative",
@@ -56,11 +65,49 @@ const CAPABILITY_CASES: &[CapabilityCase] = &[
             "CooperativeMatrixDecodeVectorNV",
         ],
         components: &[],
+        output: None,
+        risk: None,
+        trace: false,
     },
     CapabilityCase {
         mode: "cooperative-layouts",
         features: &["CooperativeMatrixKHR", "CooperativeMatrixLayoutsARM"],
         components: &[],
+        output: None,
+        risk: None,
+        trace: false,
+    },
+    CapabilityCase {
+        mode: "shader-clock",
+        features: &["ShaderClockKHR"],
+        components: &[],
+        output: Some(1),
+        risk: Some("replay-capability-risk.shader-clock"),
+        trace: true,
+    },
+    CapabilityCase {
+        mode: "cooperative-vector",
+        features: &["CooperativeVectorNV"],
+        components: &[],
+        output: Some(3),
+        risk: Some("replay-capability-risk.cooperative-vector-nv"),
+        trace: true,
+    },
+    CapabilityCase {
+        mode: "robustness2",
+        features: &[],
+        components: &[],
+        output: Some(1),
+        risk: Some("replay-capability-risk.robustness2"),
+        trace: true,
+    },
+    CapabilityCase {
+        mode: "untyped-pointers",
+        features: &["UntypedPointersKHR"],
+        components: &[],
+        output: Some(7),
+        risk: Some("replay-capability-risk.shader-untyped-pointers"),
+        trace: true,
     },
 ];
 
@@ -130,6 +177,19 @@ fn vulkan_shader_capability_probes_capture_replay_validate_hardware() {
         );
         assert_reflection(&reflection, case.features, case.components);
 
+        if let Some(code) = case.risk {
+            let audit = support::run_ok(
+                &registry,
+                &["audit", &capture_arg],
+                &format!("{} capture audit", case.mode),
+            );
+            assert!(
+                audit.contains(code),
+                "{} audit omits capability risk {code}:\n{audit}",
+                case.mode
+            );
+        }
+
         let replay = support::run_ok(
             &registry,
             &["replay", &capture_arg, "--frame", "1", "--validate"],
@@ -140,6 +200,79 @@ fn vulkan_shader_capability_probes_capture_replay_validate_hardware() {
             "{} replay is not clean:\n{replay}",
             case.mode
         );
+
+        if let Some(expected) = case.output {
+            let resources = support::run_ok(
+                &registry,
+                &["resources", &capture_arg],
+                &format!("{} resources", case.mode),
+            );
+            let buffer = resources
+                .lines()
+                .find_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    let id = fields.next()?;
+                    id.parse::<u32>().ok()?;
+                    (fields.next()? == "buffer").then(|| id.to_owned())
+                })
+                .unwrap_or_else(|| panic!("{} capture omits the output buffer", case.mode));
+            let rows = support::run_ok(
+                &registry,
+                &[
+                    "buffer",
+                    &capture_arg,
+                    "--resource",
+                    &buffer,
+                    "--format",
+                    "u32",
+                ],
+                &format!("{} output buffer", case.mode),
+            );
+            let row = format!("\n0 0 {expected}\n");
+            assert!(
+                rows.contains(&row),
+                "{} output buffer does not hold {expected}:\n{rows}",
+                case.mode
+            );
+        }
+
+        if case.trace {
+            let events = support::run_ok(
+                &registry,
+                &["events", &capture_arg],
+                &format!("{} events", case.mode),
+            );
+            let event = events
+                .lines()
+                .find_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    let id = fields.next()?;
+                    fields.next()?;
+                    (fields.next()? == "dispatch").then_some(id)
+                })
+                .unwrap_or_else(|| panic!("{} capture omits the dispatch event", case.mode));
+            let trace = support::run_ok(
+                &registry,
+                &[
+                    "trace",
+                    &capture_arg,
+                    event,
+                    "--stage",
+                    "compute",
+                    "--invocation",
+                    "0",
+                    "0",
+                    "0",
+                    "--validate",
+                ],
+                &format!("{} shader trace", case.mode),
+            );
+            assert!(
+                trace.contains("trace pipeline ") && trace.contains("validate active messages=0"),
+                "{} shader trace is not clean:\n{trace}",
+                case.mode
+            );
+        }
         tested += 1;
     }
     if tested == 0 {

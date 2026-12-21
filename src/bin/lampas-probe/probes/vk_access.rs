@@ -752,6 +752,22 @@ fn run() -> Result<(), String> {
                     &bytes,
                 );
                 device.cmd_dispatch(command, 1, 1, 1);
+                if index == 0 {
+                    let barrier = vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                        );
+                    device.cmd_pipeline_barrier(
+                        command,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        std::slice::from_ref(&barrier),
+                        &[],
+                        &[],
+                    );
+                }
             }
             let clear = vk::ClearValue {
                 color: vk::ClearColorValue {

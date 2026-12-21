@@ -518,6 +518,41 @@ pub fn spirv_cooperative_layouts() -> Vec<u32> {
     words
 }
 
+pub fn spirv_untyped_pointers() -> Vec<u32> {
+    let mut words = vec![0x0723_0203, 0x0001_0600, 0, 14, 0];
+    let extension = pack_name("SPV_KHR_untyped_pointers");
+    words.extend(inst(17, &[1]));
+    words.extend(inst(17, &[4473]));
+    words.extend(inst(10, &extension));
+    words.extend(inst(14, &[0, 1]));
+    let mut entry = vec![5u32, 1];
+    entry.extend(pack_name("main"));
+    entry.push(7);
+    words.extend(inst(15, &entry));
+    words.extend(inst(16, &[1, 17, 1, 1, 1]));
+    words.extend(inst(71, &[4, 2]));
+    words.extend(inst(72, &[4, 0, 35, 0]));
+    words.extend(inst(71, &[7, 34, 0]));
+    words.extend(inst(71, &[7, 33, 0]));
+    words.extend(inst(19, &[2]));
+    words.extend(inst(21, &[3, 32, 0]));
+    words.extend(inst(30, &[4, 3]));
+    words.extend(inst(43, &[3, 5, 0]));
+    words.extend(inst(43, &[3, 8, 7]));
+    words.extend(inst(4417, &[6, 12]));
+    words.extend(inst(4418, &[6, 7, 12, 4]));
+    words.extend(inst(33, &[9, 2]));
+    words.extend(inst(54, &[2, 1, 0, 9]));
+    words.extend(inst(248, &[11]));
+    words.extend(inst(4419, &[6, 10, 4, 7, 5]));
+    words.extend(inst(61, &[3, 12, 10]));
+    words.extend(inst(128, &[3, 13, 12, 8]));
+    words.extend(inst(62, &[10, 13]));
+    words.extend(inst(253, &[]));
+    words.extend(inst(56, &[]));
+    words
+}
+
 pub fn spirv_types() -> Vec<u32> {
     let mut words = HEADER.to_vec();
     for capability in [

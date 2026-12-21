@@ -77,6 +77,9 @@ const STATE_FRAG: &str = include_str!("shaders/state_probe.frag.glsl");
 const STATE_MRT_FRAG: &str = include_str!("shaders/state_probe_mrt.frag.glsl");
 const WORKGROUP_TRACE_GLSL: &str = include_str!("shaders/workgroup_trace.comp.glsl");
 const VK_MAINTENANCE_PUSH: &str = include_str!("shaders/vk_maintenance_push.comp.glsl");
+const VK_CLOCK: &str = include_str!("shaders/vk_clock.comp.glsl");
+const VK_COOPERATIVE_VECTOR: &str = include_str!("shaders/vk_cooperative_vector.comp.glsl");
+const VK_ROBUSTNESS2: &str = include_str!("shaders/vk_robustness2.comp.glsl");
 
 const MESH_GENERIC: &str = "#define MESH_ENTRY MeshMain\n";
 const MESH_GENERIC_TASK: &str = "#define MESH_ENTRY MeshMain\n#define WITH_PAYLOAD\n";
@@ -499,6 +502,13 @@ fn definition(name: &str) -> Result<Definition, String> {
             VK_MAINTENANCE_PUSH,
             ShaderStage::Compute,
         ),
+        "vk_clock" => glsl("vk_clock", VK_CLOCK, ShaderStage::Compute),
+        "vk_cooperative_vector" => glsl(
+            "vk_cooperative_vector",
+            VK_COOPERATIVE_VECTOR,
+            ShaderStage::Compute,
+        ),
+        "vk_robustness2" => glsl("vk_robustness2", VK_ROBUSTNESS2, ShaderStage::Compute),
         "vk_presentation" => glsl("vk_presentation", PRESENTATION, ShaderStage::Compute),
         "vk_ray_tracing_raygen" => {
             glsl("vk_ray_tracing_raygen", RT_RGEN, ShaderStage::RayGeneration)

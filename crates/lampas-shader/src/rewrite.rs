@@ -1289,6 +1289,31 @@ pub fn load_analysis_module(words: &[u32]) -> Result<AnalysisModule> {
     }
 }
 
+fn restore_untyped_variables(
+    mut words: Vec<u32>,
+    untyped_pointer_types: &HashSet<u32>,
+) -> Vec<u32> {
+    if untyped_pointer_types.is_empty() || words.len() < 5 {
+        return words;
+    }
+    let mut cursor = 5usize;
+    let variable = Op::Variable as u16;
+    let untyped = Op::UntypedVariableKHR as u16;
+    while cursor + 1 < words.len() {
+        let header = words[cursor];
+        let length = (header >> 16) as usize;
+        let opcode = (header & 0xffff) as u16;
+        if length == 0 || cursor + length > words.len() {
+            break;
+        }
+        if opcode == variable && length >= 4 && untyped_pointer_types.contains(&words[cursor + 1]) {
+            words[cursor] = ((length as u32) << 16) | u32::from(untyped);
+        }
+        cursor += length;
+    }
+    words
+}
+
 fn restore_preserved(words: Vec<u32>, edits: &PreservedEdits) -> Vec<u32> {
     if !edits.has_any() || words.len() < 5 {
         return words;
@@ -1451,7 +1476,7 @@ pub struct EditModule {
 
 impl EditModule {
     pub fn parse(words: &[u32]) -> Result<Self> {
-        let (module, preserved) = match load_module(words) {
+        let (module, preserved) = match load_module(&normalize_for_loader(words)) {
             Ok(module) => (module, PreservedEdits::default()),
             Err(original) => {
                 let Some(sanitized) = sanitize_words(words) else {
@@ -1462,7 +1487,7 @@ impl EditModule {
                         opcode: u32::from(sanitized.edits.unpreservable_opcode.unwrap_or(0)),
                     });
                 }
-                let module = load_module(&sanitized.words)?;
+                let module = load_module(&normalize_for_loader(&sanitized.words))?;
                 (module, sanitized.edits)
             }
         };
@@ -1482,6 +1507,13 @@ impl EditModule {
         if let Some(header) = self.module.header.as_mut() {
             header.bound = header.bound.max(self.next);
         }
+        let untyped_pointer_types: HashSet<u32> = self
+            .module
+            .types_global_values
+            .iter()
+            .filter(|instruction| instruction.class.opcode == Op::TypeUntypedPointerKHR)
+            .filter_map(|instruction| instruction.result_id)
+            .collect();
         let mut words: Vec<u32> = Vec::new();
         if let Some(header) = &self.module.header {
             header.assemble_into(&mut words);
@@ -1492,7 +1524,10 @@ impl EditModule {
         for fun in &self.module.functions {
             fun.assemble_into(&mut words);
         }
-        restore_preserved(words, &self.preserved)
+        restore_untyped_variables(
+            restore_preserved(words, &self.preserved),
+            &untyped_pointer_types,
+        )
     }
 
     pub fn preserved(&self) -> &PreservedEdits {

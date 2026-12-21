@@ -251,6 +251,10 @@ fn run() -> Result<(), String> {
     let mode = std::env::var("LAMPAS_PROBE_MODE").unwrap_or_default();
     let cooperative = mode == "cooperative";
     let performance_query_mode = mode == "performance-query";
+    let shader_clock_mode = mode == "shader-clock";
+    let cooperative_vector_mode = mode == "cooperative-vector";
+    let robustness2_mode = mode == "robustness2";
+    let untyped_pointers_mode = mode == "untyped-pointers";
     let window = Window::create()?;
     let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;
     let application = vk::ApplicationInfo::default()
@@ -273,12 +277,14 @@ fn run() -> Result<(), String> {
         .hwnd(window.handle as _);
     let surface = unsafe { win32.create_win32_surface(&surface_create, None) }
         .map_err(|error| format!("vkCreateWin32SurfaceKHR: {error}"))?;
-    let required_extension = if mode == "gpa" {
-        Some(c"VK_AMD_gpa_interface")
-    } else if performance_query_mode {
-        Some(c"VK_KHR_performance_query")
-    } else {
-        None
+    let required_extension = match mode.as_str() {
+        "gpa" => Some(c"VK_AMD_gpa_interface"),
+        "performance-query" => Some(c"VK_KHR_performance_query"),
+        "shader-clock" => Some(c"VK_KHR_shader_clock"),
+        "cooperative-vector" => Some(c"VK_NV_cooperative_vector"),
+        "robustness2" => Some(c"VK_EXT_robustness2"),
+        "untyped-pointers" => Some(c"VK_KHR_shader_untyped_pointers"),
+        _ => None,
     };
     let found = find_physical(&instance, &surface_instance, surface, required_extension)?;
     let priorities = [1.0f32];
@@ -312,6 +318,10 @@ fn run() -> Result<(), String> {
     let cooperative_layouts_available = has_extension(c"VK_ARM_cooperative_matrix_layouts");
     let gpa_available = has_extension(c"VK_AMD_gpa_interface");
     let performance_query_available = has_extension(c"VK_KHR_performance_query");
+    let shader_clock_available = has_extension(c"VK_KHR_shader_clock");
+    let cooperative_vector_available = has_extension(c"VK_NV_cooperative_vector");
+    let robustness2_available = has_extension(c"VK_EXT_robustness2");
+    let untyped_pointers_available = has_extension(c"VK_KHR_shader_untyped_pointers");
     let mut split_barrier = FeatureBlock::<1> {
         s_type: 1_000_305_000,
         p_next: std::ptr::null_mut(),
@@ -417,6 +427,26 @@ fn run() -> Result<(), String> {
         p_next: std::ptr::null_mut(),
         flags: [0; 2],
     };
+    let mut shader_clock = FeatureBlock::<2> {
+        s_type: 1_000_181_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0; 2],
+    };
+    let mut cooperative_vector = FeatureBlock::<2> {
+        s_type: 1_000_491_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0; 2],
+    };
+    let mut robustness2 = FeatureBlock::<3> {
+        s_type: 1_000_286_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0; 3],
+    };
+    let mut untyped_pointers = FeatureBlock::<1> {
+        s_type: 1_000_387_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0],
+    };
     let mut buffer_device_address = FeatureBlock::<3> {
         s_type: 1_000_257_000,
         p_next: std::ptr::null_mut(),
@@ -487,6 +517,18 @@ fn run() -> Result<(), String> {
     if performance_query_mode && performance_query_available {
         query_tail = performance_query.link(query_tail);
     }
+    if shader_clock_available {
+        query_tail = shader_clock.link(query_tail);
+    }
+    if cooperative_vector_available {
+        query_tail = cooperative_vector.link(query_tail);
+    }
+    if robustness2_available {
+        query_tail = robustness2.link(query_tail);
+    }
+    if untyped_pointers_available {
+        query_tail = untyped_pointers.link(query_tail);
+    }
     let mut features2 = vk::PhysicalDeviceFeatures2 {
         p_next: query_tail,
         ..Default::default()
@@ -506,6 +548,36 @@ fn run() -> Result<(), String> {
     if performance_query_mode && (!performance_query_available || performance_query.flags[0] == 0) {
         return Err(
             "trace unsupported: missing VK_KHR_performance_query performanceCounterQueryPools feature"
+                .to_owned(),
+        );
+    }
+    if shader_clock_mode
+        && (!shader_clock_available || shader_clock.flags.iter().all(|flag| *flag == 0))
+    {
+        return Err(
+            "trace unsupported: missing VK_KHR_shader_clock shaderSubgroupClock or shaderDeviceClock"
+                .to_owned(),
+        );
+    }
+    if cooperative_vector_mode
+        && (!cooperative_vector_available || cooperative_vector.flags[0] == 0)
+    {
+        return Err(
+            "trace unsupported: missing VK_NV_cooperative_vector cooperativeVector feature"
+                .to_owned(),
+        );
+    }
+    if robustness2_mode
+        && (!robustness2_available || robustness2.flags[0] == 0 || robustness2.flags[2] == 0)
+    {
+        return Err(
+            "trace unsupported: missing VK_EXT_robustness2 robustBufferAccess2 or nullDescriptor feature"
+                .to_owned(),
+        );
+    }
+    if untyped_pointers_mode && (!untyped_pointers_available || untyped_pointers.flags[0] == 0) {
+        return Err(
+            "trace unsupported: missing VK_KHR_shader_untyped_pointers shaderUntypedPointers feature"
                 .to_owned(),
         );
     }
@@ -662,6 +734,14 @@ fn run() -> Result<(), String> {
         )
     } else if cooperative_layouts_mode {
         crate::vk_raw::spirv_cooperative_layouts()
+    } else if shader_clock_mode {
+        spirv::spirv("vk_clock")?
+    } else if cooperative_vector_mode {
+        spirv::spirv("vk_cooperative_vector")?
+    } else if robustness2_mode {
+        spirv::spirv("vk_robustness2")?
+    } else if untyped_pointers_mode {
+        crate::vk_raw::spirv_untyped_pointers()
     } else if gpa_mode || ycbcr_mode || performance_query_mode {
         spirv::spirv("vk_presentation")?
     } else {
@@ -754,6 +834,22 @@ fn run() -> Result<(), String> {
         performance_query.flags[0] = 1;
         feature_tail = performance_query.link(feature_tail);
         device_extensions.push(c"VK_KHR_performance_query".as_ptr());
+    }
+    if shader_clock_mode {
+        feature_tail = shader_clock.link(feature_tail);
+        device_extensions.push(c"VK_KHR_shader_clock".as_ptr());
+    }
+    if cooperative_vector_mode {
+        feature_tail = cooperative_vector.link(feature_tail);
+        device_extensions.push(c"VK_NV_cooperative_vector".as_ptr());
+    }
+    if robustness2_mode {
+        feature_tail = robustness2.link(feature_tail);
+        device_extensions.push(c"VK_EXT_robustness2".as_ptr());
+    }
+    if untyped_pointers_mode {
+        feature_tail = untyped_pointers.link(feature_tail);
+        device_extensions.push(c"VK_KHR_shader_untyped_pointers".as_ptr());
     }
     let device_create = vk::DeviceCreateInfo {
         p_next: feature_tail,
@@ -1047,15 +1143,25 @@ fn run() -> Result<(), String> {
         )
     }
     .map_err(|error| format!("shader module: {error}"))?;
+    let shader_bindings = [
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+    ];
     let descriptor_layout = unsafe {
         device.create_descriptor_set_layout(
-            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&[
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(0)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            ]),
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(if robustness2_mode {
+                &shader_bindings[..]
+            } else {
+                &shader_bindings[..1]
+            }),
             None,
         )
     }
@@ -1158,7 +1264,7 @@ fn run() -> Result<(), String> {
                 .max_sets(1)
                 .pool_sizes(&[vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 1,
+                    descriptor_count: if robustness2_mode { 2 } else { 1 },
                 }]),
             None,
         )
@@ -1177,12 +1283,32 @@ fn run() -> Result<(), String> {
         .buffer(output_buffer)
         .offset(0)
         .range(buffer_size)];
-    let write = [vk::WriteDescriptorSet::default()
-        .dst_set(descriptor_set)
-        .dst_binding(0)
-        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-        .buffer_info(&buffer_info)];
-    unsafe { device.update_descriptor_sets(&write, &[]) };
+    let null_buffer_info = [vk::DescriptorBufferInfo::default()
+        .buffer(vk::Buffer::null())
+        .offset(0)
+        .range(vk::WHOLE_SIZE)];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(descriptor_set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&buffer_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(descriptor_set)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&null_buffer_info),
+    ];
+    unsafe {
+        device.update_descriptor_sets(
+            if robustness2_mode {
+                &writes[..]
+            } else {
+                &writes[..1]
+            },
+            &[],
+        )
+    };
     let command_pool = unsafe {
         device
             .create_command_pool(
