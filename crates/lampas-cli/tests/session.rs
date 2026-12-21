@@ -842,11 +842,6 @@ fn vulkan_extension_summary_pipelines_and_instrumentation_commands_report_captur
         format!("summary {quoted}"),
         format!("pipelines {quoted}"),
         format!("instrumentation {quoted}"),
-        format!("summary {quoted} --json"),
-        format!("validate {quoted} --json"),
-        format!("instrumentation {quoted} --json"),
-        format!("resources {quoted} --json"),
-        format!("timing {quoted} --json"),
     ]);
     assert_eq!(replies[0].code, 0, "{}", replies[0].text);
     for expected in [
@@ -886,55 +881,6 @@ fn vulkan_extension_summary_pipelines_and_instrumentation_commands_report_captur
             replies[2].text
         );
     }
-    let summary: serde_json::Value = serde_json::from_str(&replies[3].text).unwrap();
-    assert_eq!(replies[3].code, 0, "{}", replies[3].text);
-    assert_eq!(summary["api"], "Vulkan");
-    assert_eq!(summary["frame"], 1);
-    assert_eq!(summary["content_capture"]["captured"], 2);
-    assert_eq!(summary["content_capture"]["reused_bytes"], 32);
-    assert_eq!(summary["content_dedup"]["blocks"], 0);
-    let validate: serde_json::Value = serde_json::from_str(&replies[4].text).unwrap();
-    assert_eq!(replies[4].code, 0, "{}", replies[4].text);
-    assert_eq!(validate["valid"], true);
-    assert_eq!(validate["content_capture"]["captured"], 2);
-    assert_eq!(validate["content_capture"]["skipped_bytes"], 8);
-    assert_eq!(validate["content_dedup"]["blocks"], 0);
-    assert!(validate["content_dedup"].get("references").is_some());
-    assert!(validate["content_dedup"].get("reused_blocks").is_some());
-
-    let instrumentation: serde_json::Value = serde_json::from_str(&replies[5].text).unwrap();
-    assert_eq!(replies[5].code, 0, "{}", replies[5].text);
-    assert_eq!(instrumentation["frame"], 1);
-    assert_eq!(instrumentation["objects"][0]["id"], 11);
-    assert_eq!(instrumentation["objects"][0]["metric_count"], 1);
-    assert_eq!(
-        instrumentation["objects"][0]["metrics"][0]["name"],
-        "cycles"
-    );
-    assert_eq!(instrumentation["values"][0]["instrumentation"], 11);
-    assert_eq!(instrumentation["values"][0]["result"], "incomplete");
-    assert_eq!(instrumentation["values"][0]["flags"], 1);
-    assert_eq!(instrumentation["values"][0]["blocks"][0]["result_index"], 1);
-    assert_eq!(
-        instrumentation["values"][0]["blocks"][0]["counters"],
-        serde_json::json!([99])
-    );
-
-    let resources: serde_json::Value = serde_json::from_str(&replies[6].text).unwrap();
-    assert_eq!(replies[6].code, 0, "{}", replies[6].text);
-    assert_eq!(resources["frame"], 1);
-    assert!(
-        resources["resources"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|resource| resource["id"] == 11 && resource["kind"] == "shader_instrumentation")
-    );
-
-    let timing: serde_json::Value = serde_json::from_str(&replies[7].text).unwrap();
-    assert_eq!(replies[7].code, 0, "{}", replies[7].text);
-    assert_eq!(timing["frame"], 1);
-    assert_eq!(timing["timestamp_frequency"], 0);
 }
 
 #[test]
@@ -1137,7 +1083,7 @@ fn vulkan_stats_reports_buffer_and_image_channels() {
         format!("stats {quoted} --resource 2"),
         format!("stats {quoted} --resource 1 --stage start --slice 0"),
         format!("content {quoted} --resource 2 --out {quoted_dds}"),
-        format!("texel {quoted} --resource 2 --x 1 --y 0 --json"),
+        format!("texel {quoted} --resource 2 --x 1 --y 0"),
         format!("texel {quoted} --resource 2 --region 0 0 2 2"),
         format!("texel {quoted} --resource 1 --stage start --x 0 --y 0"),
     ]);
@@ -1180,14 +1126,18 @@ fn vulkan_stats_reports_buffer_and_image_channels() {
         &[0_u8, 0, 0, 0, 255, 0, 0, 0, 0, 128, 0, 128, 0, 0, 255, 255]
     );
     assert_eq!(replies[4].code, 0, "{}", replies[4].text);
-    let parsed: serde_json::Value = serde_json::from_str(&replies[4].text).unwrap();
-    assert_eq!(parsed["resource"], 2);
-    assert_eq!(parsed["kind"], "image");
-    assert_eq!(parsed["samples"][0]["x"], 1);
-    assert_eq!(parsed["samples"][0]["y"], 0);
-    assert_eq!(parsed["samples"][0]["channels"], 4);
-    assert_eq!(parsed["samples"][0]["bytes"], "ff000000");
-    assert_eq!(parsed["samples"][0]["value"][0], 1.0);
+    assert!(
+        replies[4].text.contains("resource=2 image"),
+        "{}",
+        replies[4].text
+    );
+    assert!(
+        replies[4]
+            .text
+            .contains("sample x=1 y=0 channels=4 value=(1,0,0,0) bytes=ff000000"),
+        "{}",
+        replies[4].text
+    );
     assert_eq!(replies[5].code, 0, "{}", replies[5].text);
     assert!(replies[5].text.contains("samples=4"), "{}", replies[5].text);
     assert!(
@@ -1358,23 +1308,6 @@ fn vulkan_content_diff_reports_image_metrics_and_tolerance() {
     write_vulkan_texture_capture(&right, format, &right_data);
     let quoted_left = format!("\"{}\"", left.display());
     let quoted_right = format!("\"{}\"", right.display());
-    let json = run_lines(&[format!(
-        "diff {quoted_left} {quoted_right} --content --json"
-    )]);
-    assert_eq!(json[0].code, 0, "{}", json[0].text);
-    let parsed: serde_json::Value = serde_json::from_str(&json[0].text).unwrap();
-    assert_eq!(parsed["content_count"], 1, "{}", json[0].text);
-    let divergence = &parsed["content_divergences"][0];
-    assert_eq!(divergence["slot"], "color mip=0 layer=0 sample=0");
-    assert_eq!(divergence["image"]["aspect"], "color");
-    assert_eq!(divergence["image"]["extent"], serde_json::json!([2, 2, 1]));
-    assert_eq!(divergence["image"]["pixels"], 4);
-    assert_eq!(divergence["image"]["differing_pixels"], 1);
-    assert_eq!(divergence["image"]["within_tolerance"], false);
-    assert_eq!(
-        divergence["image"]["channel_differences"][0]["differing"],
-        1
-    );
     let text = run_lines(&[format!("diff {quoted_left} {quoted_right} --content")]);
     assert_eq!(text[0].code, 0, "{}", text[0].text);
     assert!(text[0].text.contains("image "), "{}", text[0].text);
@@ -1384,12 +1317,19 @@ fn vulkan_content_diff_reports_image_metrics_and_tolerance() {
         text[0].text
     );
     let tolerant = run_lines(&[format!(
-        "diff {quoted_left} {quoted_right} --content --image-tolerance 0.005 --json"
+        "diff {quoted_left} {quoted_right} --content --image-tolerance 0.005"
     )]);
     assert_eq!(tolerant[0].code, 0, "{}", tolerant[0].text);
-    let parsed: serde_json::Value = serde_json::from_str(&tolerant[0].text).unwrap();
-    assert_eq!(parsed["identical"], true, "{}", tolerant[0].text);
-    assert_eq!(parsed["content_count"], 0, "{}", tolerant[0].text);
+    assert!(
+        tolerant[0].text.contains("identical 1"),
+        "{}",
+        tolerant[0].text
+    );
+    assert!(
+        tolerant[0].text.contains("contentDivergences 0"),
+        "{}",
+        tolerant[0].text
+    );
     let failed = run_lines(&[format!(
         "diff {quoted_left} {quoted_right} --content --image-tolerance 0.005 --fail-on-difference"
     )]);

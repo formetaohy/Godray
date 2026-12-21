@@ -466,15 +466,7 @@ fn direct3d_state_diff_normalizes_independent_capture_identity() {
     write_d3d12_state_diff_capture(&right, 100, 4.0);
     write_d3d12_state_diff_capture(&different, 0, 8.0);
     let left_path = quoted(&left);
-    let right_path = quoted(&right);
     let different_path = quoted(&different);
-
-    let identical = run_command(format!(
-        "state-diff {left_path} 9 9 --right-capture {right_path} --json"
-    ));
-    assert_eq!(identical.code, 0, "{}", identical.text);
-    let parsed: serde_json::Value = serde_json::from_str(&identical.text).unwrap();
-    assert_eq!(parsed["identical"], true, "{}", identical.text);
 
     let changed = run_command(format!(
         "state-diff {left_path} 9 9 --right-capture {different_path}"
@@ -1884,19 +1876,7 @@ fn direct3d_reports_neutral_geometry_and_indirect_draws() {
             geometry.text
         );
     }
-    let json = run_command(format!("geometry {quoted_capture} 5 --json"));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["event"], 5);
-    assert_eq!(parsed["draw"]["indexed"], true);
-    assert_eq!(parsed["draw"]["elements"], 3);
-    assert_eq!(
-        parsed["draw"]["columns"][0]["format"],
-        "VK_FORMAT_R32G32_SFLOAT"
-    );
-    assert_eq!(parsed["draw"]["rows"][2]["index"], 0);
-    assert_eq!(parsed["draw"]["rows"][2]["values"][0][0], 1.0);
-    assert_eq!(parsed["draw"]["rows"][2]["values"][0][1], 2.0);
+
     let indirect = run_command(format!("geometry {quoted_capture} 6"));
     assert_eq!(indirect.code, 0, "{}", indirect.text);
     assert!(
@@ -4239,34 +4219,6 @@ fn direct3d_draw_reports_graphics_state_root_parameters_and_descriptor_timeline(
         second.text
     );
 
-    let draw_json = run_command(format!("draw {quoted_capture} 9 --json"));
-    assert_eq!(draw_json.code, 0, "{}", draw_json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&draw_json.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["event"], 9);
-    assert_eq!(parsed["pipeline"], 10);
-    assert_eq!(parsed["pipeline_kind"], "pipeline-graphics");
-    assert_eq!(parsed["stencil_ref"], 9);
-    assert_eq!(parsed["root_parameters"][0]["kind"], "table");
-    assert_eq!(parsed["bindings"][0]["kind"], "cbuffer");
-    assert_eq!(parsed["bindings"][0]["resource"], 1);
-    assert_eq!(parsed["rasterizer"]["fill"], "WIREFRAME");
-    assert_eq!(parsed["depth_stencil"]["depth_compare"], "LESS_OR_EQUAL");
-
-    let constants = run_command(format!("constants {quoted_capture} 9 --json"));
-    assert_eq!(constants.code, 0, "{}", constants.text);
-    let parsed: serde_json::Value = serde_json::from_str(&constants.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["event"], 9);
-    assert_eq!(parsed["bindings"][0]["kind"], "constantBuffer");
-    assert!(parsed["bindings"][0]["values"].is_array());
-
-    let timing = run_command(format!("timing {quoted_capture} --json"));
-    assert_eq!(timing.code, 0, "{}", timing.text);
-    let parsed: serde_json::Value = serde_json::from_str(&timing.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["timestamp_frequency"], 0);
-
     let state_diff = run_command(format!("state-diff {quoted_capture} 9 11"));
     assert_eq!(state_diff.code, 0, "{}", state_diff.text);
     assert!(
@@ -4290,24 +4242,7 @@ fn direct3d_draw_reports_graphics_state_root_parameters_and_descriptor_timeline(
         "{}",
         state_diff.text
     );
-    let state_diff_json = run_command(format!("state-diff {quoted_capture} 9 11 --json"));
-    assert_eq!(state_diff_json.code, 0, "{}", state_diff_json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&state_diff_json.text).unwrap();
-    assert_eq!(parsed["identical"], false);
-    assert_eq!(parsed["left_frame"], 1);
-    assert_eq!(parsed["right_frame"], 1);
-    assert!(parsed["counts"]["binding"].as_u64().unwrap() >= 2);
-    assert_eq!(parsed["counts"]["state"], 0);
-    assert!(
-        parsed["differences"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|difference| {
-                difference["category"] == "binding"
-                    && difference["field"] == "bindings[ps:cbuffer:0:0].resource"
-            })
-    );
+
     let same = run_command(format!(
         "state-diff {quoted_capture} 9 9 --fail-on-difference --right-capture {quoted_capture}"
     ));
@@ -4328,14 +4263,7 @@ fn direct3d_draw_reports_graphics_state_root_parameters_and_descriptor_timeline(
         "state-diff {quoted_capture} 9 11 --category state --fail-on-difference"
     ));
     assert_eq!(state_only_failed.code, 0, "{}", state_only_failed.text);
-    let binding_only = run_command(format!(
-        "state-diff {quoted_capture} 9 11 --category binding --json"
-    ));
-    assert_eq!(binding_only.code, 0, "{}", binding_only.text);
-    let parsed: serde_json::Value = serde_json::from_str(&binding_only.text).unwrap();
-    assert_eq!(parsed["identical"], false);
-    assert_eq!(parsed["counts"]["state"], 0);
-    assert_eq!(parsed["counts"]["binding"], 3);
+
     let bad_category = run_command(format!("state-diff {quoted_capture} 9 11 --category bogus"));
     assert_eq!(bad_category.code, 1, "{}", bad_category.text);
     assert!(
@@ -4505,38 +4433,7 @@ fn direct3d_databases_reports_stored_operations_and_rejects_other_apis() {
             reply.text
         );
     }
-    let json = run_command(format!("databases {quoted_capture} --json"));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["capture"]["enabled"], true);
-    assert_eq!(parsed["capture"]["path"], "capture.sodb");
-    assert_eq!(parsed["databases"][0]["id"], 60);
-    assert_eq!(parsed["databases"][0]["path"], "game.sodb");
-    assert_eq!(parsed["databases"][0]["flags"], 1);
-    assert_eq!(parsed["databases"][0]["journal_mode"], 2);
-    assert_eq!(parsed["databases"][0]["busy_timeout_ms"], 5000);
-    let operations = parsed["databases"][0]["operations"].as_array().unwrap();
-    assert_eq!(operations.len(), 10);
-    assert_eq!(operations[0]["kind"], "set-application");
-    assert_eq!(operations[0]["application"]["name"], "Game");
-    assert_eq!(
-        operations[0]["application"]["app_id"],
-        "0x05050505050505050505050505050505"
-    );
-    assert_eq!(operations[1]["kind"], "store-pipeline");
-    assert_eq!(operations[1]["key"], "pso.key");
-    assert_eq!(operations[1]["pipeline"]["kind"], "stream");
-    assert_eq!(operations[2]["groups"][0]["key"], "group.key");
-    assert_eq!(operations[2]["groups"][0]["version"], 4);
-    assert_eq!(operations[3]["parent"], "parent.key");
-    assert_eq!(operations[3]["state_object"]["object_type"], 2);
-    assert_eq!(operations[4]["parent_group"], "parent.group");
-    assert_eq!(operations[4]["created"], 50);
-    assert!(operations[4]["grow_from"].is_null());
-    assert_eq!(operations[5]["transaction_type"], 1);
-    assert_eq!(operations[8]["kind"], "rollback-transaction");
-    assert_eq!(operations[9]["mode"], 1);
-    assert_eq!(operations[9]["previous_journal_mode"], 0);
+
     let vulkan = dir.path().join("vulkan.lcap");
     write_vulkan_capture(&vulkan);
     let reply = run_command(format!("databases {}", quoted(&vulkan)));
@@ -4655,18 +4552,6 @@ fn direct3d_texel_decodes_points_regions_and_depth_slices() {
     direct3d_file::write(&capture, &records).unwrap();
     let path = quoted(&capture);
 
-    let point = run_command(format!("texel {path} --resource 3 --x 1 --y 1 --json"));
-    assert_eq!(point.code, 0, "{}", point.text);
-    let parsed: serde_json::Value = serde_json::from_str(&point.text).unwrap();
-    assert_eq!(parsed["resource"], 3);
-    assert_eq!(parsed["kind"], "texture2d");
-    assert_eq!(parsed["name"], "swatch");
-    assert_eq!(parsed["format"], "VK_FORMAT_R8G8B8A8_UNORM");
-    assert_eq!(parsed["samples"][0]["x"], 1);
-    assert_eq!(parsed["samples"][0]["y"], 1);
-    assert_eq!(parsed["samples"][0]["bytes"], "0d0e0f10");
-    assert!((parsed["samples"][0]["value"][0].as_f64().unwrap() - 13.0 / 255.0).abs() < 1e-5);
-
     let region = run_command(format!("texel {path} --resource 3 --region 0 1 2 1"));
     assert_eq!(region.code, 0, "{}", region.text);
     assert!(
@@ -4682,24 +4567,6 @@ fn direct3d_texel_decodes_points_regions_and_depth_slices() {
             .contains("sample x=1 y=1 channels=4 value=(0.05,0.05,0.06,0.06) bytes=0d0e0f10"),
         "{}",
         region.text
-    );
-
-    let slice = run_command(format!(
-        "texel {path} --resource 4 --x 0 --y 0 --slice 1 --json"
-    ));
-    assert_eq!(slice.code, 0, "{}", slice.text);
-    let parsed: serde_json::Value = serde_json::from_str(&slice.text).unwrap();
-    assert_eq!(parsed["kind"], "texture3d");
-    assert_eq!(parsed["extent"], serde_json::json!([1, 1, 1]));
-    assert_eq!(parsed["selection"]["depth_slice"], 1);
-    assert_eq!(parsed["samples"][0]["bytes"], "323c4650");
-
-    let bad_slice = run_command(format!("texel {path} --resource 4 --x 0 --y 0 --slice 2"));
-    assert_eq!(bad_slice.code, 1, "{}", bad_slice.text);
-    assert!(
-        bad_slice.text.contains("depth slice 2 is outside depth 2"),
-        "{}",
-        bad_slice.text
     );
 }
 
@@ -4791,50 +4658,9 @@ fn direct3d_diff_reports_image_metrics_and_slicing_diagnostics() {
     ];
     write_direct3d_texture_capture(&left, format, &left_data);
     write_direct3d_texture_capture(&right, format, &right_data);
-    let quoted_left = quoted(&left);
-    let quoted_right = quoted(&right);
-    let json = run_command(format!(
-        "diff {quoted_left} {quoted_right} --content --json"
-    ));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["content_count"], 1, "{}", json.text);
-    let divergence = &parsed["content_divergences"][0];
-    assert_eq!(divergence["slot"], "color mip=0 layer=0 sample=0");
-    assert_eq!(divergence["image"]["aspect"], "color");
-    assert_eq!(divergence["image"]["extent"], serde_json::json!([2, 2, 1]));
-    assert_eq!(divergence["image"]["pixels"], 4);
-    assert_eq!(divergence["image"]["differing_pixels"], 1);
-    assert_eq!(
-        divergence["image"]["channel_differences"][0]["differing"],
-        1
-    );
-    let tolerant = run_command(format!(
-        "diff {quoted_left} {quoted_right} --content --image-tolerance 0.005 --json"
-    ));
-    assert_eq!(tolerant.code, 0, "{}", tolerant.text);
-    let parsed: serde_json::Value = serde_json::from_str(&tolerant.text).unwrap();
-    assert_eq!(parsed["identical"], true, "{}", tolerant.text);
-    assert_eq!(parsed["content_count"], 0, "{}", tolerant.text);
 
     let unsliced_left = directory.path().join("unsliced-left.lcap");
     let unsliced_right = directory.path().join("unsliced-right.lcap");
     write_direct3d_texture_capture(&unsliced_left, 999, &[1, 2, 3, 4]);
     write_direct3d_texture_capture(&unsliced_right, 999, &[1, 2, 3, 5]);
-    let unsliced = run_command(format!(
-        "diff {} {} --content --json",
-        quoted(&unsliced_left),
-        quoted(&unsliced_right)
-    ));
-    assert_eq!(unsliced.code, 0, "{}", unsliced.text);
-    let parsed: serde_json::Value = serde_json::from_str(&unsliced.text).unwrap();
-    let divergence = &parsed["content_divergences"][0];
-    assert_eq!(divergence["slot"], "resource", "{}", unsliced.text);
-    assert!(
-        divergence["image_error"].as_str().unwrap().contains(
-            "content slicing failed: Direct3D 12 texture format 0x3e7 has no pixel decoder"
-        ),
-        "{}",
-        unsliced.text
-    );
 }

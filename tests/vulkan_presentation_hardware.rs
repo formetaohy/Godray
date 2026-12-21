@@ -250,23 +250,4 @@ fn vulkan_presentation_extensions_capture_replay_and_report_hardware() {
         replay_stdout.contains("compare identical"),
         "presentation replay must compare identical:\n{replay_stdout}\n{replay_stderr}"
     );
-    let replay_json = lampas(&registry, &["replay", &capture_arg, "--validate", "--json"]);
-    assert!(
-        replay_json.status.success(),
-        "presentation json replay failed:\nstdout:{}\nstderr:{}",
-        text(&replay_json.stdout),
-        text(&replay_json.stderr)
-    );
-    let parsed: serde_json::Value = serde_json::from_slice(&replay_json.stdout)
-        .unwrap_or_else(|error| panic!("invalid replay json: {error}"));
-    assert_eq!(parsed["api"], "Vulkan");
-    assert_eq!(parsed["compare"]["state"], "identical");
-    assert_eq!(parsed["compare"]["differing_bytes"], 0);
-    assert!(parsed["compare"]["resources"].as_u64().unwrap() > 0);
-    assert_eq!(
-        parsed["compare"]["differences"].as_array().unwrap().len(),
-        0
-    );
-    assert_eq!(parsed["validation"]["errors"], 0);
-    assert!(parsed["warnings"].is_array());
 }

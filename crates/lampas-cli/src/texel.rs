@@ -29,14 +29,9 @@ fn render(
     event: Option<u32>,
     selection: Selection,
     data: TexelData,
-    json: bool,
-) -> Result<String, Error> {
+) -> String {
     let view = TexelView::new(frame, resource, kind, name, stage, event, selection, data);
-    if json {
-        crate::output::json(&view)
-    } else {
-        Ok(lampas_query::texel_text(&view))
-    }
+    lampas_query::texel_text(&view)
 }
 
 fn d3d_error(message: impl Into<String>) -> Error {
@@ -57,7 +52,6 @@ fn vulkan(
     selection: Selection,
     region: TexelRegion,
     validate: bool,
-    json: bool,
     session: &mut Session,
 ) -> Result<String, Error> {
     let entry = session.load(capture)?;
@@ -140,20 +134,13 @@ fn vulkan(
         }
         let data =
             lampas_query::adapter::vulkan::texel_data(snapshot, resource, selection, region)?;
-        let text = render(
-            index, resource, kind, name, stage, None, selection, data, json,
-        )?;
-        return Ok(text);
+        return Ok(render(
+            index, resource, kind, name, stage, None, selection, data,
+        ));
     };
     let texel = lampas_query::adapter::vulkan::texel_data(content, resource, selection, region)?;
-    let text = render(
-        index, resource, kind, name, stage, event, selection, texel, json,
-    )?;
-    if json {
-        crate::finish_probe_json(text, validation)
-    } else {
-        crate::finish_probe(text, validation)
-    }
+    let text = render(index, resource, kind, name, stage, event, selection, texel);
+    crate::finish_probe(text, validation)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -166,7 +153,6 @@ fn direct3d(
     selection: Selection,
     region: TexelRegion,
     validate: bool,
-    json: bool,
     session: &mut Session,
 ) -> Result<String, Error> {
     let data = session.direct3d(capture)?;
@@ -238,9 +224,9 @@ fn direct3d(
     let texel = lampas_query::adapter::direct3d::sampling::texel_data(
         &data, resource, content, selection, region,
     )?;
-    render(
-        index, resource, kind, name, stage, event, selection, texel, json,
-    )
+    Ok(render(
+        index, resource, kind, name, stage, event, selection, texel,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -253,7 +239,6 @@ fn direct3d11(
     selection: Selection,
     region: TexelRegion,
     validate: bool,
-    json: bool,
     session: &mut Session,
 ) -> Result<String, Error> {
     let data = session.direct3d11(capture)?;
@@ -325,9 +310,9 @@ fn direct3d11(
     let texel = lampas_query::adapter::direct3d11::sampling::texel_data(
         &data, resource, content, selection, region,
     )?;
-    render(
-        index, resource, kind, name, stage, event, selection, texel, json,
-    )
+    Ok(render(
+        index, resource, kind, name, stage, event, selection, texel,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -340,7 +325,6 @@ fn metal(
     selection: Selection,
     region: TexelRegion,
     validate: bool,
-    json: bool,
     session: &mut Session,
 ) -> Result<String, Error> {
     let data = session.metal(capture)?;
@@ -410,19 +394,17 @@ fn metal(
     };
     let texel =
         lampas_query::adapter::metal::texel_data(&data, resource, content, selection, region)?;
-    render(
-        index, resource, kind, name, stage, event, selection, texel, json,
-    )
+    Ok(render(
+        index, resource, kind, name, stage, event, selection, texel,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch(
     command: &Command,
     frame: Option<u32>,
-    output: crate::OutputFormat,
     session: &mut Session,
 ) -> Result<Option<String>, Error> {
-    let emit_json = output.json();
     let Command::Texel {
         capture,
         resource,
@@ -456,20 +438,16 @@ pub(crate) fn dispatch(
     let api = lampas_format::RawFile::open(capture)?.api;
     let text = match api {
         lampas_core::GraphicsApi::Vulkan => vulkan(
-            capture, frame, *resource, stage, *event, selection, region, *validate, emit_json,
-            session,
+            capture, frame, *resource, stage, *event, selection, region, *validate, session,
         )?,
         lampas_core::GraphicsApi::Direct3D12 => direct3d(
-            capture, frame, *resource, stage, *event, selection, region, *validate, emit_json,
-            session,
+            capture, frame, *resource, stage, *event, selection, region, *validate, session,
         )?,
         lampas_core::GraphicsApi::Direct3D11 => direct3d11(
-            capture, frame, *resource, stage, *event, selection, region, *validate, emit_json,
-            session,
+            capture, frame, *resource, stage, *event, selection, region, *validate, session,
         )?,
         lampas_core::GraphicsApi::Metal => metal(
-            capture, frame, *resource, stage, *event, selection, region, *validate, emit_json,
-            session,
+            capture, frame, *resource, stage, *event, selection, region, *validate, session,
         )?,
     };
     Ok(Some(text))

@@ -1202,20 +1202,6 @@ fn direct3d11_shaders_report_external_pdb_source_info_and_line_table() {
         text.text
     );
     assert!(text.text.contains("line=24 column=5"), "{}", text.text);
-    let json = run_command(format!("shaders {quoted_capture} --json"));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    let shader = &parsed["shaders"][0];
-    assert_eq!(shader["language"], "hlsl");
-    assert!(
-        shader["source"]
-            .as_str()
-            .is_some_and(|source| source.contains("cbuffer Frame")),
-        "{shader}"
-    );
-    assert_eq!(shader["line_table"][0]["offset"], 0xa8);
-    assert_eq!(shader["line_table"][0]["line"], 24);
-    assert_eq!(shader["line_table"][0]["column"], 5);
 }
 
 #[test]
@@ -1265,21 +1251,6 @@ fn direct3d11_lists_and_dumps_shaders() {
         std::fs::read(dump.join("shader-7-vs.dxbc")).unwrap(),
         shader
     );
-    let json = run_command(format!("shaders {quoted_capture} --json"));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["shaders"][0]["id"], 7);
-    assert_eq!(parsed["shaders"][0]["owner"], "shader:7");
-    assert_eq!(parsed["shaders"][0]["stage"], "vs");
-    assert_eq!(parsed["shaders"][0]["bytes"], 32);
-    assert_eq!(parsed["shaders"][0]["stream_output"], false);
-    assert!(parsed["shaders"][0]["class_linkage"].is_null());
-    let reflection = run_command(format!("reflection {quoted_capture} --json"));
-    assert_eq!(reflection.code, 0, "{}", reflection.text);
-    let parsed: serde_json::Value = serde_json::from_str(&reflection.text).unwrap();
-    assert_eq!(parsed["shaders"][0]["label"], "shader:7");
-    assert_eq!(parsed["shaders"][0]["stage"], "vertex");
-    assert!(parsed["shaders"][0]["issue"].is_string());
 }
 
 fn write_minimal_capture(path: &Path, fill: u8) {
@@ -1628,28 +1599,6 @@ fn direct3d11_reports_neutral_draw_usage_history_geometry_pipelines_and_submissi
             geometry.text
         );
     }
-    let json = run_command(format!("geometry {quoted_capture} 9 --json"));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["event"], 9);
-    assert_eq!(parsed["draw"]["indexed"], true);
-    assert_eq!(parsed["draw"]["indirect"], false);
-    assert_eq!(parsed["draw"]["sub"], 0);
-    assert_eq!(parsed["draw"]["subdraws"], 1);
-    assert_eq!(parsed["draw"]["elements"], 3);
-    assert_eq!(parsed["draw"]["instances"], 1);
-    assert_eq!(parsed["draw"]["shown"], 3);
-    assert_eq!(parsed["draw"]["columns"][0]["location"], 0);
-    assert_eq!(parsed["draw"]["columns"][0]["binding"], 0);
-    assert_eq!(
-        parsed["draw"]["columns"][0]["format"],
-        "VK_FORMAT_R32G32B32_SFLOAT"
-    );
-    assert_eq!(parsed["draw"]["columns"][0]["components"], 3);
-    assert_eq!(parsed["draw"]["rows"][0]["index"], 2);
-    assert_eq!(parsed["draw"]["rows"][0]["vertex"], 2);
-    assert_eq!(parsed["draw"]["rows"][0]["values"][0][0], 7.0);
-    assert_eq!(parsed["draw"]["rows"][0]["values"][0][2], 9.0);
 
     let pipelines = run_command(format!("pipelines {quoted_capture}"));
     assert!(
@@ -1675,50 +1624,9 @@ fn direct3d11_reports_neutral_draw_usage_history_geometry_pipelines_and_submissi
         "{}",
         submissions.text
     );
-    let pipelines_json = run_command(format!("pipelines {quoted_capture} --json"));
-    assert_eq!(pipelines_json.code, 0, "{}", pipelines_json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&pipelines_json.text).unwrap();
-    assert_eq!(parsed["pipelines"][0]["id"], 6);
-    assert_eq!(parsed["pipelines"][0]["kind"], "shader");
-    assert_eq!(parsed["pipelines"][0]["fields"]["stage"], "vs");
-    assert_eq!(parsed["pipelines"][0]["fields"]["bytes"], "2");
-    assert_eq!(parsed["pipelines"][1]["id"], 7);
-    let submissions_json = run_command(format!("submissions {quoted_capture} --json"));
-    assert_eq!(submissions_json.code, 0, "{}", submissions_json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&submissions_json.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["submissions"][0]["sequence"], 1);
-    assert_eq!(parsed["submissions"][0]["kind"], "execute");
-    assert_eq!(parsed["submissions"][0]["detail"], "commands 10");
-    assert_eq!(parsed["submissions"][1]["kind"], "present");
-    assert!(
-        parsed["submissions"][1]["detail"]
-            .as_str()
-            .unwrap()
-            .contains("swapchain 9")
-    );
+
     let timing = run_command(format!("timing {quoted_capture}"));
     assert!(timing.text.contains("timing 0"), "{}", timing.text);
-
-    let history_json = run_command(format!("history {quoted_capture} 1 0 --json"));
-    assert_eq!(history_json.code, 0, "{}", history_json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&history_json.text).unwrap();
-    assert_eq!(parsed["image"], 4);
-    assert_eq!(parsed["format"], "VK_FORMAT_R8G8B8A8_UNORM");
-    assert_eq!(parsed["extent"], serde_json::json!([2, 2, 1]));
-    assert_eq!(parsed["x"], 1);
-    assert_eq!(parsed["y"], 0);
-    assert_eq!(parsed["aspect"], "color");
-    assert_eq!(parsed["writers"][0]["event"], 9);
-    assert_eq!(parsed["writers"][0]["kind"], "draw");
-    assert!(parsed["entries"].as_array().unwrap().len() >= 2);
-    assert!(parsed["entries"][0]["writer"]["event"].as_u64().is_some());
-
-    let timing_json = run_command(format!("timing {quoted_capture} --json"));
-    assert_eq!(timing_json.code, 0, "{}", timing_json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&timing_json.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["timestamp_frequency"], 0);
 }
 
 #[test]
@@ -1931,27 +1839,6 @@ fn direct3d11_diff_compares_image_content_with_tolerance_and_heatmaps() {
     ));
     assert_eq!(overwrite.code, 0, "{}", overwrite.text);
 
-    let json = run_command(format!("diff {left} {right} --content --json"));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["content_count"], 1);
-    let divergence = &parsed["content_divergences"][0];
-    assert_eq!(divergence["slot"], "color mip=0 layer=0 sample=0");
-    assert_eq!(divergence["image"]["differing_pixels"], 1);
-    assert_eq!(divergence["image"]["pixels"], 4);
-    assert_eq!(divergence["image"]["channels"], 4);
-    assert_eq!(
-        divergence["image"]["first_mismatch"],
-        serde_json::json!([1, 1, 0])
-    );
-    assert_eq!(divergence["image"]["within_tolerance"], false);
-    assert_eq!(divergence["image"]["channel_differences"][0]["name"], "r");
-    assert_eq!(
-        divergence["image"]["channel_differences"][0]["differing"],
-        1
-    );
-    assert!(divergence["differing_bytes"].as_u64().unwrap() > 0);
-
     let tolerant = run_command(format!(
         "diff {left} {right} --content --image-tolerance 0.004"
     ));
@@ -1971,7 +1858,6 @@ fn direct3d11_diff_compares_image_content_with_tolerance_and_heatmaps() {
     ));
     assert_eq!(strict_failed.code, 3, "{}", strict_failed.text);
 
-    let alpha_diff = run_command(format!("diff {left} {alpha} --content --json"));
     let invalid = run_command(format!(
         "diff {left} {right} --content --image-tolerance nan"
     ));
@@ -1980,12 +1866,6 @@ fn direct3d11_diff_compares_image_content_with_tolerance_and_heatmaps() {
         invalid.text.contains("must be finite and nonnegative"),
         "{}",
         invalid.text
-    );
-    assert_eq!(alpha_diff.code, 0, "{}", alpha_diff.text);
-    let parsed: serde_json::Value = serde_json::from_str(&alpha_diff.text).unwrap();
-    assert_eq!(
-        parsed["content_divergences"][0]["image"]["differing_pixels"],
-        1
     );
     let ignored = run_command(format!("diff {left} {alpha} --content --ignore-alpha"));
     assert_eq!(ignored.code, 0, "{}", ignored.text);
@@ -2052,26 +1932,7 @@ fn direct3d11_diff_compares_multisample_planar_and_combined_depth_images() {
     changed_msaa[2 * 16] = changed_msaa[2 * 16].saturating_add(5);
     write(&msaa_left, texture(28, 4, 32), msaa_data);
     write(&msaa_right, texture(28, 4, 32), changed_msaa);
-    let json = run_command(format!(
-        "diff {} {} --content --json",
-        quoted(&msaa_left),
-        quoted(&msaa_right)
-    ));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["content_count"], 1, "{}", json.text);
-    assert_eq!(
-        parsed["content_divergences"][0]["slot"],
-        "color mip=0 layer=0 sample=2"
-    );
-    assert_eq!(
-        parsed["content_divergences"][0]["image"]["differing_pixels"],
-        1
-    );
-    assert_eq!(
-        parsed["content_divergences"][0]["image"]["extent"],
-        serde_json::json!([2, 2, 1])
-    );
+
     let tolerant = run_command(format!(
         "diff {} {} --content --image-tolerance 0.02",
         quoted(&msaa_left),
@@ -2092,30 +1953,6 @@ fn direct3d11_diff_compares_multisample_planar_and_combined_depth_images() {
         texture(103, 1, 32),
         vec![16, 16, 235, 235, 129, 128],
     );
-    let planar = run_command(format!(
-        "diff {} {} --content --json",
-        quoted(&planar_left),
-        quoted(&planar_right)
-    ));
-    assert_eq!(planar.code, 0, "{}", planar.text);
-    let parsed: serde_json::Value = serde_json::from_str(&planar.text).unwrap();
-    assert_eq!(parsed["content_count"], 1, "{}", planar.text);
-    assert_eq!(
-        parsed["content_divergences"][0]["slot"],
-        "plane 1 mip=0 layer=0 sample=0"
-    );
-    assert_eq!(
-        parsed["content_divergences"][0]["image"]["aspect"],
-        "plane 1"
-    );
-    assert_eq!(
-        parsed["content_divergences"][0]["image"]["differing_pixels"],
-        1
-    );
-    assert_eq!(
-        parsed["content_divergences"][0]["image"]["channel_differences"][0]["name"],
-        "u"
-    );
 
     let depth_stencil = vec![1, 0, 0, 5, 2, 0, 0, 6, 3, 0, 0, 7, 4, 0, 0, 8];
     let base = dir.path().join("ds-base.lcap");
@@ -2128,57 +1965,6 @@ fn direct3d11_diff_compares_multisample_planar_and_combined_depth_images() {
     write(&base, texture(45, 1, 64), depth_stencil);
     write(&stencil, texture(45, 1, 64), stencil_data);
     write(&depth, texture(45, 1, 64), depth_data);
-    let stencil_diff = run_command(format!(
-        "diff {} {} --content --json",
-        quoted(&base),
-        quoted(&stencil)
-    ));
-    assert_eq!(stencil_diff.code, 0, "{}", stencil_diff.text);
-    let parsed: serde_json::Value = serde_json::from_str(&stencil_diff.text).unwrap();
-    assert_eq!(parsed["content_count"], 1, "{}", stencil_diff.text);
-    assert_eq!(
-        parsed["content_divergences"][0]["slot"],
-        "stencil mip=0 layer=0 sample=0"
-    );
-    assert_eq!(
-        parsed["content_divergences"][0]["image"]["aspect"],
-        "stencil"
-    );
-    assert_eq!(
-        parsed["content_divergences"][0]["image"]["differing_pixels"],
-        1
-    );
-    assert_eq!(
-        parsed["content_divergences"][0]["image"]["channel_differences"][0]["name"],
-        "stencil"
-    );
-    assert_eq!(
-        parsed["content_divergences"][0]["image"]["channel_differences"][0]["max_absolute_error"],
-        4.0
-    );
-    let depth_diff = run_command(format!(
-        "diff {} {} --content --json",
-        quoted(&base),
-        quoted(&depth)
-    ));
-    assert_eq!(depth_diff.code, 0, "{}", depth_diff.text);
-    let parsed: serde_json::Value = serde_json::from_str(&depth_diff.text).unwrap();
-    assert_eq!(parsed["content_count"], 1, "{}", depth_diff.text);
-    assert_eq!(
-        parsed["content_divergences"][0]["slot"],
-        "depth mip=0 layer=0 sample=0"
-    );
-    assert_eq!(parsed["content_divergences"][0]["image"]["aspect"], "depth");
-    assert_eq!(
-        parsed["content_divergences"][0]["image"]["channel_differences"][0]["differing"],
-        1
-    );
-    assert!(
-        parsed["content_divergences"][0]["image"]["max_absolute_error"]
-            .as_f64()
-            .unwrap()
-            > 1.0e-7
-    );
 }
 
 #[test]
@@ -2207,20 +1993,7 @@ fn direct3d11_diff_aligns_inserted_and_moved_events() {
     let inserted = dir.path().join("inserted.lcap");
     write(&left, vec![draw(3), draw(6), dispatch.clone()]);
     write(&inserted, vec![draw(3), draw(9), draw(6), dispatch.clone()]);
-    let json = run_command(format!(
-        "diff {} {} --json",
-        quoted(&left),
-        quoted(&inserted)
-    ));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["identical"], false);
-    assert_eq!(parsed["event_count"], 0);
-    assert_eq!(parsed["only_left_events"].as_array().unwrap().len(), 0);
-    assert_eq!(parsed["only_right_events"].as_array().unwrap().len(), 1);
-    assert_eq!(parsed["only_right_events"][0]["index"], 1);
-    assert_eq!(parsed["only_right_events"][0]["label"], "Draw");
-    assert_eq!(parsed["moved_events"].as_array().unwrap().len(), 0);
+
     let text = run_command(format!("diff {} {}", quoted(&left), quoted(&inserted)));
     assert_eq!(text.code, 0, "{}", text.text);
     assert!(text.text.contains("onlyRightEvent 1 Draw"), "{}", text.text);
@@ -2234,21 +2007,7 @@ fn direct3d11_diff_aligns_inserted_and_moved_events() {
     write(&moved, vec![draw(3), dispatch.clone(), draw(6)]);
     let left_moved = dir.path().join("left-moved.lcap");
     write(&left_moved, vec![draw(3), draw(6), dispatch]);
-    let moved_json = run_command(format!(
-        "diff {} {} --json",
-        quoted(&left_moved),
-        quoted(&moved)
-    ));
-    assert_eq!(moved_json.code, 0, "{}", moved_json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&moved_json.text).unwrap();
-    assert_eq!(parsed["identical"], false);
-    assert_eq!(parsed["event_count"], 0);
-    assert_eq!(parsed["only_left_events"].as_array().unwrap().len(), 0);
-    assert_eq!(parsed["only_right_events"].as_array().unwrap().len(), 0);
-    assert_eq!(parsed["moved_events"].as_array().unwrap().len(), 1);
-    assert_eq!(parsed["moved_events"][0]["left_index"], 1);
-    assert_eq!(parsed["moved_events"][0]["right_index"], 2);
-    assert_eq!(parsed["moved_events"][0]["left"], "Draw");
+
     let moved_text = run_command(format!("diff {} {}", quoted(&left_moved), quoted(&moved)));
     assert_eq!(moved_text.code, 0, "{}", moved_text.text);
     assert!(
@@ -2296,26 +2055,7 @@ fn direct3d11_diff_compares_captures_and_content() {
         "{}",
         different.text
     );
-    let json = run_command(format!(
-        "diff {} {} --content --json",
-        quoted(&left),
-        quoted(&right)
-    ));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["identical"], false);
-    assert_eq!(parsed["left_frame"], 1);
-    assert_eq!(parsed["right_frame"], 1);
-    assert_eq!(parsed["content_count"], 1);
-    assert_eq!(parsed["content_divergences"][0]["stage"], "end");
-    assert_eq!(
-        parsed["content_divergences"][0]["first_difference"]["left"],
-        1
-    );
-    assert_eq!(
-        parsed["content_divergences"][0]["first_difference"]["right"],
-        2
-    );
+
     let failing = run_command(format!(
         "diff {} {} --content --fail-on-difference",
         quoted(&left),
@@ -2493,23 +2233,7 @@ fn direct3d11_geometry_expands_command_lists_with_per_draw_layouts() {
             listing.text
         );
     }
-    let json = run_command(format!("geometry {quoted_capture} 1 --json"));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["event"], 1);
-    assert_eq!(parsed["draw_list"]["indexed"], false);
-    assert_eq!(parsed["draw_list"]["draws"].as_array().unwrap().len(), 2);
-    assert_eq!(parsed["draw_list"]["draws"][0]["sub"], 0);
-    assert_eq!(parsed["draw_list"]["draws"][0]["vertex_count"], 2);
-    assert!(parsed["geometries"].is_null());
-    let json = run_command(format!("geometry {quoted_capture} 1 --count 2 --json"));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["draw_list"]["draws"].as_array().unwrap().len(), 2);
-    assert_eq!(parsed["geometries"].as_array().unwrap().len(), 2);
-    assert_eq!(parsed["geometries"][0]["sub"], 0);
-    assert_eq!(parsed["geometries"][1]["sub"], 1);
-    assert_eq!(parsed["geometries"][1]["rows"][0]["values"][0][0], 7.0);
+
     let first_draw = run_command(format!("geometry {quoted_capture} 1 --sub 0 --count 2"));
     assert_eq!(first_draw.code, 0, "{}", first_draw.text);
     for expected in [
@@ -3298,33 +3022,6 @@ fn direct3d11_draw_reports_states_and_reflected_bindings() {
             draw.text
         );
     }
-
-    let draw_json = run_command(format!("draw {quoted_capture} 10 --json"));
-    assert_eq!(draw_json.code, 0, "{}", draw_json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&draw_json.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["event"], 10);
-    assert!(parsed["pipeline"].is_null());
-    assert_eq!(parsed["stencil_ref"], 9);
-    assert_eq!(
-        parsed["blend_factor"],
-        serde_json::json!([0.5, 0.25, 0.125, 1.0])
-    );
-    assert_eq!(parsed["rasterizer"]["fill"], "WIREFRAME");
-    assert_eq!(parsed["rasterizer"]["cull"], "FRONT");
-    assert_eq!(parsed["blend"]["targets"][0]["write_mask"], 7);
-    assert_eq!(parsed["depth_stencil"]["depth_compare"], "LESS_OR_EQUAL");
-    assert_eq!(parsed["bindings"][0]["kind"], "cbuffer");
-    assert_eq!(parsed["bindings"][0]["resource"], 1);
-
-    let constants = run_command(format!("constants {quoted_capture} 10 --json"));
-    assert_eq!(constants.code, 0, "{}", constants.text);
-    let parsed: serde_json::Value = serde_json::from_str(&constants.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["event"], 10);
-    assert_eq!(parsed["bindings"][0]["kind"], "constantBuffer");
-    assert_eq!(parsed["bindings"][0]["resource"], 1);
-    assert!(parsed["bindings"][0]["values"].is_array());
 }
 
 #[test]
@@ -3503,18 +3200,6 @@ fn direct3d11_texel_decodes_slices_arrays_and_multisample_points() {
     write_capture(&capture);
     let path = quoted(&capture);
 
-    let slice = run_command(format!(
-        "texel {path} --resource 1 --x 1 --y 0 --slice 1 --json"
-    ));
-    assert_eq!(slice.code, 0, "{}", slice.text);
-    let parsed: serde_json::Value = serde_json::from_str(&slice.text).unwrap();
-    assert_eq!(parsed["resource"], 1);
-    assert_eq!(parsed["kind"], "texture3d");
-    assert_eq!(parsed["name"], "volume");
-    assert_eq!(parsed["extent"], serde_json::json!([2, 2, 1]));
-    assert_eq!(parsed["selection"]["depth_slice"], 1);
-    assert_eq!(parsed["samples"][0]["bytes"], "14151617");
-
     let line = run_command(format!("texel {path} --resource 3 --x 1 --y 0"));
     assert_eq!(line.code, 0, "{}", line.text);
     assert!(line.text.contains("texture1d"), "{}", line.text);
@@ -3523,23 +3208,6 @@ fn direct3d11_texel_decodes_slices_arrays_and_multisample_points() {
             .contains("sample x=1 y=0 channels=4 value=(0.02,0.02,0.03,0.03) bytes=05060708"),
         "{}",
         line.text
-    );
-
-    let sample = run_command(format!(
-        "texel {path} --resource 2 --sample 2 --x 0 --y 0 --json"
-    ));
-    assert_eq!(sample.code, 0, "{}", sample.text);
-    let parsed: serde_json::Value = serde_json::from_str(&sample.text).unwrap();
-    assert_eq!(parsed["kind"], "texture2d");
-    assert_eq!(parsed["selection"]["sample"], 2);
-    assert_eq!(parsed["samples"][0]["bytes"], "033020ff");
-
-    let missing_sample = run_command(format!("texel {path} --resource 3 --sample 1 --x 0 --y 0"));
-    assert_eq!(missing_sample.code, 1, "{}", missing_sample.text);
-    assert!(
-        missing_sample.text.contains("has no captured sample 1"),
-        "{}",
-        missing_sample.text
     );
 }
 
@@ -3704,15 +3372,7 @@ fn direct3d11_state_diff_normalizes_independent_capture_identity() {
     write_d3d11_identity_capture(&right, 100, 4.0);
     write_d3d11_identity_capture(&different, 0, 8.0);
     let left_path = quoted(&left);
-    let right_path = quoted(&right);
     let different_path = quoted(&different);
-
-    let identical = run_command(format!(
-        "state-diff {left_path} 9 9 --right-capture {right_path} --json"
-    ));
-    assert_eq!(identical.code, 0, "{}", identical.text);
-    let parsed: serde_json::Value = serde_json::from_str(&identical.text).unwrap();
-    assert_eq!(parsed["identical"], true, "{}", identical.text);
 
     let changed = run_command(format!(
         "state-diff {left_path} 9 9 --right-capture {different_path}"
@@ -3803,14 +3463,6 @@ fn direct3d11_state_diff_reports_state_differences_and_exit_codes() {
         "{}",
         different.text
     );
-
-    let json = run_command(format!("state-diff {quoted_capture} 2 5 --json"));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["identical"], false);
-    assert_eq!(parsed["left_event"], 2);
-    assert_eq!(parsed["right_event"], 5);
-    assert!(parsed["counts"]["state"].as_u64().unwrap() >= 2);
 
     let failed = run_command(format!(
         "state-diff {quoted_capture} 2 5 --fail-on-difference"

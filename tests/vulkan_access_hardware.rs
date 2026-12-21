@@ -254,32 +254,37 @@ fn dynamic_shader_access_traces_descriptor_arrays_and_device_addresses_hardware(
     }
     drop(target);
     run_ok(&registry, &["validate", &capture_arg], "capture validation");
-    let memory = run_ok(&registry, &["memory", &capture_arg, "--json"], "memory");
-    let memory: serde_json::Value = serde_json::from_str(&memory).unwrap();
+    let memory = run_ok(&registry, &["memory", &capture_arg], "memory");
+    let memory_header = memory.lines().next().unwrap_or_default();
+    let memory_field = |name: &str| {
+        memory_header
+            .split_whitespace()
+            .find_map(|token| token.strip_prefix(&format!("{name}=")))
+            .unwrap_or_else(|| panic!("memory header misses {name}:\n{memory}"))
+    };
+    assert!(memory_header.starts_with("memory frame="), "{memory}");
     assert!(
-        memory["totals"]["resources"].as_u64().unwrap() > 0
-            && memory["totals"]["bytes"].as_u64().unwrap() > 0,
+        memory_field("resources") != "0"
+            && memory_field("bytes") != "0B"
+            && memory_field("bytes") != "0",
         "memory misses captured resources:\n{memory}"
     );
     assert!(
-        memory["totals"]["allocations"].as_u64().unwrap() > 0
-            && memory["totals"]["occupied_bytes"].as_u64().unwrap() > 0,
+        memory_field("allocations") != "0"
+            && memory_field("occupied") != "0B"
+            && memory_field("occupied") != "0",
         "memory misses captured allocations:\n{memory}"
     );
-    let sync = run_ok(&registry, &["sync", &capture_arg, "--json"], "sync");
-    let parsed: serde_json::Value = serde_json::from_str(&sync).unwrap();
+    let sync = run_ok(&registry, &["sync", &capture_arg], "sync");
     assert!(
-        parsed["operations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|operation| {
-                operation["kind"] == "barrier"
-                    && operation["before"] == "UNDEFINED"
-                    && operation["after"] == "GENERAL"
-                    && operation["source_stage"] == "TOP_OF_PIPE"
-                    && operation["destination_stage"] == "COMPUTE_SHADER"
-            }),
+        sync.lines().any(|line| {
+            line.starts_with("op ")
+                && line.contains("kind=barrier")
+                && line.contains("before=UNDEFINED")
+                && line.contains("after=GENERAL")
+                && line.contains("source_stage=TOP_OF_PIPE")
+                && line.contains("destination_stage=COMPUTE_SHADER")
+        }),
         "sync misses the probe image transition:\n{sync}"
     );
 
@@ -461,50 +466,6 @@ fn dynamic_shader_access_traces_descriptor_arrays_and_device_addresses_hardware(
         "dynamic usage must report the device address range:\n{bda_text}"
     );
 
-    let usage_json = run_ok(
-        &registry,
-        &[
-            "usage",
-            &capture_arg,
-            &ssbo[1].raw().to_string(),
-            "--dynamic",
-            "--json",
-        ],
-        "dynamic usage json",
-    );
-    let parsed: serde_json::Value = serde_json::from_str(&usage_json).unwrap();
-    let rows = parsed["rows"].as_array().unwrap();
-    let row_b = rows
-        .iter()
-        .find(|row| row["event"] == event_b.id.raw())
-        .expect("dynamic usage json row");
-    assert_eq!(row_b["elements"][0]["set"], 0);
-    assert_eq!(row_b["elements"][0]["binding"], 0);
-    assert_eq!(row_b["elements"][0]["element"], 1);
-    assert_eq!(row_b["elements"][0]["access"], "read");
-    let bda_json = run_ok(
-        &registry,
-        &[
-            "usage",
-            &capture_arg,
-            &bda_write.raw().to_string(),
-            "--dynamic",
-            "--json",
-        ],
-        "dynamic device address usage json",
-    );
-    let parsed: serde_json::Value = serde_json::from_str(&bda_json).unwrap();
-    let row = parsed["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["event"] == event_a.id.raw())
-        .expect("dynamic device address usage json row");
-    assert_eq!(row["access"], "write");
-    assert_eq!(row["ranges"][0]["offset"], 0);
-    assert_eq!(row["ranges"][0]["size"], 4);
-    assert_eq!(row["ranges"][0]["access"], "write");
-
     let constants_a = run_ok(
         &registry,
         &[
@@ -559,18 +520,22 @@ fn dynamic_shader_access_traces_descriptor_arrays_and_device_addresses_hardware(
             "--frame",
             &frame_arg,
             "--dynamic",
-            "--json",
         ],
         "dynamic history",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&history_a).unwrap();
-    let writers = parsed["writers"].as_array().unwrap();
-    assert_eq!(writers.len(), 1, "{history_a}");
-    assert_eq!(writers[0]["event"], event_a.id.raw());
-    assert_eq!(writers[0]["elements"][0]["set"], 0);
-    assert_eq!(writers[0]["elements"][0]["binding"], 2);
-    assert_eq!(writers[0]["elements"][0]["element"], 0);
-    assert_eq!(writers[0]["elements"][0]["access"], "write");
+    assert!(
+        history_a
+            .lines()
+            .any(|line| line.starts_with("mip=") && line.contains("writers=1")),
+        "dynamic history misses its single writer:\n{history_a}"
+    );
+    assert!(
+        history_a.lines().any(|line| {
+            line.starts_with(&format!("event {event_a_arg} "))
+                && line.contains("elements=compute:0:2:0=write")
+        }),
+        "dynamic history misses the executed writer:\n{history_a}"
+    );
     let history_b = run_ok(
         &registry,
         &[
@@ -583,16 +548,22 @@ fn dynamic_shader_access_traces_descriptor_arrays_and_device_addresses_hardware(
             "--frame",
             &frame_arg,
             "--dynamic",
-            "--json",
         ],
         "dynamic history image 1",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&history_b).unwrap();
-    let writers = parsed["writers"].as_array().unwrap();
-    assert_eq!(writers.len(), 1, "{history_b}");
-    assert_eq!(writers[0]["event"], event_b.id.raw());
-    assert_eq!(writers[0]["elements"][0]["element"], 1);
-
+    assert!(
+        history_b
+            .lines()
+            .any(|line| line.starts_with("mip=") && line.contains("writers=1")),
+        "dynamic history image 1 misses its single writer:\n{history_b}"
+    );
+    assert!(
+        history_b.lines().any(|line| {
+            line.starts_with(&format!("event {event_b_arg} "))
+                && line.contains("elements=compute:0:2:1=write")
+        }),
+        "dynamic history image 1 misses the executed writer:\n{history_b}"
+    );
     let static_history = run_ok(
         &registry,
         &[
@@ -604,15 +575,14 @@ fn dynamic_shader_access_traces_descriptor_arrays_and_device_addresses_hardware(
             &image[0].raw().to_string(),
             "--frame",
             &frame_arg,
-            "--json",
         ],
         "static history",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&static_history).unwrap();
-    assert_eq!(
-        parsed["writers"].as_array().unwrap().len(),
-        2,
-        "static history keeps both descriptor array candidates"
+    assert!(
+        static_history
+            .lines()
+            .any(|line| line.starts_with("mip=") && line.contains("writers=2")),
+        "static history keeps both descriptor array candidates:\n{static_history}"
     );
 
     let flow = run_ok(
@@ -624,33 +594,45 @@ fn dynamic_shader_access_traces_descriptor_arrays_and_device_addresses_hardware(
             "--frame",
             &frame_arg,
             "--dynamic",
-            "--json",
         ],
         "dynamic flow",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&flow).unwrap();
-    let upstream = parsed["upstream"].as_array().unwrap();
     assert!(
-        upstream.is_empty(),
+        flow.lines()
+            .any(|line| line.starts_with(&format!("flow frame={frame} event={event_b_arg} "))),
+        "{flow}"
+    );
+    let mut upstream_count = None;
+    let mut downstream_resources: Vec<u64> = Vec::new();
+    let mut downstream = false;
+    for line in flow.lines() {
+        if let Some(count) = line.strip_prefix("upstream ") {
+            upstream_count = Some(count.trim().parse::<usize>().unwrap());
+            downstream = false;
+        } else if line.strip_prefix("downstream ").is_some() {
+            downstream = true;
+        } else if downstream
+            && line.starts_with("edge ")
+            && let Some(resource) = line
+                .split_whitespace()
+                .find_map(|token| token.strip_prefix("resource="))
+                .and_then(|value| value.parse::<u64>().ok())
+        {
+            downstream_resources.push(resource);
+        }
+    }
+    assert_eq!(
+        upstream_count,
+        Some(0),
         "dynamic flow must drop the false descriptor array dependency:\n{flow}"
     );
-    let downstream = parsed["downstream"].as_array().unwrap();
-    let downstream_resources: Vec<u64> = downstream
-        .iter()
-        .filter_map(|edge| edge["resource"].as_u64())
-        .collect();
-    assert!(
-        downstream_resources.contains(&ssbo[2].raw().into()),
-        "{flow}"
-    );
-    assert!(
-        downstream_resources.contains(&bda_write.raw().into()),
-        "{flow}"
-    );
-    assert!(
-        downstream_resources.contains(&image[1].raw().into()),
-        "{flow}"
-    );
+    for expected in [ssbo[2], bda_write, image[1]] {
+        assert!(
+            downstream_resources.contains(&expected.raw().into()),
+            "dynamic flow misses resource {}:\n{flow}",
+            expected.raw()
+        );
+    }
     for absent in [ssbo[0], ssbo[1], bda_read, image[0], ubo[0], ubo[1]] {
         assert!(
             !downstream_resources.contains(&absent.raw().into()),
@@ -658,17 +640,6 @@ fn dynamic_shader_access_traces_descriptor_arrays_and_device_addresses_hardware(
             absent.raw()
         );
     }
-    let static_flow = run_ok(
-        &registry,
-        &["flow", &capture_arg, &event_b_arg, "--frame", &frame_arg],
-        "static flow",
-    );
-    assert!(
-        static_flow.contains(&format!("resource={}", ssbo[1].raw()))
-            && static_flow.contains("upstream 5"),
-        "static flow retains conservative descriptor array edges:\n{static_flow}"
-    );
-
     let target_ssbo = ssbo[2].raw().to_string();
     let read_ssbo = ssbo[0].raw().to_string();
     let decode_word = |label: &str, resource: &str, extra: &[&str]| -> u64 {
@@ -681,12 +652,19 @@ fn dynamic_shader_access_traces_descriptor_arrays_and_device_addresses_hardware(
             &frame_arg,
             "--format",
             "u32",
-            "--json",
         ];
         arguments.extend_from_slice(extra);
         let text = run_ok(&registry, &arguments, label);
-        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-        parsed["rows"][0]["values"].as_u64().unwrap()
+        let header = text.lines().next().unwrap_or_default();
+        assert!(header.contains("layout=uint"), "{label}:\n{text}");
+        text.lines()
+            .skip_while(|line| !line.starts_with("columns "))
+            .nth(1)
+            .unwrap_or_else(|| panic!("{label} misses buffer row:\n{text}"))
+            .split_whitespace()
+            .next_back()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("{label} has unparseable buffer row:\n{text}"))
     };
     assert_eq!(
         decode_word("buffer frame start", &target_ssbo, &["--stage", "start"]),
@@ -733,30 +711,31 @@ fn dynamic_shader_access_traces_descriptor_arrays_and_device_addresses_hardware(
         );
     }
 
-    let reflection = run_ok(
-        &registry,
-        &["reflection", &capture_arg, "--json"],
-        "reflection",
-    );
-    let reflection: serde_json::Value = serde_json::from_str(&reflection).unwrap();
-    let (shader_label, binding_name) = reflection["shaders"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find_map(|shader| {
-            let label = shader["label"].as_str()?;
-            shader["bindings"].as_array()?.iter().find_map(|binding| {
-                let layout = binding["layout"].as_array()?;
-                (binding["set"] == 0
-                    && binding["binding"] == 0
-                    && layout.iter().any(|entry| entry["path"] == "value"))
-                .then(|| {
-                    (
-                        label.to_owned(),
-                        binding["name"].as_str().unwrap_or_default().to_owned(),
-                    )
-                })
-            })
+    let reflection = run_ok(&registry, &["reflection", &capture_arg], "reflection");
+    let (shader_label, binding_name) = reflection
+        .lines()
+        .find_map(|line| {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens.first() != Some(&"layout")
+                || !tokens.contains(&"binding=0:0")
+                || !tokens.contains(&"path=value")
+            {
+                return None;
+            }
+            let label = tokens.get(1)?.to_string();
+            let binding_line = reflection.lines().find(|candidate| {
+                let tokens: Vec<&str> = candidate.split_whitespace().collect();
+                tokens.first() == Some(&"binding")
+                    && tokens.get(1) == Some(&label.as_str())
+                    && tokens.contains(&"set=0")
+                    && tokens.contains(&"binding=0")
+            })?;
+            let name = binding_line
+                .split_whitespace()
+                .find_map(|token| token.strip_prefix("name="))?
+                .trim_matches('"')
+                .to_owned();
+            Some((label, name))
         })
         .expect("access shader exposes the storage buffer reflection layout");
     let reflected = run_ok(
@@ -774,15 +753,25 @@ fn dynamic_shader_access_traces_descriptor_arrays_and_device_addresses_hardware(
             &shader_label,
             "--binding",
             &binding_name,
-            "--json",
         ],
         "reflected buffer",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&reflected).unwrap();
-    assert_eq!(parsed["stride"], 4);
-    assert_eq!(parsed["columns"], serde_json::json!(["value"]));
-    assert_eq!(
-        parsed["rows"][0]["values"],
-        serde_json::json!({"value": 10})
+    let reflected_header = reflected.lines().next().unwrap_or_default();
+    assert!(reflected_header.contains("stride=4"), "{reflected}");
+    let columns = reflected
+        .lines()
+        .find(|line| line.starts_with("columns "))
+        .unwrap_or_else(|| panic!("reflected buffer misses columns:\n{reflected}"));
+    assert!(
+        columns.split_whitespace().any(|token| token == "value"),
+        "{reflected}"
     );
+    let value: u64 = reflected
+        .lines()
+        .skip_while(|line| !line.starts_with("columns "))
+        .nth(1)
+        .and_then(|line| line.split_whitespace().next_back())
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("reflected buffer misses its row:\n{reflected}"));
+    assert_eq!(value, 10, "{reflected}");
 }

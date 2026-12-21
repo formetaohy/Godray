@@ -1021,7 +1021,7 @@ fn control_cage_parity_hardware() {
     );
 }
 
-fn stage_export_json(capture: &ApiCapture, stage: &str, name: &str) -> serde_json::Value {
+fn stage_export_text(capture: &ApiCapture, stage: &str, name: &str) -> String {
     let out = capture.directory.path().join(format!("{name}.obj"));
     let capture_arg = capture.capture.to_string_lossy().into_owned();
     let event_arg = capture.event.to_string();
@@ -1037,7 +1037,6 @@ fn stage_export_json(capture: &ApiCapture, stage: &str, name: &str) -> serde_jso
             "--out",
             &out_arg,
             "--force",
-            "--json",
         ],
     );
     assert!(
@@ -1051,7 +1050,42 @@ fn stage_export_json(capture: &ApiCapture, stage: &str, name: &str) -> serde_jso
         obj.contains("v "),
         "stage {stage} export wrote no vertices: {obj}"
     );
-    serde_json::from_slice(&output.stdout).expect("stage export json")
+    let output = text(&output.stdout);
+    assert!(
+        output
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains(" obj ")),
+        "stage {stage} export misses its obj report: {output}"
+    );
+    output
+}
+
+fn stage_export_is(output: &str, stage: &str) -> bool {
+    output.lines().next().is_some_and(|line| {
+        line.ends_with(&format!(" {stage}")) || line.contains(&format!("stage={stage}"))
+    })
+}
+
+fn stage_export_field(output: &str, field: &str) -> u64 {
+    output
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix(&format!("{field}=")))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("stage export misses {field}: {output}"))
+}
+
+fn geometry_stage_names(output: &str) -> Vec<&str> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut tokens = line.split_whitespace();
+            (tokens.next()? == "stage").then(|| tokens.next())?
+        })
+        .collect()
 }
 
 #[test]
@@ -1085,52 +1119,45 @@ fn stage_columns_and_per_stage_export_hardware() {
                     "{label} geometry stage columns miss {expected:?}:\n{listing}"
                 );
             }
-            let json = lampas(
-                &capture.registry,
-                &["geometry", &capture_arg, &event_arg, "--json"],
+            assert_eq!(
+                geometry_stage_names(&listing),
+                vec!["vertex", "tessellation-control", "tessellation-evaluation"],
+                "{label} tess pipeline stages:\n{listing}"
             );
-            assert!(json.status.success(), "{}", text(&json.stderr));
-            let parsed: serde_json::Value =
-                serde_json::from_slice(&json.stdout).expect("geometry stage json");
-            let stages = parsed["stages"].as_array().expect("stages array");
-            assert_eq!(stages.len(), 3, "{label} tess pipeline stages: {parsed}");
-            assert_eq!(stages[0]["stage"], "vertex");
-            assert_eq!(stages[1]["stage"], "tessellation-control");
-            assert_eq!(stages[2]["stage"], "tessellation-evaluation");
         }
-        let cage = stage_export_json(capture, "tessellation-control", &format!("{label}-cage"));
-        assert_eq!(cage["export"]["stage"], "tessellation-control");
-        assert_eq!(cage["export"]["vertices"], 16);
-        assert_eq!(cage["export"]["primitives"], 16);
-        let cage_lines = cage["export"]["bytes"].as_u64().unwrap();
-        assert!(cage_lines > 0);
-        let stage_names: Vec<&str> = cage["stages"]
-            .as_array()
-            .expect("stage export stages")
-            .iter()
-            .map(|stage| stage["stage"].as_str().unwrap())
-            .collect();
+        let cage = stage_export_text(capture, "tessellation-control", &format!("{label}-cage"));
+        assert!(stage_export_is(&cage, "tessellation-control"), "{cage}");
+        assert_eq!(stage_export_field(&cage, "vertices"), 16, "{cage}");
+        assert_eq!(stage_export_field(&cage, "primitives"), 16, "{cage}");
         assert_eq!(
-            stage_names,
-            ["vertex", "tessellation-control", "tessellation-evaluation"],
+            geometry_stage_names(&cage),
+            vec!["vertex", "tessellation-control", "tessellation-evaluation"],
             "{label} stage export stages: {cage}"
         );
-        let vertex = stage_export_json(capture, "vertex", &format!("{label}-vertex"));
-        assert_eq!(vertex["export"]["stage"], "vertex");
+        let vertex = stage_export_text(capture, "vertex", &format!("{label}-vertex"));
+        assert!(stage_export_is(&vertex, "vertex"), "{vertex}");
         assert_eq!(
-            vertex["export"]["vertices"], 16,
+            stage_export_field(&vertex, "vertices"),
+            16,
             "{label} vertex stage export: {vertex}"
         );
         let evaluation =
-            stage_export_json(capture, "tessellation-evaluation", &format!("{label}-tes"));
-        assert_eq!(evaluation["export"]["stage"], "tessellation-evaluation");
-        assert!(evaluation["export"]["primitives"].as_u64().unwrap() > 0);
+            stage_export_text(capture, "tessellation-evaluation", &format!("{label}-tes"));
+        assert!(
+            stage_export_is(&evaluation, "tessellation-evaluation"),
+            "{evaluation}"
+        );
+        assert!(
+            stage_export_field(&evaluation, "primitives") > 0,
+            "{label} evaluation stage export: {evaluation}"
+        );
         let cage_alias = exported(capture, 0, true, &format!("{label}-cage-alias"));
         let cage_explicit =
-            stage_export_json(capture, "tessellation-control", &format!("{label}-cage-2"));
-        assert!(
-            cage_explicit["export"]["vertices"].as_u64().unwrap()
-                == cage_alias.vertices.len() as u64
+            stage_export_text(capture, "tessellation-control", &format!("{label}-cage-2"));
+        assert_eq!(
+            stage_export_field(&cage_explicit, "vertices"),
+            cage_alias.vertices.len() as u64,
+            "{label} explicit cage export: {cage_explicit}"
         );
         let mesh = lampas(
             &capture.registry,
@@ -1167,40 +1194,30 @@ fn stage_columns_and_per_stage_export_hardware() {
         let capture_arg = capture.capture.to_string_lossy().into_owned();
         let event_arg = capture.event.to_string();
         if label == "d3d12" {
-            let listing = lampas(
-                &capture.registry,
-                &["geometry", &capture_arg, &event_arg, "--json"],
+            let listing = lampas(&capture.registry, &["geometry", &capture_arg, &event_arg]);
+            assert!(
+                listing.status.success(),
+                "geometry stages failed for {label}:\nstdout:{}\nstderr:{}",
+                text(&listing.stdout),
+                text(&listing.stderr)
             );
-            assert!(listing.status.success(), "{}", text(&listing.stderr));
-            let parsed: serde_json::Value =
-                serde_json::from_slice(&listing.stdout).expect("geometry stage json");
-            let stages = parsed["stages"].as_array().expect("stages array");
-            let names: Vec<&str> = stages
-                .iter()
-                .map(|stage| stage["stage"].as_str().unwrap())
-                .collect();
+            let listing = text(&listing.stdout);
             assert_eq!(
-                names,
-                [
+                geometry_stage_names(&listing),
+                vec![
                     "vertex",
                     "tessellation-control",
                     "tessellation-evaluation",
                     "geometry"
                 ],
-                "{label} tessellation geometry stages: {parsed}"
+                "{label} tessellation geometry stages:\n{listing}"
             );
         }
-        let vertex = stage_export_json(capture, "vertex", &format!("{label}-geom-vertex"));
-        assert_eq!(vertex["export"]["stage"], "vertex");
-        let stage_names: Vec<&str> = vertex["stages"]
-            .as_array()
-            .expect("stage export stages")
-            .iter()
-            .map(|stage| stage["stage"].as_str().unwrap())
-            .collect();
+        let vertex = stage_export_text(capture, "vertex", &format!("{label}-geom-vertex"));
+        assert!(stage_export_is(&vertex, "vertex"), "{vertex}");
         assert_eq!(
-            stage_names,
-            [
+            geometry_stage_names(&vertex),
+            vec![
                 "vertex",
                 "tessellation-control",
                 "tessellation-evaluation",
@@ -1208,26 +1225,39 @@ fn stage_columns_and_per_stage_export_hardware() {
             ],
             "{label} tessellation geometry export stages: {vertex}"
         );
-        let control = stage_export_json(
+        let control = stage_export_text(
             capture,
             "tessellation-control",
             &format!("{label}-geom-tesc"),
         );
-        assert_eq!(control["export"]["stage"], "tessellation-control");
-        let evaluation = stage_export_json(
+        assert!(
+            stage_export_is(&control, "tessellation-control"),
+            "{control}"
+        );
+        let evaluation = stage_export_text(
             capture,
             "tessellation-evaluation",
             &format!("{label}-geom-tese"),
         );
-        assert_eq!(evaluation["export"]["stage"], "tessellation-evaluation");
-        assert!(evaluation["export"]["primitives"].as_u64().unwrap() > 0);
-        let geometry = stage_export_json(capture, "geometry", &format!("{label}-geom-gs"));
-        assert_eq!(geometry["export"]["stage"], "geometry");
-        assert!(geometry["export"]["primitives"].as_u64().unwrap() > 0);
+        assert!(
+            stage_export_is(&evaluation, "tessellation-evaluation"),
+            "{evaluation}"
+        );
+        assert!(
+            stage_export_field(&evaluation, "primitives") > 0,
+            "{label} evaluation stage export: {evaluation}"
+        );
+        let geometry = stage_export_text(capture, "geometry", &format!("{label}-geom-gs"));
+        assert!(stage_export_is(&geometry, "geometry"), "{geometry}");
+        assert!(
+            stage_export_field(&geometry, "primitives") > 0,
+            "{label} geometry stage export: {geometry}"
+        );
         let default = exported(capture, 0, false, &format!("{label}-geom-default"));
         assert_eq!(
-            geometry["export"]["vertices"].as_u64().unwrap(),
-            default.vertices.len() as u64
+            stage_export_field(&geometry, "vertices"),
+            default.vertices.len() as u64,
+            "{label} geometry export matches default: {geometry}"
         );
     }
 }

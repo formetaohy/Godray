@@ -1,28 +1,4 @@
-use lampas_query::view::ReplayCompareState;
-
 use crate::Error;
-
-pub(crate) fn state(
-    boundary: bool,
-    skipped: bool,
-    unresolved: u64,
-    proven: bool,
-    identical: bool,
-) -> ReplayCompareState {
-    if boundary {
-        ReplayCompareState::NotApplicable
-    } else if skipped {
-        ReplayCompareState::Skipped
-    } else if unresolved > 0 {
-        ReplayCompareState::Differs
-    } else if !proven {
-        ReplayCompareState::Unproven
-    } else if identical {
-        ReplayCompareState::Identical
-    } else {
-        ReplayCompareState::Equivalent
-    }
-}
 
 pub(crate) fn failure(unresolved: u64, total: u64, proven: bool) -> Option<Error> {
     if unresolved > 0 {
@@ -42,31 +18,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn comparison_state_aligns_equivalent_and_unproven_semantics() {
-        assert_eq!(
-            state(false, false, 2, true, false),
-            ReplayCompareState::Differs
-        );
-        assert_eq!(
-            state(false, false, 0, false, false),
-            ReplayCompareState::Unproven
-        );
-        assert_eq!(
-            state(false, false, 0, true, true),
-            ReplayCompareState::Identical
-        );
-        assert_eq!(
-            state(false, false, 0, true, false),
-            ReplayCompareState::Equivalent
-        );
-        assert_eq!(
-            state(true, false, 1, false, true),
-            ReplayCompareState::NotApplicable
-        );
-        assert_eq!(
-            state(false, true, 1, false, true),
-            ReplayCompareState::Skipped
-        );
+    fn failure_maps_mismatch_and_unproven_results() {
         assert!(matches!(failure(0, 0, false), Some(Error::ReplayNoBytes)));
         assert!(matches!(
             failure(2, 4, true),

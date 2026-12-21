@@ -187,7 +187,9 @@ fn direct3d11_dxbc_workgroup_trace_reports_shared_memory_atomics_and_barriers_ha
         .expect("capture holds the compute dispatch");
     let frame_arg = frame.to_string();
     let event_arg = event.to_string();
-    let trace_json = run_ok(
+    let report_path = registry.join("workgroup-report.json");
+    let report_arg = report_path.to_string_lossy().into_owned();
+    let report_note = run_ok(
         &registry,
         &[
             "trace",
@@ -201,10 +203,13 @@ fn direct3d11_dxbc_workgroup_trace_reports_shared_memory_atomics_and_barriers_ha
             "0",
             "0",
             "0",
-            "--json",
+            "--out",
+            &report_arg,
         ],
-        "Direct3D 11 workgroup trace json",
+        "Direct3D 11 workgroup trace export",
     );
+    assert!(report_note.contains("wrote "), "{report_note}");
+    let trace_json = std::fs::read_to_string(&report_path).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&trace_json).unwrap();
     assert_eq!(parsed["stage"], "compute");
     assert_eq!(parsed["workgroup"], serde_json::json!([0, 0, 0]));

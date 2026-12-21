@@ -230,24 +230,6 @@ fn direct3d11_subresource_fragment_capture_and_replay_hardware() {
         stdout.contains("compare identical") && stdout.contains("validation errors 0"),
         "reuse replay is not clean:\nstdout:{stdout}\nstderr:{stderr}"
     );
-    let replay_json = lampas(&registry, &["replay", &capture_arg, "--validate", "--json"]);
-    assert!(
-        replay_json.status.success(),
-        "reuse json replay failed:\nstdout:{}\nstderr:{}",
-        text(&replay_json.stdout),
-        text(&replay_json.stderr)
-    );
-    let parsed: serde_json::Value = serde_json::from_slice(&replay_json.stdout)
-        .unwrap_or_else(|error| panic!("invalid replay json: {error}"));
-    assert_eq!(parsed["api"], "Direct3D 11");
-    assert_eq!(parsed["compare"]["state"], "identical");
-    assert_eq!(parsed["compare"]["differing_bytes"], 0);
-    assert!(parsed["compare"]["resources"].as_u64().unwrap() > 0);
-    assert_eq!(
-        parsed["compare"]["differences"].as_array().unwrap().len(),
-        0
-    );
-    assert_eq!(parsed["validation"]["errors"], 0);
     let summary = lampas(&registry, &["summary", &capture_arg]);
     let summary_text = text(&summary.stdout);
     assert!(

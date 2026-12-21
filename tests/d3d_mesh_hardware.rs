@@ -373,7 +373,6 @@ fn verify_direct(registry: &Path, capture_path: &Path, directory: &Path) {
             "--out",
             &stage_arg,
             "--force",
-            "--json",
         ],
     );
     assert!(
@@ -382,21 +381,20 @@ fn verify_direct(registry: &Path, capture_path: &Path, directory: &Path) {
         text(&staged.stdout),
         text(&staged.stderr)
     );
-    let staged: serde_json::Value = serde_json::from_slice(&staged.stdout).unwrap();
-    assert_eq!(staged["export"]["stage"], "mesh");
-    assert_eq!(staged["export"]["meshlets"], 2);
-    let stages = staged["stages"]
-        .as_array()
-        .unwrap_or_else(|| panic!("mesh stages array: {staged}"));
-    assert_eq!(stages.len(), 1, "mesh pipeline stages: {staged}");
-    assert_eq!(stages[0]["stage"], "mesh");
+    let staged = text(&staged.stdout);
+    assert!(staged.contains("meshlets=2"), "{staged}");
+    let stage_lines: Vec<&str> = staged
+        .lines()
+        .filter(|line| line.starts_with("stage "))
+        .collect();
+    assert_eq!(stage_lines.len(), 1, "mesh pipeline stages:\n{staged}");
     assert!(
-        stages[0]["outputs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|column| column["builtin"] == "Position"),
-        "mesh stage outputs: {staged}"
+        stage_lines[0].starts_with("stage mesh "),
+        "mesh pipeline stage:\n{staged}"
+    );
+    assert!(
+        staged.contains("builtin=Position"),
+        "mesh stage outputs:\n{staged}"
     );
 }
 

@@ -238,20 +238,6 @@ fn direct3d12_sm610_capture_reflection_and_query_hardware() {
         )),
         "summary omits raytracing2 capabilities:\n{summary}"
     );
-    let summary_json = run_ok(
-        &registry,
-        &runtime,
-        &["summary", &capture_arg, "--json"],
-        "SM6.10 summary json",
-    );
-    let json: serde_json::Value = serde_json::from_str(&summary_json).unwrap();
-    assert_eq!(json["variable_group_shared"]["cs"], limits.compute);
-    assert_eq!(json["variable_group_shared"]["as"], limits.amplification);
-    assert_eq!(json["variable_group_shared"]["ms"], limits.mesh);
-    assert_eq!(
-        json["raytracing2"]["clusters_and_ptlas"],
-        support.clusters_and_ptlas_supported
-    );
     let validate = run_ok(
         &registry,
         &runtime,
@@ -276,28 +262,6 @@ fn direct3d12_sm610_capture_reflection_and_query_hardware() {
     );
     assert!(reflection.contains("name=groupWaveIndex"), "{reflection}");
     assert!(reflection.contains("name=groupWaveCount"), "{reflection}");
-    let reflection_json = run_ok(
-        &registry,
-        &runtime,
-        &["reflection", &capture_arg, "--json"],
-        "SM6.10 reflection json",
-    );
-    let json: serde_json::Value = serde_json::from_str(&reflection_json).unwrap();
-    let compute = json["shaders"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|shader| shader["stage"] == "compute")
-        .expect("compute shader reflection");
-    assert_eq!(compute["shader_model"], "6.10");
-    assert_eq!(compute["entries"][0]["group_shared_limit"], 65536);
-    assert_eq!(compute["entries"][0]["group_shared_bytes"], 65536);
-    assert!(
-        compute["features"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::Value::String("groupWaveIndex".to_owned()))
-    );
 
     if capture.state_objects.is_empty() {
         assert!(

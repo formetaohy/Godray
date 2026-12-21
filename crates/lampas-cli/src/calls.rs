@@ -139,10 +139,6 @@ pub fn view(
     Ok(view)
 }
 
-pub fn json(capture: &Capture, frame: u32) -> Result<String, crate::Error> {
-    crate::output::json(&view(capture, frame)?)
-}
-
 pub fn text(capture: &Capture, frame: u32) -> Result<String, lampas_frame::Error> {
     let view = view(capture, frame)?;
     let mut output = String::from("seq queue depth call\n");

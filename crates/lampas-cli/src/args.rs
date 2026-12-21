@@ -498,7 +498,6 @@ pub(crate) struct BufferArgs {
     #[arg(
         long,
         value_name = "FILE",
-        conflicts_with = "json",
         help = "Write selected rows to a .csv or .json file"
     )]
     pub(crate) out: Option<PathBuf>,
@@ -517,8 +516,6 @@ pub(crate) struct BufferArgs {
     about = "Frame capture and inspection for Vulkan, Direct3D 12, Direct3D 11 and Metal"
 )]
 pub struct Arguments {
-    #[arg(long, global = true, help = "Emit compact JSON")]
-    json: bool,
     #[command(subcommand)]
     pub(crate) command: Command,
 }
@@ -668,7 +665,7 @@ pub(crate) enum Command {
         deps: bool,
         #[arg(
             long,
-            conflicts_with_all = ["json", "deps"],
+            conflicts_with = "deps",
             help = "Emit the pass dependency graph in Graphviz DOT format"
         )]
         dot: bool,
@@ -1639,13 +1636,6 @@ pub(crate) enum Command {
 }
 
 impl Arguments {
-    pub(crate) fn output(&self) -> crate::OutputFormat {
-        match self.json {
-            true => crate::OutputFormat::Json,
-            false => crate::OutputFormat::Text,
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn into_command(self) -> Command {
         self.command

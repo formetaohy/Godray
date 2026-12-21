@@ -329,10 +329,6 @@ fn byte_offset_buffer_views_capture_replay_and_query_hardware() {
         summary.status.success() && summary_text.contains("byteOffsetViews supported"),
         "summary lacks byte-offset capability:\n{summary_text}"
     );
-    let summary_json = lampas(&registry, &runtime, &["summary", &capture_arg, "--json"]);
-    let parsed: serde_json::Value = serde_json::from_slice(&summary_json.stdout)
-        .unwrap_or_else(|error| panic!("invalid summary json: {error}"));
-    assert_eq!(parsed["byte_offset_views"], true);
     let validation = lampas(&registry, &runtime, &["validate", &capture_arg]);
     assert!(
         validation.status.success(),
@@ -340,15 +336,22 @@ fn byte_offset_buffer_views_capture_replay_and_query_hardware() {
         text(&validation.stdout),
         text(&validation.stderr)
     );
-    let events = lampas(
-        &registry,
-        &runtime,
-        &["events", &capture_arg, "--draws", "--json"],
+    let events = lampas(&registry, &runtime, &["events", &capture_arg, "--draws"]);
+    assert!(
+        events.status.success(),
+        "events failed:\nstdout:{}\nstderr:{}",
+        text(&events.stdout),
+        text(&events.stderr)
     );
-    let events_json: serde_json::Value = serde_json::from_slice(&events.stdout)
-        .unwrap_or_else(|error| panic!("invalid events json: {error}"));
-    let dispatch = events_json["events"][0]["id"]
-        .as_u64()
+    let events_text = text(&events.stdout);
+    let dispatch: u64 = events_text
+        .lines()
+        .find_map(|line| {
+            let mut tokens = line.split_whitespace();
+            (tokens.next()? == "event")
+                .then(|| tokens.next()?.parse().ok())
+                .flatten()
+        })
         .expect("capture holds a dispatch event");
     let draw = lampas(
         &registry,

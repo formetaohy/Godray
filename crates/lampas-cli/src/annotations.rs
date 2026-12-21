@@ -1,7 +1,5 @@
 use std::path::Path;
 
-use serde::Serialize;
-
 use lampas_core::{GraphicsApi, ObjectId};
 use lampas_format::{Category, SectionKind, ids};
 use lampas_model::{AnnotationRecord, AnnotationTarget, Annotations};
@@ -113,27 +111,6 @@ fn annotations_of(
     })
 }
 
-#[derive(Serialize)]
-struct AnnotationEntryView {
-    target: String,
-    bookmark: bool,
-    note: String,
-}
-
-#[derive(Serialize)]
-struct AnnotationRenameView {
-    object: u32,
-    name: String,
-}
-
-#[derive(Serialize)]
-struct AnnotationsView {
-    entries: Vec<AnnotationEntryView>,
-    renames: Vec<AnnotationRenameView>,
-    count: usize,
-    rename_count: usize,
-}
-
 fn target_text(target: AnnotationTarget) -> String {
     match target {
         AnnotationTarget::Capture => "capture".to_owned(),
@@ -143,11 +120,7 @@ fn target_text(target: AnnotationTarget) -> String {
     }
 }
 
-pub(crate) fn dispatch(
-    command: &Command,
-    output: crate::OutputFormat,
-    session: &mut Session,
-) -> Result<Option<String>, Error> {
+pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Option<String>, Error> {
     match command {
         Command::Annotate {
             capture,
@@ -268,35 +241,6 @@ pub(crate) fn dispatch(
                 .map(|(id, category, payload)| (*id, *category, payload.as_slice()))
                 .collect();
             lampas_format::append_records(capture, SectionKind::Objects, &records)?;
-            if output.json() {
-                let mut result = serde_json::Map::new();
-                result.insert(
-                    "path".to_owned(),
-                    serde_json::Value::String(capture.display().to_string()),
-                );
-                result.insert(
-                    "target".to_owned(),
-                    serde_json::Value::String(target_text(target)),
-                );
-                if *clear {
-                    result.insert("clear".to_owned(), serde_json::Value::Bool(true));
-                }
-                if *bookmark {
-                    result.insert("bookmark".to_owned(), serde_json::Value::Bool(true));
-                }
-                if *unbookmark {
-                    result.insert("bookmark".to_owned(), serde_json::Value::Bool(false));
-                }
-                if let Some(note) = note {
-                    result.insert("note".to_owned(), serde_json::Value::String(note.clone()));
-                }
-                if let Some(name) = rename {
-                    result.insert("name".to_owned(), serde_json::Value::String(name.clone()));
-                }
-                return Ok(Some(crate::output::json(&serde_json::Value::Object(
-                    result,
-                ))?));
-            }
             let mut detail = String::new();
             if *clear {
                 detail.push_str(" clear=1");
@@ -322,30 +266,6 @@ pub(crate) fn dispatch(
         Command::Annotations { capture } => {
             let api = capture_api(capture)?;
             let annotations = annotations_of(api, capture, session)?;
-            if output.json() {
-                let view = AnnotationsView {
-                    entries: annotations
-                        .entries()
-                        .iter()
-                        .map(|(target, entry)| AnnotationEntryView {
-                            target: target_text(*target),
-                            bookmark: entry.bookmark,
-                            note: entry.note.clone(),
-                        })
-                        .collect(),
-                    renames: annotations
-                        .renames()
-                        .iter()
-                        .map(|(object, name)| AnnotationRenameView {
-                            object: object.raw(),
-                            name: name.clone(),
-                        })
-                        .collect(),
-                    count: annotations.entries().len(),
-                    rename_count: annotations.renames().len(),
-                };
-                return Ok(Some(crate::output::json(&view)?));
-            }
             let mut out = String::from("target bookmark note\n");
             for (target, entry) in annotations.entries() {
                 let note = if entry.note.is_empty() {

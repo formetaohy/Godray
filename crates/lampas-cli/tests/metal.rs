@@ -1766,26 +1766,6 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
             geometry.text
         );
     }
-    let json = run_command(format!("geometry {quoted_capture} 4 --json"));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["event"], 4);
-    assert_eq!(parsed["draw"]["indexed"], false);
-    assert_eq!(parsed["draw"]["elements"], 3);
-    assert_eq!(
-        parsed["draw"]["columns"][0]["format"],
-        "VK_FORMAT_R32G32_SFLOAT"
-    );
-    assert!(parsed["draw"]["rows"][0]["index"].is_null());
-    assert_eq!(parsed["draw"]["rows"][1]["vertex"], 1);
-    assert_eq!(parsed["draw"]["rows"][1]["values"][0][0], 0.5);
-    assert_eq!(parsed["draw"]["rows"][1]["values"][0][1], 1.0);
-    assert_eq!(parsed["stages"][0]["stage"], "vertex");
-    assert_eq!(parsed["stages"][0]["entry"], "main");
-    assert_eq!(parsed["stages"][0]["inputs"][0]["name"], "pos");
-    assert_eq!(parsed["stages"][0]["inputs"][1]["builtin"], "VertexId");
-    assert_eq!(parsed["stages"][0]["outputs"][0]["builtin"], "Position");
-    assert_eq!(parsed["stages"][0]["outputs"][1]["format"], "float2");
     let indexed = run_command(format!("geometry {quoted_capture} 5"));
     assert_eq!(indexed.code, 0, "{}", indexed.text);
     for expected in ["indexed", "0 0 0,0", "1 1 0.5,1", "2 2 1,0"] {
@@ -1817,32 +1797,6 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
     );
     let timing = run_command(format!("timing {quoted_capture}"));
     assert!(timing.text.contains("timing 0"), "{}", timing.text);
-
-    let draw_json = run_command(format!("draw {quoted_capture} 4 --json"));
-    assert_eq!(draw_json.code, 0, "{}", draw_json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&draw_json.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["event"], 4);
-    assert_eq!(parsed["pipeline"], 6);
-    assert_eq!(parsed["pipeline_kind"], "pipeline-render");
-    assert_eq!(parsed["render_targets"][0]["resource"], 3);
-    assert_eq!(parsed["vertex_buffers"][0]["resource"], 1);
-    assert!(parsed["resources"].is_array());
-
-    let history_json = run_command(format!("history {quoted_capture} 1 0 --json"));
-    assert_eq!(history_json.code, 0, "{}", history_json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&history_json.text).unwrap();
-    assert_eq!(parsed["image"], 3);
-    assert_eq!(parsed["format"], "VK_FORMAT_R8G8B8A8_UNORM");
-    assert_eq!(parsed["aspect"], "color");
-    assert_eq!(parsed["writers"][0]["event"], 1);
-    assert_eq!(parsed["writers"][0]["kind"], "render-pass");
-
-    let timing_json = run_command(format!("timing {quoted_capture} --json"));
-    assert_eq!(timing_json.code, 0, "{}", timing_json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&timing_json.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["timestamp_frequency"], 0);
 }
 
 #[test]
@@ -2022,22 +1976,19 @@ fn metal_diff_reports_multisample_and_combined_depth_stencil_images() {
     changed[16] = changed[16].saturating_add(5);
     write(&left, msaa, data);
     write(&right, msaa, changed);
-    let json = run_command(format!(
-        "diff {} {} --content --json",
+    let diff = run_command(format!(
+        "diff {} {} --content",
         quoted(&left),
         quoted(&right)
     ));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["content_count"], 1, "{}", json.text);
-    assert_eq!(
-        parsed["content_divergences"][0]["slot"],
-        "color mip=0 layer=0 sample=1"
+    assert_eq!(diff.code, 0, "{}", diff.text);
+    assert!(diff.text.contains("contentDivergences 1"), "{}", diff.text);
+    assert!(
+        diff.text.contains("color mip=0 layer=0 sample=1"),
+        "{}",
+        diff.text
     );
-    assert_eq!(
-        parsed["content_divergences"][0]["image"]["differing_pixels"],
-        1
-    );
+    assert!(diff.text.contains("differingPixels=1"), "{}", diff.text);
 
     msaa.texture_type = layout::TEXTURE_TYPE_2D;
     msaa.sample_count = 1;
@@ -2055,34 +2006,23 @@ fn metal_diff_reports_multisample_and_combined_depth_stencil_images() {
     write(&stencil, msaa, stencil_data);
     write(&depth, msaa, depth_data);
     let stencil_diff = run_command(format!(
-        "diff {} {} --content --json",
+        "diff {} {} --content",
         quoted(&base),
         quoted(&stencil)
     ));
     assert_eq!(stencil_diff.code, 0, "{}", stencil_diff.text);
-    let parsed: serde_json::Value = serde_json::from_str(&stencil_diff.text).unwrap();
-    assert_eq!(parsed["content_count"], 1, "{}", stencil_diff.text);
-    assert_eq!(
-        parsed["content_divergences"][0]["slot"],
-        "stencil mip=0 layer=0 sample=0"
-    );
-    assert_eq!(
-        parsed["content_divergences"][0]["image"]["aspect"],
-        "stencil"
-    );
+    assert!(stencil_diff.text.contains("contentDivergences 1"));
+    assert!(stencil_diff.text.contains("stencil mip=0 layer=0 sample=0"));
+    assert!(stencil_diff.text.contains("aspect=stencil"));
     let depth_diff = run_command(format!(
-        "diff {} {} --content --json",
+        "diff {} {} --content",
         quoted(&base),
         quoted(&depth)
     ));
     assert_eq!(depth_diff.code, 0, "{}", depth_diff.text);
-    let parsed: serde_json::Value = serde_json::from_str(&depth_diff.text).unwrap();
-    assert_eq!(parsed["content_count"], 1, "{}", depth_diff.text);
-    assert_eq!(
-        parsed["content_divergences"][0]["slot"],
-        "depth mip=0 layer=0 sample=0"
-    );
-    assert_eq!(parsed["content_divergences"][0]["image"]["aspect"], "depth");
+    assert!(depth_diff.text.contains("contentDivergences 1"));
+    assert!(depth_diff.text.contains("depth mip=0 layer=0 sample=0"));
+    assert!(depth_diff.text.contains("aspect=depth"));
 }
 
 #[test]
@@ -2145,25 +2085,19 @@ fn metal_diff_reports_packed_ycbcr_images() {
         let right = dir.path().join(format!("right-{code}.lcap"));
         write(&left, code, left_data);
         write(&right, code, right_data);
-        let json = run_command(format!(
-            "diff {} {} --content --json",
+        let diff = run_command(format!(
+            "diff {} {} --content",
             quoted(&left),
             quoted(&right)
         ));
-        assert_eq!(json.code, 0, "{}", json.text);
-        let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-        assert_eq!(parsed["content_count"], 1, "{}", json.text);
-        let divergence = &parsed["content_divergences"][0];
-        assert_eq!(divergence["slot"], "color mip=0 layer=0 sample=0");
-        assert_eq!(divergence["image"]["aspect"], "color");
-        assert_eq!(divergence["image"]["extent"], serde_json::json!([4, 1, 1]));
-        assert_eq!(divergence["image"]["pixels"], 4);
-        assert_eq!(divergence["image"]["differing_pixels"], 2);
-        assert_eq!(divergence["image"]["channel_differences"][2]["name"], "b");
-        assert_eq!(
-            divergence["image"]["channel_differences"][2]["differing"],
-            2
-        );
+        assert_eq!(diff.code, 0, "{}", diff.text);
+        assert!(diff.text.contains("contentDivergences 1"), "{}", diff.text);
+        assert!(diff.text.contains("color mip=0 layer=0 sample=0"));
+        assert!(diff.text.contains("aspect=color"));
+        assert!(diff.text.contains("extent=4x1x1"));
+        assert!(diff.text.contains("pixels=4"));
+        assert!(diff.text.contains("differingPixels=2"));
+        assert!(diff.text.contains("name=b differing=2"));
     }
 }
 
@@ -3862,7 +3796,7 @@ fn metal_blit_texture_copy_and_mipmap_commands_report_and_validate() {
 }
 
 #[test]
-fn metal_texel_decodes_points_and_regions_as_text_and_json() {
+fn metal_texel_decodes_points_and_regions_as_text() {
     let dir = TempDir::new("texel");
     let capture = dir.path().join("metal.lcap");
     write_capture(&capture);
@@ -3886,20 +3820,15 @@ fn metal_texel_decodes_points_and_regions_as_text_and_json() {
         point.text
     );
 
-    let region = run_command(format!("texel {path} --resource 2 --region 0 0 2 1 --json"));
+    let region = run_command(format!("texel {path} --resource 2 --region 0 0 2 1"));
     assert_eq!(region.code, 0, "{}", region.text);
-    let parsed: serde_json::Value = serde_json::from_str(&region.text).unwrap();
-    assert_eq!(parsed["resource"], 2);
-    assert_eq!(parsed["kind"], "texture2d");
-    assert_eq!(parsed["name"], "renamed");
-    assert_eq!(parsed["stage"], "end");
-    assert_eq!(parsed["format"], "VK_FORMAT_R8G8B8A8_UNORM");
-    assert_eq!(parsed["aspect"], "color");
-    assert_eq!(parsed["extent"], serde_json::json!([2, 2, 1]));
-    assert_eq!(parsed["region"]["width"], 2);
-    assert_eq!(parsed["samples"].as_array().unwrap().len(), 2);
-    assert_eq!(parsed["samples"][0]["bytes"], "00081018");
-    assert_eq!(parsed["samples"][1]["bytes"], "20283038");
+    assert!(
+        region.text.contains("resource=2 texture2d renamed"),
+        "{}",
+        region.text
+    );
+    assert!(region.text.contains("bytes=00081018"), "{}", region.text);
+    assert!(region.text.contains("bytes=20283038"), "{}", region.text);
 
     let outside = run_command(format!("texel {path} --resource 2 --region 1 0 2 1"));
     assert_eq!(outside.code, 1, "{}", outside.text);
@@ -3967,13 +3896,6 @@ fn metal_state_diff_compares_draw_events_and_cross_capture_identity() {
         different.text
     );
 
-    let json = run_command(format!("state-diff {quoted_capture} 4 5 --json"));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["identical"], false);
-    assert!(parsed["total"].as_u64().unwrap() > 0);
-    assert_eq!(parsed["differences"][0]["field"], "command");
-
     let failed = run_command(format!(
         "state-diff {quoted_capture} 4 5 --fail-on-difference"
     ));
@@ -3981,11 +3903,14 @@ fn metal_state_diff_compares_draw_events_and_cross_capture_identity() {
     assert!(failed.text.contains("the events differ"), "{}", failed.text);
 
     let cross = run_command(format!(
-        "state-diff {quoted_capture} 4 4 --right-capture {quoted_capture} --json"
+        "state-diff {quoted_capture} 4 4 --right-capture {quoted_capture}"
     ));
     assert_eq!(cross.code, 0, "{}", cross.text);
-    let parsed: serde_json::Value = serde_json::from_str(&cross.text).unwrap();
-    assert_eq!(parsed["identical"], true);
+    assert!(
+        cross.text.starts_with("state-diff identical=1"),
+        "{}",
+        cross.text
+    );
 
     let missing = run_command(format!("state-diff {quoted_capture} 4 99"));
     assert_eq!(missing.code, 1, "{}", missing.text);
@@ -4007,12 +3932,11 @@ fn metal_state_diff_normalizes_independent_capture_identity() {
 
     for event in [4, 5] {
         let identical = run_command(format!(
-            "state-diff {left_path} {event} {event} --right-capture {right_path} --json"
+            "state-diff {left_path} {event} {event} --right-capture {right_path}"
         ));
         assert_eq!(identical.code, 0, "{}", identical.text);
-        let parsed: serde_json::Value = serde_json::from_str(&identical.text).unwrap();
-        assert_eq!(
-            parsed["identical"], true,
+        assert!(
+            identical.text.starts_with("state-diff identical=1"),
             "event {event}: {}",
             identical.text
         );
@@ -4219,58 +4143,33 @@ fn metal_draw_reports_viewport_raster_blend_depth_stencil_and_diff() {
     ];
     metal_file::write(&capture, &records).unwrap();
     let quoted_capture = quoted(&capture);
-    let draw = run_command(format!("draw {quoted_capture} 12 --json"));
+    let draw = run_command(format!("draw {quoted_capture} 12"));
     assert_eq!(draw.code, 0, "{}", draw.text);
-    let parsed: serde_json::Value = serde_json::from_str(&draw.text).unwrap();
-    assert_eq!(parsed["stencil_ref"], 9);
-    assert_eq!(parsed["viewport_rects"][0]["x"], 0.0);
-    assert_eq!(parsed["viewport_rects"][0]["width"], 32.0);
-    assert_eq!(parsed["viewport_rects"][0]["height"], 16.0);
-    assert_eq!(parsed["scissor_rects"][0]["left"], 1);
-    assert_eq!(parsed["scissor_rects"][0]["top"], 2);
-    assert_eq!(parsed["scissor_rects"][0]["right"], 31);
-    assert_eq!(parsed["scissor_rects"][0]["bottom"], 18);
-    assert_eq!(parsed["rasterizer"]["fill"], "WIREFRAME");
-    assert_eq!(parsed["rasterizer"]["cull"], "BACK");
-    assert_eq!(parsed["rasterizer"]["front_ccw"], true);
-    assert_eq!(parsed["rasterizer"]["depth_bias"], 0.25);
-    assert!((parsed["rasterizer"]["depth_bias_clamp"].as_f64().unwrap() - 0.1).abs() < 1e-6);
-    assert_eq!(parsed["rasterizer"]["slope_scaled_depth_bias"], 0.5);
-    assert_eq!(parsed["rasterizer"]["depth_clip"], false);
-    assert_eq!(parsed["blend"]["alpha_to_coverage"], true);
-    assert_eq!(parsed["blend"]["targets"][0]["enabled"], true);
-    assert_eq!(parsed["blend"]["targets"][0]["src_color"], "SRC_ALPHA");
-    assert_eq!(
-        parsed["blend"]["targets"][0]["dst_color"],
-        "ONE_MINUS_SRC_ALPHA"
-    );
-    assert_eq!(parsed["blend"]["targets"][0]["color_op"], "ADD");
-    assert_eq!(parsed["blend"]["targets"][0]["src_alpha"], "ONE");
-    assert_eq!(parsed["blend"]["targets"][0]["dst_alpha"], "ZERO");
-    assert_eq!(parsed["blend"]["targets"][0]["alpha_op"], "ADD");
-    assert_eq!(parsed["blend"]["targets"][0]["write_mask"], 15);
-    assert_eq!(parsed["depth_stencil"]["depth_test"], true);
-    assert_eq!(parsed["depth_stencil"]["depth_write"], true);
-    assert_eq!(parsed["depth_stencil"]["depth_compare"], "LESS_OR_EQUAL");
-    assert_eq!(parsed["depth_stencil"]["stencil_test"], true);
-    assert_eq!(parsed["depth_stencil"]["stencil_read_mask"], 255);
-    assert_eq!(parsed["depth_stencil"]["stencil_write_mask"], 255);
-    assert_eq!(parsed["depth_stencil"]["front"]["compare"], "EQUAL");
-    assert_eq!(parsed["depth_stencil"]["front"]["pass"], "REPLACE");
+    for expected in [
+        "frame 1 event 12",
+        "stencil-ref 9",
+        "viewport 0 0,0,32,16 depth=0,1",
+        "scissor 0 1,2,30x16",
+        "raster polygon=WIREFRAME cull=BACK front=COUNTER_CLOCKWISE bias=0.25",
+        "blend alphaToCoverage=1 targets=1",
+        "blend-target 0 enabled=1 src=SRC_ALPHA dst=ONE_MINUS_SRC_ALPHA op=ADD srcAlpha=ONE dstAlpha=ZERO opAlpha=ADD writeMask=0xf logicOp=off",
+        "depth test=1 write=1 cmp=LESS_OR_EQUAL",
+        "stencil test=1 read=0xff write=0xff front=fail:KEEP,pass:REPLACE,zfail:KEEP,cmp:EQUAL back=fail:KEEP,pass:REPLACE,zfail:KEEP,cmp:EQUAL",
+    ] {
+        assert!(
+            draw.text.contains(expected),
+            "missing {expected:?} in {}",
+            draw.text
+        );
+    }
 
-    let diff = run_command(format!("state-diff {quoted_capture} 12 20 --json"));
+    let diff = run_command(format!("state-diff {quoted_capture} 12 20"));
     assert_eq!(diff.code, 0, "{}", diff.text);
-    let parsed: serde_json::Value = serde_json::from_str(&diff.text).unwrap();
-    assert_eq!(parsed["identical"], false);
-    assert_eq!(parsed["counts"]["binding"], 0);
-    assert_eq!(parsed["counts"]["attachment"], 0);
-    let fields: Vec<&str> = parsed["differences"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|difference| difference["category"] == "state")
-        .map(|difference| difference["field"].as_str().unwrap())
-        .collect();
+    assert!(
+        diff.text.starts_with("state-diff identical=0"),
+        "{}",
+        diff.text
+    );
     for field in [
         "stencil_ref",
         "viewport_rects[0].width",
@@ -4282,7 +4181,12 @@ fn metal_draw_reports_viewport_raster_blend_depth_stencil_and_diff() {
         "rasterizer.slope_scaled_depth_bias",
         "rasterizer.depth_clip",
     ] {
-        assert!(fields.contains(&field), "missing {field} in {fields:?}");
+        assert!(
+            diff.text
+                .contains(&format!("difference category=state field={field}")),
+            "missing {field} in {}",
+            diff.text
+        );
     }
 }
 
@@ -4335,18 +4239,16 @@ fn metal_diff_maps_packed_formats_and_diagnoses_unsliceable_textures() {
         let right = dir.path().join(format!("right-{code}.lcap"));
         write(&left, code, vec![10, 20, 30, 40]);
         write(&right, code, vec![11, 20, 30, 40]);
-        let json = run_command(format!(
-            "diff {} {} --content --json",
+        let diff = run_command(format!(
+            "diff {} {} --content",
             quoted(&left),
             quoted(&right)
         ));
-        assert_eq!(json.code, 0, "{}", json.text);
-        let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-        assert_eq!(parsed["content_count"], 1, "{}", json.text);
-        let divergence = &parsed["content_divergences"][0];
-        assert_eq!(divergence["slot"], "color mip=0 layer=0 sample=0");
-        assert_eq!(divergence["image"]["extent"], serde_json::json!([2, 1, 1]));
-        assert!(divergence["image_error"].is_null(), "{}", json.text);
+        assert_eq!(diff.code, 0, "{}", diff.text);
+        assert!(diff.text.contains("contentDivergences 1"), "{}", diff.text);
+        assert!(diff.text.contains("color mip=0 layer=0 sample=0"));
+        assert!(diff.text.contains("extent=2x1x1"));
+        assert!(!diff.text.contains("imageError"));
     }
     let write_tensor = |path: &Path, data: Vec<u8>| {
         let records = vec![
@@ -4389,21 +4291,17 @@ fn metal_diff_maps_packed_formats_and_diagnoses_unsliceable_textures() {
     let right = dir.path().join("right-tensor.lcap");
     write_tensor(&left, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     write_tensor(&right, vec![1, 2, 3, 4, 5, 6, 7, 9]);
-    let json = run_command(format!(
-        "diff {} {} --content --json",
+    let diff = run_command(format!(
+        "diff {} {} --content",
         quoted(&left),
         quoted(&right)
     ));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    let divergence = &parsed["content_divergences"][0];
-    assert_eq!(divergence["slot"], "resource", "{}", json.text);
+    assert_eq!(diff.code, 0, "{}", diff.text);
+    assert!(diff.text.contains("resource"), "{}", diff.text);
     assert!(
-        divergence["image_error"]
-            .as_str()
-            .unwrap()
+        diff.text
             .contains("content slicing failed: Metal tensor content has no image subresources"),
         "{}",
-        json.text
+        diff.text
     );
 }

@@ -296,29 +296,30 @@ fn verify_profile_counters(
         text.contains(&needle),
         "profile --counters must report {counter}:\n{text}"
     );
-    let json = run_ok(
-        registry,
-        runtime,
-        &["profile", capture_arg, "--counters", "--json"],
-        "profile --counters --json",
-    );
-    let parsed: serde_json::Value = serde_json::from_str(&json)
-        .unwrap_or_else(|error| panic!("invalid profile json: {error}\n{json}"));
-    let spans = parsed["gpu"]["spans"]
-        .as_array()
-        .unwrap_or_else(|| panic!("profile json lacks spans:\n{json}"));
     let mut observed = 0u64;
-    for span in spans {
-        let Some(value) = span["counters"][counter].as_u64() else {
+    for line in text.lines() {
+        let mut tokens = line.split_whitespace();
+        let Some(event) = tokens.next() else {
             continue;
         };
-        if span["kind"] == "draw" || span["kind"] == "dispatch" {
+        if event.parse::<u32>().is_err() {
+            continue;
+        }
+        if !matches!(tokens.next(), Some("draw" | "dispatch")) {
+            continue;
+        }
+        if let Some(start) = line.find(&needle) {
+            let rest = &line[start + needle.len()..];
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            let value: u64 = digits
+                .parse()
+                .unwrap_or_else(|_| panic!("invalid counter {counter} in line: {line}"));
             observed = observed.max(value);
         }
     }
     assert!(
         observed > 0,
-        "profile json reported no nonzero {counter}:\n{json}"
+        "profile report has no nonzero {counter} on a draw or dispatch:\n{text}"
     );
     let baseline = run_ok(
         registry,

@@ -234,7 +234,7 @@ fn quoted(path: &Path) -> String {
 }
 
 #[test]
-fn fault_reads_directx_dump_text_and_json() {
+fn fault_reads_directx_dump_text() {
     let directory = TempDir::new("fault");
     let path = directory.path().join("crash.dxdmp");
     std::fs::write(&path, synthetic_dump()).unwrap();
@@ -261,57 +261,6 @@ fn fault_reads_directx_dump_text_and_json() {
     ] {
         assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
     }
-
-    let reply = run_command(format!("fault {} --json", quoted(&path)));
-    assert_eq!(reply.code, 0, "{}", reply.text);
-    let parsed: serde_json::Value = serde_json::from_str(&reply.text).unwrap();
-    assert_eq!(parsed["header"]["version"], 1);
-    assert_eq!(
-        parsed["header"]["guid"],
-        "00112233-4455-6677-8899-aabbccddeeff"
-    );
-    assert_eq!(parsed["header"]["device_error_code"], 9);
-    assert_eq!(parsed["header"]["device_error_name"], "page-fault");
-    assert_eq!(parsed["header"]["creation_unix_seconds"], 1_577_856_000u64);
-    assert_eq!(parsed["application"]["name"], "Game");
-    assert_eq!(parsed["application"]["version"], "12.8.1.0");
-    assert_eq!(parsed["adapter"]["name"], "RTX Probe");
-    assert_eq!(parsed["adapter"]["minimum_feature_level"], 0xc200);
-    assert_eq!(parsed["faults"][0]["operation"], "DxDump");
-    assert_eq!(
-        parsed["faults"][0]["reason_name"],
-        "dxgi-error-device-removed"
-    );
-    assert_eq!(parsed["faults"][0]["device_state_name"], "page-fault");
-    assert_eq!(
-        parsed["faults"][0]["breadcrumbs"][0]["command_list"],
-        "list-wide"
-    );
-    assert_eq!(
-        parsed["faults"][0]["breadcrumbs"][0]["operations"],
-        serde_json::json!([3, 4])
-    );
-    assert_eq!(parsed["faults"][0]["page_fault"]["address"], 0x2000);
-    assert_eq!(
-        parsed["faults"][0]["page_fault"]["existing_allocations"][0]["name"],
-        "shadow-map"
-    );
-    assert_eq!(
-        parsed["faults"][0]["page_fault"]["recent_freed_allocations"][0]["name"],
-        "old-buffer"
-    );
-    assert_eq!(parsed["journal"][0]["message"], "late submission");
-    assert_eq!(parsed["objects"]["resources"][0]["name"], "target");
-    assert_eq!(
-        parsed["objects"]["resources"][0]["format"],
-        "R8G8B8A8_UNORM"
-    );
-    assert_eq!(
-        parsed["objects"]["command_lists"][0]["list_type_name"],
-        "direct"
-    );
-    assert_eq!(parsed["sections"][0]["kind"], "ApDs");
-    assert!(parsed["sections"].as_array().unwrap().len() > 10);
 }
 
 #[test]

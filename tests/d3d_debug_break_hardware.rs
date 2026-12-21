@@ -356,19 +356,6 @@ fn debug_break_pipeline_capture_replay_and_query_hardware() {
         )),
         "summary omits DebugBreak capabilities:\n{summary}"
     );
-    let summary_json = run_ok(
-        &registry,
-        &runtime,
-        &["summary", &capture_arg, "--json"],
-        "DebugBreak summary json",
-    );
-    let json: serde_json::Value = serde_json::from_str(&summary_json).unwrap();
-    assert_eq!(json["debug_break"]["halt"], support.halt_supported);
-    assert_eq!(
-        json["debug_break"]["live_debugging"],
-        support.live_debugging_supported
-    );
-    assert_eq!(json["debug_break"]["cpu"], support.cpu_supported);
     let validate = run_ok(
         &registry,
         &runtime,

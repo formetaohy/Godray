@@ -440,44 +440,6 @@ fn direct3d_acceleration_reports_structures_instances_and_exports_obj() {
         "{}",
         reply.text
     );
-    let json = run_command(format!("acceleration {quoted_capture} --frame 1 --json"));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    let structures = parsed["structures"].as_array().unwrap();
-    assert_eq!(structures.len(), 2);
-    let blas = structures
-        .iter()
-        .find(|structure| structure["id"] == 4)
-        .unwrap();
-    assert_eq!(blas["kind"], "bottom");
-    assert_eq!(blas["event"], 1);
-    assert_eq!(blas["primitives"], 1);
-    assert_eq!(blas["geometry"][0]["kind"], "triangles");
-    assert_eq!(blas["geometry"][0]["flags"], 1);
-    assert_eq!(blas["geometry"][0]["vertices"][0]["buffer"], 1);
-    assert_eq!(blas["geometry"][0]["vertices"][0]["stride"], 12);
-    assert_eq!(blas["geometry"][0]["indices"]["buffer"], 2);
-    assert_eq!(blas["geometry"][0]["indices"]["format"], "U16_UINT");
-    assert_eq!(blas["geometry"][0]["indirect"], false);
-    let tlas = structures
-        .iter()
-        .find(|structure| structure["id"] == 5)
-        .unwrap();
-    assert_eq!(tlas["kind"], "top");
-    assert_eq!(tlas["instances"], 1);
-    assert_eq!(tlas["instance"][0]["blas"]["id"], 4);
-    assert_eq!(tlas["instance"][0]["transform"][0][3], 10.0);
-    assert_eq!(tlas["instance"][0]["mask"], 127);
-    assert_eq!(tlas["instance"][0]["custom_index"], 5);
-    let filtered_json = run_command(format!(
-        "acceleration {quoted_capture} --event 2 --resource 5 --json"
-    ));
-    assert_eq!(filtered_json.code, 0, "{}", filtered_json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&filtered_json.text).unwrap();
-    assert_eq!(parsed["structures"].as_array().unwrap().len(), 1);
-    assert_eq!(parsed["structures"][0]["id"], 5);
-
     let filtered = run_command(format!(
         "acceleration {quoted_capture} --event 2 --resource 5"
     ));

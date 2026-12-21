@@ -14,15 +14,6 @@ pub(crate) fn slot(record: &ImageDifferenceRecord) -> String {
     )
 }
 
-pub(crate) fn views(
-    images: &[ImageDifferenceRecord],
-) -> Vec<lampas_query::view::ReplayImageDifferenceView> {
-    images
-        .iter()
-        .map(lampas_query::view::ReplayImageDifferenceView::new)
-        .collect()
-}
-
 pub(crate) fn text(out: &mut String, images: &[ImageDifferenceRecord]) {
     for record in images {
         let prefix = format!(

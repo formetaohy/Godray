@@ -209,7 +209,7 @@ fn write_metal(path: &Path) {
 }
 
 #[test]
-fn diagnostics_command_filters_reports_text_and_json_for_each_api() {
+fn diagnostics_command_filters_reports_text_for_each_api() {
     let directory = TempDir::new("apis");
     for (name, write, severity) in [
         ("vulkan", write_vulkan as fn(&Path), "warning"),
@@ -231,22 +231,28 @@ fn diagnostics_command_filters_reports_text_and_json_for_each_api() {
             "{name}: {}",
             text.text
         );
-        let json = run_command(format!("diagnostics {path} --event 2 --json"));
-        assert_eq!(json.code, 0, "{name}: {}", json.text);
-        let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-        assert_eq!(parsed["frame"], 1, "{name}");
-        assert_eq!(parsed["total"], 1, "{name}");
-        assert_eq!(parsed["diagnostics"][0]["severity"], severity, "{name}");
-        assert_eq!(parsed["diagnostics"][0]["event"], 2, "{name}");
-        assert_eq!(parsed["diagnostics"][0]["message"], "validation failure");
-        let filtered = run_command(format!("diagnostics {path} --severity corruption --json"));
+        let event = run_command(format!("diagnostics {path} --event 2"));
+        assert_eq!(event.code, 0, "{name}: {}", event.text);
+        assert!(
+            event.text.contains(&format!("severity={severity}")),
+            "{name}: {}",
+            event.text
+        );
+        assert!(event.text.contains("event=2"), "{name}: {}", event.text);
+        let filtered = run_command(format!("diagnostics {path} --severity corruption"));
         assert_eq!(filtered.code, 0, "{name}: {}", filtered.text);
-        let parsed: serde_json::Value = serde_json::from_str(&filtered.text).unwrap();
-        assert_eq!(parsed["total"], 0, "{name}");
-        let category = run_command(format!("diagnostics {path} --category missing --json"));
+        assert!(
+            !filtered.text.contains("diagnostic index=0"),
+            "{name}: {}",
+            filtered.text
+        );
+        let category = run_command(format!("diagnostics {path} --category missing"));
         assert_eq!(category.code, 0, "{name}: {}", category.text);
-        let parsed: serde_json::Value = serde_json::from_str(&category.text).unwrap();
-        assert_eq!(parsed["total"], 0, "{name}");
+        assert!(
+            !category.text.contains("diagnostic index=0"),
+            "{name}: {}",
+            category.text
+        );
     }
 }
 
@@ -276,10 +282,10 @@ fn diagnostics_rejects_empty_and_unknown_filters() {
 #[test]
 fn audit_command_aggregates_each_api_and_filters_by_severity() {
     let directory = TempDir::new("audit");
-    for (name, write, severity, expected_severity) in [
-        ("vulkan", write_vulkan as fn(&Path), "warning", "warning"),
-        ("direct3d", write_direct3d, "error", "error"),
-        ("metal", write_metal, "info", "info"),
+    for (name, write, expected_severity) in [
+        ("vulkan", write_vulkan as fn(&Path), "warning"),
+        ("direct3d", write_direct3d, "error"),
+        ("metal", write_metal, "info"),
     ] {
         let capture = directory.path().join(format!("{name}.lcap"));
         write(&capture);
@@ -296,18 +302,14 @@ fn audit_command_aggregates_each_api_and_filters_by_severity() {
             "{name}: {}",
             text.text
         );
-        let json = run_command(format!("audit {path} --json"));
-        assert_eq!(json.code, 0, "{name}: {}", json.text);
-        let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-        assert_eq!(parsed["frame"], 1, "{name}");
-        assert_eq!(parsed["total"], 1, "{name}");
-        assert_eq!(parsed["findings"][0]["severity"], severity, "{name}");
-        assert_eq!(parsed["findings"][0]["event"], 2, "{name}");
-        let filtered = run_command(format!("audit {path} --severity error --json"));
+        let filtered = run_command(format!("audit {path} --severity error"));
         assert_eq!(filtered.code, 0, "{name}: {}", filtered.text);
-        let parsed: serde_json::Value = serde_json::from_str(&filtered.text).unwrap();
-        let expected_total = usize::from(expected_severity == "error");
-        assert_eq!(parsed["total"], expected_total, "{name}");
+        assert_eq!(
+            filtered.text.contains("severity=error"),
+            expected_severity == "error",
+            "{name}: {}",
+            filtered.text
+        );
         let failed = run_command(format!("audit {path} --fail-on {expected_severity}"));
         assert_eq!(failed.code, 3, "{name}: {}", failed.text);
         assert!(

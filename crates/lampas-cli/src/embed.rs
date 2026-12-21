@@ -56,9 +56,8 @@ fn execute_argv(argv: &[String]) -> i32 {
         eprintln!("error session commands are not available in the Android replay helper");
         return 1;
     }
-    let format = arguments.output();
     let mut session = crate::session::Session::default();
-    match crate::execute(arguments.command, format, &mut session) {
+    match crate::execute(arguments.command, &mut session) {
         Ok(output) => {
             print!("{output}");
             0

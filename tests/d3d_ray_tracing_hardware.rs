@@ -567,17 +567,13 @@ fn ray_tracing_pipeline_capture_trace_instrumentation_override_hardware() {
             "--frame",
             &frame_arg,
             "--dynamic",
-            "--json",
         ],
         "ray tracing dynamic usage",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&usage_dynamic).unwrap();
-    let rows = parsed["rows"].as_array().unwrap();
-    let ray_row = rows
-        .iter()
-        .find(|row| row["event"].as_u64() == Some(u64::from(event)))
+    let ray_line = usage_dynamic
+        .lines()
+        .find(|line| line.starts_with(&format!("{event} ")))
         .unwrap_or_else(|| panic!("dynamic usage misses the ray tracing event:\n{usage_dynamic}"));
-    let elements = ray_row["elements"].as_array().unwrap();
     for expected in [
         "ray generation",
         "miss",
@@ -586,13 +582,7 @@ fn ray_tracing_pipeline_capture_trace_instrumentation_override_hardware() {
         "callable",
     ] {
         assert!(
-            elements.iter().any(|element| {
-                element["stage"] == expected
-                    && element["set"] == 0
-                    && element["binding"] == 0
-                    && element["element"] == 0
-                    && element["access"] == "write"
-            }),
+            ray_line.contains(&format!("{expected}:0:0:0=write")),
             "dynamic usage misses {expected} for the output resource:\n{usage_dynamic}"
         );
     }

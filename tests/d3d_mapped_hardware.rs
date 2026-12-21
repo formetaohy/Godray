@@ -186,23 +186,4 @@ fn persistent_mapped_buffer_changes_between_frames_replay_identically_hardware()
         replay.status.success() && stdout.contains("compare identical"),
         "mapped buffer replay must compare identical:\nstdout:{stdout}\nstderr:{stderr}"
     );
-    let replay_json = lampas(&registry, &["replay", &capture_arg, "--json"]);
-    let stdout = text(&replay_json.stdout);
-    let stderr = text(&replay_json.stderr);
-    assert!(
-        replay_json.status.success(),
-        "mapped buffer json replay failed:\nstdout:{stdout}\nstderr:{stderr}"
-    );
-    let json: serde_json::Value = serde_json::from_str(&stdout).expect("replay json parses");
-    assert_eq!(json["api"], "Direct3D 12");
-    assert_eq!(json["compare"]["state"], "identical");
-    assert_eq!(json["compare"]["differing_bytes"], 0);
-    assert!(
-        json["compare"]["resources"].as_u64().unwrap_or(0) > 0,
-        "{stdout}"
-    );
-    assert!(
-        json["validation"].is_null() || json["validation"]["errors"] == 0,
-        "{stdout}"
-    );
 }

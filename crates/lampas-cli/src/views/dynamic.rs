@@ -2,10 +2,7 @@ use std::path::Path;
 
 use lampas_core::GraphicsApi;
 
-use lampas_query::Usage;
-
 use super::query::{capture_api, query_frame};
-use crate::output::json;
 use crate::{Error, select_frame};
 
 pub(crate) enum DynamicApi {
@@ -115,51 +112,12 @@ pub(crate) fn dynamic_usage_text(
     }
 }
 
-pub(crate) fn dynamic_usage_json(
-    capture: &Path,
-    frame: Option<u32>,
-    resource: u32,
-    session: &mut crate::session::Session,
-) -> Result<String, Error> {
-    match dynamic_api(capture)? {
-        DynamicApi::Vulkan => {
-            let entry = session.load(capture)?;
-            let index = select_frame(&entry.borrow(), capture, frame)?;
-            let model = session.frame(capture, index)?;
-            let mut data = entry.borrow_mut();
-            data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
-            let traces = lampas_query::adapter::vulkan::probe_frame(&data, index, &model)?;
-            let query =
-                lampas_query::adapter::vulkan::query_frame_with_access(&data, &model, &traces);
-            let usage = lampas_query::usage(&query, lampas_core::ObjectId::from_raw(resource))
-                .map_err(|_| Error::MissingResource {
-                    path: capture.to_path_buf(),
-                    resource,
-                })?;
-            json(&usage)
-        }
-        DynamicApi::Direct3D12 => {
-            let usage = direct3d12_usage(capture, frame, resource, session)?;
-            json(&usage)
-        }
-        DynamicApi::Direct3D11 => {
-            let usage = direct3d11_usage(capture, frame, resource, session)?;
-            json(&usage)
-        }
-        DynamicApi::Metal => {
-            let usage = metal_usage(capture, frame, resource, session)?;
-            json(&usage)
-        }
-    }
-}
-
 pub(crate) fn dynamic_constants(
     capture: &Path,
     frame: Option<u32>,
     event: u32,
     stage: Option<lampas_shader::reflect::ShaderStage>,
     pdb_dirs: &[std::path::PathBuf],
-    emit_json: bool,
     session: &mut crate::session::Session,
 ) -> Result<String, Error> {
     match dynamic_api(capture)? {
@@ -179,11 +137,7 @@ pub(crate) fn dynamic_constants(
                 stage,
                 Some(&dynamic),
             )?;
-            if emit_json {
-                json(&report)
-            } else {
-                Ok(lampas_query::constants::constants_text(&report))
-            }
+            Ok(lampas_query::constants::constants_text(&report))
         }
         DynamicApi::Direct3D12 => {
             let data = session.direct3d(capture)?;
@@ -198,11 +152,7 @@ pub(crate) fn dynamic_constants(
                 pdb_dirs,
                 Some(&dynamic),
             )?;
-            if emit_json {
-                json(&report)
-            } else {
-                Ok(lampas_query::constants::constants_text(&report))
-            }
+            Ok(lampas_query::constants::constants_text(&report))
         }
         DynamicApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
@@ -217,11 +167,7 @@ pub(crate) fn dynamic_constants(
                 pdb_dirs,
                 Some(&dynamic),
             )?;
-            if emit_json {
-                json(&report)
-            } else {
-                Ok(lampas_query::constants::constants_text(&report))
-            }
+            Ok(lampas_query::constants::constants_text(&report))
         }
         DynamicApi::Metal => {
             let data = session.metal(capture)?;
@@ -234,11 +180,7 @@ pub(crate) fn dynamic_constants(
                 stage,
                 Some(&dynamic),
             )?;
-            if emit_json {
-                json(&report)
-            } else {
-                Ok(lampas_query::constants::constants_text(&report))
-            }
+            Ok(lampas_query::constants::constants_text(&report))
         }
     }
 }
@@ -255,7 +197,6 @@ pub(crate) fn dynamic_history(
     layer: u32,
     events_limit: usize,
     validate: bool,
-    emit_json: bool,
     session: &mut crate::session::Session,
 ) -> Result<String, Error> {
     match dynamic_api(capture)? {
@@ -264,152 +205,71 @@ pub(crate) fn dynamic_history(
             let index = select_frame(&entry.borrow(), capture, frame)?;
             let mut data = entry.borrow_mut();
             data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
-            let result = if emit_json {
-                lampas_query::adapter::vulkan::history_json(
-                    &mut data,
-                    capture,
-                    index,
-                    x,
-                    y,
-                    resource,
-                    aspect,
-                    mip,
-                    layer,
-                    events_limit,
-                    validate,
-                    true,
-                )?
-            } else {
-                lampas_query::adapter::vulkan::history_text(
-                    &mut data,
-                    capture,
-                    index,
-                    x,
-                    y,
-                    resource,
-                    aspect,
-                    mip,
-                    layer,
-                    events_limit,
-                    validate,
-                    true,
-                )?
-            };
-            if emit_json {
-                crate::finish_probe_json(result.value, result.validation.as_ref())
-            } else {
-                crate::finish_probe(result.value, result.validation.as_ref())
-            }
+            let result = lampas_query::adapter::vulkan::history_text(
+                &mut data,
+                capture,
+                index,
+                x,
+                y,
+                resource,
+                aspect,
+                mip,
+                layer,
+                events_limit,
+                validate,
+                true,
+            )?;
+            crate::finish_probe(result.value, result.validation.as_ref())
         }
         DynamicApi::Direct3D12 => {
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            if emit_json {
-                Ok(lampas_query::adapter::direct3d::history_json_dynamic(
-                    &data,
-                    index,
-                    x,
-                    y,
-                    resource,
-                    aspect,
-                    mip,
-                    layer,
-                    events_limit,
-                    validate,
-                )?)
-            } else {
-                Ok(lampas_query::adapter::direct3d::history_text_dynamic(
-                    &data,
-                    index,
-                    x,
-                    y,
-                    resource,
-                    aspect,
-                    mip,
-                    layer,
-                    events_limit,
-                    validate,
-                )?)
-            }
+            Ok(lampas_query::adapter::direct3d::history_text_dynamic(
+                &data,
+                index,
+                x,
+                y,
+                resource,
+                aspect,
+                mip,
+                layer,
+                events_limit,
+                validate,
+            )?)
         }
         DynamicApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
-            if emit_json {
-                Ok(lampas_query::adapter::direct3d11::history_json_dynamic(
-                    &data,
-                    index,
-                    x,
-                    y,
-                    resource,
-                    aspect,
-                    mip,
-                    layer,
-                    events_limit,
-                    validate,
-                )?)
-            } else {
-                Ok(lampas_query::adapter::direct3d11::history_text_dynamic(
-                    &data,
-                    index,
-                    x,
-                    y,
-                    resource,
-                    aspect,
-                    mip,
-                    layer,
-                    events_limit,
-                    validate,
-                )?)
-            }
+            Ok(lampas_query::adapter::direct3d11::history_text_dynamic(
+                &data,
+                index,
+                x,
+                y,
+                resource,
+                aspect,
+                mip,
+                layer,
+                events_limit,
+                validate,
+            )?)
         }
         DynamicApi::Metal => {
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
-            if emit_json {
-                Ok(lampas_query::adapter::metal::history_json_dynamic(
-                    &data,
-                    index,
-                    x,
-                    y,
-                    resource,
-                    aspect,
-                    mip,
-                    layer,
-                    events_limit,
-                    validate,
-                )?)
-            } else {
-                Ok(lampas_query::adapter::metal::history_text_dynamic(
-                    &data,
-                    index,
-                    x,
-                    y,
-                    resource,
-                    aspect,
-                    mip,
-                    layer,
-                    events_limit,
-                    validate,
-                )?)
-            }
+            Ok(lampas_query::adapter::metal::history_text_dynamic(
+                &data,
+                index,
+                x,
+                y,
+                resource,
+                aspect,
+                mip,
+                layer,
+                events_limit,
+                validate,
+            )?)
         }
     }
-}
-
-pub(crate) fn usage_view(
-    capture: &Path,
-    frame: Option<u32>,
-    resource: u32,
-    session: &mut crate::session::Session,
-) -> Result<Usage, Error> {
-    let (_, _, query) = query_frame(capture, frame, session)?;
-    lampas_query::usage(&query, lampas_core::ObjectId::from_raw(resource)).map_err(|_| {
-        Error::MissingResource {
-            path: capture.to_path_buf(),
-            resource,
-        }
-    })
 }
 
 pub(crate) fn flow_view(

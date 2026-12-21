@@ -257,26 +257,6 @@ fn dense_geometry_capture_replay_query_and_json_hardware() {
         "report misses dense geometry:\n{report}"
     );
 
-    let json = run_ok(
-        &registry,
-        &[
-            "acceleration",
-            &capture_arg,
-            "--frame",
-            &frame_arg,
-            "--json",
-        ],
-        "dense geometry json",
-    );
-    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-    let geometry = &parsed["structures"][0]["geometry"][0];
-    assert_eq!(geometry["kind"], "dense-geometry-format-triangles");
-    assert_eq!(geometry["primitives"], 4);
-    assert_eq!(geometry["num_vertices"], 8);
-    assert_eq!(geometry["data_size"], 256);
-    assert_eq!(geometry["format"], "DGF1");
-    assert_eq!(geometry["decoded"], 4);
-
     let obj = directory.path().join("densegeometry.obj");
     let obj_arg = obj.to_string_lossy().into_owned();
     run_ok(

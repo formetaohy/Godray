@@ -55,13 +55,7 @@ struct Release {
     version: Version,
 }
 
-pub struct UpdateReport {
-    pub current: String,
-    pub latest: String,
-    pub updated: bool,
-}
-
-pub fn run() -> Result<UpdateReport, Error> {
+pub fn run() -> Result<String, Error> {
     let current =
         Version::parse(env!("CARGO_PKG_VERSION")).expect("package version must be semantic");
     let platform = platform()?;
@@ -80,11 +74,7 @@ pub fn run() -> Result<UpdateReport, Error> {
         .build();
     let release = latest_release(&agent)?;
     if release.version <= current {
-        return Ok(UpdateReport {
-            current: current.to_string(),
-            latest: release.version.to_string(),
-            updated: false,
-        });
+        return Ok(format!("lampas {current} is up to date\n"));
     }
     let archive_name = format!("lampas-{}-{platform}.tar.gz", release.version);
     let base = format!("{RELEASE_DOWNLOAD}/{}", release.tag);
@@ -99,11 +89,7 @@ pub fn run() -> Result<UpdateReport, Error> {
     fs::create_dir(&staging)?;
     extract(&archive, &staging, &files)?;
     replace_installation(&install_dir, &staging, &files)?;
-    Ok(UpdateReport {
-        current: current.to_string(),
-        latest: release.version.to_string(),
-        updated: true,
-    })
+    Ok(format!("updated lampas {current} -> {}\n", release.version))
 }
 
 fn platform() -> Result<&'static str, Error> {

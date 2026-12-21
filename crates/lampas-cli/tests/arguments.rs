@@ -32,9 +32,9 @@ fn accepts_shader_pdb_search_directories() {
 }
 
 #[test]
-fn accepts_view_commands_and_json_output() {
-    accepted(&["lampas", "events", "capture.lcap", "--draws", "--json"]);
-    accepted(&["lampas", "events", "capture.lcap", "--json", "--limit", "3"]);
+fn accepts_view_commands() {
+    accepted(&["lampas", "events", "capture.lcap", "--draws"]);
+    accepted(&["lampas", "events", "capture.lcap", "--limit", "3"]);
     accepted(&[
         "lampas",
         "events",
@@ -55,7 +55,6 @@ fn accepts_view_commands_and_json_output() {
         "2",
         "--to",
         "8",
-        "--json",
     ]);
     accepted(&[
         "lampas",
@@ -71,36 +70,21 @@ fn accepts_view_commands_and_json_output() {
         "transition",
         "--layout",
         "RENDER_TARGET",
-        "--json",
     ]);
-    accepted(&["lampas", "--json", "summary", "capture.lcap"]);
-    accepted(&["lampas", "summary", "capture.lcap", "--json"]);
-    accepted(&[
-        "lampas",
-        "content",
-        "capture.lcap",
-        "--out",
-        "x.png",
-        "--json",
-    ]);
-    accepted(&[
-        "lampas",
-        "minimize",
-        "capture.lcap",
-        "--out",
-        "small.lcap",
-        "--json",
-    ]);
+    accepted(&["lampas", "summary", "capture.lcap"]);
+    accepted(&["lampas", "summary", "capture.lcap"]);
+    accepted(&["lampas", "content", "capture.lcap", "--out", "x.png"]);
+    accepted(&["lampas", "minimize", "capture.lcap", "--out", "small.lcap"]);
     accepted(&["lampas", "frames", "capture.lcap"]);
-    accepted(&["lampas", "frames", "capture.lcap", "--json"]);
+    accepted(&["lampas", "frames", "capture.lcap"]);
     accepted(&["lampas", "passes", "capture.lcap", "--frame", "2"]);
-    accepted(&["lampas", "passes", "capture.lcap", "--json"]);
+    accepted(&["lampas", "passes", "capture.lcap"]);
     accepted(&["lampas", "passes", "capture.lcap", "--deps"]);
-    accepted(&["lampas", "passes", "capture.lcap", "--deps", "--json"]);
+    accepted(&["lampas", "passes", "capture.lcap", "--deps"]);
     accepted(&["lampas", "passes", "capture.lcap", "--dot"]);
     accepted(&["lampas", "unused", "capture.lcap", "--frame", "2"]);
-    accepted(&["lampas", "unused", "capture.lcap", "--json"]);
-    rejected(&["lampas", "passes", "capture.lcap", "--dot", "--json"]);
+    accepted(&["lampas", "unused", "capture.lcap"]);
+    rejected(&["lampas", "passes", "capture.lcap", "--dot", "--deps"]);
     accepted(&[
         "lampas",
         "buffer",
@@ -135,7 +119,6 @@ fn accepts_view_commands_and_json_output() {
         "--event",
         "3",
         "--validate",
-        "--json",
     ]);
     accepted(&[
         "lampas",
@@ -193,18 +176,6 @@ fn rejects_buffer_view_conflicting_or_incomplete_options() {
         "--page-size",
         "8",
     ]);
-    rejected(&[
-        "lampas",
-        "buffer",
-        "capture.lcap",
-        "--resource",
-        "1",
-        "--format",
-        "f32",
-        "--json",
-        "--out",
-        "rows.json",
-    ]);
 }
 
 fn rejected(argument: &[&str]) -> clap::Error {
@@ -237,7 +208,6 @@ fn accepts_each_command_with_key_option_combinations() {
             "warning",
             "--fail-on",
             "error",
-            "--json",
         ],
         &["lampas", "texel", "capture.lcap", "--x", "1", "--y", "2"],
         &[
@@ -266,7 +236,6 @@ fn accepts_each_command_with_key_option_combinations() {
             "--slice",
             "4",
             "--validate",
-            "--json",
         ],
         &[
             "lampas",
@@ -278,7 +247,6 @@ fn accepts_each_command_with_key_option_combinations() {
             "validation",
             "--event",
             "3",
-            "--json",
         ],
         &["lampas", "launch", "--validate", "app.exe"],
         &[
@@ -346,7 +314,6 @@ fn accepts_each_command_with_key_option_combinations() {
             "--category",
             "state,binding",
             "--fail-on-difference",
-            "--json",
         ],
         &[
             "lampas",
@@ -359,25 +326,10 @@ fn accepts_each_command_with_key_option_combinations() {
         ],
         &["lampas", "usage", "capture.lcap", "4"],
         &["lampas", "flow", "capture.lcap", "9"],
-        &[
-            "lampas",
-            "flow",
-            "capture.lcap",
-            "9",
-            "--depth",
-            "3",
-            "--json",
-        ],
+        &["lampas", "flow", "capture.lcap", "9", "--depth", "3"],
         &["lampas", "flow", "capture.lcap", "9", "--frame", "2"],
         &["lampas", "flow", "capture.lcap", "--resource", "7"],
-        &[
-            "lampas",
-            "flow",
-            "capture.lcap",
-            "--resource",
-            "7",
-            "--json",
-        ],
+        &["lampas", "flow", "capture.lcap", "--resource", "7"],
         &[
             "lampas",
             "content",
@@ -423,7 +375,6 @@ fn accepts_each_command_with_key_option_combinations() {
             "4",
             "--frame",
             "2",
-            "--json",
         ],
         &[
             "lampas",
@@ -927,6 +878,8 @@ fn rejects_missing_extra_invalid_and_conflicting_arguments() {
     let rejected_plain: &[&[&str]] = &[
         &["lampas"],
         &["lampas", "bogus"],
+        &["lampas", "--json", "summary", "capture.lcap"],
+        &["lampas", "summary", "capture.lcap", "--json"],
         &["lampas", "--frame", "2", "summary", "capture.lcap"],
         &["lampas", "layer", "--frame", "2"],
         &["lampas", "summary"],

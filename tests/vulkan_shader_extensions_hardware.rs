@@ -297,39 +297,33 @@ fn vulkan_shader_extensions_reflect_and_trace_hardware() {
     run_ok(&registry, &["validate", &capture_arg], "capture validation");
     let reflection = run_ok(
         &registry,
-        &["reflection", &capture_arg, "--json"],
+        &["reflection", &capture_arg],
         "shader extension reflection",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&reflection).unwrap();
-    let shader = parsed["shaders"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|shader| {
-            shader["features"]
-                .as_array()
-                .is_some_and(|features| !features.is_empty())
+    let feature_label = reflection
+        .lines()
+        .find_map(|line| {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            (tokens.first() == Some(&"feature") && tokens.get(2) == Some(&"name=SplitBarrierEXT"))
+                .then(|| tokens.get(1).map(|label| (*label).to_owned()))
+                .flatten()
         })
-        .unwrap_or_else(|| panic!("capture holds no extension shader:\n{reflection}"));
-    let features: Vec<String> = shader["features"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|feature| feature.as_str().unwrap().to_owned())
-        .collect();
+        .unwrap_or_else(|| panic!("capture holds no SplitBarrierEXT feature:\n{reflection}"));
     assert!(
-        features.contains(&"SplitBarrierEXT".to_owned()),
+        reflection.lines().any(|line| {
+            line.starts_with(&format!("feature {feature_label} "))
+                && line.contains("name=ConstantDataKHR")
+        }),
         "{reflection}"
     );
     assert!(
-        features.contains(&"ConstantDataKHR".to_owned()),
-        "{reflection}"
+        reflection.lines().any(|line| {
+            line.starts_with(&format!("constantData {feature_label} "))
+                && line.contains("utf8=1")
+                && line.contains("text=hello")
+        }),
+        "capture holds no UTF-8 constant data:\n{reflection}"
     );
-    let constant = shader["constant_data"]
-        .as_array()
-        .and_then(|entries| entries.iter().find(|entry| entry["utf8"] == true))
-        .unwrap_or_else(|| panic!("capture holds no UTF-8 constant data:\n{reflection}"));
-    assert_eq!(constant["text"], "hello");
 
     let replay = run_ok(
         &registry,
@@ -347,7 +341,9 @@ fn vulkan_shader_extensions_reflect_and_trace_hardware() {
         .find(|event| event.kind == lampas_frame::EventKind::Dispatch)
         .map(|event| event.id.raw())
         .expect("capture holds the compute dispatch");
-    let trace_json = run_ok(
+    let trace_path = registry.join("split-barrier-trace.json");
+    let trace_arg = trace_path.to_string_lossy().into_owned();
+    let trace_note = run_ok(
         &registry,
         &[
             "trace",
@@ -361,10 +357,13 @@ fn vulkan_shader_extensions_reflect_and_trace_hardware() {
             "0",
             "0",
             "0",
-            "--json",
+            "--out",
+            &trace_arg,
         ],
-        "split barrier workgroup trace",
+        "split barrier workgroup trace export",
     );
+    assert!(trace_note.contains("wrote "), "{trace_note}");
+    let trace_json = std::fs::read_to_string(&trace_path).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&trace_json).unwrap();
     assert_eq!(parsed["simulation"]["consistent"], true, "{trace_json}");
     let invocations: Vec<u64> = parsed["simulation"]["invocations"]
@@ -705,27 +704,19 @@ fn vulkan_spirv_types_and_extensions_reflect_trace_and_replay_hardware() {
     run_ok(&registry, &["validate", &capture_arg], "capture validation");
     let reflection = run_ok(
         &registry,
-        &["reflection", &capture_arg, "--json"],
+        &["reflection", &capture_arg],
         "SPIR-V types reflection",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&reflection).unwrap();
-    let shader = parsed["shaders"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|shader| {
-            shader["features"]
-                .as_array()
-                .is_some_and(|features| !features.is_empty())
+    let feature_labels: Vec<String> = reflection
+        .lines()
+        .filter_map(|line| {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            (tokens.first() == Some(&"feature"))
+                .then(|| tokens.get(1).map(|label| (*label).to_owned()))
+                .flatten()
         })
-        .unwrap_or_else(|| panic!("capture holds no typed shader:\n{reflection}"));
-    let features: Vec<String> = shader["features"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|feature| feature.as_str().unwrap().to_owned())
         .collect();
-    for feature in [
+    let features = [
         "BFloat16TypeKHR",
         "Float8EXT",
         "Float4EXT",
@@ -737,14 +728,8 @@ fn vulkan_spirv_types_and_extensions_reflect_trace_and_replay_hardware() {
         "FMAKHR",
         "Shader64BitIndexingEXT",
         "RawAccessChainsNV",
-    ] {
-        assert!(
-            features.iter().any(|candidate| candidate == feature),
-            "missing feature {feature} in {features:?}"
-        );
-    }
-    let types = shader["types"].as_array().unwrap();
-    for component in [
+    ];
+    let components = [
         "bfloat16",
         "float8_e4m3",
         "float8_e5m2",
@@ -753,12 +738,25 @@ fn vulkan_spirv_types_and_extensions_reflect_trace_and_replay_hardware() {
         "float4_e2m1",
         "float8_e8m0",
         "mxint8",
-    ] {
-        assert!(
-            types.iter().any(|ty| ty["component"] == component),
-            "missing scalar type {component} in {types:?}"
-        );
-    }
+    ];
+    let typed_label = feature_labels
+        .iter()
+        .find(|label| {
+            features.iter().all(|feature| {
+                reflection.lines().any(|line| {
+                    line.starts_with(&format!("feature {label} "))
+                        && line.contains(&format!("name={feature}"))
+                })
+            }) && components.iter().all(|component| {
+                reflection.lines().any(|line| {
+                    line.starts_with(&format!("type {label} "))
+                        && line.contains(&format!("component={component}"))
+                })
+            })
+        })
+        .unwrap_or_else(|| panic!("capture holds no typed shader:\n{reflection}"));
+    assert!(!typed_label.is_empty());
+
     let replay = run_ok(&registry, &["replay", &capture_arg], "SPIR-V types replay");
     assert!(replay.contains("compare identical"), "{replay}");
     let capture = lampas_frame::Capture::load_verified(&capture_path).unwrap();
@@ -770,7 +768,9 @@ fn vulkan_spirv_types_and_extensions_reflect_trace_and_replay_hardware() {
         .find(|event| event.kind == lampas_frame::EventKind::Dispatch)
         .map(|event| event.id.raw())
         .expect("capture holds the compute dispatch");
-    let trace = run_ok(
+    let trace_path = registry.join("types-trace.json");
+    let trace_arg = trace_path.to_string_lossy().into_owned();
+    let trace_note = run_ok(
         &registry,
         &[
             "trace",
@@ -784,10 +784,13 @@ fn vulkan_spirv_types_and_extensions_reflect_trace_and_replay_hardware() {
             "0",
             "0",
             "0",
-            "--json",
+            "--out",
+            &trace_arg,
         ],
-        "SPIR-V types trace",
+        "SPIR-V types trace export",
     );
+    assert!(trace_note.contains("wrote "), "{trace_note}");
+    let trace = std::fs::read_to_string(&trace_path).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&trace).unwrap();
     assert!(
         parsed["records"]

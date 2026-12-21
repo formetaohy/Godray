@@ -475,44 +475,26 @@ fn shader_object_graphics_geometry_and_linked_debug_hardware() {
             && geometry_text.contains("stage vertex inputs=")
             && geometry_text.contains("stageColumn vertex output name=gl_Position format=float4 builtin=Position components=4")
             && geometry_text.contains("stageColumn vertex input name=inPosition location=0 format=float4 components=4")
-            && geometry_text.contains("validate active messages=0"),
+            && geometry_text.contains("stageColumn vertex output name=gl_Position format=float4 builtin=Position components=4")
+            && geometry_text.contains("validate active messages=0")
+            && geometry_text.contains(&format!("event {main} draw ")),
         "shader object geometry decode failed:\n{geometry_text}"
     );
-    let geometry_json = run_ok(
-        &registry,
-        &[
-            "geometry",
-            &capture_arg,
-            &main_arg,
-            "--frame",
-            &frame_arg,
-            "--validate",
-            "--json",
-        ],
-        "shader object geometry json",
-    );
-    let parsed: serde_json::Value = serde_json::from_str(&geometry_json).unwrap();
-    assert_eq!(parsed["event"], main);
+    let geometry_row_count = geometry_text
+        .lines()
+        .skip_while(|line| !line.starts_with("index vertex"))
+        .skip(1)
+        .take_while(|line| !line.starts_with("stage"))
+        .filter(|line| {
+            line.split_whitespace()
+                .next()
+                .is_some_and(|token| token == "-" || token.parse::<u32>().is_ok())
+        })
+        .count();
     assert_eq!(
-        parsed["draw"]["columns"][0]["format"],
-        "VK_FORMAT_R32G32B32A32_SFLOAT"
+        geometry_row_count, 3,
+        "shader object geometry rows:\n{geometry_text}"
     );
-    assert_eq!(parsed["draw"]["rows"].as_array().unwrap().len(), 3);
-    assert_eq!(parsed["draw"]["rows"][0]["values"][0][0], -1.0);
-    assert!(
-        parsed["stages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|stage| stage["stage"] == "vertex"
-                && stage["outputs"].as_array().unwrap().iter().any(|column| {
-                    column["name"] == "gl_Position"
-                        && column["builtin"] == "Position"
-                        && column["format"] == "float4"
-                })),
-        "geometry stages missing vertex output columns: {geometry_json}"
-    );
-    assert_eq!(parsed["validation"]["errors"], 0);
     let main_obj = directory.path().join("main.obj");
     let main_export = run_ok(
         &registry,
@@ -532,33 +514,13 @@ fn shader_object_graphics_geometry_and_linked_debug_hardware() {
     let main_obj_text = std::fs::read_to_string(&main_obj).unwrap();
     assert!(
         main_export.contains("vertices=3 primitives=1")
+            && main_export.contains("instance=0")
+            && main_export.contains("stage vertex inputs=")
             && main_export.contains("validate active messages=0")
             && main_obj_text.contains("v -1 -1 0")
             && main_obj_text.contains("f 1 2 3"),
         "linked shader object vertex export failed:\n{main_export}\n{main_obj_text}"
     );
-    let main_export_json = run_ok(
-        &registry,
-        &[
-            "geometry",
-            &capture_arg,
-            &main_arg,
-            "--frame",
-            &frame_arg,
-            "--out",
-            &main_obj.to_string_lossy(),
-            "--force",
-            "--validate",
-            "--json",
-        ],
-        "shader object vertex export json",
-    );
-    let parsed: serde_json::Value = serde_json::from_str(&main_export_json).unwrap();
-    assert_eq!(parsed["export"]["vertices"], 3);
-    assert_eq!(parsed["export"]["primitives"], 1);
-    assert_eq!(parsed["export"]["stage"], "vertex");
-    assert_eq!(parsed["export"]["instance"], 0);
-    assert_eq!(parsed["validation"]["errors"], 0);
 
     let tess_arg = tess.to_string();
     let tess_obj = directory.path().join("tess.obj");
@@ -628,20 +590,12 @@ fn shader_object_graphics_geometry_and_linked_debug_hardware() {
             &stage_obj.to_string_lossy(),
             "--force",
             "--validate",
-            "--json",
         ],
         "shader object tessellation control stage export",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&tess_stage_export).unwrap();
-    assert_eq!(parsed["export"]["stage"], "tessellation-control");
-    assert_eq!(parsed["export"]["patches"], 1);
-    assert_eq!(parsed["export"]["control_points"], 4);
     assert!(
-        parsed["stages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|stage| stage["stage"] == "tessellation-control"),
+        tess_stage_export.contains("patches=1 controlPoints=4")
+            && tess_stage_export.contains("stage tessellation-control inputs="),
         "{tess_stage_export}"
     );
     let tess_stage_export = run_ok(
@@ -658,13 +612,14 @@ fn shader_object_graphics_geometry_and_linked_debug_hardware() {
             &stage_obj.to_string_lossy(),
             "--force",
             "--validate",
-            "--json",
         ],
         "shader object tessellation evaluation stage export",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&tess_stage_export).unwrap();
-    assert_eq!(parsed["export"]["stage"], "tessellation-evaluation");
-    assert_eq!(parsed["export"]["patches"], 1);
+    assert!(
+        tess_stage_export.contains("patches=1 ")
+            && tess_stage_export.contains("stage tessellation-evaluation inputs="),
+        "{tess_stage_export}"
+    );
     let tess_stage_export = run_ok(
         &registry,
         &[
@@ -679,23 +634,13 @@ fn shader_object_graphics_geometry_and_linked_debug_hardware() {
             &stage_obj.to_string_lossy(),
             "--force",
             "--validate",
-            "--json",
         ],
         "shader object tessellation vertex stage export",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&tess_stage_export).unwrap();
-    assert_eq!(parsed["export"]["stage"], "vertex");
     assert!(
-        parsed["stages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|stage| stage["stage"] == "vertex"
-                && stage["outputs"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|column| { column["name"] == "gl_Position" })),
+        tess_stage_export.contains("instance=0")
+            && tess_stage_export.contains("stage vertex inputs=")
+            && tess_stage_export.contains("stageColumn vertex output name=gl_Position"),
         "{tess_stage_export}"
     );
 
@@ -742,13 +687,20 @@ fn shader_object_graphics_geometry_and_linked_debug_hardware() {
             &stage_obj.to_string_lossy(),
             "--force",
             "--validate",
-            "--json",
         ],
         "shader object geometry vertex stage export",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&geometry_stage_export).unwrap();
-    assert_eq!(parsed["export"]["stage"], "vertex");
-    assert!(parsed["export"]["vertices"].as_u64().unwrap() > 0);
+    let exported_vertices = geometry_stage_export
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("vertices="))
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            panic!("geometry stage export lacks vertex count:\n{geometry_stage_export}")
+        });
+    assert!(
+        exported_vertices > 0 && geometry_stage_export.contains("stage vertex inputs="),
+        "{geometry_stage_export}"
+    );
     let unsupported_stage = lampas(
         &registry,
         &[
@@ -832,13 +784,14 @@ fn shader_object_graphics_geometry_and_linked_debug_hardware() {
             &stage_obj.to_string_lossy(),
             "--force",
             "--validate",
-            "--json",
         ],
         "shader object mesh stage export",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&mesh_stage_export).unwrap();
-    assert_eq!(parsed["export"]["stage"], "mesh");
-    assert_eq!(parsed["export"]["meshlets"], 2);
+    assert!(
+        mesh_stage_export.contains("meshlets=2")
+            && mesh_stage_export.contains("stage mesh inputs="),
+        "{mesh_stage_export}"
+    );
 
     let replacement = directory.path().join("vertex.spv");
     std::fs::write(&replacement, &vertex.code).unwrap();

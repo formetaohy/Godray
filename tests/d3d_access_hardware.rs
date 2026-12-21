@@ -180,11 +180,12 @@ fn dynamic_shader_access_traces_descriptor_arrays_hardware() {
     }
     drop(target);
     run_ok(&registry, &["validate", &capture_arg], "capture validation");
-    let memory = run_ok(&registry, &["memory", &capture_arg, "--json"], "memory");
-    let memory: serde_json::Value = serde_json::from_str(&memory).unwrap();
+    let memory = run_ok(&registry, &["memory", &capture_arg], "memory");
+    let memory_header = memory.lines().next().unwrap_or_default();
     assert!(
-        memory["totals"]["resources"].as_u64().unwrap() > 0
-            && memory["totals"]["bytes"].as_u64().unwrap() > 0,
+        memory_header.starts_with("memory frame=")
+            && !memory_header.contains("resources=0 ")
+            && !memory_header.contains("bytes=0B"),
         "memory misses captured resources:\n{memory}"
     );
     let capture =
@@ -328,16 +329,13 @@ fn dynamic_shader_access_traces_descriptor_arrays_hardware() {
                 "--frame",
                 &frame.to_string(),
                 "--dynamic",
-                "--json",
             ],
             "dynamic heap usage",
         );
-        let parsed: serde_json::Value = serde_json::from_str(&usage).unwrap();
-        let rows = parsed["rows"].as_array().unwrap();
         assert!(
-            rows.iter().any(|row| {
-                row["event"].as_u64() == Some(u64::from(heap_event)) && row["access"] == "write"
-            }),
+            usage
+                .lines()
+                .any(|line| line.starts_with(&format!("{heap_event} write "))),
             "ResourceDescriptorHeap index {index} did not map to heap-target-{index}:\n{usage}"
         );
     }
@@ -350,17 +348,13 @@ fn dynamic_shader_access_traces_descriptor_arrays_hardware() {
             "--frame",
             &frame.to_string(),
             "--dynamic",
-            "--json",
         ],
         "unused dynamic heap usage",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&unused_usage).unwrap();
     assert!(
-        !parsed["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["event"].as_u64() == Some(u64::from(heap_event))),
+        !unused_usage
+            .lines()
+            .any(|line| line.starts_with(&format!("{heap_event} "))),
         "unexecuted ResourceDescriptorHeap index 3 must stay unused:\n{unused_usage}"
     );
     let static_heap_usage = run_ok(
@@ -371,18 +365,13 @@ fn dynamic_shader_access_traces_descriptor_arrays_hardware() {
             &heap_targets[0].raw().to_string(),
             "--frame",
             &frame.to_string(),
-            "--json",
         ],
         "static heap usage",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&static_heap_usage).unwrap();
     assert!(
-        parsed["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["event"].as_u64() == Some(u64::from(heap_event))
-                && row["access"] == "write"),
+        static_heap_usage
+            .lines()
+            .any(|line| line.starts_with(&format!("{heap_event} write "))),
         "static usage misses the ResourceDescriptorHeap write to heap-target-0:\n{static_heap_usage}"
     );
     let heap_reflection = run_ok(&registry, &["reflection", &capture_arg], "heap reflection");
@@ -447,28 +436,6 @@ fn dynamic_shader_access_traces_descriptor_arrays_hardware() {
                 .any(|line| line.starts_with(&format!("{second_event} read"))),
         "static usage should keep the conservative descriptor array edge:\n{usage_static}"
     );
-    let usage_json = run_ok(
-        &registry,
-        &[
-            "usage",
-            &capture_arg,
-            &input1.raw().to_string(),
-            "--frame",
-            &frame_arg,
-            "--dynamic",
-            "--json",
-        ],
-        "dynamic usage json",
-    );
-    let parsed: serde_json::Value = serde_json::from_str(&usage_json).unwrap();
-    let rows = parsed["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 1, "{usage_json}");
-    assert_eq!(rows[0]["event"], second_event);
-    assert_eq!(rows[0]["elements"][0]["set"], 0);
-    assert_eq!(rows[0]["elements"][0]["binding"], 0);
-    assert_eq!(rows[0]["elements"][0]["element"], 1);
-    assert_eq!(rows[0]["elements"][0]["access"], "read");
-
     let params_usage = run_ok(
         &registry,
         &[
@@ -500,47 +467,42 @@ fn dynamic_shader_access_traces_descriptor_arrays_hardware() {
             "--frame",
             &frame_arg,
             "--dynamic",
-            "--json",
         ],
         "dynamic constants",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&constants).unwrap();
-    let bindings = parsed["bindings"].as_array().unwrap();
-    let params_row = |name: &str| {
-        bindings
-            .iter()
-            .find(|binding| binding["stage"] == "compute" && binding["name"] == name)
+    let constant_line = |name: &str| {
+        constants
+            .lines()
+            .find(|line| {
+                line.starts_with("constant ")
+                    && line.contains("stage=compute")
+                    && line.contains(&format!("name={name}"))
+            })
             .unwrap_or_else(|| panic!("dynamic constants miss {name}:\n{constants}"))
     };
-    assert_eq!(
-        params_row("params[0]")["resource"].as_u64(),
-        Some(u64::from(params0.raw())),
-        "{constants}"
-    );
-    assert_eq!(params_row("params[0]")["access"], "unused", "{constants}");
-    assert_eq!(
-        params_row("params[1]")["resource"].as_u64(),
-        Some(u64::from(params1.raw())),
-        "{constants}"
-    );
-    assert_eq!(params_row("params[1]")["access"], "read", "{constants}");
-    let elements = parsed["elements"].as_array().unwrap();
+    let params0_line = constant_line("params[0]");
     assert!(
-        elements.iter().any(|element| {
-            element["stage"] == "compute"
-                && element["set"] == 0
-                && element["binding"] == 0
-                && element["element"] == 1
-                && element["access"] == "read"
-        }),
+        params0_line.contains(&format!("resource={}", params0.raw())),
+        "{constants}"
+    );
+    assert!(params0_line.contains("access=unused"), "{constants}");
+    let params1_line = constant_line("params[1]");
+    assert!(
+        params1_line.contains(&format!("resource={}", params1.raw())),
+        "{constants}"
+    );
+    assert!(params1_line.contains("access=read"), "{constants}");
+    assert!(
+        constants
+            .lines()
+            .any(|line| { line == "element stage=compute set=0 binding=0 element=1 access=read" }),
         "dynamic constants miss the executed element:\n{constants}"
     );
     assert!(
-        !elements.iter().any(|element| {
-            element["stage"] == "compute"
-                && element["set"] == 0
-                && element["binding"] == 0
-                && element["element"] == 0
+        !constants.lines().any(|line| {
+            line.starts_with("element ")
+                && line.contains("stage=compute")
+                && line.contains("set=0 binding=0 element=0 ")
         }),
         "dynamic constants kept the unexecuted element:\n{constants}"
     );
@@ -594,24 +556,25 @@ fn dynamic_shader_access_traces_descriptor_arrays_hardware() {
             &shader_label,
             "--binding",
             "output",
-            "--json",
         ],
         "structured buffer rows",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&rows).unwrap();
-    assert_eq!(parsed["layout"], "uint");
-    assert_eq!(parsed["stride"], 4);
-    assert_eq!(parsed["selected"], 4);
-    assert_eq!(
-        parsed["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| row["values"].as_u64().unwrap() as u32)
-            .collect::<Vec<_>>(),
-        expected,
-        "{rows}"
-    );
+    let rows_header = rows.lines().next().unwrap_or_default();
+    assert!(rows_header.contains("layout=uint"), "{rows}");
+    assert!(rows_header.contains("stride=4"), "{rows}");
+    assert!(rows_header.contains("selected=4"), "{rows}");
+    let parsed_rows: Vec<u32> = rows
+        .lines()
+        .skip_while(|line| !line.starts_with("columns "))
+        .skip(1)
+        .map(|line| {
+            line.split_whitespace()
+                .next_back()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or_else(|| panic!("unparseable buffer row {line:?}:\n{rows}"))
+        })
+        .collect();
+    assert_eq!(parsed_rows, expected, "{rows}");
     let paged = run_ok(
         &registry,
         &[
@@ -631,18 +594,27 @@ fn dynamic_shader_access_traces_descriptor_arrays_hardware() {
             "0",
             "--page-size",
             "2",
-            "--json",
         ],
         "structured buffer paging",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&paged).unwrap();
-    assert_eq!(parsed["page"], 0);
-    assert_eq!(parsed["shown"], 2);
-    assert_eq!(parsed["rows"][1]["index"], 1);
-    assert_eq!(
-        parsed["rows"][1]["values"].as_u64().unwrap() as u32,
-        expected[1]
-    );
+    let paged_header = paged.lines().next().unwrap_or_default();
+    assert!(paged_header.contains("page=0"), "{paged}");
+    assert!(paged_header.contains("shown=2"), "{paged}");
+    let paged_rows: Vec<(u32, u32)> = paged
+        .lines()
+        .skip_while(|line| !line.starts_with("columns "))
+        .skip(1)
+        .map(|line| {
+            let mut tokens = line.split_whitespace();
+            (
+                tokens.next().unwrap().parse().unwrap(),
+                tokens.next_back().unwrap().parse().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(paged_rows.len(), 2, "{paged}");
+    assert_eq!(paged_rows[1].0, 1, "{paged}");
+    assert_eq!(paged_rows[1].1, expected[1], "{paged}");
     let csv_path = registry.join("structured.csv");
     let csv_arg = csv_path.to_string_lossy().into_owned();
     run_ok(
@@ -686,7 +658,6 @@ fn dynamic_shader_access_traces_descriptor_arrays_hardware() {
             &shader_label,
             "--binding",
             "output",
-            "--json",
         ],
         "structured buffer event content",
     );
@@ -703,18 +674,22 @@ fn dynamic_shader_access_traces_descriptor_arrays_hardware() {
             "--frame",
             &frame_arg,
             "--dynamic",
-            "--json",
         ],
         "dynamic history",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&history_dynamic).unwrap();
-    let writers = parsed["writers"].as_array().unwrap();
-    assert_eq!(writers.len(), 1, "{history_dynamic}");
-    assert_eq!(writers[0]["event"], first_event, "{history_dynamic}");
-    assert_eq!(writers[0]["elements"][0]["set"], 0);
-    assert_eq!(writers[0]["elements"][0]["binding"], 1);
-    assert_eq!(writers[0]["elements"][0]["element"], 0);
-    assert_eq!(writers[0]["elements"][0]["access"], "write");
+    assert!(
+        history_dynamic
+            .lines()
+            .any(|line| line.starts_with("mip=") && line.contains("writers=1")),
+        "dynamic history misses its single writer:\n{history_dynamic}"
+    );
+    assert!(
+        history_dynamic.lines().any(|line| {
+            line.starts_with(&format!("event {first_event} "))
+                && line.contains("elements=compute:0:1:0=write")
+        }),
+        "dynamic history misses the executed writer:\n{history_dynamic}"
+    );
     let history_static = run_ok(
         &registry,
         &[
@@ -726,15 +701,14 @@ fn dynamic_shader_access_traces_descriptor_arrays_hardware() {
             &target0.raw().to_string(),
             "--frame",
             &frame_arg,
-            "--json",
         ],
         "static history",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&history_static).unwrap();
-    assert_eq!(
-        parsed["writers"].as_array().unwrap().len(),
-        2,
-        "static history keeps both conservative descriptor array writers: {history_static}"
+    assert!(
+        history_static
+            .lines()
+            .any(|line| line.starts_with("mip=") && line.contains("writers=2")),
+        "static history keeps both conservative descriptor array writers:\n{history_static}"
     );
 
     let flow = run_ok(
@@ -746,18 +720,25 @@ fn dynamic_shader_access_traces_descriptor_arrays_hardware() {
             "--frame",
             &frame_arg,
             "--dynamic",
-            "--json",
         ],
         "dynamic flow",
     );
-    let parsed: serde_json::Value = serde_json::from_str(&flow).unwrap();
-    assert_eq!(parsed["event"], second_event, "{flow}");
     assert!(
-        !parsed["downstream"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|edge| edge["resource"].as_u64() == Some(u64::from(target0.raw()))),
-        "dynamic flow kept the resource only written by the earlier dispatch:\n{flow}"
+        flow.lines()
+            .any(|line| line.starts_with(&format!("flow frame={frame} event={second_event} "))),
+        "{flow}"
     );
+    let mut downstream = false;
+    for line in flow.lines() {
+        if line.starts_with("upstream ") {
+            downstream = false;
+        } else if line.starts_with("downstream ") {
+            downstream = true;
+        } else if downstream
+            && line.starts_with("edge ")
+            && line.contains(&format!("resource={} ", target0.raw()))
+        {
+            panic!("dynamic flow kept the resource only written by the earlier dispatch:\n{flow}");
+        }
+    }
 }

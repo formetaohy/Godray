@@ -213,17 +213,4 @@ fn direct3d12_linalg_capture_reflection_hardware() {
         rendered.contains("kind=linearAlgebraMatrix component=f32 componentBits=32"),
         "{rendered}"
     );
-    let output = lampas(&registry, &["reflection", &capture_arg, "--json"]);
-    let rendered = text(&output.stdout);
-    assert!(output.status.success(), "{rendered}");
-    let json: serde_json::Value = serde_json::from_str(&rendered).unwrap();
-    assert!(json["shaders"].as_array().unwrap().iter().any(|shader| {
-        shader["types"].as_array().is_some_and(|types| {
-            types.iter().any(|ty| {
-                ty["kind"] == "linearAlgebraMatrix"
-                    && ty["component_bits"] == 32
-                    && ty["bytes"] == 1024
-            })
-        })
-    }));
 }

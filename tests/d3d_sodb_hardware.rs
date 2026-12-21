@@ -427,6 +427,8 @@ fn state_object_database_capture_report_replay_and_cleanup_hardware() {
     );
     assert!(
         databases_text.contains("databases 1")
+            && databases_text.contains(&format!("database {} ", database_id.raw()))
+            && databases_text.contains("operations=13")
             && databases_text.contains("database-capture enabled=1")
             && databases_text.contains("kind=store-pipeline key=compute-pso")
             && databases_text.contains("kind=store-pipeline-groups")
@@ -437,22 +439,6 @@ fn state_object_database_capture_report_replay_and_cleanup_hardware() {
             && databases_text.contains("kind=checkpoint"),
         "databases report omits captured operations:\n{databases_text}"
     );
-    let databases = lampas(&registry, &runtime, &["databases", &capture_arg, "--json"]);
-    assert!(
-        databases.status.success(),
-        "databases --json failed:\nstdout:{}\nstderr:{}",
-        text(&databases.stdout),
-        text(&databases.stderr)
-    );
-    let json: serde_json::Value = serde_json::from_slice(&databases.stdout).unwrap();
-    assert_eq!(json["databases"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        json["databases"][0]["operations"].as_array().unwrap().len(),
-        13
-    );
-    assert_eq!(json["databases"][0]["id"], database_id.raw());
-    assert_eq!(json["capture"]["enabled"], true);
-
     let validation = lampas(&registry, &runtime, &["validate", &capture_arg]);
     let validation_text = text(&validation.stdout);
     assert!(

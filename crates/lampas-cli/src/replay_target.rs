@@ -103,11 +103,7 @@ pub(crate) fn ensure_local(capture: &Path) -> Result<(), Error> {
     })
 }
 
-pub(crate) fn dispatch(
-    command: &Command,
-    frame: Option<u32>,
-    output: crate::OutputFormat,
-) -> Result<Option<String>, Error> {
+pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<String>, Error> {
     let Some(capture) = capture_path(command) else {
         return Ok(None);
     };
@@ -130,7 +126,6 @@ pub(crate) fn dispatch(
             command,
             frame,
             requested.as_deref(),
-            output.json(),
         )
         .map(Some);
     }
@@ -264,8 +259,7 @@ mod tests {
         let capture = fixture(&directory, None);
         let capture_text = capture.display().to_string();
         let parsed = command(&["lampas", "replay", &capture_text]);
-        let error = dispatch(&parsed, None, crate::OutputFormat::Text)
-            .expect_err("missing environment must fail");
+        let error = dispatch(&parsed, None).expect_err("missing environment must fail");
         assert!(
             error.to_string().contains("no capture environment record"),
             "{error}"
@@ -290,7 +284,7 @@ mod tests {
         let capture = fixture(&directory, Some(&recorded));
         let capture_text = capture.display().to_string();
         let parsed = command(&["lampas", "replay", &capture_text]);
-        match dispatch(&parsed, None, crate::OutputFormat::Text) {
+        match dispatch(&parsed, None) {
             Err(Error::EnvironmentMismatch { recorded, .. }) => {
                 assert!(recorded.contains(foreign_os.name()));
             }
@@ -342,11 +336,7 @@ mod tests {
             ],
         ] {
             let parsed = command(&arguments);
-            assert!(
-                dispatch(&parsed, None, crate::OutputFormat::Text)
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(dispatch(&parsed, None).unwrap().is_none());
         }
         for arguments in [
             vec![
@@ -427,7 +417,7 @@ mod tests {
             ],
         ] {
             let parsed = command(&arguments);
-            match dispatch(&parsed, None, crate::OutputFormat::Text) {
+            match dispatch(&parsed, None) {
                 Err(Error::EnvironmentMismatch { recorded, .. }) => {
                     assert!(recorded.contains(foreign_os.name()));
                 }
@@ -435,11 +425,7 @@ mod tests {
             }
         }
         let parsed = command(&["lampas", "instrumentation", &capture_text]);
-        assert!(
-            dispatch(&parsed, None, crate::OutputFormat::Text)
-                .unwrap()
-                .is_none()
-        );
+        assert!(dispatch(&parsed, None).unwrap().is_none());
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -457,11 +443,7 @@ mod tests {
         );
         let capture_text = capture.display().to_string();
         let parsed = command(&["lampas", "summary", &capture_text]);
-        assert!(
-            dispatch(&parsed, None, crate::OutputFormat::Text)
-                .unwrap()
-                .is_none()
-        );
+        assert!(dispatch(&parsed, None).unwrap().is_none());
         let _ = std::fs::remove_dir_all(directory);
     }
 }

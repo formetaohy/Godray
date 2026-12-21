@@ -6,8 +6,8 @@ use lampas_model::vulkan::ContentStage;
 use crate::args::*;
 use crate::{
     Error, android, annotations, buffer, content, diff, direct3d, direct3d11, init, metal, note,
-    replay_compare, replay_image, replay_target, report, search, select_frame, session, shader,
-    shader_source, target, texel, views, vulkan,
+    replay_image, replay_target, report, search, select_frame, session, shader, shader_source,
+    target, texel, views, vulkan,
 };
 fn replay_minimize_oracle(
     property: lampas_minimize::Property,
@@ -50,38 +50,33 @@ fn replay_minimize_oracle(
     }
 }
 
-pub(crate) fn execute(
-    command: Command,
-    output: crate::OutputFormat,
-    session: &mut session::Session,
-) -> Result<String, Error> {
-    let emit_json = output.json();
-    if let Some(text) = annotations::dispatch(&command, output, session)? {
+pub(crate) fn execute(command: Command, session: &mut session::Session) -> Result<String, Error> {
+    if let Some(text) = annotations::dispatch(&command, session)? {
         return Ok(text);
     }
     let frame = command.frame();
-    if let Some(text) = replay_target::dispatch(&command, frame, output)? {
+    if let Some(text) = replay_target::dispatch(&command, frame)? {
         return Ok(text);
     }
-    if let Some(text) = views::dispatch(&command, frame, output, session)? {
+    if let Some(text) = views::dispatch(&command, frame, session)? {
         return Ok(text);
     }
-    if let Some(text) = texel::dispatch(&command, frame, output, session)? {
+    if let Some(text) = texel::dispatch(&command, frame, session)? {
         return Ok(text);
     }
-    if let Some(text) = buffer::dispatch(&command, frame, output, session)? {
+    if let Some(text) = buffer::dispatch(&command, frame, session)? {
         return Ok(text);
     }
-    if let Some(text) = direct3d::dispatch(&command, frame, output, session)? {
+    if let Some(text) = direct3d::dispatch(&command, frame, session)? {
         return Ok(text);
     }
-    if let Some(text) = direct3d11::dispatch(&command, frame, output, session)? {
+    if let Some(text) = direct3d11::dispatch(&command, frame, session)? {
         return Ok(text);
     }
-    if let Some(text) = metal::dispatch(&command, frame, output, session)? {
+    if let Some(text) = metal::dispatch(&command, frame, session)? {
         return Ok(text);
     }
-    if let Some(text) = vulkan::dispatch(&command, frame, output, session)? {
+    if let Some(text) = vulkan::dispatch(&command, frame, session)? {
         return Ok(text);
     }
     let output = match command {
@@ -91,32 +86,29 @@ pub(crate) fn execute(
             log,
             validate,
             program,
-        } => target::launch(
-            target::LaunchArgs {
-                name,
-                apis: apis
-                    .map(|apis| {
-                        apis.into_iter()
-                            .map(|api| match api {
-                                CaptureApi::Vulkan => target::Api::Vulkan,
-                                CaptureApi::Direct3d => target::Api::Direct3d,
-                                CaptureApi::Metal => target::Api::Metal,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_else(|| {
-                        vec![
-                            target::Api::Vulkan,
-                            target::Api::Direct3d,
-                            target::Api::Metal,
-                        ]
-                    }),
-                log,
-                program,
-                validation: validate,
-            },
-            output,
-        )?,
+        } => target::launch(target::LaunchArgs {
+            name,
+            apis: apis
+                .map(|apis| {
+                    apis.into_iter()
+                        .map(|api| match api {
+                            CaptureApi::Vulkan => target::Api::Vulkan,
+                            CaptureApi::Direct3d => target::Api::Direct3d,
+                            CaptureApi::Metal => target::Api::Metal,
+                        })
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    vec![
+                        target::Api::Vulkan,
+                        target::Api::Direct3d,
+                        target::Api::Metal,
+                    ]
+                }),
+            log,
+            program,
+            validation: validate,
+        })?,
         Command::Capture {
             target,
             out,
@@ -125,22 +117,17 @@ pub(crate) fn execute(
             timeout,
             max_bytes,
             debug,
-        } => target::capture(
-            target::CaptureArgs {
-                target,
-                out,
-                skip,
-                frames,
-                timeout,
-                max_bytes,
-                pdb_dir: debug.pdb_dir,
-            },
-            output,
-        )?,
-        Command::Targets => target::targets(output)?,
-        Command::Stop { target, timeout } => {
-            target::stop(target::StopArgs { target, timeout }, output)?
-        }
+        } => target::capture(target::CaptureArgs {
+            target,
+            out,
+            skip,
+            frames,
+            timeout,
+            max_bytes,
+            pdb_dir: debug.pdb_dir,
+        })?,
+        Command::Targets => target::targets()?,
+        Command::Stop { target, timeout } => target::stop(target::StopArgs { target, timeout })?,
         Command::Android {
             options,
             device,
@@ -164,13 +151,7 @@ pub(crate) fn execute(
                 adb,
                 validate: options.validate,
             })?;
-            match output {
-                crate::OutputFormat::Text => format!("capture {}\n", outcome.path.display()),
-                crate::OutputFormat::Json => crate::output::json(&serde_json::json!({
-                    "path": outcome.path.display().to_string(),
-                    "exit_code": outcome.exit_code,
-                }))?,
-            }
+            format!("capture {}\n", outcome.path.display())
         }
         Command::Summary { capture, .. } => {
             let entry = session.load(&capture)?;
@@ -274,12 +255,7 @@ pub(crate) fn execute(
                     &directory,
                     force,
                 )?;
-                crate::content::written_directory(
-                    &directory,
-                    exported.files.len(),
-                    exported.bytes,
-                    output,
-                )?
+                crate::content::written_directory(&directory, exported.files.len(), exported.bytes)
             } else {
                 let out = out.ok_or(Error::MissingDestination)?;
                 let exported = content::export(
@@ -298,7 +274,7 @@ pub(crate) fn execute(
                     &out,
                     force,
                 )?;
-                crate::content::written_path(&out, exported.bytes, exported.format, output)?
+                crate::content::written_path(&out, exported.bytes, exported.format)
             }
         }
         Command::Stats {
@@ -334,14 +310,7 @@ pub(crate) fn execute(
                     depth_slice: slice,
                 },
             )?;
-            if emit_json {
-                crate::output::json(&lampas_query::statistics::StatisticsView::new(
-                    index,
-                    &statistics,
-                ))?
-            } else {
-                lampas_query::adapter::query_report::statistics_text(&statistics)
-            }
+            lampas_query::adapter::query_report::statistics_text(&statistics)
         }
         Command::Replay {
             capture,
@@ -462,117 +431,7 @@ pub(crate) fn execute(
                     force,
                 )?;
             }
-            let text = if emit_json {
-                let state = if report.boundary.is_some() {
-                    lampas_query::view::ReplayCompareState::NotApplicable
-                } else if let Some(comparison) = &report.comparison {
-                    replay_compare::state(
-                        false,
-                        false,
-                        comparison.unresolved_differing(),
-                        comparison.proven,
-                        comparison.identical,
-                    )
-                } else if no_compare || !report.overrides.is_empty() {
-                    lampas_query::view::ReplayCompareState::Skipped
-                } else {
-                    lampas_query::view::ReplayCompareState::Unavailable
-                };
-                let compare = match &report.comparison {
-                    Some(comparison) => {
-                        let view = lampas_query::view::ReplayCompareView::new(
-                            state,
-                            comparison.compared_resources,
-                            comparison.total_bytes,
-                        )
-                        .with_differing(
-                            comparison.differing_bytes,
-                            comparison
-                                .differences
-                                .iter()
-                                .map(|difference| lampas_query::view::ReplayDifferenceView {
-                                    resource: difference.resource.raw(),
-                                    differing: difference.differing,
-                                    compared: difference.compared,
-                                    max_difference: difference.max_difference,
-                                    first_difference: difference.first_difference,
-                                })
-                                .collect(),
-                        )
-                        .with_tolerated(comparison.tolerated_bytes)
-                        .with_images(crate::replay_image::views(&comparison.images))
-                        .with_coverage(
-                            lampas_query::view::ReplayCoverageView {
-                                uncovered_resources: comparison.uncovered_resources,
-                                uncovered_bytes: comparison.uncovered_bytes,
-                                uncaptured_resources: comparison.uncaptured_resources,
-                                uncaptured_bytes: comparison.uncaptured_bytes,
-                                end_only_resources: comparison.end_only_resources,
-                                end_only_bytes: comparison.end_only_bytes,
-                                unreadable_bytes: comparison.unreadable_bytes,
-                                unverified_bytes: comparison.unverified_bytes,
-                                unproven_bytes: comparison.unproven_bytes,
-                                discarded_bytes: comparison.discarded_bytes,
-                                relocated_bytes: comparison.relocated_bytes,
-                                nondeterministic_bytes: comparison.nondeterministic_bytes,
-                                unordered_bytes: comparison.unordered_bytes,
-                            },
-                        );
-                        match comparison.first_difference {
-                            Some((resource, offset)) => view.with_first_difference(Some(
-                                lampas_query::view::ReplayFirstDifferenceView {
-                                    resource: resource.raw(),
-                                    offset,
-                                },
-                            )),
-                            None => view,
-                        }
-                    }
-                    None => lampas_query::view::ReplayCompareView::new(state, 0, 0),
-                };
-                let queries = lampas_query::view::ReplayQueryView {
-                    verified: report.queries.verified,
-                    mismatched: report.queries.mismatched,
-                    unavailable: report.queries.unavailable,
-                    superseded: report.queries.superseded,
-                    not_reproducible: report.queries.not_reproducible,
-                    skipped_commands: report.queries.skipped_commands,
-                };
-                let view = lampas_query::view::ReplayView::new(
-                    capture.display().to_string(),
-                    data.api.name(),
-                    index,
-                    compare,
-                )
-                .with_boundary(report.boundary)
-                .with_image(Some(lampas_query::view::ReplayImageView {
-                    resource: report.image.raw(),
-                    width: report.width,
-                    height: report.height,
-                    format: report.format.name().to_owned(),
-                    aspect: report.aspect.name().to_owned(),
-                }))
-                .with_queries((!queries.is_empty()).then_some(queries))
-                .with_validation(report.validation.as_ref().map(|validation| {
-                    lampas_query::view::ValidationView {
-                        errors: validation.errors(),
-                        messages: validation.messages.clone(),
-                    }
-                }))
-                .with_warnings(report.warnings.clone())
-                .with_capabilities(
-                    report
-                        .capabilities
-                        .iter()
-                        .map(lampas_query::view::ReplayCapabilityView::from)
-                        .collect(),
-                )
-                .with_overrides(report.overrides.clone())
-                .with_output(out.as_ref().map(|path| path.display().to_string()));
-                crate::output::json(&view)?
-            } else {
-                report::replay(&report, &data, out.as_deref())
-            };
+            let text = report::replay(&report, &data, out.as_deref());
             if let Some(validation) = &report.validation {
                 let count = validation
                     .messages
@@ -670,12 +529,6 @@ pub(crate) fn execute(
                     image_compare: None,
                 },
             )?;
-            if emit_json {
-                let view = lampas_query::view::ProfileView::gpu_only(index, &profile)
-                    .with_validation(validation.as_ref().map(lampas_query::view::validation_view));
-                let text = crate::output::json(&view)?;
-                return crate::finish_probe_json(text, validation.as_ref());
-            }
             let mut out = report::profile(&profile);
             let errors = report::validation(&mut out, validation.as_ref());
             if errors > 0 {
@@ -763,9 +616,6 @@ pub(crate) fn execute(
             if let Some(out) = out {
                 let text = crate::output::json(&view)?;
                 crate::content::write_file(&out, text.as_bytes(), force)?;
-                if emit_json {
-                    return crate::finish_probe_json(text, trace.validation.as_ref());
-                }
                 return crate::finish_probe(
                     format!(
                         "wrote {} records={} bytes={}\n",
@@ -775,10 +625,6 @@ pub(crate) fn execute(
                     ),
                     trace.validation.as_ref(),
                 );
-            }
-            if emit_json {
-                let text = crate::output::json(&view)?;
-                return crate::finish_probe_json(text, trace.validation.as_ref());
             }
             crate::finish_probe(
                 report::shader_trace_filtered(&trace.value, &filters),
@@ -798,18 +644,9 @@ pub(crate) fn execute(
             let data = entry.borrow();
             if let Some(pattern) = find {
                 let shaders = report::vulkan_shader_disassembly(&data)?;
-                if emit_json {
-                    search::json(&pattern, limit, stage.map(search::trace_stage), &shaders)?
-                } else {
-                    search::text(&pattern, limit, stage.map(search::trace_stage), &shaders)
-                }
+                search::text(&pattern, limit, stage.map(search::trace_stage), &shaders)
             } else {
-                let view = report::shaders_view(&data);
-                let text = if emit_json {
-                    crate::output::json(&view)?
-                } else {
-                    report::shaders(&data)
-                };
+                let text = report::shaders(&data);
                 if let Some(directory) = dump {
                     let written = report::dump_shaders(&data, &directory, force)?;
                     note(format!("spirv {} files={written}", directory.display()));
@@ -828,15 +665,7 @@ pub(crate) fn execute(
         } => {
             let entry = session.load(&capture)?;
             let data = entry.borrow();
-            if emit_json {
-                let shaders = lampas_query::reflection::filtered(
-                    lampas_query::adapter::vulkan::reflection::reflection(&data),
-                    shader.as_deref(),
-                );
-                crate::output::json(&lampas_query::view::ReflectionView::new(&shaders))?
-            } else {
-                lampas_query::adapter::vulkan::vulkan_reflection_text(&data, shader.as_deref())
-            }
+            lampas_query::adapter::vulkan::vulkan_reflection_text(&data, shader.as_deref())
         }
         Command::Validate { capture, .. } => {
             let data = Capture::load_verified(&capture)?;
@@ -880,33 +709,7 @@ pub(crate) fn execute(
                 max_bytes,
             )
             .map_err(Error::Minimize)?;
-            if output.json() {
-                let notes: Vec<_> = tester
-                    .notes()
-                    .iter()
-                    .chain(outcome.progress.log.iter())
-                    .cloned()
-                    .collect();
-                crate::output::json(&serde_json::json!({
-                    "path": outcome.path.display().to_string(),
-                    "recordings": {
-                        "kept": outcome.progress.kept,
-                        "total": outcome.progress.total,
-                    },
-                    "commands": {
-                        "kept": outcome.progress.units_kept,
-                        "total": outcome.progress.units_total,
-                    },
-                    "bytes": {
-                        "kept": outcome.progress.bytes,
-                        "original": outcome.progress.original_bytes,
-                    },
-                    "iterations": outcome.progress.iterations,
-                    "notes": notes,
-                }))?
-            } else {
-                report::minimize(&outcome, tester.notes())
-            }
+            report::minimize(&outcome, tester.notes())
         }
         Command::Diff {
             left,
@@ -936,7 +739,6 @@ pub(crate) fn execute(
                 image_options,
                 image_compare.diff_out.as_deref(),
                 force,
-                emit_json,
             )?
         }
         Command::Annotations { .. } | Command::Annotate { .. } => {
@@ -962,29 +764,11 @@ pub(crate) fn execute(
                 None => library,
                 Some(directory) => lampas_capture::write_manifest(&directory, &library)?,
             };
-            match output {
-                crate::OutputFormat::Text => format!("{}\n", path.display()),
-                crate::OutputFormat::Json => crate::output::json(&serde_json::json!({
-                    "path": path.display().to_string(),
-                }))?,
-            }
+            format!("{}\n", path.display())
         }
         Command::Session { .. } => unreachable!("lampas session dispatches before execute"),
-        Command::Init { component } => init::run(component.as_deref(), output)?,
-        Command::Update => {
-            let update = lampas_update::run()?;
-            if output.json() {
-                crate::output::json(&serde_json::json!({
-                    "current": update.current,
-                    "latest": update.latest,
-                    "updated": update.updated,
-                }))?
-            } else if update.updated {
-                format!("updated lampas {} -> {}\n", update.current, update.latest)
-            } else {
-                format!("lampas {} is up to date\n", update.current)
-            }
-        }
+        Command::Init { component } => init::run(component.as_deref())?,
+        Command::Update => lampas_update::run()?,
     };
     Ok(output)
 }

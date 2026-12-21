@@ -174,7 +174,9 @@ fn vulkan_workgroup_trace_reports_shared_memory_subgroups_and_barriers_hardware(
         .expect("capture holds the compute dispatch");
     let frame_arg = frame.to_string();
     let event_arg = event.to_string();
-    let trace_json = run_ok(
+    let report_path = registry.join("workgroup-report.json");
+    let report_arg = report_path.to_string_lossy().into_owned();
+    let report_note = run_ok(
         &registry,
         &[
             "trace",
@@ -188,10 +190,13 @@ fn vulkan_workgroup_trace_reports_shared_memory_subgroups_and_barriers_hardware(
             "0",
             "0",
             "0",
-            "--json",
+            "--out",
+            &report_arg,
         ],
-        "workgroup trace json",
+        "workgroup trace export",
     );
+    assert!(report_note.contains("wrote "), "{report_note}");
+    let trace_json = std::fs::read_to_string(&report_path).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&trace_json).unwrap();
     assert_eq!(parsed["stage"], "compute");
     assert_eq!(parsed["workgroup"], serde_json::json!([0, 0, 0]));
@@ -328,7 +333,9 @@ fn vulkan_workgroup_trace_reports_shared_memory_subgroups_and_barriers_hardware(
         serde_json::json!((0..32).collect::<Vec<_>>())
     );
 
-    let single = run_ok(
+    let single_path = registry.join("single-invocation.json");
+    let single_arg = single_path.to_string_lossy().into_owned();
+    let single_note = run_ok(
         &registry,
         &[
             "trace",
@@ -342,10 +349,13 @@ fn vulkan_workgroup_trace_reports_shared_memory_subgroups_and_barriers_hardware(
             "5",
             "0",
             "0",
-            "--json",
+            "--out",
+            &single_arg,
         ],
-        "single invocation trace json",
+        "single invocation trace export",
     );
+    assert!(single_note.contains("wrote "), "{single_note}");
+    let single = std::fs::read_to_string(&single_path).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&single).unwrap();
     assert_eq!(parsed["invocation"]["kind"], "compute");
     assert_eq!(parsed["invocation"]["x"], 5);

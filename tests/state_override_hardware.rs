@@ -337,44 +337,37 @@ where
         tolerant_text.contains("image #") && tolerant_text.contains("withinTolerance=1"),
         "tolerant baseline replay must report image metrics:\n{tolerant_text}"
     );
-    let tolerant_json = replay(&[
-        "--image-tolerance",
-        "0.001",
-        "--relative-tolerance",
-        "0.001",
-        "--ignore-alpha",
-        "--nan-equal",
-        "--json",
-    ]);
-    let parsed: serde_json::Value = serde_json::from_str(&tolerant_json)
-        .unwrap_or_else(|error| panic!("invalid tolerant replay json: {error}\n{tolerant_json}"));
-    assert_eq!(
-        parsed["compare"]["state"], "identical",
-        "tolerant replay json state:\n{tolerant_json}"
-    );
-    let images = parsed["compare"]["images"]
-        .as_array()
-        .unwrap_or_else(|| panic!("tolerant replay json lacks images:\n{tolerant_json}"));
+    let image_lines: Vec<&str> = tolerant_text
+        .lines()
+        .filter(|line| line.starts_with("image #"))
+        .collect();
     assert!(
-        !images.is_empty(),
-        "tolerant replay json must report image metrics:\n{tolerant_json}"
+        !image_lines.is_empty(),
+        "tolerant baseline replay must report image metrics:\n{tolerant_text}"
     );
-    for image in images {
-        assert_eq!(
-            image["within_tolerance"], true,
-            "tolerant replay image is outside tolerance:\n{tolerant_json}"
-        );
+    for line in &image_lines {
         assert!(
-            image["pixels"].as_u64().unwrap_or(0) > 0,
-            "tolerant replay image has no pixels:\n{tolerant_json}"
+            line.contains("withinTolerance=1"),
+            "tolerant replay image is outside tolerance:\n{tolerant_text}"
         );
+        let pixels: u64 = line
+            .split_whitespace()
+            .find_map(|token| token.strip_prefix("pixels="))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("tolerant replay image lacks pixels:\n{tolerant_text}"));
         assert!(
-            image["channel_differences"]
-                .as_array()
-                .is_some_and(|channels| !channels.is_empty()),
-            "tolerant replay image lacks channel metrics:\n{tolerant_json}"
+            pixels > 0,
+            "tolerant replay image has no pixels:\n{tolerant_text}"
         );
     }
+    let channel_lines = tolerant_text
+        .lines()
+        .filter(|line| line.starts_with("imageChannel #"))
+        .count();
+    assert!(
+        channel_lines >= image_lines.len(),
+        "tolerant replay image lacks channel metrics:\n{tolerant_text}"
+    );
     let baseline = std::fs::read(&baseline_path).expect("baseline raw image written");
     assert_pixel(&baseline, 16, 16, BLUE, "baseline depth");
     assert_pixel(&baseline, 48, 16, GREEN, "baseline cull");

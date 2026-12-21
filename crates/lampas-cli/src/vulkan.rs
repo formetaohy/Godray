@@ -40,10 +40,8 @@ fn vulkan_trace_stage(
 pub(crate) fn dispatch(
     command: &Command,
     frame: Option<u32>,
-    output: crate::OutputFormat,
     session: &mut Session,
 ) -> Result<Option<String>, Error> {
-    let emit_json = output.json();
     match command {
         Command::Content {
             capture,
@@ -117,12 +115,7 @@ pub(crate) fn dispatch(
                     directory,
                     *force,
                 )?;
-                crate::content::written_directory(
-                    directory,
-                    exported.files.len(),
-                    exported.bytes,
-                    output,
-                )?
+                crate::content::written_directory(directory, exported.files.len(), exported.bytes)
             } else {
                 let out = out.as_ref().ok_or(Error::MissingDestination)?;
                 let selection = crate::content::Selection {
@@ -134,7 +127,7 @@ pub(crate) fn dispatch(
                 };
                 let exported =
                     crate::content::export_snapshot(&data, &result.value, selection, out, *force)?;
-                crate::content::written_path(out, exported.bytes, exported.format, output)?
+                crate::content::written_path(out, exported.bytes, exported.format)
             };
             Ok(Some(crate::finish_probe(text, result.validation.as_ref())?))
         }
@@ -210,16 +203,7 @@ pub(crate) fn dispatch(
                 &result.value,
                 selection,
             )?;
-            if emit_json {
-                let text = crate::output::json(&lampas_query::statistics::StatisticsView::new(
-                    index,
-                    &statistics,
-                ))?;
-                return Ok(Some(crate::finish_probe_json(
-                    text,
-                    result.validation.as_ref(),
-                )?));
-            }
+
             let text = lampas_query::adapter::query_report::statistics_text(&statistics);
             Ok(Some(crate::finish_probe(text, result.validation.as_ref())?))
         }
@@ -250,8 +234,8 @@ pub(crate) fn dispatch(
                     .command
                     .and_then(|key| data.command_stacks.get(&key))
                     .and_then(|stack| data.stacks.get(stack));
-                Ok(Some(crate::stack::output(
-                    "event", *event_id, stack, symbols, emit_json,
+                Ok(Some(crate::stack::text(
+                    "event", *event_id, stack, symbols,
                 )?))
             } else {
                 let resource =
@@ -267,12 +251,11 @@ pub(crate) fn dispatch(
                     .resource_stacks
                     .get(&resource)
                     .and_then(|stack| data.stacks.get(stack));
-                Ok(Some(crate::stack::output(
+                Ok(Some(crate::stack::text(
                     "resource",
                     resource.raw(),
                     stack,
                     symbols,
-                    emit_json,
                 )?))
             }
         }
@@ -331,30 +314,7 @@ pub(crate) fn dispatch(
             let index = select_frame(&entry.borrow(), capture, frame)?;
             let model = session.frame(capture, index)?;
             let mut data = entry.borrow_mut();
-            if emit_json {
-                let result = lampas_query::adapter::vulkan::geometry_json(
-                    &mut data,
-                    capture,
-                    &model,
-                    index,
-                    *event,
-                    *validate,
-                    *instance,
-                    *sub,
-                    *first,
-                    *count,
-                    out.as_deref(),
-                    stage
-                        .unwrap_or(crate::GeometryStageArg::PreRasterization)
-                        .into(),
-                    *cage,
-                    *force,
-                )?;
-                return Ok(Some(crate::finish_probe_json(
-                    result.value,
-                    result.validation.as_ref(),
-                )?));
-            }
+
             let result = lampas_query::adapter::vulkan::geometry_text(
                 &mut data,
                 capture,
@@ -393,27 +353,15 @@ pub(crate) fn dispatch(
             let index = select_frame(&entry.borrow(), capture, frame)?;
             let model = session.frame(capture, index)?;
             let mut data = entry.borrow_mut();
-            Ok(Some(if emit_json {
-                lampas_query::adapter::vulkan::acceleration_json(
-                    &mut data,
-                    capture,
-                    &model,
-                    *event,
-                    *resource,
-                    out.as_deref(),
-                    *force,
-                )?
-            } else {
-                lampas_query::adapter::vulkan::acceleration_text(
-                    &mut data,
-                    capture,
-                    &model,
-                    *event,
-                    *resource,
-                    out.as_deref(),
-                    *force,
-                )?
-            }))
+            Ok(Some(lampas_query::adapter::vulkan::acceleration_text(
+                &mut data,
+                capture,
+                &model,
+                *event,
+                *resource,
+                out.as_deref(),
+                *force,
+            )?))
         }
         Command::History {
             capture,
@@ -433,42 +381,24 @@ pub(crate) fn dispatch(
             let entry = session.load(capture)?;
             let index = select_frame(&entry.borrow(), capture, frame)?;
             let mut data = entry.borrow_mut();
-            let result = if emit_json {
-                lampas_query::adapter::vulkan::history_json(
-                    &mut data,
-                    capture,
-                    index,
-                    *x,
-                    *y,
-                    *resource,
-                    (*aspect).into(),
-                    *mip,
-                    *layer,
-                    *events,
-                    *validate,
-                    false,
-                )?
-            } else {
-                lampas_query::adapter::vulkan::history_text(
-                    &mut data,
-                    capture,
-                    index,
-                    *x,
-                    *y,
-                    *resource,
-                    (*aspect).into(),
-                    *mip,
-                    *layer,
-                    *events,
-                    *validate,
-                    false,
-                )?
-            };
-            Ok(Some(if emit_json {
-                crate::finish_probe_json(result.value, result.validation.as_ref())?
-            } else {
-                crate::finish_probe(result.value, result.validation.as_ref())?
-            }))
+            let result = lampas_query::adapter::vulkan::history_text(
+                &mut data,
+                capture,
+                index,
+                *x,
+                *y,
+                *resource,
+                (*aspect).into(),
+                *mip,
+                *layer,
+                *events,
+                *validate,
+                false,
+            )?;
+            Ok(Some(crate::finish_probe(
+                result.value,
+                result.validation.as_ref(),
+            )?))
         }
         Command::Constants {
             capture,
@@ -491,11 +421,7 @@ pub(crate) fn dispatch(
                 *event,
                 stage.map(crate::search::trace_stage),
             )?;
-            Ok(Some(if emit_json {
-                crate::output::json(&report)?
-            } else {
-                lampas_query::constants::constants_text(&report)
-            }))
+            Ok(Some(lampas_query::constants::constants_text(&report)))
         }
         Command::Messages {
             capture,
@@ -579,24 +505,7 @@ pub(crate) fn dispatch(
             let messages = lampas_replay::message::collect(
                 &data, index, *event, stage, *group, *validate, *limit,
             )?;
-            if emit_json {
-                let view = lampas_query::view::MessagesView::new(
-                    messages.event,
-                    messages.pipeline.raw(),
-                    messages.shader_object,
-                    messages.group,
-                    &messages.sites,
-                    &messages.records,
-                    messages.capacity,
-                    messages.truncated,
-                    messages.validation.as_ref(),
-                );
-                let text = crate::output::json(&view)?;
-                return Ok(Some(crate::finish_probe_json(
-                    text,
-                    messages.validation.as_ref(),
-                )?));
-            }
+
             Ok(Some(crate::finish_probe(
                 crate::report::messages(&messages),
                 messages.validation.as_ref(),
@@ -608,11 +517,7 @@ pub(crate) fn dispatch(
             }
             let entry = session.load(capture)?;
             let data = entry.borrow();
-            Ok(Some(if emit_json {
-                crate::output::json(&lampas_query::adapter::vulkan::fault_view(&data))?
-            } else {
-                lampas_query::adapter::vulkan::fault_text(&data)
-            }))
+            Ok(Some(lampas_query::adapter::vulkan::fault_text(&data)))
         }
         Command::Timing { capture, .. } => {
             if !is_vulkan(capture)? {
@@ -633,11 +538,7 @@ pub(crate) fn dispatch(
             }
             let entry = session.load(capture)?;
             let data = entry.borrow();
-            Ok(Some(if emit_json {
-                crate::views::pipelines_json(lampas_query::adapter::vulkan::pipelines_info(&data))?
-            } else {
-                lampas_query::adapter::vulkan::pipelines_text(&data)
-            }))
+            Ok(Some(lampas_query::adapter::vulkan::pipelines_text(&data)))
         }
         Command::Instrumentation {
             capture,
@@ -678,12 +579,7 @@ pub(crate) fn dispatch(
                     }
                     let entry = session.load(capture)?;
                     let data = entry.borrow();
-                    if emit_json {
-                        let index = data.selected_frame(frame).unwrap_or(0);
-                        let view =
-                            lampas_query::adapter::vulkan::instrumentation_view(&data, index);
-                        return Ok(Some(crate::output::json(&view)?));
-                    }
+
                     Ok(Some(lampas_query::adapter::vulkan::instrumentation_text(
                         &data,
                     )))
@@ -736,40 +632,7 @@ pub(crate) fn dispatch(
                         *group,
                         *validate,
                     )?;
-                    if emit_json {
-                        let mut validation = report.validation.clone();
-                        let mut trace = None;
-                        if let Some(selection) = selection {
-                            let result = lampas_replay::trace::trace(
-                                &data, index, *event, selection, *group, *validate, *records,
-                            )?;
-                            trace = Some(lampas_query::view::ShaderTraceView::new(
-                                &result.value,
-                                result.validation.as_ref(),
-                            ));
-                            lampas_replay::merge_validation(&mut validation, result.validation);
-                        }
-                        let mut view = lampas_query::view::ShaderInstrumentationView::new(
-                            index,
-                            *event,
-                            report.stage.name(),
-                            Some(report.pipeline.raw()),
-                            Some(report.shader.raw()),
-                            report.shader_object,
-                            report.group,
-                            &report.plan,
-                            &report.counters,
-                        );
-                        if let Some(validation) = validation.as_ref() {
-                            view = view.with_validation(Some(lampas_query::view::ValidationView {
-                                errors: validation.errors(),
-                                messages: validation.messages.clone(),
-                            }));
-                        }
-                        view = view.with_trace(trace);
-                        let text = crate::output::json(&view)?;
-                        return Ok(Some(crate::finish_probe_json(text, validation.as_ref())?));
-                    }
+
                     let mut text = lampas_query::adapter::vulkan::shader_instrumentation_text(
                         index,
                         *event,
@@ -802,14 +665,9 @@ pub(crate) fn dispatch(
             let entry = session.load(capture)?;
             let index = select_frame(&entry.borrow(), capture, frame)?;
             let data = entry.borrow();
-            Ok(Some(if emit_json {
-                crate::views::submissions_json(
-                    index,
-                    lampas_query::adapter::vulkan::submissions_info(&data, index),
-                )?
-            } else {
-                lampas_query::adapter::vulkan::submissions_text(&data, index)
-            }))
+            Ok(Some(lampas_query::adapter::vulkan::submissions_text(
+                &data, index,
+            )))
         }
         _ => Ok(None),
     }

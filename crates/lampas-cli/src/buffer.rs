@@ -23,7 +23,6 @@ struct Output {
     out: Option<PathBuf>,
     export: Option<ExportKind>,
     force: bool,
-    json: bool,
 }
 
 #[derive(Clone)]
@@ -124,11 +123,7 @@ fn render(view: &BufferView, output: &Output) -> Result<String, Error> {
             text.len()
         ));
     }
-    if output.json {
-        crate::output::json(view)
-    } else {
-        Ok(view.text())
-    }
+    Ok(view.text())
 }
 
 fn vulkan_content_bytes(snapshot: &ContentSnapshot) -> Result<Vec<u8>, Error> {
@@ -261,11 +256,7 @@ fn vulkan(parameters: &Parameters<'_>, session: &mut Session) -> Result<String, 
     let request = parameters.request(index, "buffer".to_owned(), name, layout, bytes);
     let view = BufferView::build(request)?;
     let rendered = render(&view, &parameters.output)?;
-    if parameters.output.json {
-        crate::finish_probe_json(rendered, validation.as_ref())
-    } else {
-        crate::finish_probe(rendered, validation.as_ref())
-    }
+    crate::finish_probe(rendered, validation.as_ref())
 }
 
 fn direct3d(parameters: &Parameters<'_>, session: &mut Session) -> Result<String, Error> {
@@ -501,7 +492,6 @@ fn metal(parameters: &Parameters<'_>, session: &mut Session) -> Result<String, E
 pub(crate) fn dispatch(
     command: &Command,
     frame: Option<u32>,
-    output: crate::OutputFormat,
     session: &mut Session,
 ) -> Result<Option<String>, Error> {
     let Command::Buffer(arguments) = command else {
@@ -555,7 +545,6 @@ pub(crate) fn dispatch(
             out: arguments.out.clone(),
             export,
             force: arguments.force,
-            json: output.json(),
         },
     };
     let text = match RawFile::open(&arguments.capture)?.api {

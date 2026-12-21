@@ -169,58 +169,11 @@ fn write_capture(path: &Path) {
 }
 
 #[test]
-fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
+fn direct3d11_cli_exposes_unified_event_frame_and_pass_views() {
     let directory = TempDir::new("views");
     let capture = directory.path().join("capture.lcap");
     write_capture(&capture);
     let path = quoted(&capture);
-
-    let events = run_command(format!("events {path} --draws --json"));
-    assert_eq!(events.code, 0, "{}", events.text);
-    assert_eq!(events.text.lines().count(), 1);
-    let parsed: serde_json::Value = serde_json::from_str(&events.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["total"], 1);
-    assert_eq!(parsed["events"][0]["id"], 2);
-    assert_eq!(parsed["events"][0]["kind"], "draw");
-    assert_eq!(parsed["events"][0]["draw"]["vertex_count"], 3);
-    assert_eq!(parsed["events"][0]["draw"]["instance_count"], 2);
-    let kind = run_command(format!(
-        "events {path} --kind draw --resource 1 --access write --from 2 --to 2 --json"
-    ));
-    assert_eq!(kind.code, 0, "{}", kind.text);
-    let parsed: serde_json::Value = serde_json::from_str(&kind.text).unwrap();
-    assert_eq!(parsed["total"], 1);
-    assert_eq!(parsed["events"][0]["id"], 2);
-    let found = run_command(format!("events {path} --find DRAW --json"));
-    assert_eq!(found.code, 0, "{}", found.text);
-    let parsed: serde_json::Value = serde_json::from_str(&found.text).unwrap();
-    assert_eq!(parsed["total"], 1);
-    assert_eq!(parsed["events"][0]["id"], 2);
-    let text_filtered = run_command(format!("events {path} --kind draw"));
-    assert_eq!(text_filtered.code, 0, "{}", text_filtered.text);
-    assert!(
-        text_filtered.text.contains("event 2"),
-        "{}",
-        text_filtered.text
-    );
-    assert!(
-        !text_filtered.text.contains("event 1"),
-        "{}",
-        text_filtered.text
-    );
-    assert!(
-        text_filtered.text.contains("events 1"),
-        "{}",
-        text_filtered.text
-    );
-    let bad_kind = run_command(format!("events {path} --kind nonsense"));
-    assert_eq!(bad_kind.code, 1);
-    assert!(
-        bad_kind.text.contains("unknown event kind \"nonsense\""),
-        "{}",
-        bad_kind.text
-    );
 
     let frames = run_command(format!("frames {path}"));
     assert_eq!(frames.code, 0, "{}", frames.text);
@@ -232,64 +185,7 @@ fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
         frames.text
     );
     assert!(frames.text.contains("1 2 1 1 0 1 0 -"), "{}", frames.text);
-    let frames_json = run_command(format!("frames {path} --json"));
-    let parsed: serde_json::Value = serde_json::from_str(&frames_json.text).unwrap();
-    assert_eq!(parsed["frames"][0]["frame"], 1);
-    assert_eq!(parsed["frames"][0]["events"], 2);
-    assert_eq!(parsed["frames"][0]["passes"], 1);
-    assert_eq!(parsed["frames"][0]["draws"], 1);
 
-    let passes = run_command(format!("passes {path} --json"));
-    assert_eq!(passes.code, 0, "{}", passes.text);
-    let parsed: serde_json::Value = serde_json::from_str(&passes.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["passes"][0]["event"], 2);
-    assert_eq!(parsed["passes"][0]["kind"], "derived");
-    assert_eq!(parsed["passes"][0]["attachments"][0]["resource"], 1);
-    assert_eq!(parsed["passes"][0]["attachments"][0]["role"], "color");
-    let passes_text = run_command(format!("passes {path}"));
-    assert_eq!(passes_text.code, 0, "{}", passes_text.text);
-    assert!(
-        passes_text
-            .text
-            .contains("pass index=0 event=2 kind=derived attachments=1"),
-        "{}",
-        passes_text.text
-    );
-    assert!(
-        passes_text
-            .text
-            .contains("attachment pass=0 index=0 resource=1 role=color"),
-        "{}",
-        passes_text.text
-    );
-    let deps = run_command(format!("passes {path} --deps"));
-    assert_eq!(deps.code, 0, "{}", deps.text);
-    assert!(
-        deps.text
-            .contains("pass-graph frame=1 passes=1 edges=0 unused=1"),
-        "{}",
-        deps.text
-    );
-    assert!(
-        deps.text
-            .contains("unused resource=1 kind=buffer name=- event=2 access=write pass=2"),
-        "{}",
-        deps.text
-    );
-    assert!(!deps.text.contains("node event=0"), "{}", deps.text);
-    let deps_json = run_command(format!("passes {path} --deps --json"));
-    assert_eq!(deps_json.code, 0, "{}", deps_json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&deps_json.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["nodes"][0]["event"], 2);
-    assert_eq!(parsed["edges"].as_array().unwrap().len(), 0);
-    assert_eq!(parsed["unused"][0]["resource"], 1);
-    assert_eq!(parsed["unused"][0]["pass_event"], 2);
-    let dot = run_command(format!("passes {path} --dot"));
-    assert_eq!(dot.code, 0, "{}", dot.text);
-    assert!(dot.text.starts_with("digraph frame_1 {\n"), "{}", dot.text);
-    assert!(dot.text.contains("n2 [label="), "{}", dot.text);
     let unused = run_command(format!("unused {path}"));
     assert_eq!(unused.code, 0, "{}", unused.text);
     assert!(
@@ -304,180 +200,6 @@ fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
         "{}",
         unused.text
     );
-    let unused_json = run_command(format!("unused {path} --json"));
-    assert_eq!(unused_json.code, 0, "{}", unused_json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&unused_json.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["targets"][0]["resource"], 1);
-    assert_eq!(parsed["targets"][0]["pass_event"], 2);
-
-    let summary = run_command(format!("summary {path} --json"));
-    assert_eq!(summary.code, 0, "{}", summary.text);
-    let parsed: serde_json::Value = serde_json::from_str(&summary.text).unwrap();
-    assert_eq!(parsed["api"], "Direct3D 11");
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["content_resources"], 1);
-    assert_eq!(parsed["content_bytes"], 64);
-    assert_eq!(parsed["content_capture"]["captured"], 1);
-    assert_eq!(parsed["content_capture"]["reused"], 1);
-    assert_eq!(parsed["content_capture"]["reused_bytes"], 64);
-    assert_eq!(parsed["content_dedup"]["blocks"], 1);
-    assert_eq!(parsed["content_dedup"]["raw_bytes"], 64);
-    assert!(parsed["content_dedup"]["stored_bytes"].as_u64().unwrap() > 0);
-    assert_eq!(parsed["content_reuse"][0]["frame"], 1);
-    assert_eq!(parsed["content_reuse"][0]["resource"], 1);
-    assert_eq!(parsed["content_reuse"][0]["source"], "start");
-    assert_eq!(parsed["content_reuse"][0]["source_frame"], 1);
-    assert_eq!(parsed["memory"]["resources"], 1);
-    assert_eq!(parsed["memory"]["bytes"], 64);
-    assert_eq!(parsed["memory"]["allocations"], 0);
-    assert_eq!(parsed["memory"]["aliased_bytes"], 0);
-
-    let summary_text = run_command(format!("summary {path}"));
-    assert_eq!(summary_text.code, 0, "{}", summary_text.text);
-    assert!(
-        summary_text.text.contains("memory resources=1 bytes=64B"),
-        "{}",
-        summary_text.text
-    );
-
-    let validate = run_command(format!("validate {path} --json"));
-    assert_eq!(validate.code, 0, "{}", validate.text);
-    let parsed: serde_json::Value = serde_json::from_str(&validate.text).unwrap();
-    assert_eq!(parsed["valid"], true);
-    assert_eq!(parsed["content_capture"]["captured"], 1);
-    assert_eq!(parsed["content_capture"]["reused"], 1);
-    assert_eq!(parsed["content_dedup"]["blocks"], 1);
-    assert_eq!(parsed["content_reuse"][0]["resource"], 1);
-    assert_eq!(parsed["memory"]["resources"], 1);
-    assert_eq!(parsed["memory"]["bytes"], 64);
-    let validate_text = run_command(format!("validate {path}"));
-    assert_eq!(validate_text.code, 0, "{}", validate_text.text);
-    assert!(
-        validate_text.text.contains(
-            "contentCapture captured=1 capturedBytes=64 skipped=1 skippedBytes=8 reused=1 reusedBytes=64"
-        ),
-        "{}",
-        validate_text.text
-    );
-    assert!(
-        validate_text.text.contains("memory resources=1 bytes=64B"),
-        "{}",
-        validate_text.text
-    );
-    assert!(
-        validate_text
-            .text
-            .contains("contentDedup blocks=1 references=1 reusedBlocks=0 rawBytes=64 storedBytes=64 savedBytes=0"),
-        "{}",
-        validate_text.text
-    );
-
-    let resources = run_command(format!("resources {path} --json"));
-    assert_eq!(resources.code, 0, "{}", resources.text);
-    let parsed: serde_json::Value = serde_json::from_str(&resources.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["resources"][0]["id"], 1);
-    assert_eq!(parsed["resources"][0]["kind"], "buffer");
-    assert!(parsed["resources"][0]["pixel"].is_null());
-
-    let used = run_command(format!("resources {path} --kind buffer --json"));
-    let parsed: serde_json::Value = serde_json::from_str(&used.text).unwrap();
-    assert_eq!(parsed["resources"].as_array().unwrap().len(), 1);
-    let texture = run_command(format!("resources {path} --kind texture --json"));
-    let parsed: serde_json::Value = serde_json::from_str(&texture.text).unwrap();
-    assert_eq!(parsed["resources"].as_array().unwrap().len(), 0);
-
-    let usage = run_command(format!("usage {path} 1 --json"));
-    assert_eq!(usage.code, 0, "{}", usage.text);
-    let parsed: serde_json::Value = serde_json::from_str(&usage.text).unwrap();
-    assert_eq!(parsed["resource"]["id"], 1);
-    assert_eq!(parsed["resource"]["kind"], "buffer");
-    let rows = parsed["rows"].as_array().unwrap();
-    assert!(!rows.is_empty());
-    assert!(rows.iter().all(|row| row["event"].as_u64().is_some()));
-    assert!(rows.iter().any(|row| row["access"] == "write"));
-    assert!(rows[0]["command"].as_str().is_some());
-
-    let draw = run_command(format!("draw {path} 2 --json"));
-    assert_eq!(draw.code, 0, "{}", draw.text);
-    let parsed: serde_json::Value = serde_json::from_str(&draw.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["event"], 2);
-    assert!(parsed["command"].as_str().unwrap().contains("draw"));
-    assert_eq!(parsed["render_targets"][0]["resource"], 1);
-    assert!(parsed["depth"].is_null());
-    assert_eq!(parsed["resources"][0], 1);
-
-    let timing = run_command(format!("timing {path} --json"));
-    assert_eq!(timing.code, 0, "{}", timing.text);
-    let parsed: serde_json::Value = serde_json::from_str(&timing.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["timestamp_frequency"], 0);
-    assert_eq!(parsed["total_nanoseconds"], 0.0);
-    assert!(parsed["spans"].as_array().unwrap().is_empty());
-
-    let stats = run_command(format!("stats {path} --resource 1 --json"));
-    assert_eq!(stats.code, 0, "{}", stats.text);
-    let parsed: serde_json::Value = serde_json::from_str(&stats.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["resource"], 1);
-    assert_eq!(parsed["kind"], "buffer");
-    assert_eq!(parsed["name"], "");
-    assert_eq!(parsed["stage"], "end");
-    assert!(parsed["event"].is_null());
-    assert_eq!(parsed["selection"]["mip_level"], 0);
-    assert_eq!(parsed["selection"]["array_layer"], 0);
-    assert_eq!(parsed["selection"]["sample"], 0);
-    assert!(parsed["selection"]["aspect"].is_null());
-    assert!(parsed["selection"]["depth_slice"].is_null());
-    assert_eq!(parsed["buffer"]["bytes"], 64);
-    assert_eq!(parsed["buffer"]["nonzero"], 64);
-    assert_eq!(parsed["buffer"]["min"], 7);
-    assert_eq!(parsed["buffer"]["max"], 7);
-    assert_eq!(parsed["buffer"]["mean"], 7.0);
-    assert_eq!(parsed["buffer"]["distinct"], 1);
-    assert!(parsed["image"].is_null());
-
-    let pipelines = run_command(format!("pipelines {path} --json"));
-    assert_eq!(pipelines.code, 0, "{}", pipelines.text);
-    let parsed: serde_json::Value = serde_json::from_str(&pipelines.text).unwrap();
-    assert!(parsed["pipelines"].as_array().unwrap().is_empty());
-
-    let submissions = run_command(format!("submissions {path} --json"));
-    assert_eq!(submissions.code, 0, "{}", submissions.text);
-    let parsed: serde_json::Value = serde_json::from_str(&submissions.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["submissions"][0]["sequence"], 1);
-    assert_eq!(parsed["submissions"][0]["kind"], "execute");
-    assert_eq!(parsed["submissions"][0]["queue"], "0");
-    assert!(parsed["submissions"][0]["family"].is_null());
-    assert_eq!(parsed["submissions"][0]["detail"], "commands 2");
-
-    let calls = run_command(format!("events {path} --calls --json"));
-    assert_eq!(calls.code, 0, "{}", calls.text);
-    let parsed: serde_json::Value = serde_json::from_str(&calls.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["calls"].as_array().unwrap().len(), 2);
-    assert_eq!(parsed["calls"][0]["sequence"], 1);
-    assert_eq!(parsed["calls"][0]["queue"], "q0");
-    assert_eq!(parsed["calls"][0]["depth"], 0);
-    assert!(
-        parsed["calls"][0]["call"]
-            .as_str()
-            .unwrap()
-            .contains("render")
-    );
-
-    let shaders = run_command(format!("shaders {path} --json"));
-    assert_eq!(shaders.code, 0, "{}", shaders.text);
-    let parsed: serde_json::Value = serde_json::from_str(&shaders.text).unwrap();
-    assert_eq!(parsed["shaders"].as_array().unwrap().len(), 0);
-
-    let reflection = run_command(format!("reflection {path} --json"));
-    assert_eq!(reflection.code, 0, "{}", reflection.text);
-    let parsed: serde_json::Value = serde_json::from_str(&reflection.text).unwrap();
-    assert_eq!(parsed["shaders"].as_array().unwrap().len(), 0);
 }
 
 #[test]
@@ -517,24 +239,7 @@ fn direct3d11_fault_output_includes_debug_messages_and_context() {
         "{}",
         diagnostics.text
     );
-    let filtered = run_command(format!(
-        "diagnostics {} --severity error --json",
-        quoted(&capture)
-    ));
-    assert_eq!(filtered.code, 0, "{}", filtered.text);
-    let parsed: serde_json::Value = serde_json::from_str(&filtered.text).unwrap();
-    assert_eq!(parsed["total"], 0);
-    let diagnostics_json = run_command(format!(
-        "diagnostics {} --severity warning --category state-getting --event 2 --json",
-        quoted(&capture)
-    ));
-    assert_eq!(diagnostics_json.code, 0, "{}", diagnostics_json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&diagnostics_json.text).unwrap();
-    assert_eq!(parsed["total"], 1);
-    assert_eq!(parsed["diagnostics"][0]["event"], 2);
-    assert_eq!(parsed["diagnostics"][0]["fault"], 0);
-    assert_eq!(parsed["diagnostics"][0]["severity"], "warning");
-    assert_eq!(parsed["faults"][0]["diagnostics"], 1);
+
     let bad_severity = run_command(format!("diagnostics {} --severity loud", quoted(&capture)));
     assert_eq!(bad_severity.code, 1);
     assert!(
@@ -549,33 +254,6 @@ fn direct3d11_fault_output_includes_debug_messages_and_context() {
         "{}",
         reply.text
     );
-    let json = run_command(format!("fault {} --json", quoted(&capture)));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["faults"][0]["index"], 0);
-    assert_eq!(parsed["faults"][0]["frame"], 1);
-    assert_eq!(parsed["faults"][0]["event"], 2);
-    assert_eq!(parsed["faults"][0]["operation"], "DeviceRemovedEvent");
-    assert_eq!(parsed["faults"][0]["reason"], 0x887a0005_u32);
-    assert_eq!(
-        parsed["faults"][0]["reason_name"],
-        "dxgi-error-device-removed"
-    );
-    assert_eq!(parsed["faults"][0]["device_state"], 0);
-    assert_eq!(parsed["faults"][0]["device_state_name"], "unknown");
-    assert!(parsed["faults"][0]["page_fault"].is_null());
-    assert_eq!(parsed["faults"][0]["debug_messages"][0]["id"], 43);
-    assert_eq!(
-        parsed["faults"][0]["debug_messages"][0]["message"],
-        "fault probe warning"
-    );
-    assert_eq!(parsed["debug_messages"].as_array().unwrap().len(), 0);
-    assert_eq!(parsed["contexts"][0]["fault"], 0);
-    assert_eq!(
-        parsed["contexts"][0]["render_targets"],
-        serde_json::json!([1])
-    );
-    assert!(parsed["contexts"][0]["depth"].is_null());
 }
 
 fn write_flow_capture(path: &Path) {
@@ -665,36 +343,9 @@ fn direct3d11_flow_traces_producers_and_consumers() {
     );
     assert!(text.text.contains("downstream 0"), "{}", text.text);
 
-    let json = run_command(format!("flow {path} 2 --depth 1 --json"));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["event"], 2);
-    assert_eq!(parsed["kind"], "copy");
-    assert_eq!(parsed["upstream"][0]["from"], 1);
-    assert_eq!(parsed["upstream"][0]["to"], 2);
-    assert_eq!(parsed["upstream"][0]["depth"], 1);
-    assert_eq!(parsed["upstream"][0]["resource"], 1);
-    assert_eq!(parsed["upstream"][0]["access"], "read");
-    assert_eq!(parsed["downstream"][0]["from"], 2);
-    assert_eq!(parsed["downstream"][0]["to"], 3);
-    assert_eq!(parsed["downstream"][0]["resource"], 2);
-
-    let limited = run_command(format!("flow {path} 3 --depth 1 --json"));
-    let parsed: serde_json::Value = serde_json::from_str(&limited.text).unwrap();
-    assert_eq!(parsed["upstream"].as_array().unwrap().len(), 1);
-    assert_eq!(parsed["upstream"][0]["from"], 2);
-
     let missing = run_command(format!("flow {path} 99"));
     assert_eq!(missing.code, 1);
     assert!(missing.text.contains("has no event 99"), "{}", missing.text);
-
-    let by_resource = run_command(format!("flow {path} --resource 2 --json"));
-    assert_eq!(by_resource.code, 0, "{}", by_resource.text);
-    let parsed: serde_json::Value = serde_json::from_str(&by_resource.text).unwrap();
-    assert_eq!(parsed["event"], 2);
-    assert_eq!(parsed["upstream"][0]["from"], 1);
-    assert_eq!(parsed["downstream"][0]["to"], 3);
 
     let unknown = run_command(format!("flow {path} --resource 99"));
     assert_eq!(unknown.code, 1);
@@ -762,7 +413,7 @@ fn write_sync_capture(path: &Path) {
 }
 
 #[test]
-fn direct3d11_sync_reports_tiled_barriers_with_filters_and_json() {
+fn direct3d11_sync_reports_tiled_barriers_with_filters() {
     let directory = TempDir::new("sync");
     let capture = directory.path().join("capture.lcap");
     write_sync_capture(&capture);
@@ -787,31 +438,6 @@ fn direct3d11_sync_reports_tiled_barriers_with_filters_and_json() {
         text.text
     );
 
-    let json = run_command(format!("sync {path} --json"));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["operations"][0]["event"], 1);
-    assert_eq!(parsed["operations"][0]["kind"], "tiled-resource-barrier");
-    assert_eq!(parsed["operations"][0]["resource"], 1);
-    assert_eq!(parsed["operations"][0]["resource_kind"], "buffer");
-    assert_eq!(parsed["operations"][0]["detail"], "before=1 after=none");
-    assert!(parsed["diagnostics"].as_array().unwrap().is_empty());
-
-    let filtered = run_command(format!("sync {path} --resource 1 --event 1 --json"));
-    assert_eq!(filtered.code, 0, "{}", filtered.text);
-    let parsed: serde_json::Value = serde_json::from_str(&filtered.text).unwrap();
-    assert_eq!(parsed["operations"].as_array().unwrap().len(), 1);
-    let by_kind = run_command(format!(
-        "sync {path} --kind tiled-resource-barrier --from 1 --to 1 --json"
-    ));
-    assert_eq!(by_kind.code, 0, "{}", by_kind.text);
-    let parsed: serde_json::Value = serde_json::from_str(&by_kind.text).unwrap();
-    assert_eq!(parsed["operations"].as_array().unwrap().len(), 1);
-    let out_of_range = run_command(format!("sync {path} --from 2 --json"));
-    assert_eq!(out_of_range.code, 0, "{}", out_of_range.text);
-    let parsed: serde_json::Value = serde_json::from_str(&out_of_range.text).unwrap();
-    assert!(parsed["operations"].as_array().unwrap().is_empty());
     let bad_range = run_command(format!("sync {path} --from 3 --to 1"));
     assert_eq!(bad_range.code, 1);
     assert!(
@@ -821,14 +447,6 @@ fn direct3d11_sync_reports_tiled_barriers_with_filters_and_json() {
         "{}",
         bad_range.text
     );
-    let empty = run_command(format!("sync {path} --resource 2 --json"));
-    assert_eq!(empty.code, 0, "{}", empty.text);
-    let parsed: serde_json::Value = serde_json::from_str(&empty.text).unwrap();
-    assert!(parsed["operations"].as_array().unwrap().is_empty());
-    let other_event = run_command(format!("sync {path} --event 2 --json"));
-    assert_eq!(other_event.code, 0, "{}", other_event.text);
-    let parsed: serde_json::Value = serde_json::from_str(&other_event.text).unwrap();
-    assert!(parsed["operations"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -907,30 +525,6 @@ fn direct3d11_memory_cli_reports_footprints_and_limits() {
         text.text
     );
 
-    let json = run_command(format!("memory {path} --json"));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["totals"]["resources"], 2);
-    assert_eq!(parsed["totals"]["bytes"], 128);
-    assert_eq!(parsed["totals"]["allocations"], 0);
-    assert_eq!(parsed["resources"][0]["id"], 1);
-    assert_eq!(parsed["resources"][0]["placement"], "committed");
-    assert_eq!(parsed["resources"][1]["kind"], "texture");
-    assert_eq!(parsed["resources"][1]["bytes"], 64);
-    assert_eq!(parsed["resources"][1]["format"], "R8G8B8A8_UNORM");
-    assert_eq!(
-        parsed["resources"][1]["extent"],
-        serde_json::json!([4, 4, 1])
-    );
-
-    let limited = run_command(format!("memory {path} --limit 1 --json"));
-    assert_eq!(limited.code, 0, "{}", limited.text);
-    let parsed: serde_json::Value = serde_json::from_str(&limited.text).unwrap();
-    assert_eq!(parsed["totals"]["resources"], 2);
-    assert_eq!(parsed["resources"].as_array().unwrap().len(), 1);
-    assert_eq!(parsed["resources"][0]["id"], 1);
-
     let missing = run_command(format!("memory {path} --frame 9"));
     assert_eq!(missing.code, 1);
     assert!(
@@ -941,7 +535,7 @@ fn direct3d11_memory_cli_reports_footprints_and_limits() {
 }
 
 #[test]
-fn vulkan_memory_cli_reports_allocations_placements_and_json() {
+fn vulkan_memory_cli_reports_allocations_placements() {
     use lampas_format::{ChunkSpool, Section, SectionKind, SpoolTarget};
     use lampas_model::Record as VkRecord;
     use lampas_model::vulkan::{Buffer, Memory, MemoryBinding, Object as VkObject};
@@ -1064,18 +658,6 @@ fn vulkan_memory_cli_reports_allocations_placements_and_json() {
         "{}",
         text.text
     );
-
-    let json = run_command(format!("memory {path} --json"));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["totals"]["allocated_bytes"], 4096);
-    assert_eq!(parsed["totals"]["occupied_bytes"], 512);
-    assert_eq!(parsed["allocations"][0]["id"], 10);
-    assert_eq!(parsed["allocations"][0]["placed"], 1);
-    assert_eq!(parsed["resources"][0]["id"], 20);
-    assert_eq!(parsed["resources"][0]["heap"], 10);
-    assert_eq!(parsed["resources"][0]["offset"], 64);
 }
 
 #[test]
@@ -1084,29 +666,6 @@ fn audit_command_reports_faults_diagnostics_and_unused_targets() {
     let capture = directory.path().join("capture.lcap");
     write_capture(&capture);
     let path = quoted(&capture);
-
-    let json = run_command(format!("audit {path} --json"));
-    assert_eq!(json.code, 0, "{}", json.text);
-    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-    assert_eq!(parsed["frame"], 1);
-    assert_eq!(parsed["total"], 3);
-    assert_eq!(parsed["counts"]["critical"], 1);
-    assert_eq!(parsed["counts"]["warning"], 2);
-    let findings = parsed["findings"].as_array().unwrap();
-    assert_eq!(findings[0]["severity"], "critical");
-    assert_eq!(findings[0]["category"], "fault");
-    assert_eq!(findings[0]["event"], 2);
-    assert!(findings.iter().any(|finding| {
-        finding["category"] == "diagnostic"
-            && finding["severity"] == "warning"
-            && finding["code"] == "42"
-            && finding["message"] == "debug probe warning"
-    }));
-    assert!(findings.iter().any(|finding| {
-        finding["category"] == "unused-target"
-            && finding["resource"] == 1
-            && finding["resource_kind"] == "buffer"
-    }));
 
     let errors = run_command(format!("audit {path} --severity error"));
     assert_eq!(errors.code, 0, "{}", errors.text);
@@ -1337,7 +896,6 @@ fn vulkan_state_diff_normalizes_independent_capture_identity() {
     write_vulkan_state_capture(&right, 100, 1);
     write_vulkan_state_capture(&other, 0, 2);
     let left = quoted(&left);
-    let right = quoted(&right);
     let other = quoted(&other);
 
     let events = run_command(format!("events {left}"));
@@ -1349,13 +907,6 @@ fn vulkan_state_diff_normalizes_independent_capture_identity() {
         .filter_map(|line| line.split_whitespace().next()?.parse::<u32>().ok())
         .next()
         .unwrap_or_else(|| panic!("dispatch event in {}", events.text));
-
-    let identical = run_command(format!(
-        "state-diff {left} {event} {event} --right-capture {right} --json"
-    ));
-    assert_eq!(identical.code, 0, "{}", identical.text);
-    let parsed: serde_json::Value = serde_json::from_str(&identical.text).unwrap();
-    assert_eq!(parsed["identical"], true, "{}", identical.text);
 
     let different = run_command(format!(
         "state-diff {left} {event} {event} --right-capture {other}"

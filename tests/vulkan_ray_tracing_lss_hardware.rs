@@ -271,38 +271,4 @@ fn linear_swept_spheres_capture_replay_query_and_json_hardware() {
             && report.contains("indexing-mode SUCCESSIVE end-caps CHAINED"),
         "report misses successive indexing geometry:\n{report}"
     );
-
-    let json = run_ok(
-        &registry,
-        &[
-            "acceleration",
-            &capture_arg,
-            "--frame",
-            &frame_arg,
-            "--json",
-        ],
-        "linear swept spheres json",
-    );
-    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-    let structures = parsed["structures"].as_array().expect("structures array");
-    assert_eq!(structures.len(), 2);
-    let geometries: Vec<&serde_json::Value> = structures
-        .iter()
-        .flat_map(|structure| structure["geometry"].as_array().unwrap())
-        .collect();
-    assert!(geometries.iter().any(|geometry| {
-        geometry["kind"] == "spheres"
-            && geometry["primitives"] == 2
-            && geometry["radius_format"] == "R32_SFLOAT"
-            && geometry["index_stride"] == 2
-    }));
-    assert!(geometries.iter().any(|geometry| {
-        geometry["kind"] == "linear-swept-spheres"
-            && geometry["primitives"] == 2
-            && geometry["indexing_mode"] == "LIST"
-            && geometry["end_caps_mode"] == "CHAINED"
-    }));
-    assert!(geometries.iter().any(|geometry| {
-        geometry["kind"] == "linear-swept-spheres" && geometry["indexing_mode"] == "SUCCESSIVE"
-    }));
 }

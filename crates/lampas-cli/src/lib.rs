@@ -44,7 +44,6 @@ pub(crate) use dispatch::{
     trace_export, trace_scope,
 };
 pub use error::Error;
-pub(crate) use output::OutputFormat;
 
 thread_local! {
     static NOTES: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -106,16 +105,14 @@ pub fn run() -> Result<(), Error> {
             std::process::exit(code);
         }
     };
-    let format = arguments.output();
     if let Command::Session { command } = arguments.command {
-        let output = session::dispatch(command, format)?;
+        let output = session::dispatch(command)?;
         print!("{output}");
         return Ok(());
     }
     let notify = !matches!(&arguments.command, Command::Update);
     let mut session = session::Session::default();
-    let (result, notes) =
-        capture_notes(|| dispatch::execute(arguments.command, format, &mut session));
+    let (result, notes) = capture_notes(|| dispatch::execute(arguments.command, &mut session));
     if !notes.is_empty() {
         eprint!("{notes}");
     }
@@ -147,17 +144,6 @@ pub(crate) fn finish_probe(
     validation: Option<&lampas_replay::ValidationReport>,
 ) -> Result<String, Error> {
     let errors = report::validation(&mut text, validation);
-    if errors > 0 {
-        return Err(Error::ReplayValidation { count: errors }.with_output(text));
-    }
-    Ok(text)
-}
-
-pub(crate) fn finish_probe_json(
-    text: String,
-    validation: Option<&lampas_replay::ValidationReport>,
-) -> Result<String, Error> {
-    let errors = validation.map_or(0, lampas_replay::ValidationReport::errors);
     if errors > 0 {
         return Err(Error::ReplayValidation { count: errors }.with_output(text));
     }
