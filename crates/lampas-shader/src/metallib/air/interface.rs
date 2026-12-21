@@ -1,7 +1,7 @@
 use crate::binding::BindingKind;
 use crate::dxbc::reflect::{ConstantBuffer, Reflection, ResourceBinding};
 use crate::layout::{LayoutMember, LayoutOrigin, LayoutType};
-use crate::msl::msl_basic_layout;
+use crate::msl::parse_layout_text;
 use crate::reflect::ShaderStage;
 
 use super::ir::{GlobalKind, MdRef, MetadataItem, Module};
@@ -703,8 +703,7 @@ fn md_integer(module: &Module, reference: MdRef) -> Option<i64> {
 }
 
 fn scalar_layout(type_name: &str, size: u32) -> LayoutType {
-    let name = type_name.strip_prefix("metal::").unwrap_or(type_name);
-    if let Some(layout) = msl_basic_layout(name) {
+    if let Some(layout) = parse_layout_text(type_name) {
         return layout;
     }
     LayoutType::Opaque {
@@ -769,8 +768,7 @@ fn argument_layout(argument: &ArgumentDescriptor) -> Option<LayoutType> {
     if size == 0 {
         return None;
     }
-    let bare = name.strip_prefix("metal::").unwrap_or(&name);
-    if let Some(layout) = msl_basic_layout(bare) {
+    if let Some(layout) = parse_layout_text(&name) {
         return Some(layout);
     }
     Some(LayoutType::Opaque { name, size })

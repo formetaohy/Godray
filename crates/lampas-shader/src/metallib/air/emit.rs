@@ -399,7 +399,35 @@ pub fn extract_element(
     Ok(code.extract_element(vector, index, result_ty))
 }
 
+pub fn target_scalar(name: &str) -> Option<ScalarType> {
+    let name = name.to_ascii_lowercase();
+    let (kind, width, bits) = if name.contains("e4m3") || name.contains("fp8e4m3") {
+        (InterfaceScalarKind::Float8E4M3, 8, 8)
+    } else if name.contains("e5m2") || name.contains("fp8e5m2") {
+        (InterfaceScalarKind::Float8E5M2, 8, 8)
+    } else if name.contains("e8m0") || name.contains("ue8m0") {
+        (InterfaceScalarKind::Float8E8M0, 8, 8)
+    } else if name.contains("e2m3") || name.contains("fp6e2m3") {
+        (InterfaceScalarKind::Float6E2M3, 6, 6)
+    } else if name.contains("e3m2") || name.contains("fp6e3m2") {
+        (InterfaceScalarKind::Float6E3M2, 6, 6)
+    } else if name.contains("e2m1") || name.contains("fp4") {
+        (InterfaceScalarKind::Float4E2M1, 4, 4)
+    } else if name.contains("mxint8") {
+        (InterfaceScalarKind::MxInt8, 8, 8)
+    } else if name.contains("bfloat") || name.contains("bf16") {
+        (InterfaceScalarKind::BFloat16, 16, 16)
+    } else {
+        return None;
+    };
+    let _ = bits;
+    Some(ScalarType { kind, width })
+}
+
 pub fn llvm_scalar(module: &Module, ty: u32) -> Option<(ScalarType, u32)> {
+    if let Some(Type::Target { name, .. }) = module.types.get(ty as usize) {
+        return target_scalar(name).map(|scalar| (scalar, 1));
+    }
     match module.types.get(ty as usize)? {
         Type::Integer(1) => Some((
             ScalarType {
@@ -477,6 +505,70 @@ pub fn llvm_scalar(module: &Module, ty: u32) -> Option<(ScalarType, u32)> {
         }
         _ => None,
     }
+}
+
+pub fn llvm_size_align(module: &Module, ty: u32, depth: u32) -> Result<(u32, u32)> {
+    if depth > 32 {
+        return Err(metal("AIR type nesting is too deep"));
+    }
+    Ok(match module.types.get(ty as usize) {
+        Some(Type::Void) => (0, 1),
+        Some(Type::Integer(1) | Type::Integer(8)) => (1, 1),
+        Some(Type::Integer(16) | Type::Half | Type::BFloat) => (2, 2),
+        Some(Type::Integer(32) | Type::Float) => (4, 4),
+        Some(Type::Integer(64) | Type::Double) => (8, 8),
+        Some(Type::TypedPointer { .. } | Type::Pointer { .. }) => (8, 8),
+        Some(Type::Vector {
+            count,
+            element,
+            scalable: false,
+        }) => {
+            let (element_size, element_align) = llvm_size_align(module, *element, depth + 1)?;
+            let size = element_size
+                .checked_mul(
+                    u32::try_from(*count).map_err(|_| crate::error::Error::LayoutOverflow)?,
+                )
+                .ok_or(crate::error::Error::LayoutOverflow)?;
+            let align = size.max(1).next_power_of_two().min(16).max(element_align);
+            (size, align)
+        }
+        Some(Type::Array { count, element }) => {
+            let (size, align) = llvm_size_align(module, *element, depth + 1)?;
+            let total = size
+                .checked_mul(
+                    u32::try_from(*count).map_err(|_| crate::error::Error::LayoutOverflow)?,
+                )
+                .ok_or(crate::error::Error::LayoutOverflow)?;
+            (total, align)
+        }
+        Some(Type::Struct {
+            elements, packed, ..
+        }) => {
+            let mut offset = 0u32;
+            let mut max_align = 1u32;
+            for element in elements {
+                let (size, align) = llvm_size_align(module, *element, depth + 1)?;
+                max_align = max_align.max(align);
+                if !packed {
+                    offset = offset.div_ceil(align) * align;
+                }
+                offset = offset
+                    .checked_add(size)
+                    .ok_or(crate::error::Error::LayoutOverflow)?;
+            }
+            if !packed {
+                offset = offset.div_ceil(max_align) * max_align;
+            }
+            (offset, max_align)
+        }
+        Some(Type::Target { name, .. }) => {
+            let scalar =
+                target_scalar(name).ok_or_else(|| metal("AIR target type is not sized"))?;
+            let size = scalar.size().max(1);
+            (size, size.next_power_of_two().min(16))
+        }
+        _ => return Err(metal("AIR value type is not sized")),
+    })
 }
 
 pub fn scalar_llvm_type(module: &mut Module, scalar: ScalarType) -> u32 {
@@ -644,10 +736,120 @@ impl BufferWriter<'_> {
         value_ty: u32,
         scalar: ScalarType,
     ) -> Result<()> {
+        if matches!(
+            scalar.kind,
+            InterfaceScalarKind::Float8E4M3
+                | InterfaceScalarKind::Float8E5M2
+                | InterfaceScalarKind::Float6E2M3
+                | InterfaceScalarKind::Float6E3M2
+                | InterfaceScalarKind::Float4E2M1
+                | InterfaceScalarKind::Float8E8M0
+                | InterfaceScalarKind::MxInt8
+        ) && let Some(Type::Integer(width)) = self.module.types.get(value_ty as usize)
+            && *width == scalar.width.max(8)
+        {
+            self.store_typed(code, byte_offset, value, value_ty, scalar.size())?;
+            return Ok(());
+        }
         let (converted, _) = self.convert_to(code, value, value_ty, scalar)?;
         let target = scalar_llvm_type(self.module, scalar);
         self.store_typed(code, byte_offset, converted, target, scalar.size())?;
         Ok(())
+    }
+
+    fn store_raw(
+        &mut self,
+        code: &mut Code,
+        byte_offset: u32,
+        value: u32,
+        value_ty: u32,
+        size: u32,
+        align: u32,
+    ) -> Result<()> {
+        let ptr_ty = pointer_type(self.module, value_ty, 1);
+        let byte_ptr = self.byte_pointer(code, byte_offset);
+        let pointer = code.cast(11, ptr_ty, byte_ptr);
+        let align_code = match align.max(1).next_power_of_two() {
+            1 => 1,
+            2 => 2,
+            4 => 3,
+            _ => 4,
+        };
+        let _ = size;
+        code.store_aligned(value, pointer, align_code);
+        Ok(())
+    }
+
+    pub fn write_layout_value(
+        &mut self,
+        code: &mut Code,
+        base_offset: u32,
+        value: u32,
+        value_ty: u32,
+        layout: &crate::layout::LayoutType,
+        components: u32,
+    ) -> Result<()> {
+        use crate::layout::LayoutType;
+        let (inner, padded_size, padded_align) = match layout {
+            LayoutType::Padded { inner, size, align } => {
+                (inner.as_ref(), Some(*size), Some(*align))
+            }
+            other => (other, None, None),
+        };
+        match inner {
+            LayoutType::Scalar(scalar) if components == 1 => {
+                self.write_scalar(code, base_offset, value, value_ty, *scalar)
+            }
+            LayoutType::Vector { scalar, count } if components == *count => {
+                let vector_matches = matches!(
+                    self.module.types.get(value_ty as usize),
+                    Some(Type::Vector { count: value_count, .. }) if *value_count == u64::from(*count)
+                );
+                let array_element = match self.module.types.get(value_ty as usize) {
+                    Some(Type::Array {
+                        count: value_count,
+                        element,
+                    }) if *value_count == u64::from(*count) && scalar.width % 8 == 0 => {
+                        Some(*element)
+                    }
+                    _ => None,
+                };
+                if vector_matches || *count == 1 {
+                    self.write_components(code, base_offset, value, value_ty, *scalar, *count)
+                } else if let Some(element_ty) = array_element {
+                    for component in 0..*count {
+                        let element =
+                            code.extract_value(value, &[u64::from(component)], element_ty);
+                        let offset = if component == 0 {
+                            base_offset
+                        } else {
+                            binop_add(
+                                self.module,
+                                code,
+                                self.types.i32,
+                                base_offset,
+                                i64::from(component * scalar.size()),
+                            )?
+                        };
+                        self.write_scalar(code, offset, element, element_ty, *scalar)?;
+                    }
+                    Ok(())
+                } else if let (Some(size), Some(align)) = (padded_size, padded_align) {
+                    let (llvm_size, _) = llvm_size_align(self.module, value_ty, 0)?;
+                    if llvm_size != size {
+                        return Err(metal(
+                            "instrumentation value does not match its declared packed layout",
+                        ));
+                    }
+                    self.store_raw(code, base_offset, value, value_ty, size, align)
+                } else {
+                    Err(metal(
+                        "instrumentation value does not match its declared vector width",
+                    ))
+                }
+            }
+            _ => Err(metal("instrumentation layout is not a scalar or vector")),
+        }
     }
 
     pub fn write_components(
@@ -753,8 +955,8 @@ impl BufferWriter<'_> {
                     self.store_typed(code, offset, word, self.types.i32, 4)?;
                 }
                 Some(Type::BFloat) => {
-                    let float = code.cast(8, self.types.f32, element);
-                    let word = code.cast(11, self.types.i32, float);
+                    let bits = code.cast(11, self.types.i16, element);
+                    let word = code.cast(1, self.types.i32, bits);
                     self.store_typed(code, offset, word, self.types.i32, 4)?;
                 }
                 Some(Type::Float) => {
@@ -775,6 +977,215 @@ impl BufferWriter<'_> {
             }
         }
         Ok(())
+    }
+
+    fn integer_constant(&self, ty: u32, width: u32, value: i64) -> Result<u32> {
+        constant_id(self.module, ty, &Constant::Integer { value, width })
+    }
+
+    fn store_component_word(
+        &mut self,
+        code: &mut Code,
+        offset: u32,
+        value: u32,
+        value_ty: u32,
+    ) -> Result<()> {
+        match self.module.types.get(value_ty as usize).cloned() {
+            Some(Type::Integer(1 | 8 | 16)) => {
+                let word = if value_ty == self.types.i32 {
+                    value
+                } else {
+                    code.cast(1, self.types.i32, value)
+                };
+                self.store_typed(code, offset, word, self.types.i32, 4)
+            }
+            Some(Type::Integer(32)) => self.store_typed(code, offset, value, self.types.i32, 4),
+            Some(Type::Integer(width)) => {
+                let low = code.cast(0, self.types.i32, value);
+                self.store_typed(code, offset, low, self.types.i32, 4)?;
+                let _ = width;
+                Ok(())
+            }
+            Some(Type::Half) => {
+                let bits = code.cast(11, self.types.i16, value);
+                let word = code.cast(1, self.types.i32, bits);
+                self.store_typed(code, offset, word, self.types.i32, 4)
+            }
+            Some(Type::BFloat) => {
+                let bits = code.cast(11, self.types.i16, value);
+                let word = code.cast(1, self.types.i32, bits);
+                self.store_typed(code, offset, word, self.types.i32, 4)
+            }
+            Some(Type::Float) => {
+                let word = code.cast(11, self.types.i32, value);
+                self.store_typed(code, offset, word, self.types.i32, 4)
+            }
+            Some(Type::Double) => {
+                let bits = code.cast(11, self.types.i64, value);
+                let low = code.cast(0, self.types.i32, bits);
+                let shift = i64_id(self.module, 32)?;
+                let high = code.binop(BinopKind::Lshr, self.types.i64, bits, shift);
+                let high = code.cast(0, self.types.i32, high);
+                self.store_typed(code, offset, low, self.types.i32, 4)?;
+                let second = binop_add(self.module, code, self.types.i32, offset, 4)?;
+                self.store_typed(code, second, high, self.types.i32, 4)
+            }
+            _ => Err(metal("instrumentation word value has unsupported type")),
+        }
+    }
+
+    pub fn write_layout_words(
+        &mut self,
+        code: &mut Code,
+        base_offset: u32,
+        value: u32,
+        value_ty: u32,
+        layout: &crate::layout::LayoutType,
+        components: u32,
+    ) -> Result<()> {
+        use crate::layout::LayoutType;
+        let inner = match layout {
+            LayoutType::Padded { inner, .. } => inner.as_ref(),
+            other => other,
+        };
+        match inner {
+            LayoutType::Scalar(scalar) if components == 1 => {
+                if matches!(
+                    scalar.kind,
+                    InterfaceScalarKind::Float8E4M3
+                        | InterfaceScalarKind::Float8E5M2
+                        | InterfaceScalarKind::Float6E2M3
+                        | InterfaceScalarKind::Float6E3M2
+                        | InterfaceScalarKind::Float4E2M1
+                        | InterfaceScalarKind::Float8E8M0
+                        | InterfaceScalarKind::MxInt8
+                ) {
+                    let mut word = value;
+                    if let Some(Type::Integer(width)) =
+                        self.module.types.get(value_ty as usize).cloned()
+                        && width > 32
+                    {
+                        word = code.cast(0, self.types.i32, value);
+                    } else if let Some(Type::Integer(width)) =
+                        self.module.types.get(value_ty as usize).cloned()
+                        && width < 8
+                    {
+                        let mask = self.integer_constant(value_ty, width, (1i64 << width) - 1)?;
+                        word = code.binop(BinopKind::And, value_ty, value, mask);
+                    }
+                    self.store_component_word(code, base_offset, word, value_ty)
+                } else {
+                    self.write_word_components(code, base_offset, value, value_ty, *scalar, 1)
+                }
+            }
+            LayoutType::Vector { scalar, count } if components == *count => {
+                let matches_vector = matches!(
+                    self.module.types.get(value_ty as usize),
+                    Some(Type::Vector { count: value_count, .. }) if *value_count == u64::from(*count)
+                );
+                if matches_vector {
+                    return self.write_word_components(
+                        code,
+                        base_offset,
+                        value,
+                        value_ty,
+                        *scalar,
+                        *count,
+                    );
+                }
+                if let Some((count_value, element_ty)) =
+                    match self.module.types.get(value_ty as usize) {
+                        Some(Type::Array {
+                            count: value_count,
+                            element,
+                        }) if *value_count == u64::from(*count) && scalar.width % 8 == 0 => {
+                            Some((*value_count, *element))
+                        }
+                        _ => None,
+                    }
+                {
+                    let _ = count_value;
+                    for component in 0..*count {
+                        let element =
+                            code.extract_value(value, &[u64::from(component)], element_ty);
+                        let offset = if component == 0 {
+                            base_offset
+                        } else {
+                            binop_add(
+                                self.module,
+                                code,
+                                self.types.i32,
+                                base_offset,
+                                i64::from(component * 4),
+                            )?
+                        };
+                        if matches!(
+                            scalar.kind,
+                            InterfaceScalarKind::Float8E4M3
+                                | InterfaceScalarKind::Float8E5M2
+                                | InterfaceScalarKind::Float6E2M3
+                                | InterfaceScalarKind::Float6E3M2
+                                | InterfaceScalarKind::Float4E2M1
+                                | InterfaceScalarKind::Float8E8M0
+                                | InterfaceScalarKind::MxInt8
+                        ) {
+                            let word = code.cast(1, self.types.i32, element);
+                            self.store_typed(code, offset, word, self.types.i32, 4)?;
+                        } else {
+                            self.write_word_components(
+                                code, offset, element, element_ty, *scalar, 1,
+                            )?;
+                        }
+                    }
+                    return Ok(());
+                }
+                if let Some(Type::Integer(width)) =
+                    self.module.types.get(value_ty as usize).cloned()
+                    && width <= 64
+                    && width >= scalar.width
+                {
+                    let mask_value = if scalar.width >= 32 {
+                        i64::from(u32::MAX)
+                    } else {
+                        (1i64 << scalar.width) - 1
+                    };
+                    let mask = self.integer_constant(value_ty, width, mask_value)?;
+                    for component in 0..*count {
+                        let shift_bits = i64::from(component * scalar.width);
+                        let shifted = if shift_bits == 0 {
+                            value
+                        } else {
+                            let shift = self.integer_constant(value_ty, width, shift_bits)?;
+                            code.binop(BinopKind::Lshr, value_ty, value, shift)
+                        };
+                        let extracted = code.binop(BinopKind::And, value_ty, shifted, mask);
+                        let word = if width > 32 {
+                            code.cast(0, self.types.i32, extracted)
+                        } else if width == 32 {
+                            extracted
+                        } else {
+                            code.cast(1, self.types.i32, extracted)
+                        };
+                        let offset = if component == 0 {
+                            base_offset
+                        } else {
+                            binop_add(
+                                self.module,
+                                code,
+                                self.types.i32,
+                                base_offset,
+                                i64::from(component * 4),
+                            )?
+                        };
+                        self.store_typed(code, offset, word, self.types.i32, 4)?;
+                    }
+                    Ok(())
+                } else {
+                    self.write_word_components(code, base_offset, value, value_ty, *scalar, *count)
+                }
+            }
+            _ => Err(metal("instrumentation layout is not a scalar or vector")),
+        }
     }
 
     pub fn store_i32(&mut self, code: &mut Code, byte_offset: u32, value: u32) -> Result<()> {

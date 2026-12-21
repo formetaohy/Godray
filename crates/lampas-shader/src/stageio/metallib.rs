@@ -1,63 +1,20 @@
-use super::{StageColumn, StageIo, vector_format};
+use super::{StageColumn, StageIo, layout_format};
 use crate::error::Result;
-use crate::interface::ScalarKind;
 use crate::metallib::air;
 use crate::metallib::air::interface::{ArgumentDescriptor, LayoutInfo, MeshInfo, OutputDescriptor};
 use crate::metallib::container::Library;
 use crate::reflect::ShaderStage;
 
 fn type_format(type_name: &str) -> (String, u8) {
+    if let Some(format) =
+        crate::msl::parse_layout_text(type_name).and_then(|layout| layout_format(&layout))
+    {
+        return format;
+    }
     let clean = type_name
         .trim()
         .trim_start_matches("metal::")
         .trim_start_matches("packed_");
-    let bases = [
-        ("float", ScalarKind::Float, 32u32),
-        ("half", ScalarKind::Float, 16),
-        ("double", ScalarKind::Float, 64),
-        ("uint", ScalarKind::UnsignedInt, 32),
-        ("ushort", ScalarKind::UnsignedInt, 16),
-        ("uchar", ScalarKind::UnsignedInt, 8),
-        ("ulong", ScalarKind::UnsignedInt, 64),
-        ("int", ScalarKind::SignedInt, 32),
-        ("short", ScalarKind::SignedInt, 16),
-        ("char", ScalarKind::SignedInt, 8),
-        ("long", ScalarKind::SignedInt, 64),
-        ("bool", ScalarKind::Bool, 32),
-    ];
-    for (name, kind, width) in bases {
-        if let Some(rest) = clean.strip_prefix(name) {
-            if rest.is_empty() {
-                return (vector_format(kind, width, 1), 1);
-            }
-            if let Ok(count) = rest.parse::<u32>()
-                && (2..=4).contains(&count)
-            {
-                return (vector_format(kind, width, count), count as u8);
-            }
-            if let Some((columns, rows)) = rest.split_once('x')
-                && let (Ok(columns), Ok(rows)) = (columns.parse::<u32>(), rows.parse::<u32>())
-                && (2..=4).contains(&columns)
-                && (2..=4).contains(&rows)
-            {
-                let label = match kind {
-                    ScalarKind::Float => "float",
-                    ScalarKind::SignedInt => "int",
-                    ScalarKind::UnsignedInt => "uint",
-                    ScalarKind::Bool => "bool",
-                    ScalarKind::BFloat16 => "bfloat16",
-                    ScalarKind::Float8E4M3 => "float8_e4m3",
-                    ScalarKind::Float8E5M2 => "float8_e5m2",
-                    ScalarKind::Float6E2M3 => "float6_e2m3",
-                    ScalarKind::Float6E3M2 => "float6_e3m2",
-                    ScalarKind::Float4E2M1 => "float4_e2m1",
-                    ScalarKind::Float8E8M0 => "float8_e8m0",
-                    ScalarKind::MxInt8 => "mxint8",
-                };
-                return (format!("{label}{columns}x{rows}"), rows.min(4) as u8);
-            }
-        }
-    }
     (clean.to_owned(), 0)
 }
 

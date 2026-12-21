@@ -1,5 +1,6 @@
 use crate::error::{Error, Result};
 use crate::interface::{MeshBuiltIn, ScalarKind as InterfaceScalarKind, ScalarType};
+use crate::layout::LayoutType;
 use crate::meshout::{LeafKind, OutputLeaf};
 use crate::msltess::{
     CAGE_HEADER_BYTES, POSTTES_COUNTER_BYTES, TessCageOutput, TessInstrumentSpec, TessOutput,
@@ -101,6 +102,7 @@ struct WordLeaf {
     scalar: ScalarType,
     components: u32,
     offset: u32,
+    layout: Option<LayoutType>,
 }
 
 fn flatten_words(
@@ -128,6 +130,7 @@ fn flatten_words(
             scalar,
             components,
             offset: *offset,
+            layout: None,
         });
         *offset = offset.checked_add(bytes).ok_or(Error::LayoutOverflow)?;
         return Ok(());
@@ -158,6 +161,15 @@ struct FieldPlan {
     leaves: Vec<WordLeaf>,
 }
 
+fn layout_leaf(layout: &LayoutType) -> Option<(ScalarType, u32)> {
+    match layout {
+        LayoutType::Padded { inner, .. } => layout_leaf(inner),
+        LayoutType::Scalar(scalar) => Some((*scalar, 1)),
+        LayoutType::Vector { scalar, count } => Some((*scalar, *count)),
+        _ => None,
+    }
+}
+
 fn plan_field(
     module: &Module,
     name: String,
@@ -165,10 +177,27 @@ fn plan_field(
     ty: u32,
     variable: u32,
     cursor: &mut u32,
+    layout: Option<&LayoutType>,
 ) -> Result<FieldPlan> {
     let mut leaves = Vec::new();
     let mut inner = 0u32;
-    flatten_words(module, ty, &mut Vec::new(), &mut inner, &mut leaves, 0)?;
+    if let Some((scalar, components)) = layout.and_then(layout_leaf) {
+        let bytes = scalar_words(scalar)
+            .checked_mul(4)
+            .and_then(|word| word.checked_mul(components))
+            .ok_or(Error::LayoutOverflow)?;
+        leaves.push(WordLeaf {
+            path: Vec::new(),
+            ty,
+            scalar,
+            components,
+            offset: 0,
+            layout: layout.cloned(),
+        });
+        inner = bytes;
+    } else {
+        flatten_words(module, ty, &mut Vec::new(), &mut inner, &mut leaves, 0)?;
+    }
     if leaves.is_empty() {
         return Err(metal("tessellation output field has no mirrorable leaves"));
     }
@@ -441,6 +470,10 @@ pub fn instrument_tess_output(
             .name
             .clone()
             .unwrap_or_else(|| format!("field{index}"));
+        let layout = descriptor
+            .type_name
+            .as_deref()
+            .and_then(crate::msl::parse_layout_text);
         let plan = plan_field(
             &module,
             name,
@@ -448,6 +481,7 @@ pub fn instrument_tess_output(
             field_ty,
             index as u32,
             &mut cursor,
+            layout.as_ref(),
         )?;
         fields.push((plan, field_ty));
     }
@@ -482,6 +516,19 @@ pub fn instrument_tess_output(
             Some(_) => (vec![cp_ty], vec!["point".to_owned()]),
             None => return Err(metal("tessellation control point type is missing")),
         };
+        let mut field_layouts: Vec<Option<LayoutType>> = argument
+            .layout
+            .as_ref()
+            .map(|info| {
+                info.fields
+                    .iter()
+                    .map(|field| crate::msl::parse_layout_text(&field.type_name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if field_layouts.len() != field_types.len() {
+            field_layouts.clear();
+        }
         let mut cage_cursor = 0u32;
         let mut cage_fields = Vec::new();
         for (index, (name, ty)) in names
@@ -489,7 +536,16 @@ pub fn instrument_tess_output(
             .zip(field_types.iter().copied())
             .enumerate()
         {
-            let plan = plan_field(&module, name, None, ty, index as u32, &mut cage_cursor)?;
+            let layout = field_layouts.get(index).and_then(|entry| entry.as_ref());
+            let plan = plan_field(
+                &module,
+                name,
+                None,
+                ty,
+                index as u32,
+                &mut cage_cursor,
+                layout,
+            )?;
             cage_fields.push((plan, ty));
         }
         let control_point_stride = align_up(cage_cursor, 16)?.max(16);
@@ -799,14 +855,25 @@ pub fn instrument_tess_output(
                     base,
                     i64::from(field.slot.offset + leaf.offset),
                 )?;
-                writer.write_word_components(
-                    &mut code,
-                    offset,
-                    leaf_value,
-                    leaf.ty,
-                    leaf.scalar,
-                    leaf.components,
-                )?;
+                if let Some(layout) = &leaf.layout {
+                    writer.write_layout_words(
+                        &mut code,
+                        offset,
+                        leaf_value,
+                        leaf.ty,
+                        layout,
+                        leaf.components,
+                    )?;
+                } else {
+                    writer.write_word_components(
+                        &mut code,
+                        offset,
+                        leaf_value,
+                        leaf.ty,
+                        leaf.scalar,
+                        leaf.components,
+                    )?;
+                }
             }
         }
         if let Some((param_index, cp_ty, cage, cp_size, array_length)) = &cage_spec {
@@ -970,14 +1037,25 @@ pub fn instrument_tess_output(
                                     + leaf.offset,
                             ),
                         )?;
-                        writer.write_word_components(
-                            &mut code,
-                            target,
-                            value,
-                            leaf.ty,
-                            leaf.scalar,
-                            leaf.components,
-                        )?;
+                        if let Some(layout) = &leaf.layout {
+                            writer.write_layout_words(
+                                &mut code,
+                                target,
+                                value,
+                                leaf.ty,
+                                layout,
+                                leaf.components,
+                            )?;
+                        } else {
+                            writer.write_word_components(
+                                &mut code,
+                                target,
+                                value,
+                                leaf.ty,
+                                leaf.scalar,
+                                leaf.components,
+                            )?;
+                        }
                     }
                 }
             }

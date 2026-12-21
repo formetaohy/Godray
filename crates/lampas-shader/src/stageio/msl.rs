@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
 
-use super::{StageColumn, StageIo, vector_format};
+use super::{StageColumn, StageIo, layout_format};
 use crate::error::{Error, Result};
-use crate::interface::ScalarKind;
 use crate::msl::{
     Attribute, CompileOptions, FoundFunction, Param, StructField, Token, TokenKind,
     collect_reflection_structs, find_function, is_qualifier, lex, param_has,
-    preprocess::preprocess, scalar_and_components,
+    preprocess::preprocess,
 };
 use crate::trace::TraceStage;
 
@@ -49,45 +48,9 @@ fn builtin_of(name: &str) -> Option<String> {
     )
 }
 
-fn source_scalar_label(scalar: crate::msl::SourceScalar) -> (&'static str, ScalarKind, u32) {
-    use crate::msl::SourceScalar;
-    match scalar {
-        SourceScalar::Bool => ("bool", ScalarKind::Bool, 32),
-        SourceScalar::SignedInt => ("int", ScalarKind::SignedInt, 32),
-        SourceScalar::UnsignedInt => ("uint", ScalarKind::UnsignedInt, 32),
-        SourceScalar::Float => ("float", ScalarKind::Float, 32),
-        SourceScalar::Half => ("half", ScalarKind::Float, 16),
-        SourceScalar::BFloat => ("bfloat16", ScalarKind::BFloat16, 16),
-        SourceScalar::Long => ("int64", ScalarKind::SignedInt, 64),
-        SourceScalar::Ulong => ("uint64", ScalarKind::UnsignedInt, 64),
-    }
-}
-
 fn type_format(tokens: &[String]) -> Option<(String, u8)> {
-    if tokens.iter().any(|token| token == "vec") {
-        let scalar_name = tokens
-            .iter()
-            .find(|token| scalar_and_components(token).is_some())?;
-        let value = scalar_and_components(scalar_name)?;
-        let count = tokens
-            .iter()
-            .skip_while(|token| scalar_and_components(token).is_none())
-            .skip(1)
-            .find_map(|token| token.parse::<u32>().ok())
-            .unwrap_or(value.components);
-        let (_, kind, width) = source_scalar_label(value.scalar);
-        return Some((vector_format(kind, width, count), count.min(4) as u8));
-    }
-    let token = tokens
-        .iter()
-        .rev()
-        .find(|token| scalar_and_components(token).is_some())?;
-    let value = scalar_and_components(token)?;
-    let (_, kind, width) = source_scalar_label(value.scalar);
-    Some((
-        vector_format(kind, width, value.components),
-        value.components.min(4) as u8,
-    ))
+    let layout = crate::msl::parse_layout_tokens(tokens)?;
+    layout_format(&layout)
 }
 
 fn type_name_of_tokens(tokens: &[String]) -> Option<String> {

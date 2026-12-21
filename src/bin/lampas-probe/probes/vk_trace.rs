@@ -12,6 +12,65 @@ struct Found {
     queue_family: u32,
 }
 
+struct CooperativeConfig {
+    rows: u32,
+    columns: u32,
+    depth: u32,
+    subgroup_size: u32,
+}
+
+fn select_cooperative_config(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+) -> Result<CooperativeConfig, String> {
+    let cooperative = ash::khr::cooperative_matrix::Instance::new(entry, instance);
+    let properties_fn = cooperative
+        .fp()
+        .get_physical_device_cooperative_matrix_properties_khr;
+    let mut count = 0u32;
+    let result = unsafe { properties_fn(physical, &mut count, std::ptr::null_mut()) };
+    if result != vk::Result::SUCCESS {
+        return Err(format!("cooperative matrix properties: {result:?}"));
+    }
+    let mut properties = vec![vk::CooperativeMatrixPropertiesKHR::default(); count as usize];
+    if count > 0 {
+        let result = unsafe { properties_fn(physical, &mut count, properties.as_mut_ptr()) };
+        if result != vk::Result::SUCCESS {
+            return Err(format!("cooperative matrix properties: {result:?}"));
+        }
+        properties.truncate(count as usize);
+    }
+    let property = properties
+        .into_iter()
+        .find(|property| {
+            property.m_size > 0
+                && property.n_size > 0
+                && property.k_size > 0
+                && property.k_size.is_multiple_of(2)
+                && property.a_type == vk::ComponentTypeKHR::FLOAT16
+                && property.b_type == vk::ComponentTypeKHR::FLOAT16
+                && property.c_type == vk::ComponentTypeKHR::FLOAT16
+                && property.result_type == vk::ComponentTypeKHR::FLOAT16
+                && property.scope == vk::ScopeKHR::SUBGROUP
+        })
+        .ok_or_else(|| {
+            "trace unsupported: no subgroup Float16 cooperative matrix property".to_owned()
+        })?;
+    let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+    let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
+    unsafe { instance.get_physical_device_properties2(physical, &mut properties2) };
+    if subgroup.subgroup_size == 0 {
+        return Err("trace unsupported: subgroup size is zero".to_owned());
+    }
+    Ok(CooperativeConfig {
+        rows: property.m_size,
+        columns: property.n_size,
+        depth: property.k_size,
+        subgroup_size: subgroup.subgroup_size,
+    })
+}
+
 fn supports_extension(instance: &ash::Instance, physical: vk::PhysicalDevice, name: &CStr) -> bool {
     unsafe { instance.enumerate_device_extension_properties(physical) }
         .map(|extensions| {
@@ -190,6 +249,7 @@ fn load_gpa(instance: &ash::Instance, device: vk::Device) -> Result<GpaApi, Stri
 
 fn run() -> Result<(), String> {
     let mode = std::env::var("LAMPAS_PROBE_MODE").unwrap_or_default();
+    let cooperative = mode == "cooperative";
     let window = Window::create()?;
     let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;
     let application = vk::ApplicationInfo::default()
@@ -348,7 +408,19 @@ fn run() -> Result<(), String> {
         p_next: std::ptr::null_mut(),
         flags: [0; 4],
     };
+    let mut buffer_device_address = FeatureBlock::<3> {
+        s_type: 1_000_257_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0; 3],
+    };
+    let mut storage16 = FeatureBlock::<4> {
+        s_type: 1_000_083_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0; 4],
+    };
     let mut query_tail: *mut std::ffi::c_void = std::ptr::null_mut();
+    query_tail = buffer_device_address.link(query_tail);
+    query_tail = storage16.link(query_tail);
     query_tail = float16_int8.link(query_tail);
     query_tail = ycbcr_conversion.link(query_tail);
     query_tail = memory_model.link(query_tail);
@@ -417,7 +489,6 @@ fn run() -> Result<(), String> {
     let gpa_mode = mode == "gpa";
     let spirv_types = mode == "spirv-types";
     let extensions_mode = mode == "extensions";
-    let cooperative = mode == "cooperative";
     let cooperative_layouts_mode = mode == "cooperative-layouts";
     let ycbcr_mode = mode == "ycbcr";
     if gpa_mode && (!gpa_available || gpa_features.flags[0] == 0) {
@@ -425,19 +496,6 @@ fn run() -> Result<(), String> {
             "trace unsupported: missing VK_AMD_gpa_interface perfCounters feature".to_owned(),
         );
     }
-    let shader_words = if spirv_types {
-        crate::vk_raw::spirv_types()
-    } else if extensions_mode {
-        crate::vk_raw::spirv_extensions()
-    } else if cooperative {
-        crate::vk_raw::spirv_cooperative(true, true, true, false)
-    } else if cooperative_layouts_mode {
-        crate::vk_raw::spirv_cooperative(false, false, false, true)
-    } else if gpa_mode || ycbcr_mode {
-        spirv::spirv("vk_presentation")?
-    } else {
-        spirv::spirv("vk_trace_workgroup")?
-    };
     if extensions_mode && float16_int8.flags[1] == 0 {
         return Err(
             "trace unsupported: missing VkPhysicalDeviceShaderFloat16Int8Features::shaderInt8"
@@ -488,6 +546,18 @@ fn run() -> Result<(), String> {
             (
                 !decode_vector_available || decode_vector.flags[0] == 0,
                 "VK_NV_cooperative_matrix_decode_vector feature",
+            ),
+            (
+                float16_int8.flags[0] == 0,
+                "VkPhysicalDeviceShaderFloat16Int8Features::shaderFloat16",
+            ),
+            (
+                buffer_device_address.flags[0] == 0,
+                "VkPhysicalDeviceBufferDeviceAddressFeatures::bufferDeviceAddress",
+            ),
+            (
+                storage16.flags[0] == 0,
+                "VkPhysicalDevice16BitStorageFeatures::storageBuffer16BitAccess",
             ),
         ]
         .into_iter()
@@ -549,8 +619,44 @@ fn run() -> Result<(), String> {
                 .to_owned(),
         );
     }
+    let cooperative_config = if cooperative {
+        Some(select_cooperative_config(
+            &entry,
+            &instance,
+            found.physical,
+        )?)
+    } else {
+        None
+    };
+    let shader_words = if spirv_types {
+        crate::vk_raw::spirv_types()
+    } else if extensions_mode {
+        crate::vk_raw::spirv_extensions()
+    } else if cooperative {
+        let config = cooperative_config.as_ref().ok_or_else(|| {
+            "trace unsupported: missing cooperative matrix configuration".to_owned()
+        })?;
+        crate::vk_raw::spirv_cooperative(
+            config.rows,
+            config.columns,
+            config.depth,
+            config.subgroup_size,
+        )
+    } else if cooperative_layouts_mode {
+        crate::vk_raw::spirv_cooperative_layouts()
+    } else if gpa_mode || ycbcr_mode {
+        spirv::spirv("vk_presentation")?
+    } else {
+        spirv::spirv("vk_trace_workgroup")?
+    };
     let mut device_extensions = vec![ash::khr::swapchain::NAME.as_ptr()];
     let mut feature_tail: *mut std::ffi::c_void = std::ptr::null_mut();
+    if cooperative {
+        buffer_device_address.flags[1] = 0;
+        buffer_device_address.flags[2] = 0;
+        feature_tail = buffer_device_address.link(feature_tail);
+        feature_tail = storage16.link(feature_tail);
+    }
     feature_tail = float16_int8.link(feature_tail);
     feature_tail = memory_model.link(feature_tail);
     if ycbcr_conversion_enabled {
@@ -889,11 +995,26 @@ fn run() -> Result<(), String> {
     .into_iter()
     .next()
     .ok_or_else(|| "compute pipeline list is empty".to_owned())?;
+    let buffer_size = cooperative_config.as_ref().map_or(128u64, |config| {
+        let elements = u64::from(config.rows) * u64::from(config.depth)
+            + u64::from(config.depth) * u64::from(config.columns)
+            + u64::from(config.rows) * u64::from(config.columns)
+            + u64::from(config.rows) * u64::from(config.depth)
+            + 8;
+        (elements * 2).div_ceil(256) * 256
+    });
     let output_buffer = unsafe {
         device.create_buffer(
             &vk::BufferCreateInfo::default()
-                .size(32)
-                .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                .size(buffer_size)
+                .usage(
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | if cooperative {
+                            vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                        } else {
+                            vk::BufferUsageFlags::empty()
+                        },
+                )
                 .sharing_mode(vk::SharingMode::EXCLUSIVE),
             None,
         )
@@ -925,10 +1046,19 @@ fn run() -> Result<(), String> {
     unsafe { device.bind_buffer_memory(output_buffer, output_memory, 0) }
         .map_err(|error| format!("bind output buffer: {error}"))?;
     let output_pointer =
-        unsafe { device.map_memory(output_memory, 0, 32, vk::MemoryMapFlags::empty()) }
+        unsafe { device.map_memory(output_memory, 0, buffer_size, vk::MemoryMapFlags::empty()) }
             .map_err(|error| format!("map output memory: {error}"))?;
+    let byte_count = usize::try_from(buffer_size)
+        .map_err(|_| format!("output buffer size {buffer_size} exceeds usize"))?;
     unsafe {
-        std::ptr::write_bytes(output_pointer.cast::<u8>(), 0, 32);
+        std::ptr::write_bytes(output_pointer.cast::<u8>(), 0, byte_count);
+        if cooperative {
+            let bytes = std::slice::from_raw_parts_mut(output_pointer.cast::<u8>(), byte_count);
+            let one = 0x3c00u16.to_le_bytes();
+            for chunk in bytes.as_chunks_mut::<2>().0 {
+                *chunk = one;
+            }
+        }
         device.unmap_memory(output_memory);
     }
     let descriptor_pool = unsafe {
@@ -955,7 +1085,7 @@ fn run() -> Result<(), String> {
     let buffer_info = [vk::DescriptorBufferInfo::default()
         .buffer(output_buffer)
         .offset(0)
-        .range(32)];
+        .range(buffer_size)];
     let write = [vk::WriteDescriptorSet::default()
         .dst_set(descriptor_set)
         .dst_binding(0)
@@ -1064,7 +1194,7 @@ fn run() -> Result<(), String> {
                 std::slice::from_ref(&descriptor_set),
                 &[],
             );
-            device.cmd_dispatch(command_buffer, 2, 1, 1);
+            device.cmd_dispatch(command_buffer, if cooperative { 1 } else { 2 }, 1, 1);
             let color = if frames.is_multiple_of(2) {
                 [0.25f32, 0.5, 0.75, 1.0]
             } else {

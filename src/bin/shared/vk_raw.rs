@@ -151,62 +151,370 @@ pub fn shader_abort() -> Vec<u32> {
     words
 }
 
-pub fn spirv_cooperative(
-    maintenance1: bool,
-    cooperative_matrix2: bool,
-    decode_vector: bool,
-    layouts_arm: bool,
-) -> Vec<u32> {
-    const OP_CAPABILITY: u32 = 17;
-    const OP_EXTENSION: u32 = 10;
-    const OP_MEMORY_MODEL: u32 = 14;
-    const OP_ENTRY_POINT: u32 = 15;
-    const OP_EXECUTION_MODE: u32 = 16;
-    const OP_TYPE_VOID: u32 = 19;
-    const OP_TYPE_FUNCTION: u32 = 33;
-    const OP_FUNCTION: u32 = 54;
-    const OP_FUNCTION_END: u32 = 56;
-    const OP_LABEL: u32 = 248;
-    const OP_RETURN: u32 = 253;
+pub fn spirv_cooperative(rows: u32, columns: u32, depth: u32, subgroup_size: u32) -> Vec<u32> {
+    fn new_id(next: &mut u32) -> u32 {
+        let id = *next;
+        *next += 1;
+        id
+    }
+
+    fn constant(types: &mut Vec<u32>, id: u32, ty: u32, value: u32) {
+        types.extend(inst(43, &[ty, id, value]));
+    }
+
+    let mut next = 1u32;
+    let main_id = new_id(&mut next);
+    let ssbo_id = new_id(&mut next);
+    let mut types = Vec::new();
+    let mut functions = Vec::new();
+    let void_ty = new_id(&mut next);
+    types.extend(inst(19, &[void_ty]));
+    let main_fn_ty = new_id(&mut next);
+    types.extend(inst(33, &[main_fn_ty, void_ty]));
+    let u32_ty = new_id(&mut next);
+    types.extend(inst(21, &[u32_ty, 32, 0]));
+    let f16_ty = new_id(&mut next);
+    types.extend(inst(22, &[f16_ty, 16]));
+    let uvec2_ty = new_id(&mut next);
+    types.extend(inst(23, &[uvec2_ty, u32_ty, 2]));
+    let v2f16_ty = new_id(&mut next);
+    types.extend(inst(23, &[v2f16_ty, f16_ty, 2]));
+    let u32_zero = new_id(&mut next);
+    constant(&mut types, u32_zero, u32_ty, 0);
+    let u32_one = new_id(&mut next);
+    constant(&mut types, u32_one, u32_ty, 1);
+    let u32_two = new_id(&mut next);
+    constant(&mut types, u32_two, u32_ty, 2);
+    let u32_three = new_id(&mut next);
+    constant(&mut types, u32_three, u32_ty, 3);
+    let u32_rows = new_id(&mut next);
+    constant(&mut types, u32_rows, u32_ty, rows);
+    let u32_columns = new_id(&mut next);
+    constant(&mut types, u32_columns, u32_ty, columns);
+    let u32_depth = new_id(&mut next);
+    constant(&mut types, u32_depth, u32_ty, depth);
+    let offset_b = rows * depth;
+    let offset_c = offset_b + depth * columns;
+    let offset_decoded = offset_c + rows * columns;
+    let offset_coord = offset_decoded + rows * depth;
+    let u32_offset_b = new_id(&mut next);
+    constant(&mut types, u32_offset_b, u32_ty, offset_b);
+    let u32_offset_c = new_id(&mut next);
+    constant(&mut types, u32_offset_c, u32_ty, offset_c);
+    let u32_offset_decoded = new_id(&mut next);
+    constant(&mut types, u32_offset_decoded, u32_ty, offset_decoded);
+    let u32_offset_coord = new_id(&mut next);
+    constant(&mut types, u32_offset_coord, u32_ty, offset_coord);
+    let u32_offset_coord_y = new_id(&mut next);
+    constant(&mut types, u32_offset_coord_y, u32_ty, offset_coord + 1);
+    let u32_offset_length = new_id(&mut next);
+    constant(&mut types, u32_offset_length, u32_ty, offset_coord + 2);
+    let f16_zero = new_id(&mut next);
+    constant(&mut types, f16_zero, f16_ty, 0);
+    let f16_one = new_id(&mut next);
+    constant(&mut types, f16_one, f16_ty, 0x3c00);
+    let v2_f16_one = new_id(&mut next);
+    types.extend(inst(44, &[v2f16_ty, v2_f16_one, f16_one, f16_one]));
+    let arr_ty = new_id(&mut next);
+    types.extend(inst(29, &[arr_ty, f16_ty]));
+    let struct_ty = new_id(&mut next);
+    types.extend(inst(30, &[struct_ty, arr_ty]));
+    let ssbo_ptr_ty = new_id(&mut next);
+    types.extend(inst(32, &[ssbo_ptr_ty, 12, struct_ty]));
+    let f16_ptr_ty = new_id(&mut next);
+    types.extend(inst(32, &[f16_ptr_ty, 12, f16_ty]));
+    let arr_ptr_ty = new_id(&mut next);
+    types.extend(inst(32, &[arr_ptr_ty, 12, arr_ty]));
+    let psb_arr_ptr_ty = new_id(&mut next);
+    types.extend(inst(32, &[psb_arr_ptr_ty, 5349, arr_ty]));
+    types.extend(inst(59, &[ssbo_ptr_ty, ssbo_id, 12]));
+    let mat_a_ty = new_id(&mut next);
+    types.extend(inst(
+        4456,
+        &[mat_a_ty, f16_ty, u32_three, u32_rows, u32_depth, u32_zero],
+    ));
+    let mat_b_ty = new_id(&mut next);
+    types.extend(inst(
+        4456,
+        &[mat_b_ty, f16_ty, u32_three, u32_depth, u32_columns, u32_one],
+    ));
+    let mat_acc_ty = new_id(&mut next);
+    types.extend(inst(
+        4456,
+        &[
+            mat_acc_ty,
+            f16_ty,
+            u32_three,
+            u32_rows,
+            u32_columns,
+            u32_two,
+        ],
+    ));
+    let arr2_ty = new_id(&mut next);
+    types.extend(inst(28, &[arr2_ty, u32_ty, u32_two]));
+    let layout_ty = new_id(&mut next);
+    types.extend(inst(5370, &[layout_ty, u32_two, u32_two]));
+    let add_fn_ty = new_id(&mut next);
+    types.extend(inst(33, &[add_fn_ty, f16_ty, u32_ty, u32_ty, f16_ty]));
+    let combine_fn_ty = new_id(&mut next);
+    types.extend(inst(33, &[combine_fn_ty, f16_ty, f16_ty, f16_ty]));
+    let decode_scalar_fn_ty = new_id(&mut next);
+    types.extend(inst(
+        33,
+        &[
+            decode_scalar_fn_ty,
+            f16_ty,
+            psb_arr_ptr_ty,
+            arr2_ty,
+            arr2_ty,
+        ],
+    ));
+    let decode_vector_fn_ty = new_id(&mut next);
+    types.extend(inst(
+        33,
+        &[
+            decode_vector_fn_ty,
+            v2f16_ty,
+            psb_arr_ptr_ty,
+            arr2_ty,
+            arr2_ty,
+        ],
+    ));
+
+    let add_fn = new_id(&mut next);
+    let add_row = new_id(&mut next);
+    let add_col = new_id(&mut next);
+    let add_value = new_id(&mut next);
+    let add_label = new_id(&mut next);
+    let add_sum = new_id(&mut next);
+    functions.extend(inst(54, &[f16_ty, add_fn, 0, add_fn_ty]));
+    functions.extend(inst(55, &[u32_ty, add_row]));
+    functions.extend(inst(55, &[u32_ty, add_col]));
+    functions.extend(inst(55, &[f16_ty, add_value]));
+    functions.extend(inst(248, &[add_label]));
+    functions.extend(inst(129, &[f16_ty, add_sum, add_value, f16_one]));
+    functions.extend(inst(254, &[add_sum]));
+    functions.extend(inst(56, &[]));
+
+    let combine_fn = new_id(&mut next);
+    let combine_a = new_id(&mut next);
+    let combine_b = new_id(&mut next);
+    let combine_label = new_id(&mut next);
+    let combine_sum = new_id(&mut next);
+    functions.extend(inst(54, &[f16_ty, combine_fn, 0, combine_fn_ty]));
+    functions.extend(inst(55, &[f16_ty, combine_a]));
+    functions.extend(inst(55, &[f16_ty, combine_b]));
+    functions.extend(inst(248, &[combine_label]));
+    functions.extend(inst(129, &[f16_ty, combine_sum, combine_a, combine_b]));
+    functions.extend(inst(254, &[combine_sum]));
+    functions.extend(inst(56, &[]));
+
+    let decode_scalar_fn = new_id(&mut next);
+    let decode_scalar_ptr = new_id(&mut next);
+    let decode_scalar_block = new_id(&mut next);
+    let decode_scalar_in_block = new_id(&mut next);
+    let decode_scalar_label = new_id(&mut next);
+    functions.extend(inst(
+        54,
+        &[f16_ty, decode_scalar_fn, 0, decode_scalar_fn_ty],
+    ));
+    functions.extend(inst(55, &[psb_arr_ptr_ty, decode_scalar_ptr]));
+    functions.extend(inst(55, &[arr2_ty, decode_scalar_block]));
+    functions.extend(inst(55, &[arr2_ty, decode_scalar_in_block]));
+    functions.extend(inst(248, &[decode_scalar_label]));
+    functions.extend(inst(254, &[f16_one]));
+    functions.extend(inst(56, &[]));
+
+    let decode_vector_fn = new_id(&mut next);
+    let decode_vector_ptr = new_id(&mut next);
+    let decode_vector_block = new_id(&mut next);
+    let decode_vector_in_block = new_id(&mut next);
+    let decode_vector_label = new_id(&mut next);
+    functions.extend(inst(
+        54,
+        &[v2f16_ty, decode_vector_fn, 0, decode_vector_fn_ty],
+    ));
+    functions.extend(inst(55, &[psb_arr_ptr_ty, decode_vector_ptr]));
+    functions.extend(inst(55, &[arr2_ty, decode_vector_block]));
+    functions.extend(inst(55, &[arr2_ty, decode_vector_in_block]));
+    functions.extend(inst(248, &[decode_vector_label]));
+    functions.extend(inst(254, &[v2_f16_one]));
+    functions.extend(inst(56, &[]));
+
+    functions.extend(inst(54, &[void_ty, main_id, 0, main_fn_ty]));
+    let main_label = new_id(&mut next);
+    functions.extend(inst(248, &[main_label]));
+    let ptr_a = new_id(&mut next);
+    functions.extend(inst(65, &[f16_ptr_ty, ptr_a, ssbo_id, u32_zero, u32_zero]));
+    let ptr_b = new_id(&mut next);
+    functions.extend(inst(
+        65,
+        &[f16_ptr_ty, ptr_b, ssbo_id, u32_zero, u32_offset_b],
+    ));
+    let ptr_c = new_id(&mut next);
+    functions.extend(inst(
+        65,
+        &[f16_ptr_ty, ptr_c, ssbo_id, u32_zero, u32_offset_c],
+    ));
+    let ptr_decoded = new_id(&mut next);
+    functions.extend(inst(
+        65,
+        &[
+            f16_ptr_ty,
+            ptr_decoded,
+            ssbo_id,
+            u32_zero,
+            u32_offset_decoded,
+        ],
+    ));
+    let ptr_coord = new_id(&mut next);
+    functions.extend(inst(
+        65,
+        &[f16_ptr_ty, ptr_coord, ssbo_id, u32_zero, u32_offset_coord],
+    ));
+    let ptr_coord_y = new_id(&mut next);
+    functions.extend(inst(
+        65,
+        &[
+            f16_ptr_ty,
+            ptr_coord_y,
+            ssbo_id,
+            u32_zero,
+            u32_offset_coord_y,
+        ],
+    ));
+    let ptr_length = new_id(&mut next);
+    functions.extend(inst(
+        65,
+        &[f16_ptr_ty, ptr_length, ssbo_id, u32_zero, u32_offset_length],
+    ));
+    let a_value = new_id(&mut next);
+    functions.extend(inst(4457, &[mat_a_ty, a_value, ptr_a, u32_zero, u32_depth]));
+    let b_value = new_id(&mut next);
+    functions.extend(inst(
+        4457,
+        &[mat_b_ty, b_value, ptr_b, u32_zero, u32_columns],
+    ));
+    let c_init = new_id(&mut next);
+    functions.extend(inst(80, &[mat_acc_ty, c_init, f16_zero]));
+    let c_sum = new_id(&mut next);
+    functions.extend(inst(4459, &[mat_acc_ty, c_sum, a_value, b_value, c_init]));
+    let c_plus = new_id(&mut next);
+    functions.extend(inst(5369, &[mat_acc_ty, c_plus, c_sum, add_fn]));
+    let c_reduced = new_id(&mut next);
+    functions.extend(inst(5366, &[mat_acc_ty, c_reduced, c_plus, 1, combine_fn]));
+    let length_value = new_id(&mut next);
+    functions.extend(inst(4460, &[u32_ty, length_value, mat_acc_ty]));
+    let coord = new_id(&mut next);
+    functions.extend(inst(5363, &[uvec2_ty, coord, c_plus, u32_zero]));
+    let coord_x = new_id(&mut next);
+    functions.extend(inst(81, &[u32_ty, coord_x, coord, 0]));
+    let coord_y = new_id(&mut next);
+    functions.extend(inst(81, &[u32_ty, coord_y, coord, 1]));
+    let coord_x_f16 = new_id(&mut next);
+    functions.extend(inst(112, &[f16_ty, coord_x_f16, coord_x]));
+    functions.extend(inst(62, &[ptr_coord, coord_x_f16]));
+    let coord_y_f16 = new_id(&mut next);
+    functions.extend(inst(112, &[f16_ty, coord_y_f16, coord_y]));
+    functions.extend(inst(62, &[ptr_coord_y, coord_y_f16]));
+    let length_f16 = new_id(&mut next);
+    functions.extend(inst(112, &[f16_ty, length_f16, length_value]));
+    functions.extend(inst(62, &[ptr_length, length_f16]));
+    functions.extend(inst(4458, &[ptr_c, c_reduced, u32_zero, u32_columns]));
+    let layout_initial = new_id(&mut next);
+    functions.extend(inst(5372, &[layout_ty, layout_initial]));
+    let layout_block = new_id(&mut next);
+    functions.extend(inst(
+        5384,
+        &[layout_ty, layout_block, layout_initial, u32_one, u32_two],
+    ));
+    let layout = new_id(&mut next);
+    functions.extend(inst(
+        5373,
+        &[layout_ty, layout, layout_block, u32_rows, u32_depth],
+    ));
+    let array_ptr = new_id(&mut next);
+    functions.extend(inst(65, &[arr_ptr_ty, array_ptr, ssbo_id, u32_zero]));
+    let undef_matrix = new_id(&mut next);
+    functions.extend(inst(1, &[mat_a_ty, undef_matrix]));
+    let decoded = new_id(&mut next);
+    functions.extend(inst(
+        5367,
+        &[
+            mat_a_ty,
+            decoded,
+            array_ptr,
+            undef_matrix,
+            layout,
+            0,
+            6,
+            decode_scalar_fn,
+            decode_vector_fn,
+        ],
+    ));
+    functions.extend(inst(4458, &[ptr_decoded, decoded, u32_zero, u32_depth]));
+    functions.extend(inst(253, &[]));
+    functions.extend(inst(56, &[]));
+
     let mut words = HEADER.to_vec();
-    let mut capabilities = vec![1u32, 5345, 6022];
-    let mut extensions = vec!["SPV_KHR_cooperative_matrix"];
-    if maintenance1 {
-        capabilities.extend([5429, 5430, 5432, 5438]);
-        extensions.push("SPV_EXT_cooperative_matrix_maintenance1");
+    for capability in [
+        1u32, 9, 4433, 5345, 5347, 6022, 5429, 5430, 5432, 5438, 5433, 5434, 5439, 5447,
+    ] {
+        words.extend(inst(17, &[capability]));
     }
-    if cooperative_matrix2 {
-        capabilities.extend([5431, 5433, 5434, 5439]);
-        extensions.extend(["SPV_NV_cooperative_matrix2", "SPV_NV_tensor_addressing"]);
-    }
-    if decode_vector {
-        capabilities.extend([5434, 5447]);
-        extensions.push("SPV_NV_cooperative_matrix_decode_vector");
-    }
-    if layouts_arm {
-        capabilities.push(4201);
-        extensions.push("SPV_ARM_cooperative_matrix_layouts");
-    }
-    capabilities.sort_unstable();
-    capabilities.dedup();
-    for capability in capabilities {
-        words.extend(inst(OP_CAPABILITY, &[capability]));
-    }
-    for name in extensions {
+    for name in [
+        "SPV_KHR_cooperative_matrix",
+        "SPV_EXT_cooperative_matrix_maintenance1",
+        "SPV_NV_cooperative_matrix2",
+        "SPV_NV_tensor_addressing",
+        "SPV_NV_cooperative_matrix_decode_vector",
+        "SPV_KHR_physical_storage_buffer",
+        "SPV_KHR_storage_buffer_storage_class",
+        "SPV_KHR_vulkan_memory_model",
+    ] {
         let operands = pack_name(name);
-        words.extend(inst(OP_EXTENSION, &operands));
+        words.extend(inst(10, &operands));
     }
-    words.extend(inst(OP_MEMORY_MODEL, &[0, 3]));
+    words.extend(inst(14, &[0, 3]));
+    let mut entry = vec![5u32, main_id];
+    entry.extend(pack_name("main"));
+    entry.push(ssbo_id);
+    words.extend(inst(15, &entry));
+    words.extend(inst(16, &[main_id, 17, subgroup_size, 1, 1]));
+    words.extend(inst(71, &[ssbo_id, 34, 0]));
+    words.extend(inst(71, &[ssbo_id, 33, 0]));
+    words.extend(inst(71, &[arr_ty, 6, 2]));
+    words.extend(inst(71, &[struct_ty, 2]));
+    words.extend(inst(72, &[struct_ty, 0, 35, 0]));
+    words.extend(types);
+    words.extend(functions);
+    words[3] = next;
+    words
+}
+
+pub fn spirv_cooperative_layouts() -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    for capability in [1u32, 4201, 5345, 6022] {
+        words.extend(inst(17, &[capability]));
+    }
+    for name in [
+        "SPV_KHR_cooperative_matrix",
+        "SPV_ARM_cooperative_matrix_layouts",
+    ] {
+        let operands = pack_name(name);
+        words.extend(inst(10, &operands));
+    }
+    words.extend(inst(14, &[0, 3]));
     let mut entry = vec![5u32, 1];
     entry.extend(pack_name("main"));
-    words.extend(inst(OP_ENTRY_POINT, &entry));
-    words.extend(inst(OP_EXECUTION_MODE, &[1, 17, 1, 1, 1]));
-    words.extend(inst(OP_TYPE_VOID, &[2]));
-    words.extend(inst(OP_TYPE_FUNCTION, &[3, 2]));
-    words.extend(inst(OP_FUNCTION, &[2, 1, 0, 3]));
-    words.extend(inst(OP_LABEL, &[4]));
-    words.extend(inst(OP_RETURN, &[]));
-    words.extend(inst(OP_FUNCTION_END, &[]));
+    words.extend(inst(15, &entry));
+    words.extend(inst(16, &[1, 17, 1, 1, 1]));
+    words.extend(inst(19, &[2]));
+    words.extend(inst(33, &[3, 2]));
+    words.extend(inst(54, &[2, 1, 0, 3]));
+    words.extend(inst(248, &[4]));
+    words.extend(inst(253, &[]));
+    words.extend(inst(56, &[]));
     words
 }
 
@@ -270,6 +578,10 @@ pub fn spirv_types() -> Vec<u32> {
         (33, 6),
         (34, 7),
         (35, 8),
+        (36, 9),
+        (37, 10),
+        (38, 11),
+        (39, 12),
     ] {
         words.extend(inst(43, &[4, id, value]));
     }
@@ -321,6 +633,21 @@ pub fn spirv_types() -> Vec<u32> {
     words.extend(inst(61, &[4, 82, 81]));
     words.extend(inst(65, &[19, 83, 30, 20, 35]));
     words.extend(inst(62, &[83, 82]));
+    words.extend(inst(4195, &[13, 90, 79, 22]));
+    words.extend(inst(115, &[6, 91, 90]));
+    words.extend(inst(124, &[4, 92, 91]));
+    words.extend(inst(65, &[19, 93, 30, 20, 36]));
+    words.extend(inst(62, &[93, 92]));
+    words.extend(inst(4195, &[11, 95, 79, 35]));
+    words.extend(inst(115, &[6, 96, 95]));
+    words.extend(inst(124, &[4, 97, 96]));
+    words.extend(inst(65, &[19, 98, 30, 20, 37]));
+    words.extend(inst(62, &[98, 97]));
+    words.extend(inst(4195, &[12, 100, 79, 39]));
+    words.extend(inst(115, &[6, 101, 100]));
+    words.extend(inst(124, &[4, 102, 101]));
+    words.extend(inst(65, &[19, 103, 30, 20, 38]));
+    words.extend(inst(62, &[103, 102]));
     words.extend(inst(253, &[]));
     words.extend(inst(56, &[]));
     words

@@ -75,8 +75,41 @@ pub(crate) fn vector_format(kind: ScalarKind, width: u32, count: u32) -> String 
     let base = scalar_name(kind, width);
     if count <= 1 {
         base.to_owned()
+    } else if base.ends_with(|character: char| character.is_ascii_digit()) {
+        format!("{base}x{count}")
     } else {
         format!("{base}{count}")
+    }
+}
+
+pub(crate) fn layout_format(layout: &crate::layout::LayoutType) -> Option<(String, u8)> {
+    use crate::layout::LayoutType;
+    match layout {
+        LayoutType::Scalar(scalar) => Some((vector_format(scalar.kind, scalar.width, 1), 1)),
+        LayoutType::Vector { scalar, count } => Some((
+            vector_format(scalar.kind, scalar.width, *count),
+            u8::try_from(*count).unwrap_or(u8::MAX),
+        )),
+        LayoutType::Matrix {
+            scalar,
+            rows,
+            columns,
+            ..
+        } => Some((
+            format!(
+                "{}x{}x{}",
+                scalar_name(scalar.kind, scalar.width),
+                columns,
+                rows
+            ),
+            u8::try_from(*rows).unwrap_or(u8::MAX),
+        )),
+        LayoutType::Padded { inner, .. } => layout_format(inner),
+        LayoutType::BlockScaled { scalar, block } => Some((
+            format!("{}x{}", scalar_name(scalar.kind, scalar.width), block),
+            u8::try_from(*block).unwrap_or(u8::MAX),
+        )),
+        LayoutType::Array { .. } | LayoutType::Struct { .. } | LayoutType::Opaque { .. } => None,
     }
 }
 

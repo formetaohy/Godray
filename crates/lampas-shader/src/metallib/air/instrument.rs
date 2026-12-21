@@ -320,37 +320,49 @@ fn air_subgroup_op(name: &str) -> Option<SubgroupOp> {
     })
 }
 
+fn traceable_scalar_kind(module: &Module, ty: u32) -> Option<ScalarKind> {
+    Some(match module.types.get(ty as usize)? {
+        Type::Integer(1) => ScalarKind::Bool,
+        Type::Integer(16) => ScalarKind::Int16,
+        Type::Integer(32) => ScalarKind::Int32,
+        Type::Integer(64) => ScalarKind::Int64,
+        Type::Half => ScalarKind::Float16,
+        Type::BFloat => ScalarKind::BFloat16,
+        Type::Float => ScalarKind::Float32,
+        Type::Double => ScalarKind::Float64,
+        Type::Target { name, .. } => {
+            let scalar = super::emit::target_scalar(name)?;
+            match scalar.kind {
+                crate::interface::ScalarKind::BFloat16 => ScalarKind::BFloat16,
+                crate::interface::ScalarKind::Float8E4M3 => ScalarKind::Float8E4M3,
+                crate::interface::ScalarKind::Float8E5M2 => ScalarKind::Float8E5M2,
+                crate::interface::ScalarKind::Float6E2M3 => ScalarKind::Float6E2M3,
+                crate::interface::ScalarKind::Float6E3M2 => ScalarKind::Float6E3M2,
+                crate::interface::ScalarKind::Float4E2M1 => ScalarKind::Float4E2M1,
+                crate::interface::ScalarKind::Float8E8M0 => ScalarKind::Float8E8M0,
+                crate::interface::ScalarKind::MxInt8 => ScalarKind::MxInt8,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
 fn traceable_type(module: &Module, ty: u32) -> Option<(ScalarKind, u32, u32)> {
-    let (kind, components, element) = match module.types.get(ty as usize)? {
-        Type::Integer(1) => (ScalarKind::Bool, 1, ty),
-        Type::Integer(16) => (ScalarKind::Int16, 1, ty),
-        Type::Integer(32) => (ScalarKind::Int32, 1, ty),
-        Type::Integer(64) => (ScalarKind::Int64, 1, ty),
-        Type::Half => (ScalarKind::Float16, 1, ty),
-        Type::BFloat => (ScalarKind::BFloat16, 1, ty),
-        Type::Float => (ScalarKind::Float32, 1, ty),
-        Type::Double => (ScalarKind::Float64, 1, ty),
+    if let Some(kind) = traceable_scalar_kind(module, ty) {
+        return Some((kind, 1, ty));
+    }
+    match module.types.get(ty as usize)? {
         Type::Vector {
             count,
             element,
             scalable: false,
         } if (2..=4).contains(count) => {
-            let kind = match module.types.get(*element as usize)? {
-                Type::Integer(1) => ScalarKind::Bool,
-                Type::Integer(16) => ScalarKind::Int16,
-                Type::Integer(32) => ScalarKind::Int32,
-                Type::Integer(64) => ScalarKind::Int64,
-                Type::Half => ScalarKind::Float16,
-                Type::BFloat => ScalarKind::BFloat16,
-                Type::Float => ScalarKind::Float32,
-                Type::Double => ScalarKind::Float64,
-                _ => return None,
-            };
-            (kind, *count as u32, *element)
+            let kind = traceable_scalar_kind(module, *element)?;
+            Some((kind, *count as u32, *element))
         }
-        _ => return None,
-    };
-    Some((kind, components, element))
+        _ => None,
+    }
 }
 
 fn resolve_inserted(results: &[u32], marker: u32) -> Result<u32> {
@@ -414,6 +426,7 @@ struct PointWriter<'a> {
     scratch: u32,
     shift32: u32,
     kind: ScalarKind,
+    value_ty: u32,
 }
 
 impl<'a> PointWriter<'a> {
@@ -461,8 +474,17 @@ impl<'a> PointWriter<'a> {
             | ScalarKind::Float4E2M1
             | ScalarKind::Float8E8M0
             | ScalarKind::MxInt8 => {
-                let bits = code.cast(1, self.i32_ty, value);
-                self.write_word(code, *word, bits)?;
+                if matches!(
+                    self.module.types.get(self.value_ty as usize),
+                    Some(Type::Integer(_))
+                ) {
+                    let bits = code.cast(1, self.i32_ty, value);
+                    self.write_word(code, *word, bits)?;
+                } else {
+                    let float = code.cast(8, self.f32_ty, value);
+                    let bits = code.cast(11, self.i32_ty, float);
+                    self.write_word(code, *word, bits)?;
+                }
                 *word += 1;
             }
             ScalarKind::Float16 | ScalarKind::BFloat16 => {
@@ -995,6 +1017,7 @@ pub fn instrument_trace(
                     scratch: scratch_id,
                     shift32: shift32.unwrap_or(zero),
                     kind: ScalarKind::Uint32,
+                    value_ty: i32_ty,
                 };
                 writer.write_word(&mut setup, 0, point_id)?;
                 writer.write_word(&mut setup, 1, invocation_marker.expect("invocation"))?;
@@ -1181,6 +1204,7 @@ pub fn instrument_trace(
                     scratch: scratch_id,
                     shift32: shift32.unwrap_or(zero),
                     kind: point_kind,
+                    value_ty: element_ty,
                 };
                 let point_index_id = i32_id(writer.module, i64::from(point.result_id))?;
                 writer.write_word(&mut capture, 0, point_index_id)?;
@@ -1251,6 +1275,7 @@ pub fn instrument_trace(
                     scratch: scratch_id,
                     shift32: shift32.unwrap_or(zero),
                     kind: point_kind,
+                    value_ty: element_ty,
                 };
                 let point_index_id = i32_id(writer.module, i64::from(point.result_id))?;
                 writer.write_word(&mut capture, 0, point_index_id)?;
@@ -1283,6 +1308,7 @@ pub fn instrument_trace(
                     scratch: scratch_id,
                     shift32: shift32.unwrap_or(zero),
                     kind: ScalarKind::Uint32,
+                    value_ty: i32_ty,
                 };
                 let tag = i32_id(writer.module, i32_value(BARRIER_TAG))?;
                 let kind_wire = i32_id(writer.module, i32_value(kind.wire()))?;

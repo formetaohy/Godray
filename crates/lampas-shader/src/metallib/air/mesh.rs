@@ -38,6 +38,14 @@ fn align16(value: u32) -> Result<u32> {
         .ok_or(crate::error::Error::LayoutOverflow)
 }
 
+fn leaf_layout(type_name: &str) -> Result<LayoutType> {
+    crate::msl::parse_layout_text(type_name).ok_or_else(|| {
+        metal(format!(
+            "mesh output type {type_name} is not a scalar or vector"
+        ))
+    })
+}
+
 fn leaf_kind(type_name: &str) -> Result<(crate::interface::ScalarType, u32)> {
     fn walk(layout: &LayoutType) -> Option<(crate::interface::ScalarType, u32)> {
         match layout {
@@ -47,15 +55,8 @@ fn leaf_kind(type_name: &str) -> Result<(crate::interface::ScalarType, u32)> {
             _ => None,
         }
     }
-    walk(
-        &crate::msl::msl_basic_layout(type_name.strip_prefix("metal::").unwrap_or(type_name))
-            .ok_or_else(|| {
-                metal(format!(
-                    "mesh output type {type_name} is not a scalar or vector"
-                ))
-            })?,
-    )
-    .ok_or_else(|| metal(format!("mesh output type {type_name} is not mirrorable")))
+    walk(&leaf_layout(type_name)?)
+        .ok_or_else(|| metal(format!("mesh output type {type_name} is not mirrorable")))
 }
 
 fn built_in_of(kind: &str) -> Option<MeshBuiltIn> {
@@ -76,6 +77,7 @@ struct SlotField {
     name: String,
     scalar: crate::interface::ScalarType,
     components: u32,
+    layout: LayoutType,
     built_in: Option<MeshBuiltIn>,
 }
 
@@ -93,6 +95,7 @@ fn descriptor_field(
                 "air.clip_distance" => "float".to_owned(),
                 _ => String::new(),
             });
+    let layout = leaf_layout(&type_name)?;
     let (scalar, mut components) = leaf_kind(&type_name)?;
     if descriptor.kind == "air.clip_distance" {
         let size = descriptor.clip_distance_array_size.unwrap_or(1);
@@ -110,6 +113,7 @@ fn descriptor_field(
             .unwrap_or_else(|| default_name.to_owned()),
         scalar,
         components,
+        layout,
         built_in: built_in_of(&descriptor.kind),
     })
 }
@@ -282,6 +286,7 @@ enum MeshAction {
         array_index_arg: Option<usize>,
         scalar: crate::interface::ScalarType,
         components: u32,
+        layout: LayoutType,
     },
     Index {
         index_arg: usize,
@@ -430,6 +435,7 @@ fn analyze_mesh(
                     array_index_arg,
                     scalar: vertex_fields[slot].scalar,
                     components: vertex_fields[slot].components,
+                    layout: vertex_fields[slot].layout.clone(),
                 }
             }
             "primitive" | "primitive_data" => {
@@ -464,6 +470,7 @@ fn analyze_mesh(
                     array_index_arg: None,
                     scalar: primitive_fields[slot].scalar,
                     components: primitive_fields[slot].components,
+                    layout: primitive_fields[slot].layout.clone(),
                 }
             }
             "index" => MeshAction::Index {
@@ -745,6 +752,7 @@ pub fn instrument_mesh_output(
                 array_index_arg,
                 scalar,
                 components,
+                layout,
             } => {
                 let slots = if *primitive {
                     &mesh_output.primitive_slot
@@ -821,14 +829,25 @@ pub fn instrument_mesh_output(
                     }
                     None => (offset, *components),
                 };
-                writer.write_components(
-                    &mut code,
-                    offset,
-                    value,
-                    value_ty,
-                    *scalar,
-                    write_components,
-                )?;
+                if array_index_arg.is_some() {
+                    writer.write_components(
+                        &mut code,
+                        offset,
+                        value,
+                        value_ty,
+                        *scalar,
+                        write_components,
+                    )?;
+                } else {
+                    writer.write_layout_value(
+                        &mut code,
+                        offset,
+                        value,
+                        value_ty,
+                        layout,
+                        write_components,
+                    )?;
+                }
             }
             MeshAction::Index {
                 index_arg,

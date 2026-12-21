@@ -278,7 +278,10 @@ fn flatten_pieces(ty: &LayoutType, access: &str, out: &mut Vec<Piece>) -> Result
             scalar: *scalar,
             count: *count,
             access: (0..*count)
-                .map(|component| format!("{access}.{}", letters[component as usize]))
+                .map(|component| match letters.get(component as usize) {
+                    Some(letter) => format!("{access}.{letter}"),
+                    None => format!("{access}[{component}]"),
+                })
                 .collect(),
         }),
         LayoutType::Matrix {

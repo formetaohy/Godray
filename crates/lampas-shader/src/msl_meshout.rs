@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 
 use crate::error::{Error, Result};
 use crate::interface::{MeshBuiltIn, ScalarKind, ScalarType};
+use crate::layout::LayoutType;
 use crate::meshout::{LeafKind, OutputLeaf};
 use crate::msl::{
     Attribute, CompileOptions, StructDef, StructField, TokenKind, choose_buffer_index,
@@ -88,26 +89,6 @@ pub fn instrument_vertex_export(
     })
 }
 
-fn scalar_type(name: &str) -> Option<ScalarType> {
-    use ScalarKind::{Bool, Float, SignedInt, UnsignedInt};
-    let (kind, width) = match name {
-        "bool" => (Bool, 8),
-        "char" | "int8_t" => (SignedInt, 8),
-        "uchar" | "uint8_t" => (UnsignedInt, 8),
-        "short" | "int16_t" => (SignedInt, 16),
-        "ushort" | "uint16_t" => (UnsignedInt, 16),
-        "int" | "int32_t" => (SignedInt, 32),
-        "uint" | "uint32_t" => (UnsignedInt, 32),
-        "long" | "int64_t" => (SignedInt, 64),
-        "ulong" | "uint64_t" => (UnsignedInt, 64),
-        "half" => (Float, 16),
-        "float" => (Float, 32),
-        "double" => (Float, 64),
-        _ => return None,
-    };
-    Some(ScalarType { kind, width })
-}
-
 fn builtin_of(attributes: &[Attribute]) -> Option<MeshBuiltIn> {
     for attribute in attributes {
         match attribute.name.as_str() {
@@ -165,63 +146,30 @@ pub(crate) fn clean_type_tokens(tokens: &[String]) -> Vec<String> {
     out
 }
 
-fn split_numeric_suffix(name: &str) -> Option<(&str, &str)> {
-    let index = name.find(|c: char| c.is_ascii_digit())?;
-    if index == 0 {
-        return None;
+fn layout_shape(layout: &LayoutType) -> Option<Shape> {
+    match layout {
+        LayoutType::Padded { inner, .. } => layout_shape(inner),
+        LayoutType::Scalar(scalar) => Some(Shape::Scalar(*scalar)),
+        LayoutType::Vector { scalar, count } if *count <= 4 => Some(Shape::Vector {
+            scalar: *scalar,
+            count: *count,
+        }),
+        LayoutType::Matrix {
+            scalar,
+            rows,
+            columns,
+            ..
+        } => Some(Shape::Matrix {
+            scalar: *scalar,
+            columns: *columns,
+            rows: *rows,
+        }),
+        _ => None,
     }
-    Some((&name[..index], &name[index..]))
 }
 
 fn resolve_shape(tokens: &[String]) -> Option<Shape> {
-    let first = tokens.first()?;
-    if first == "vec" && tokens.get(1).map(String::as_str) == Some("<") {
-        let scalar = scalar_type(tokens.get(2)?)?;
-        let count: u32 = tokens.get(4)?.parse().ok()?;
-        if !(1..=4).contains(&count) {
-            return None;
-        }
-        return Some(Shape::Vector { scalar, count });
-    }
-    if first == "matrix" && tokens.get(1).map(String::as_str) == Some("<") {
-        let scalar = scalar_type(tokens.get(2)?)?;
-        let rows: u32 = tokens.get(4)?.parse().ok()?;
-        let columns: u32 = tokens.get(6)?.parse().ok()?;
-        if !(2..=4).contains(&columns) || !(2..=4).contains(&rows) {
-            return None;
-        }
-        return Some(Shape::Matrix {
-            scalar,
-            columns,
-            rows,
-        });
-    }
-    if tokens.len() != 1 {
-        return None;
-    }
-    if let Some(scalar) = scalar_type(first) {
-        return Some(Shape::Scalar(scalar));
-    }
-    let (base, suffix) = split_numeric_suffix(first)?;
-    if let Some(scalar) = scalar_type(base)
-        && let Ok(count) = suffix.parse::<u32>()
-        && (2..=4).contains(&count)
-    {
-        return Some(Shape::Vector { scalar, count });
-    }
-    if let Some((columns_text, rows_text)) = suffix.split_once('x')
-        && let Some(scalar) = scalar_type(base)
-        && let (Ok(columns), Ok(rows)) = (columns_text.parse::<u32>(), rows_text.parse::<u32>())
-        && (2..=4).contains(&columns)
-        && (2..=4).contains(&rows)
-    {
-        return Some(Shape::Matrix {
-            scalar,
-            columns,
-            rows,
-        });
-    }
-    None
+    layout_shape(&crate::msl::parse_layout_tokens(tokens)?)
 }
 
 fn resolve_type(

@@ -164,26 +164,6 @@ pub struct TessInstrumented {
     pub buffer_index: u32,
 }
 
-fn scalar_type(name: &str) -> Option<ScalarType> {
-    use ScalarKind::{Bool, Float, SignedInt, UnsignedInt};
-    let (kind, width) = match name {
-        "bool" => (Bool, 32),
-        "char" | "int8_t" => (SignedInt, 8),
-        "uchar" | "uint8_t" => (UnsignedInt, 8),
-        "short" | "int16_t" => (SignedInt, 16),
-        "ushort" | "uint16_t" => (UnsignedInt, 16),
-        "int" | "int32_t" => (SignedInt, 32),
-        "uint" | "uint32_t" => (UnsignedInt, 32),
-        "long" | "int64_t" => (SignedInt, 64),
-        "ulong" | "uint64_t" => (UnsignedInt, 64),
-        "half" => (Float, 16),
-        "float" => (Float, 32),
-        "double" => (Float, 64),
-        _ => return None,
-    };
-    Some(ScalarType { kind, width })
-}
-
 fn builtin_of(name: &str) -> Option<MeshBuiltIn> {
     Some(match name {
         "position" => MeshBuiltIn::Position,
@@ -262,31 +242,29 @@ enum TessShape {
     Struct(Vec<(String, TessShape, Option<MeshBuiltIn>)>),
 }
 
+fn layout_shape(layout: &crate::layout::LayoutType) -> Option<TessShape> {
+    use crate::layout::LayoutType;
+    match layout {
+        LayoutType::Padded { inner, .. } => layout_shape(inner),
+        LayoutType::Scalar(scalar) => Some(TessShape::Scalar(*scalar)),
+        LayoutType::Vector { scalar, count } if *count <= 4 => {
+            Some(TessShape::Vector(*scalar, *count))
+        }
+        LayoutType::Matrix {
+            scalar,
+            rows,
+            columns,
+            ..
+        } if *rows <= 4 && *columns <= 4 => Some(TessShape::Array(
+            Box::new(TessShape::Vector(*scalar, *rows)),
+            *columns,
+        )),
+        _ => None,
+    }
+}
+
 fn leaf_scalar(name: &str) -> Option<TessShape> {
-    let stripped = name.strip_prefix("packed_").unwrap_or(name);
-    for base in ["float", "half"] {
-        if let Some(rest) = name.strip_prefix(base)
-            && let Some((columns, rows)) = rest.split_once('x')
-            && let (Ok(columns), Ok(rows)) = (columns.parse::<u32>(), rows.parse::<u32>())
-            && (2..=4).contains(&columns)
-            && (2..=4).contains(&rows)
-        {
-            let scalar = scalar_type(base)?;
-            return Some(TessShape::Array(
-                Box::new(TessShape::Vector(scalar, rows)),
-                columns,
-            ));
-        }
-    }
-    if let Some(first) = stripped.chars().next_back()
-        && matches!(first, '2' | '3' | '4')
-    {
-        let base = &stripped[..stripped.len() - 1];
-        if let Some(scalar) = scalar_type(base) {
-            return Some(TessShape::Vector(scalar, first.to_digit(10)?));
-        }
-    }
-    scalar_type(stripped).map(TessShape::Scalar)
+    layout_shape(&crate::msl::parse_layout_text(name)?)
 }
 
 fn is_type_ident(token: &str) -> bool {
@@ -572,6 +550,11 @@ fn word_expressions(value: &str, scalar: ScalarType) -> Result<Vec<String>> {
             format!("as_type<metal::uint2>({value}).y"),
         ],
         (Float, 16) => vec![format!("metal::uint(as_type<metal::ushort>({value}))")],
+        (crate::interface::ScalarKind::BFloat16, _) => {
+            vec![format!(
+                "metal::uint(as_type<metal::ushort>((bfloat)({value})))"
+            )]
+        }
         (Bool, _) => vec![format!("metal::uint(({value}) ? 1u : 0u)")],
         (SignedInt | UnsignedInt, 32) => vec![format!("metal::uint({value})")],
         (SignedInt | UnsignedInt, 16) => vec![format!("metal::uint(metal::ushort({value}))")],
@@ -1229,6 +1212,22 @@ fn read_scalar(data: &[u8], offset: usize, kind: ScalarKind, width: u32) -> f64 
             };
             f64::from(value)
         }
+        (SignedInt, 4) => {
+            let value = bytes[0] & 0x0f;
+            f64::from(if value >= 8 {
+                value as i8 - 16
+            } else {
+                value as i8
+            })
+        }
+        (SignedInt, 2) => {
+            let value = bytes[0] & 0x03;
+            f64::from(if value >= 2 {
+                value as i8 - 4
+            } else {
+                value as i8
+            })
+        }
         (SignedInt, 8) => f64::from(bytes[0] as i8),
         (SignedInt, 16) => f64::from(i16::from_le_bytes(
             bytes[..2].try_into().expect("two bytes"),
@@ -1237,6 +1236,8 @@ fn read_scalar(data: &[u8], offset: usize, kind: ScalarKind, width: u32) -> f64 
             bytes[..4].try_into().expect("four bytes"),
         )),
         (SignedInt, 64) => i64::from_le_bytes(bytes[..8].try_into().expect("eight bytes")) as f64,
+        (UnsignedInt, 4) => f64::from(bytes[0] & 0x0f),
+        (UnsignedInt, 2) => f64::from(bytes[0] & 0x03),
         (UnsignedInt, 8) => f64::from(bytes[0]),
         (UnsignedInt, 16) => f64::from(u16::from_le_bytes(
             bytes[..2].try_into().expect("two bytes"),
@@ -1251,6 +1252,13 @@ fn read_scalar(data: &[u8], offset: usize, kind: ScalarKind, width: u32) -> f64 
                 .try_into()
                 .expect("four bytes"),
         )),
+        (ScalarKind::BFloat16, _) => {
+            let bits = u16::from_le_bytes(bytes[..2].try_into().expect("two bytes"));
+            f64::from(f32::from_bits(u32::from(bits) << 16))
+        }
+        (kind, _) if kind.is_float() && kind != Float => {
+            crate::layout::decode_encoded_float(kind, bytes[0])
+        }
         _ => 0.0,
     }
 }

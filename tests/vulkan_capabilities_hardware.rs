@@ -287,3 +287,65 @@ fn vulkan_gpa_probe_captures_profile_counters_and_replays_hardware() {
         "profile misreports the GPA size query as missing results:\n{profile}"
     );
 }
+
+#[test]
+fn vulkan_maintenance_probe_captures_replays_and_reports_extended_sync_hardware() {
+    let directory = support::TempDir::new("vulkan-maintenance");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let target = match support::launch_env(
+        &registry,
+        "vulkan",
+        "maintenance-probe",
+        "vk_maintenance",
+        &[],
+        &[],
+    ) {
+        Ok(target) => target,
+        Err(support::LaunchFailure::Unsupported(reason)) => {
+            eprintln!("skipping Vulkan maintenance hardware test: {reason}");
+            return;
+        }
+        Err(support::LaunchFailure::Failed(reason)) => {
+            panic!("maintenance probe launch failed: {reason}");
+        }
+    };
+    let capture_path = directory.path().join("maintenance.lcap");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if let Err(failure) = target.try_capture(&capture_path, 1, 30) {
+        match failure {
+            support::LaunchFailure::Unsupported(reason) => {
+                eprintln!("skipping Vulkan maintenance hardware test: {reason}");
+                return;
+            }
+            support::LaunchFailure::Failed(message) => {
+                panic!("maintenance capture failed: {message}");
+            }
+        }
+    }
+    drop(target);
+
+    support::run_ok(
+        &registry,
+        &["validate", &capture_arg],
+        "maintenance validation",
+    );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &capture_arg, "--frame", "1", "--validate"],
+        "maintenance replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validate active messages=0"),
+        "maintenance replay is not clean:\n{replay}"
+    );
+    let sync = support::run_ok(&registry, &["sync", &capture_arg], "maintenance sync");
+    assert!(
+        sync.contains("QUEUE_FAMILY_OWNERSHIP_TRANSFER_USE_ALL_STAGES"),
+        "maintenance sync omits ownership all-stages flags:\n{sync}"
+    );
+    assert!(
+        sync.contains("ASYMMETRIC_EVENT"),
+        "maintenance sync omits asymmetric event flags:\n{sync}"
+    );
+}

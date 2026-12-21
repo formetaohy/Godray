@@ -271,10 +271,11 @@ fn struct_type_info_layout(
         } else if let Some(nested) = nested_info {
             struct_type_info_layout(reflection, &nested, &name, depth + 1)?
         } else {
-            LayoutType::Opaque {
-                name: field.text("type_name").unwrap_or("unknown").to_owned(),
+            let type_name = field.text("type_name").unwrap_or("unknown");
+            crate::msl::parse_layout_text(type_name).unwrap_or(LayoutType::Opaque {
+                name: type_name.to_owned(),
                 size,
-            }
+            })
         };
         let ty = if entries > 1 {
             let stride = if size > 0 && size % entries == 0 {
@@ -338,8 +339,12 @@ fn argument_layout(
     if size == 0 {
         return None;
     }
+    let type_name = argument.text("type_name").unwrap_or(name);
+    if let Some(layout) = crate::msl::parse_layout_text(type_name) {
+        return Some(layout);
+    }
     Some(LayoutType::Opaque {
-        name: argument.text("type_name").unwrap_or(name).to_owned(),
+        name: type_name.to_owned(),
         size,
     })
 }

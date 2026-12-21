@@ -253,6 +253,22 @@ pub fn read_scalar(data: &[u8], offset: usize, scalar: ScalarType) -> f64 {
         }
         (ScalarKind::Float, 64) => f64::from_le_bytes(bytes.try_into().expect("eight bytes")),
         (ScalarKind::Float, 16) => f64::from(f16(bytes)),
+        (ScalarKind::SignedInt, 4) => {
+            let value = bytes[0] & 0x0f;
+            f64::from(if value >= 8 {
+                value as i8 - 16
+            } else {
+                value as i8
+            })
+        }
+        (ScalarKind::SignedInt, 2) => {
+            let value = bytes[0] & 0x03;
+            f64::from(if value >= 2 {
+                value as i8 - 4
+            } else {
+                value as i8
+            })
+        }
         (ScalarKind::SignedInt, 8) => f64::from(bytes[0] as i8),
         (ScalarKind::SignedInt, 16) => {
             f64::from(i16::from_le_bytes(bytes.try_into().expect("two bytes")))
@@ -263,6 +279,8 @@ pub fn read_scalar(data: &[u8], offset: usize, scalar: ScalarType) -> f64 {
         (ScalarKind::SignedInt, 64) => {
             i64::from_le_bytes(bytes.try_into().expect("eight bytes")) as f64
         }
+        (ScalarKind::UnsignedInt, 4) => f64::from(bytes[0] & 0x0f),
+        (ScalarKind::UnsignedInt, 2) => f64::from(bytes[0] & 0x03),
         (ScalarKind::UnsignedInt, 8) => f64::from(bytes[0]),
         (ScalarKind::UnsignedInt, 16) => {
             f64::from(u16::from_le_bytes(bytes.try_into().expect("two bytes")))

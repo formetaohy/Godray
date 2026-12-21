@@ -4,6 +4,9 @@ pub mod counts;
 pub mod meshshading;
 pub mod message;
 pub(crate) mod preprocess;
+mod ty;
+
+pub(crate) use ty::{parse_layout_text, parse_layout_tokens};
 
 pub(crate) use access::binding_access;
 
@@ -2767,117 +2770,6 @@ fn align_up(value: u32, alignment: u32) -> u32 {
     value.div_ceil(alignment).saturating_mul(alignment)
 }
 
-pub(crate) fn msl_scalar(name: &str) -> Option<(crate::interface::ScalarKind, u32)> {
-    use crate::interface::ScalarKind;
-    Some(match name {
-        "bool" => (ScalarKind::Bool, 8),
-        "char" | "int8_t" => (ScalarKind::SignedInt, 8),
-        "uchar" | "uint8_t" => (ScalarKind::UnsignedInt, 8),
-        "short" | "int16_t" => (ScalarKind::SignedInt, 16),
-        "ushort" | "uint16_t" => (ScalarKind::UnsignedInt, 16),
-        "int" | "int32_t" => (ScalarKind::SignedInt, 32),
-        "uint" | "uint32_t" => (ScalarKind::UnsignedInt, 32),
-        "long" | "int64_t" => (ScalarKind::SignedInt, 64),
-        "ulong" | "uint64_t" => (ScalarKind::UnsignedInt, 64),
-        "half" => (ScalarKind::Float, 16),
-        "bfloat" | "bfloat16" | "bfloat16_t" | "bf16" => (ScalarKind::BFloat16, 16),
-        "float" => (ScalarKind::Float, 32),
-        "double" => (ScalarKind::Float, 64),
-        "metal_fp4_e2m1_format" => (ScalarKind::Float4E2M1, 4),
-        "metal_fp8_e4m3_format" => (ScalarKind::Float8E4M3, 8),
-        "metal_fp8_e5m2_format" => (ScalarKind::Float8E5M2, 8),
-        "metal_fp8_ue8m0_format" => (ScalarKind::Float8E8M0, 8),
-        _ => return None,
-    })
-}
-
-pub(crate) fn msl_basic_layout(name: &str) -> Option<crate::layout::LayoutType> {
-    use crate::interface::ScalarType;
-    use crate::layout::LayoutType;
-    let (packed, raw) = match name.strip_prefix("packed_") {
-        Some(raw) => (true, raw),
-        None => (false, name),
-    };
-    let scalars = [
-        "metal_fp4_e2m1_format",
-        "metal_fp8_e4m3_format",
-        "metal_fp8_e5m2_format",
-        "metal_fp8_ue8m0_format",
-        "bfloat16_t",
-        "bfloat16",
-        "bfloat",
-        "bf16",
-        "float",
-        "double",
-        "half",
-        "short",
-        "ushort",
-        "int",
-        "uint",
-        "long",
-        "ulong",
-        "char",
-        "uchar",
-        "bool",
-    ];
-    let base = scalars
-        .iter()
-        .find(|candidate| raw.starts_with(**candidate))?;
-    let (kind, width) = msl_scalar(base)?;
-    let scalar = ScalarType { kind, width };
-    let rest = &raw[base.len()..];
-    if rest.is_empty() {
-        if scalar.kind == crate::interface::ScalarKind::Bool {
-            return Some(LayoutType::Padded {
-                inner: Box::new(LayoutType::Scalar(scalar)),
-                size: 1,
-                align: 1,
-            });
-        }
-        return Some(LayoutType::Scalar(scalar));
-    }
-    if let Some((columns, rows)) = rest.split_once('x') {
-        let columns = columns.parse::<u32>().ok()?;
-        let rows = rows.parse::<u32>().ok()?;
-        if !(2..=4).contains(&columns) || !(2..=4).contains(&rows) {
-            return None;
-        }
-        let stride = crate::layout::packed_bytes(scalar, rows.next_power_of_two());
-        return Some(LayoutType::Matrix {
-            scalar,
-            rows,
-            columns,
-            stride,
-            row_major: false,
-        });
-    }
-    let count = rest.parse::<u32>().ok()?;
-    if !(2..=4).contains(&count) {
-        return None;
-    }
-    let size = crate::layout::packed_bytes(scalar, count);
-    if packed {
-        return Some(LayoutType::Padded {
-            inner: Box::new(LayoutType::Vector { scalar, count }),
-            size,
-            align: if scalar.is_sub_byte() {
-                1
-            } else {
-                scalar.size()
-            },
-        });
-    }
-    if count == 3 {
-        let aligned = crate::layout::packed_bytes(scalar, 4);
-        return Some(LayoutType::Padded {
-            inner: Box::new(LayoutType::Vector { scalar, count }),
-            size: aligned,
-            align: aligned,
-        });
-    }
-    Some(LayoutType::Vector { scalar, count })
-}
-
 pub(crate) fn msl_struct_layout(
     name: &str,
     structs: &BTreeMap<String, Vec<StructField>>,
@@ -2935,11 +2827,12 @@ pub(crate) fn msl_type_layout(
     if depth > 32 {
         return None;
     }
-    let mut index = 0usize;
-    while index < tokens.len() {
-        let token = tokens[index].as_str();
+    if let Some(layout) = parse_layout_tokens(tokens) {
+        return Some(layout);
+    }
+    for token in tokens {
         if matches!(
-            token,
+            token.as_str(),
             "const"
                 | "constant"
                 | "device"
@@ -2950,84 +2843,16 @@ pub(crate) fn msl_type_layout(
                 | "struct"
                 | "*"
                 | "&"
+                | "&&"
                 | "::"
                 | "metal"
         ) {
-            index += 1;
             continue;
-        }
-        if token == "unsigned" {
-            let base = tokens.get(index + 1).map(String::as_str).unwrap_or("int");
-            let name = match base {
-                "long" => "ulong",
-                "short" => "ushort",
-                "char" => "uchar",
-                _ => "uint",
-            };
-            let layout = msl_basic_layout(name)?;
-            return Some(layout);
-        }
-        if token == "signed" {
-            index += 1;
-            continue;
-        }
-        if token == "packed_numeric_type" || token == "vec" {
-            let packed = token == "packed_numeric_type";
-            let mut cursor = index + 1;
-            if tokens.get(cursor).map(String::as_str) != Some("<") {
-                return None;
-            }
-            cursor += 1;
-            while matches!(tokens.get(cursor).map(String::as_str), Some("metal" | "::")) {
-                cursor += 1;
-            }
-            let element = tokens.get(cursor)?.as_str();
-            let (kind, width) = if packed {
-                msl_scalar(element)?
-            } else {
-                let scalar = scalar_from_name(element)?;
-                match scalar {
-                    SourceScalar::Bool => (crate::interface::ScalarKind::Bool, 8),
-                    SourceScalar::SignedInt => (crate::interface::ScalarKind::SignedInt, 32),
-                    SourceScalar::UnsignedInt => (crate::interface::ScalarKind::UnsignedInt, 32),
-                    SourceScalar::Float => (crate::interface::ScalarKind::Float, 32),
-                    SourceScalar::Half => (crate::interface::ScalarKind::Float, 16),
-                    SourceScalar::BFloat => (crate::interface::ScalarKind::BFloat16, 16),
-                    SourceScalar::Long => (crate::interface::ScalarKind::SignedInt, 64),
-                    SourceScalar::Ulong => (crate::interface::ScalarKind::UnsignedInt, 64),
-                }
-            };
-            cursor += 1;
-            if tokens.get(cursor).map(String::as_str) != Some(",") {
-                return None;
-            }
-            cursor += 1;
-            let count = tokens.get(cursor)?.parse::<u32>().ok()?;
-            if count == 0 || (count > 4 && !packed) {
-                return None;
-            }
-            cursor += 1;
-            if tokens.get(cursor).map(String::as_str) != Some(">") {
-                return None;
-            }
-            let scalar = crate::interface::ScalarType { kind, width };
-            if !packed && count == 3 && scalar.kind != crate::interface::ScalarKind::Bool {
-                let aligned = crate::layout::packed_bytes(scalar, 4);
-                return Some(crate::layout::LayoutType::Padded {
-                    inner: Box::new(crate::layout::LayoutType::Vector { scalar, count }),
-                    size: aligned,
-                    align: aligned,
-                });
-            }
-            return Some(crate::layout::LayoutType::Vector { scalar, count });
-        }
-        if let Some(layout) = msl_basic_layout(token) {
-            return Some(layout);
         }
         if let Some(layout) = msl_struct_layout(token, structs, visiting, depth + 1) {
             return Some(layout);
         }
-        index += 1;
+        return None;
     }
     None
 }

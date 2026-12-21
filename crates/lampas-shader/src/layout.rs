@@ -101,6 +101,8 @@ impl ScalarType {
             ScalarKind::Float8E8M0 => "float8_e8m0",
             ScalarKind::MxInt8 => "mxint8",
             ScalarKind::SignedInt => match self.width {
+                2 => "int2",
+                4 => "int4",
                 8 => "int8",
                 16 => "int16",
                 32 => "int",
@@ -108,6 +110,8 @@ impl ScalarType {
                 _ => "int",
             },
             ScalarKind::UnsignedInt => match self.width {
+                2 => "uint2",
+                4 => "uint4",
                 8 => "uint8",
                 16 => "uint16",
                 32 => "uint",
@@ -495,7 +499,7 @@ fn decode_scalar(scalar: ScalarType, bytes: &[u8], bit_offset: u64) -> LayoutVal
             _ => LayoutValue::Unavailable,
         },
         ScalarKind::SignedInt => {
-            if !matches!(scalar.width, 8 | 16 | 32 | 64) {
+            if !(1..=64).contains(&scalar.width) {
                 return LayoutValue::Unavailable;
             }
             match read_bits(bytes, bit_offset, scalar.width) {
@@ -508,7 +512,7 @@ fn decode_scalar(scalar: ScalarType, bytes: &[u8], bit_offset: u64) -> LayoutVal
             }
         }
         ScalarKind::UnsignedInt => {
-            if !matches!(scalar.width, 8 | 16 | 32 | 64) {
+            if !(1..=64).contains(&scalar.width) {
                 return LayoutValue::Unavailable;
             }
             match read_bits(bytes, bit_offset, scalar.width) {

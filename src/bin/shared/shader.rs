@@ -76,6 +76,7 @@ const STATE_VERT: &str = include_str!("shaders/state_probe.vert.glsl");
 const STATE_FRAG: &str = include_str!("shaders/state_probe.frag.glsl");
 const STATE_MRT_FRAG: &str = include_str!("shaders/state_probe_mrt.frag.glsl");
 const WORKGROUP_TRACE_GLSL: &str = include_str!("shaders/workgroup_trace.comp.glsl");
+const VK_MAINTENANCE_PUSH: &str = include_str!("shaders/vk_maintenance_push.comp.glsl");
 
 const MESH_GENERIC: &str = "#define MESH_ENTRY MeshMain\n";
 const MESH_GENERIC_TASK: &str = "#define MESH_ENTRY MeshMain\n#define WITH_PAYLOAD\n";
@@ -493,6 +494,11 @@ fn definition(name: &str) -> Result<Definition, String> {
         "vk_access" => glsl("vk_access", ACCESS_GLSL, ShaderStage::Compute),
         "vk_dgc_vert" => glsl("vk_dgc_vert", DGC_VERT, ShaderStage::Vertex),
         "vk_dgc_frag" => glsl("vk_dgc_frag", DGC_FRAG, ShaderStage::Fragment),
+        "vk_maintenance_push" => glsl(
+            "vk_maintenance_push",
+            VK_MAINTENANCE_PUSH,
+            ShaderStage::Compute,
+        ),
         "vk_presentation" => glsl("vk_presentation", PRESENTATION, ShaderStage::Compute),
         "vk_ray_tracing_raygen" => {
             glsl("vk_ray_tracing_raygen", RT_RGEN, ShaderStage::RayGeneration)
