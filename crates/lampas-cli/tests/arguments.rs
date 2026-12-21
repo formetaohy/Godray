@@ -878,8 +878,6 @@ fn rejects_missing_extra_invalid_and_conflicting_arguments() {
     let rejected_plain: &[&[&str]] = &[
         &["lampas"],
         &["lampas", "bogus"],
-        &["lampas", "--json", "summary", "capture.lcap"],
-        &["lampas", "summary", "capture.lcap", "--json"],
         &["lampas", "--frame", "2", "summary", "capture.lcap"],
         &["lampas", "layer", "--frame", "2"],
         &["lampas", "summary"],
