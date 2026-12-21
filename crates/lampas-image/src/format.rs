@@ -809,6 +809,10 @@ impl PixelFormat {
         self.plane_count().is_some()
     }
 
+    pub fn requires_ycbcr_conversion(self) -> bool {
+        self.ycbcr_level_divisor().is_some()
+    }
+
     pub fn ycbcr_level_divisor(self) -> Option<[u32; 2]> {
         match *self.kind() {
             FormatKind::Planar(format) => Some([

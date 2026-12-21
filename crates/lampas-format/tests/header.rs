@@ -11,7 +11,7 @@ fn file_header_round_trips_every_api_digest_and_version() {
         GraphicsApi::Direct3D11,
     ] {
         for digest in [DigestScheme::Whole, DigestScheme::Sections] {
-            for version in [FormatVersion::Legacy, FormatVersion::Current] {
+            for version in [FormatVersion::Legacy, FormatVersion::V1, FormatVersion::V2] {
                 let header = Header::new(version, api, digest, 0x1234);
                 let bytes = header.encode();
                 assert_eq!(bytes.len(), version.header_len());
@@ -44,22 +44,39 @@ fn file_header_matches_frozen_legacy_and_current_bytes() {
         legacy
     );
 
-    let current = [
+    let first = [
         b'L', b'A', b'M', b'P', b'A', b'C', b'A', b'P', 2, 1, 1, 0, 28, 0, 0, 0, 0, 0, 0, 0, 9, 0,
         0, 0, 0, 0, 0, 0,
     ];
-    let decoded = Header::decode(&current).unwrap();
-    assert_eq!(decoded.version, FormatVersion::Current);
+    let decoded = Header::decode(&first).unwrap();
+    assert_eq!(decoded.version, FormatVersion::V1);
     assert_eq!(decoded.flags(), 0);
     assert_eq!(
         Header::new(
-            FormatVersion::Current,
+            FormatVersion::V1,
             GraphicsApi::Metal,
             DigestScheme::Sections,
             9
         )
         .encode(),
-        current
+        first
+    );
+
+    let latest = [
+        b'L', b'A', b'M', b'P', b'A', b'C', b'A', b'P', 2, 1, 2, 0, 28, 0, 0, 0, 0, 0, 0, 0, 9, 0,
+        0, 0, 0, 0, 0, 0,
+    ];
+    let decoded = Header::decode(&latest).unwrap();
+    assert_eq!(decoded.version, FormatVersion::V2);
+    assert_eq!(
+        Header::new(
+            FormatVersion::V2,
+            GraphicsApi::Metal,
+            DigestScheme::Sections,
+            9
+        )
+        .encode(),
+        latest
     );
 }
 
@@ -81,7 +98,7 @@ fn file_header_encodes_versioned_layout_bytes() {
     assert_eq!(&legacy[20..24], &7u32.to_le_bytes());
 
     let current = Header::new(
-        FormatVersion::Current,
+        FormatVersion::LATEST,
         GraphicsApi::Metal,
         DigestScheme::Sections,
         9,
@@ -91,7 +108,7 @@ fn file_header_encodes_versioned_layout_bytes() {
     assert_eq!(&current[..8], b"LAMPACAP");
     assert_eq!(current[8], GraphicsApi::Metal.code());
     assert_eq!(current[9], DigestScheme::Sections.code());
-    assert_eq!(&current[10..12], &[1, 0]);
+    assert_eq!(&current[10..12], &[2, 0]);
     assert_eq!(&current[12..20], &(HEADER_LEN as u64).to_le_bytes());
     assert_eq!(&current[20..24], &9u32.to_le_bytes());
     assert_eq!(&current[24..28], &[0, 0, 0, 0]);
@@ -100,7 +117,7 @@ fn file_header_encodes_versioned_layout_bytes() {
 #[test]
 fn file_header_decode_rejects_malformed_bytes() {
     let pristine = Header::new(
-        FormatVersion::Current,
+        FormatVersion::LATEST,
         GraphicsApi::Vulkan,
         DigestScheme::Whole,
         0,
@@ -119,13 +136,13 @@ fn file_header_decode_rejects_malformed_bytes() {
     assert!(matches!(Header::decode(&bytes), Err(Error::Magic(_))));
 
     let mut bytes = pristine.clone();
-    bytes[10] = 2;
+    bytes[10] = 3;
     assert!(matches!(
         Header::decode(&bytes),
         Err(Error::UnsupportedVersion {
-            found: 2,
+            found: 3,
             min: 0,
-            max: 1
+            max: 2
         })
     ));
 

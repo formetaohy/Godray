@@ -315,7 +315,7 @@ impl TypeShape {
     pub fn size(&self) -> u32 {
         match self {
             TypeShape::Scalar(scalar) => scalar.size(),
-            TypeShape::Vector { scalar, count } => scalar.size() * count,
+            TypeShape::Vector { scalar, count } => crate::layout::packed_bytes(*scalar, *count),
             TypeShape::Matrix {
                 column_stride,
                 column_count,
@@ -514,9 +514,9 @@ impl<'a> ShapeSolver<'a> {
                 else {
                     return Err(Error::UnmirrorableType { type_id });
                 };
-                let column_size = scalar
-                    .size()
-                    .checked_mul(rows)
+                let column_size = u64::from(scalar.bits())
+                    .checked_mul(u64::from(rows))
+                    .and_then(|bits| u32::try_from(bits.div_ceil(8)).ok())
                     .ok_or(Error::LayoutOverflow)?;
                 let column_stride =
                     round_up(column_size, scalar.size()).ok_or(Error::LayoutOverflow)?;

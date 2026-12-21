@@ -32,6 +32,7 @@ fn layout_needs_debug(layout: &LayoutType) -> bool {
         LayoutType::Padded { inner, .. } => layout_needs_debug(inner),
         LayoutType::Scalar(_)
         | LayoutType::Vector { .. }
+        | LayoutType::BlockScaled { .. }
         | LayoutType::Matrix { .. }
         | LayoutType::Opaque { .. } => false,
     }

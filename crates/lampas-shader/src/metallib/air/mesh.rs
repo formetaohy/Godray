@@ -1185,10 +1185,11 @@ fn payload_leaves(
                     continue;
                 }
                 let (scalar, components) = leaf_kind(&field.type_name)?;
+                let packed = crate::layout::packed_bytes(scalar, components);
                 let stride = if field.array_length > 0 {
-                    field.size.max(scalar.size() * components)
+                    field.size.max(packed)
                 } else {
-                    scalar.size() * components
+                    packed
                 };
                 let length = field.array_length.max(1);
                 for index in 0..length {

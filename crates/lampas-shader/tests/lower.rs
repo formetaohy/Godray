@@ -286,6 +286,103 @@ fn shader_abort_lowers_to_unreachable_and_preserves_supported_constant_data() {
     assert!(load_module(&lowered).is_ok());
 }
 
+fn replicated_fma_module() -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability as u32, &[Capability::Shader as u32]));
+    words.extend(inst(Op::Capability as u32, &[6024]));
+    words.extend(inst(Op::Capability as u32, &[6030]));
+    extension(&mut words, "SPV_EXT_replicated_composites");
+    extension(&mut words, "SPV_KHR_fma");
+    words.extend(inst(Op::MemoryModel as u32, &[0, 1]));
+    entry_point(&mut words, ExecutionModel::GLCompute, &[]);
+    words.extend(inst(
+        Op::ExecutionMode as u32,
+        &[1, ExecutionMode::LocalSize as u32, 1, 1, 1],
+    ));
+    words.extend(inst(Op::TypeVoid as u32, &[2]));
+    words.extend(inst(Op::TypeFunction as u32, &[3, 2]));
+    words.extend(inst(Op::TypeInt as u32, &[4, 32, 0]));
+    words.extend(inst(Op::TypeFloat as u32, &[5, 32]));
+    words.extend(inst(Op::TypeVector as u32, &[6, 5, 4]));
+    words.extend(inst(Op::Constant as u32, &[4, 10, 3]));
+    words.extend(inst(Op::Constant as u32, &[5, 11, 0x3f80_0000]));
+    words.extend(inst(Op::TypeArray as u32, &[8, 5, 10]));
+    words.extend(inst(4461, &[6, 20, 11]));
+    words.extend(inst(4462, &[8, 21, 11]));
+    words.extend(inst(Op::Function as u32, &[2, 1, 0, 3]));
+    words.extend(inst(Op::Label as u32, &[30]));
+    words.extend(inst(4463, &[6, 22, 11]));
+    words.extend(inst(4427, &[5, 23, 11, 11, 11]));
+    words.extend(inst(Op::Return as u32, &[]));
+    words.extend(inst(Op::FunctionEnd as u32, &[]));
+    words
+}
+
+#[test]
+fn replicated_composites_and_fma_lower_to_core_instructions() {
+    let module = replicated_fma_module();
+    let lowered = lower(&module, Supports::default())
+        .unwrap()
+        .expect("unsupported replicated composites and fma lower");
+    assert!(!has_capability(&lowered, 6024));
+    assert!(!has_capability(&lowered, 6030));
+    assert!(!has_extension(&lowered, "SPV_EXT_replicated_composites"));
+    assert!(!has_extension(&lowered, "SPV_KHR_fma"));
+    let lowered_opcodes = opcodes(&lowered);
+    for removed in [4461u16, 4462, 4463, 4427] {
+        assert!(
+            lowered_opcodes.iter().all(|opcode| *opcode != removed),
+            "opcode {removed} was not lowered"
+        );
+    }
+    assert_eq!(
+        lowered_opcodes
+            .iter()
+            .filter(|opcode| **opcode == Op::FMul as u16)
+            .count(),
+        1
+    );
+    assert_eq!(
+        lowered_opcodes
+            .iter()
+            .filter(|opcode| **opcode == Op::FAdd as u16)
+            .count(),
+        1
+    );
+    assert_eq!(
+        lowered_opcodes
+            .iter()
+            .filter(|opcode| **opcode == Op::CompositeConstruct as u16)
+            .count(),
+        1
+    );
+    let parsed = load_module(&lowered).expect("lowered replicated and fma module parses");
+    let constants: Vec<usize> = parsed
+        .types_global_values
+        .iter()
+        .filter(|instruction| instruction.class.opcode == Op::ConstantComposite)
+        .map(|instruction| instruction.operands.len())
+        .collect();
+    assert_eq!(constants, vec![4]);
+    let spec_constants: Vec<usize> = parsed
+        .types_global_values
+        .iter()
+        .filter(|instruction| instruction.class.opcode == Op::SpecConstantComposite)
+        .map(|instruction| instruction.operands.len())
+        .collect();
+    assert_eq!(spec_constants, vec![3]);
+    let still_supported = lower(
+        &module,
+        Supports {
+            replicated_composites: true,
+            shader_fma: true,
+            ..Supports::default()
+        },
+    )
+    .unwrap();
+    assert!(still_supported.is_none());
+}
+
 #[test]
 fn lower_rejects_malformed_modules_without_changes_needed() {
     assert!(lower(&[], Supports::default()).is_err());

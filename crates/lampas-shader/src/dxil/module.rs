@@ -3,9 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::dxil::bitcode::{
     self, Block, CST_AGGREGATE, CST_CE_CAST, CST_FLOAT, CST_INTEGER, CST_NULL, CST_UNDEF,
     CST_WIDE_INTEGER, Entry, METADATA_KIND, METADATA_NAME, METADATA_NAMED_NODE, METADATA_NODE,
-    METADATA_STRING, METADATA_VALUE, MODULE_BLOCK, TYPE_ARRAY, TYPE_BLOCK, TYPE_DOUBLE, TYPE_FLOAT,
-    TYPE_FUNCTION, TYPE_FUNCTION_OLD, TYPE_HALF, TYPE_INTEGER, TYPE_METADATA, TYPE_POINTER,
-    TYPE_STRUCT_ANON, TYPE_STRUCT_NAME, TYPE_STRUCT_NAMED, TYPE_VECTOR, TYPE_VOID,
+    METADATA_STRING, METADATA_VALUE, MODULE_BLOCK, TYPE_ARRAY, TYPE_BFLOAT, TYPE_BLOCK,
+    TYPE_DOUBLE, TYPE_FLOAT, TYPE_FUNCTION, TYPE_FUNCTION_OLD, TYPE_HALF, TYPE_INTEGER,
+    TYPE_METADATA, TYPE_POINTER, TYPE_STRUCT_ANON, TYPE_STRUCT_NAME, TYPE_STRUCT_NAMED,
+    TYPE_VECTOR, TYPE_VOID,
 };
 use crate::error::{Error, Result};
 
@@ -18,6 +19,7 @@ const MAX_TYPE_DEPTH: u32 = 64;
 pub enum IrType {
     Void,
     Half,
+    BFloat,
     Float,
     Double,
     Integer(u32),
@@ -148,6 +150,7 @@ fn parse_types(block: &Block, types: &mut Vec<IrType>) -> Result<()> {
             bitcode::TYPE_NUMENTRY => continue,
             TYPE_VOID => Some(IrType::Void),
             TYPE_HALF => Some(IrType::Half),
+            TYPE_BFLOAT => Some(IrType::BFloat),
             TYPE_FLOAT => Some(IrType::Float),
             TYPE_DOUBLE => Some(IrType::Double),
             TYPE_METADATA => Some(IrType::Metadata),

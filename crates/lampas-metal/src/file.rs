@@ -163,7 +163,7 @@ impl Capture {
             warnings: Vec::new(),
             stats: CaptureStats {
                 api,
-                version: lampas_format::FormatVersion::Current,
+                version: lampas_format::FormatVersion::LATEST,
                 chunks: 0,
                 stream: lampas_format::StreamStats::default(),
             },

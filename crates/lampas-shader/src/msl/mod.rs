@@ -380,6 +380,7 @@ pub(crate) enum SourceScalar {
     UnsignedInt,
     Float,
     Half,
+    BFloat,
     Long,
     Ulong,
 }
@@ -398,6 +399,7 @@ impl ValueType {
             SourceScalar::UnsignedInt => ScalarKind::Uint32,
             SourceScalar::Float => ScalarKind::Float32,
             SourceScalar::Half => ScalarKind::Float16,
+            SourceScalar::BFloat => ScalarKind::BFloat16,
             SourceScalar::Long => ScalarKind::Int64,
             SourceScalar::Ulong => ScalarKind::Uint64,
         }
@@ -414,6 +416,7 @@ pub(crate) fn scalar_from_name(name: &str) -> Option<SourceScalar> {
             Some(SourceScalar::UnsignedInt)
         }
         "half" => Some(SourceScalar::Half),
+        "bfloat" | "bfloat16" | "bfloat16_t" | "bf16" => Some(SourceScalar::BFloat),
         "float" => Some(SourceScalar::Float),
         "long" | "int64_t" => Some(SourceScalar::Long),
         "ulong" | "uint64_t" => Some(SourceScalar::Ulong),
@@ -745,7 +748,10 @@ fn record_field(
     if type_tokens.is_empty() {
         return Ok(());
     }
-    let mut valid = !type_tokens.iter().any(|token| token == ",");
+    let mut valid = !type_tokens.iter().any(|token| token == ",")
+        || type_tokens
+            .first()
+            .is_some_and(|token| matches!(token.as_str(), "packed_numeric_type" | "vec"));
     let mut array = None;
     let after: Vec<usize> = remaining
         .iter()
@@ -1209,6 +1215,7 @@ struct Instrumenter<'a> {
     points: Vec<TracePoint>,
     pending: Vec<PendingPoint>,
     pending_barriers: Vec<PendingBarrier>,
+    latest_points: BTreeMap<String, u32>,
 }
 
 impl<'a> Instrumenter<'a> {
@@ -1287,6 +1294,9 @@ impl<'a> Instrumenter<'a> {
         subgroup: Option<SubgroupOperation>,
     ) {
         let point_index = self.points.len() as u32;
+        if !variable.starts_with("__lampas_trace") {
+            self.latest_points.insert(variable.clone(), point_index);
+        }
         self.points.push(TracePoint {
             result_id: point_index,
             instruction,
@@ -1313,7 +1323,6 @@ impl<'a> Instrumenter<'a> {
     ) -> (TraceMemory, TraceAccess, Option<SubgroupOperation>) {
         let mut shared = false;
         let mut atomic = false;
-        let mut subgroup = None;
         for &index in indices {
             let text = self.text(index);
             if self.tokens[index].kind != TokenKind::Ident {
@@ -1325,14 +1334,8 @@ impl<'a> Instrumenter<'a> {
             if text.starts_with("atomic_") {
                 atomic = true;
             }
-            if subgroup.is_none() {
-                subgroup = simd_subgroup_op(text).map(|op| SubgroupOperation {
-                    op,
-                    source: None,
-                    lane: None,
-                });
-            }
         }
+        let subgroup = self.subgroup_metadata(indices);
         if shared {
             (
                 TraceMemory::Workgroup,
@@ -1345,6 +1348,85 @@ impl<'a> Instrumenter<'a> {
             )
         } else {
             (TraceMemory::Register, TraceAccess::Value, subgroup)
+        }
+    }
+
+    fn subgroup_metadata(&self, indices: &[usize]) -> Option<SubgroupOperation> {
+        let position = indices.iter().position(|index| {
+            self.tokens[*index].kind == TokenKind::Ident
+                && simd_subgroup_op(self.text(*index)).is_some()
+        })?;
+        let op = simd_subgroup_op(self.text(indices[position]))?;
+        if indices
+            .get(position + 1)
+            .is_none_or(|index| self.text(*index) != "(")
+        {
+            return Some(SubgroupOperation {
+                op,
+                source: None,
+                lane: None,
+            });
+        }
+        let args = self.call_arguments(indices, position + 1);
+        let source = args.first().and_then(|arg| self.source_point(arg));
+        let lane = if matches!(op, SubgroupOp::Broadcast | SubgroupOp::Shuffle) {
+            args.get(1).and_then(|arg| self.lane_literal(arg))
+        } else {
+            None
+        };
+        Some(SubgroupOperation { op, source, lane })
+    }
+
+    fn call_arguments<'b>(&self, indices: &'b [usize], open: usize) -> Vec<&'b [usize]> {
+        let mut args = Vec::new();
+        let mut depth = 0i32;
+        let mut start = open + 1;
+        let mut cursor = open;
+        while cursor < indices.len() {
+            match self.text(indices[cursor]) {
+                "(" => depth += 1,
+                ")" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if start < cursor {
+                            args.push(&indices[start..cursor]);
+                        }
+                        break;
+                    }
+                }
+                "," if depth == 1 => {
+                    args.push(&indices[start..cursor]);
+                    start = cursor + 1;
+                }
+                _ => {}
+            }
+            cursor += 1;
+        }
+        args
+    }
+
+    fn source_point(&self, arg: &[usize]) -> Option<u32> {
+        let [index] = arg else {
+            return None;
+        };
+        if self.tokens[*index].kind != TokenKind::Ident {
+            return None;
+        }
+        self.latest_points.get(self.text(*index)).copied()
+    }
+
+    fn lane_literal(&self, arg: &[usize]) -> Option<u32> {
+        let [index] = arg else {
+            return None;
+        };
+        if self.tokens[*index].kind != TokenKind::Number {
+            return None;
+        }
+        let text = self.text(*index).trim_end_matches(['u', 'U', 'l', 'L']);
+        if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            u32::from_str_radix(hex, 16).ok()
+        } else {
+            text.parse::<u32>().ok()
         }
     }
 
@@ -1600,7 +1682,6 @@ impl<'a> Instrumenter<'a> {
         );
         self.current_offset = self.tokens[semicolon].end;
         self.current_statement = self.tokens[indices[0]].start;
-        let first = self.text(indices[0]);
         let barrier_call = self.workgroup
             && indices.iter().take(4).any(|&index| {
                 self.tokens[index].kind == TokenKind::Ident
@@ -1637,54 +1718,8 @@ impl<'a> Instrumenter<'a> {
             });
             return Ok(());
         }
-        if self.workgroup
-            && self.tokens[indices[0]].kind == TokenKind::Ident
-            && self.shared.contains_key(first)
-            && indices.len() > 3
-            && self.text(indices[1]) == "["
-        {
-            let mut depth = 0i32;
-            let mut close = None;
-            for (position, &index) in indices.iter().enumerate().skip(1) {
-                match self.text(index) {
-                    "[" => depth += 1,
-                    "]" => {
-                        depth -= 1;
-                        if depth == 0 {
-                            close = Some(position);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(close) = close
-                && indices
-                    .get(close + 1)
-                    .is_some_and(|index| self.text(*index) == "=")
-                && let Some(&rhs_start) = indices.get(close + 2)
-                && rhs_start < semicolon
-                && let Some(element) = self.shared.get(first).copied()
-            {
-                let rhs = self.source[self.tokens[rhs_start].start..self.tokens[semicolon].start]
-                    .trim()
-                    .to_owned();
-                let point = self.points.len() as u32;
-                let variable = format!("__lampas_trace_shared{point}");
-                let prelude = format!("auto {variable} = ({rhs});");
-                self.push_point_with(
-                    variable,
-                    element,
-                    self.current_offset,
-                    Some(prelude),
-                    self.current_instruction.clone(),
-                    self.current_statement,
-                    TraceMemory::Workgroup,
-                    TraceAccess::Write,
-                    None,
-                );
-                return Ok(());
-            }
+        if self.shared_write(indices, semicolon) {
+            return Ok(());
         }
         let declaration = self.analyze_declaration(indices, trace_insert)?;
         if declaration {
@@ -1701,6 +1736,119 @@ impl<'a> Instrumenter<'a> {
             self.add_point_with(&name, value, memory, access, subgroup);
         }
         Ok(())
+    }
+
+    fn shared_write(&mut self, indices: &[usize], semicolon: usize) -> bool {
+        if !self.workgroup || indices.len() < 4 || self.tokens[indices[0]].kind != TokenKind::Ident
+        {
+            return false;
+        }
+        let name = self.text(indices[0]);
+        let Some(mut written) = self.shared.get(name).copied() else {
+            return false;
+        };
+        if self.text(indices[1]) != "[" {
+            return false;
+        }
+        let mut cursor = 1usize;
+        let mut indexed = false;
+        loop {
+            match indices.get(cursor).map(|index| self.text(*index)) {
+                Some("[") => {
+                    let mut depth = 0i32;
+                    let mut close = None;
+                    for (position, &index) in indices.iter().enumerate().skip(cursor) {
+                        match self.text(index) {
+                            "[" => depth += 1,
+                            "]" => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    close = Some(position);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let Some(close) = close else {
+                        return false;
+                    };
+                    indexed = true;
+                    cursor = close + 1;
+                }
+                Some(".") => {
+                    let Some(&member_index) = indices.get(cursor + 1) else {
+                        return false;
+                    };
+                    if self.tokens[member_index].kind != TokenKind::Ident {
+                        return false;
+                    }
+                    let member = self.text(member_index);
+                    if member.is_empty()
+                        || member.len() as u32 > written.components
+                        || !member
+                            .chars()
+                            .all(|ch| matches!(ch, 'x' | 'y' | 'z' | 'w' | 'r' | 'g' | 'b' | 'a'))
+                    {
+                        return false;
+                    }
+                    written.components = member.len() as u32;
+                    cursor += 2;
+                }
+                _ => break,
+            }
+        }
+        if !indexed {
+            return false;
+        }
+        let Some(&operator_index) = indices.get(cursor) else {
+            return false;
+        };
+        let operator = self.text(operator_index);
+        let expression = match operator {
+            "=" => {
+                let Some(&rhs_start) = indices.get(cursor + 1) else {
+                    return false;
+                };
+                if rhs_start >= semicolon {
+                    return false;
+                }
+                self.source[self.tokens[rhs_start].start..self.tokens[semicolon].start]
+                    .trim()
+                    .to_owned()
+            }
+            "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => {
+                if cursor + 1 >= indices.len() {
+                    return false;
+                }
+                self.source[self.tokens[indices[0]].start..self.tokens[operator_index].start]
+                    .trim()
+                    .to_owned()
+            }
+            "++" | "--" if cursor + 1 == indices.len() => self.source
+                [self.tokens[indices[0]].start..self.tokens[operator_index].start]
+                .trim()
+                .to_owned(),
+            _ => return false,
+        };
+        if expression.is_empty() {
+            return false;
+        }
+        let point = self.points.len() as u32;
+        let variable = format!("__lampas_trace_shared{point}");
+        let prelude = format!("auto {variable} = ({expression});");
+        self.push_point_with(
+            variable,
+            written,
+            self.current_offset,
+            Some(prelude),
+            self.current_instruction.clone(),
+            self.current_statement,
+            TraceMemory::Workgroup,
+            TraceAccess::Write,
+            None,
+        );
+        true
     }
 
     fn analyze_assignment(&self, indices: &[usize]) -> Option<(String, ValueType)> {
@@ -2004,7 +2152,7 @@ fn emit_point_code(
                 );
                 word += 1;
             }
-            SourceScalar::Float | SourceScalar::Half => {
+            SourceScalar::Float | SourceScalar::Half | SourceScalar::BFloat => {
                 emit_store(
                     out,
                     word,
@@ -2463,6 +2611,7 @@ pub fn instrument(
         points: Vec::new(),
         pending: Vec::new(),
         pending_barriers: Vec::new(),
+        latest_points: BTreeMap::new(),
     };
     for param in &found.params {
         instrumenter.insert_symbol(param.name.clone(), None);
@@ -2631,8 +2780,13 @@ pub(crate) fn msl_scalar(name: &str) -> Option<(crate::interface::ScalarKind, u3
         "long" | "int64_t" => (ScalarKind::SignedInt, 64),
         "ulong" | "uint64_t" => (ScalarKind::UnsignedInt, 64),
         "half" => (ScalarKind::Float, 16),
+        "bfloat" | "bfloat16" | "bfloat16_t" | "bf16" => (ScalarKind::BFloat16, 16),
         "float" => (ScalarKind::Float, 32),
         "double" => (ScalarKind::Float, 64),
+        "metal_fp4_e2m1_format" => (ScalarKind::Float4E2M1, 4),
+        "metal_fp8_e4m3_format" => (ScalarKind::Float8E4M3, 8),
+        "metal_fp8_e5m2_format" => (ScalarKind::Float8E5M2, 8),
+        "metal_fp8_ue8m0_format" => (ScalarKind::Float8E8M0, 8),
         _ => return None,
     })
 }
@@ -2645,8 +2799,26 @@ pub(crate) fn msl_basic_layout(name: &str) -> Option<crate::layout::LayoutType> 
         None => (false, name),
     };
     let scalars = [
-        "float", "double", "half", "short", "ushort", "int", "uint", "long", "ulong", "char",
-        "uchar", "bool",
+        "metal_fp4_e2m1_format",
+        "metal_fp8_e4m3_format",
+        "metal_fp8_e5m2_format",
+        "metal_fp8_ue8m0_format",
+        "bfloat16_t",
+        "bfloat16",
+        "bfloat",
+        "bf16",
+        "float",
+        "double",
+        "half",
+        "short",
+        "ushort",
+        "int",
+        "uint",
+        "long",
+        "ulong",
+        "char",
+        "uchar",
+        "bool",
     ];
     let base = scalars
         .iter()
@@ -2670,7 +2842,7 @@ pub(crate) fn msl_basic_layout(name: &str) -> Option<crate::layout::LayoutType> 
         if !(2..=4).contains(&columns) || !(2..=4).contains(&rows) {
             return None;
         }
-        let stride = scalar.size().checked_mul(rows.next_power_of_two())?;
+        let stride = crate::layout::packed_bytes(scalar, rows.next_power_of_two());
         return Some(LayoutType::Matrix {
             scalar,
             rows,
@@ -2683,16 +2855,20 @@ pub(crate) fn msl_basic_layout(name: &str) -> Option<crate::layout::LayoutType> 
     if !(2..=4).contains(&count) {
         return None;
     }
-    let size = scalar.size().checked_mul(count)?;
+    let size = crate::layout::packed_bytes(scalar, count);
     if packed {
         return Some(LayoutType::Padded {
             inner: Box::new(LayoutType::Vector { scalar, count }),
             size,
-            align: scalar.size(),
+            align: if scalar.is_sub_byte() {
+                1
+            } else {
+                scalar.size()
+            },
         });
     }
     if count == 3 {
-        let aligned = scalar.size().checked_mul(4)?;
+        let aligned = crate::layout::packed_bytes(scalar, 4);
         return Some(LayoutType::Padded {
             inner: Box::new(LayoutType::Vector { scalar, count }),
             size: aligned,
@@ -2794,6 +2970,56 @@ pub(crate) fn msl_type_layout(
         if token == "signed" {
             index += 1;
             continue;
+        }
+        if token == "packed_numeric_type" || token == "vec" {
+            let packed = token == "packed_numeric_type";
+            let mut cursor = index + 1;
+            if tokens.get(cursor).map(String::as_str) != Some("<") {
+                return None;
+            }
+            cursor += 1;
+            while matches!(tokens.get(cursor).map(String::as_str), Some("metal" | "::")) {
+                cursor += 1;
+            }
+            let element = tokens.get(cursor)?.as_str();
+            let (kind, width) = if packed {
+                msl_scalar(element)?
+            } else {
+                let scalar = scalar_from_name(element)?;
+                match scalar {
+                    SourceScalar::Bool => (crate::interface::ScalarKind::Bool, 8),
+                    SourceScalar::SignedInt => (crate::interface::ScalarKind::SignedInt, 32),
+                    SourceScalar::UnsignedInt => (crate::interface::ScalarKind::UnsignedInt, 32),
+                    SourceScalar::Float => (crate::interface::ScalarKind::Float, 32),
+                    SourceScalar::Half => (crate::interface::ScalarKind::Float, 16),
+                    SourceScalar::BFloat => (crate::interface::ScalarKind::BFloat16, 16),
+                    SourceScalar::Long => (crate::interface::ScalarKind::SignedInt, 64),
+                    SourceScalar::Ulong => (crate::interface::ScalarKind::UnsignedInt, 64),
+                }
+            };
+            cursor += 1;
+            if tokens.get(cursor).map(String::as_str) != Some(",") {
+                return None;
+            }
+            cursor += 1;
+            let count = tokens.get(cursor)?.parse::<u32>().ok()?;
+            if count == 0 || (count > 4 && !packed) {
+                return None;
+            }
+            cursor += 1;
+            if tokens.get(cursor).map(String::as_str) != Some(">") {
+                return None;
+            }
+            let scalar = crate::interface::ScalarType { kind, width };
+            if !packed && count == 3 && scalar.kind != crate::interface::ScalarKind::Bool {
+                let aligned = crate::layout::packed_bytes(scalar, 4);
+                return Some(crate::layout::LayoutType::Padded {
+                    inner: Box::new(crate::layout::LayoutType::Vector { scalar, count }),
+                    size: aligned,
+                    align: aligned,
+                });
+            }
+            return Some(crate::layout::LayoutType::Vector { scalar, count });
         }
         if let Some(layout) = msl_basic_layout(token) {
             return Some(layout);

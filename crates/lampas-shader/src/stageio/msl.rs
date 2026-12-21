@@ -57,6 +57,7 @@ fn source_scalar_label(scalar: crate::msl::SourceScalar) -> (&'static str, Scala
         SourceScalar::UnsignedInt => ("uint", ScalarKind::UnsignedInt, 32),
         SourceScalar::Float => ("float", ScalarKind::Float, 32),
         SourceScalar::Half => ("half", ScalarKind::Float, 16),
+        SourceScalar::BFloat => ("bfloat16", ScalarKind::BFloat16, 16),
         SourceScalar::Long => ("int64", ScalarKind::SignedInt, 64),
         SourceScalar::Ulong => ("uint64", ScalarKind::UnsignedInt, 64),
     }

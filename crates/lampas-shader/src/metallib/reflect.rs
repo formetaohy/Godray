@@ -62,7 +62,7 @@ impl<'a> TypeBuilder<'a> {
             return None;
         }
         if count == 3 {
-            let aligned = scalar.size().checked_mul(4)?;
+            let aligned = crate::layout::packed_bytes(scalar, 4);
             return Some(LayoutType::Padded {
                 inner: Box::new(LayoutType::Vector { scalar, count }),
                 size: aligned,
@@ -70,11 +70,11 @@ impl<'a> TypeBuilder<'a> {
             });
         }
         if packed {
-            let size = scalar.size().checked_mul(count)?;
+            let size = crate::layout::packed_bytes(scalar, count);
             return Some(LayoutType::Padded {
                 inner: Box::new(LayoutType::Vector { scalar, count }),
                 size,
-                align: scalar.size(),
+                align: scalar.size().max(1),
             });
         }
         Some(LayoutType::Vector { scalar, count })
@@ -123,7 +123,7 @@ impl<'a> TypeBuilder<'a> {
                 if !(2..=4).contains(&rows) || !(2..=4).contains(&columns) {
                     return None;
                 }
-                let stride = align_up(scalar.size().checked_mul(rows)?, 16);
+                let stride = align_up(crate::layout::packed_bytes(scalar, rows), 16);
                 Some(LayoutType::Matrix {
                     scalar,
                     rows,

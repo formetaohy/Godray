@@ -313,6 +313,11 @@ fn flatten_pieces(ty: &LayoutType, access: &str, out: &mut Vec<Piece>) -> Result
             }
         }
         LayoutType::Padded { inner, .. } => flatten_pieces(inner, access, out)?,
+        LayoutType::BlockScaled { .. } => {
+            return Err(Error::MslUnsupported(
+                "mesh output field type is block scaled and cannot be mirrored".to_owned(),
+            ));
+        }
         LayoutType::Opaque { name, .. } => {
             return Err(Error::MslUnsupported(format!(
                 "mesh output field type {name} is opaque and cannot be mirrored"
@@ -337,6 +342,9 @@ fn emit_scalar_write(
         (ScalarKind::Bool, _) => format!("metal::uint(({access}) ? 1u : 0u)"),
         (ScalarKind::Float, 16) => {
             format!("metal::uint(as_type<metal::ushort>((half)({access})))")
+        }
+        (ScalarKind::BFloat16, _) => {
+            format!("metal::uint(as_type<metal::ushort>((bfloat)({access})))")
         }
         (ScalarKind::Float, 32) => format!("as_type<metal::uint>((float)({access}))"),
         (ScalarKind::Float, 64) => format!("as_type<metal::ulong>((double)({access}))"),

@@ -18,24 +18,28 @@ const FLAGS_OFFSET: Range<usize> = 24..28;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FormatVersion {
     Legacy,
-    Current,
+    V1,
+    V2,
 }
 
 impl FormatVersion {
     pub const MIN: Self = Self::Legacy;
-    pub const MAX: Self = Self::Current;
+    pub const MAX: Self = Self::V2;
+    pub const LATEST: Self = Self::V2;
 
     pub const fn code(self) -> u16 {
         match self {
             Self::Legacy => 0,
-            Self::Current => 1,
+            Self::V1 => 1,
+            Self::V2 => 2,
         }
     }
 
     pub const fn from_code(code: u16) -> Option<Self> {
         match code {
             0 => Some(Self::Legacy),
-            1 => Some(Self::Current),
+            1 => Some(Self::V1),
+            2 => Some(Self::V2),
             _ => None,
         }
     }
@@ -43,8 +47,12 @@ impl FormatVersion {
     pub const fn header_len(self) -> usize {
         match self {
             Self::Legacy => BASE_HEADER_LEN,
-            Self::Current => HEADER_LEN,
+            Self::V1 | Self::V2 => HEADER_LEN,
         }
+    }
+
+    pub const fn has_flags(self) -> bool {
+        !matches!(self, Self::Legacy)
     }
 }
 
@@ -117,7 +125,7 @@ impl Header {
         bytes[VERSION_OFFSET].copy_from_slice(&self.version.code().to_le_bytes());
         bytes[HEADER_LEN_OFFSET].copy_from_slice(&(len as u64).to_le_bytes());
         bytes[DIRECTORY_LEN_OFFSET].copy_from_slice(&self.directory_len.to_le_bytes());
-        if self.version == FormatVersion::Current {
+        if self.version.has_flags() {
             bytes[FLAGS_OFFSET].copy_from_slice(&self.flags.to_le_bytes());
         }
         bytes
@@ -177,7 +185,7 @@ impl Header {
         let api = GraphicsApi::from_code(api_code).ok_or(Error::Api(api_code))?;
         let digest = DigestScheme::from_code(bytes[DIGEST_OFFSET])
             .ok_or(Error::DigestScheme(bytes[DIGEST_OFFSET]))?;
-        let flags = if version == FormatVersion::Current {
+        let flags = if version.has_flags() {
             u32::from_le_bytes(
                 bytes[FLAGS_OFFSET]
                     .try_into()

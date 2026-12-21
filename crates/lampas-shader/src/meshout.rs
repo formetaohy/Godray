@@ -31,14 +31,20 @@ impl LeafKind {
     pub fn size(self) -> u32 {
         match self {
             LeafKind::Scalar(scalar) => scalar.size(),
-            LeafKind::Vector { scalar, count } => scalar.size() * count,
+            LeafKind::Vector { scalar, count } => crate::layout::packed_bytes(scalar, count),
         }
     }
 
     pub fn align(self) -> u32 {
         match self {
             LeafKind::Scalar(scalar) => scalar.size(),
-            LeafKind::Vector { scalar, .. } => scalar.size(),
+            LeafKind::Vector { scalar, .. } => {
+                if scalar.is_sub_byte() {
+                    1
+                } else {
+                    scalar.size()
+                }
+            }
         }
     }
 
@@ -228,10 +234,22 @@ fn align16(value: u32) -> Option<u32> {
 fn standard_align(shape: &TypeShape) -> u32 {
     match shape {
         TypeShape::Scalar(scalar) => scalar.size(),
-        TypeShape::Vector { scalar, count } => scalar.size() * vector_alignment_scale(*count),
+        TypeShape::Vector { scalar, count } => {
+            if scalar.is_sub_byte() {
+                1
+            } else {
+                scalar.size() * vector_alignment_scale(*count)
+            }
+        }
         TypeShape::Matrix {
             scalar, row_count, ..
-        } => scalar.size() * vector_alignment_scale(*row_count),
+        } => {
+            if scalar.is_sub_byte() {
+                1
+            } else {
+                scalar.size() * vector_alignment_scale(*row_count)
+            }
+        }
         TypeShape::Array { element, .. } => standard_align(element),
         TypeShape::Struct { member, .. } => member
             .iter()

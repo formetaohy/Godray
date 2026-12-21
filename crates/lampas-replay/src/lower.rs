@@ -11,6 +11,8 @@ pub(crate) fn supports(context: &Context) -> Supports {
         split_barrier: context.has_extension(SHADER_SPLIT_BARRIER_EXTENSION),
         shader_abort: context.has_extension(SHADER_ABORT_EXTENSION),
         constant_data: context.has_extension(SHADER_CONSTANT_DATA_EXTENSION),
+        replicated_composites: context.has_extension("VK_EXT_shader_replicated_composites"),
+        shader_fma: context.has_extension("VK_KHR_shader_fma"),
     }
 }
 

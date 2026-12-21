@@ -789,7 +789,7 @@ impl Capture {
             chunks: 0,
             stats: lampas_format::CaptureStats {
                 api,
-                version: lampas_format::FormatVersion::Current,
+                version: lampas_format::FormatVersion::LATEST,
                 chunks: 0,
                 stream: lampas_format::StreamStats::default(),
             },
@@ -1034,7 +1034,7 @@ impl Capture {
             data: flat,
             offset: chunk.offset,
         };
-        let Some(Record::Content(content)) = decode_record(&chunk)? else {
+        let Some(Record::Content(content)) = decode_record(&chunk, reader.header().version)? else {
             return Ok(None);
         };
         Ok(Some(content))
@@ -1060,6 +1060,7 @@ impl Capture {
         }
         reader.skip_command_payloads();
         let api = reader.api();
+        let version = reader.header().version;
         let recordings_section = reader
             .directory()
             .find(lampas_format::SectionKind::Recordings);
@@ -1076,7 +1077,7 @@ impl Capture {
                     .apply(&lampas_model::AnnotationRecord::decode(&chunk.data)?);
                 continue;
             }
-            let record = match Record::decode(chunk.id, &chunk.data) {
+            let record = match Record::decode_versioned(chunk.id, &chunk.data, version) {
                 Ok(record) => record,
                 Err(lampas_model::Error::UnknownChunk(id)) => {
                     capture.warnings.push(format!("skipped unknown chunk {id}"));
@@ -1671,7 +1672,8 @@ impl Capture {
         if let Some(commands) = self.command_cache.get(recording) {
             return Ok(crate::stream::CommandStream::cached(recording, commands));
         }
-        let mut stream = crate::stream::CommandStream::open(&self.path, recording, entry)?;
+        let mut stream =
+            crate::stream::CommandStream::open(&self.path, self.stats.version, recording, entry)?;
         let mut decoded: Vec<lampas_model::vulkan::Command> =
             Vec::with_capacity(stream.len() as usize);
         while let Some(command) = stream.next_command() {
@@ -2213,8 +2215,11 @@ impl lampas_format::ContentSink for ContentCheck {
     }
 }
 
-fn decode_record(chunk: &lampas_format::Chunk) -> Result<Option<Record>, Error> {
-    match Record::decode(chunk.id, &chunk.data) {
+fn decode_record(
+    chunk: &lampas_format::Chunk,
+    version: lampas_format::FormatVersion,
+) -> Result<Option<Record>, Error> {
+    match Record::decode_versioned(chunk.id, &chunk.data, version) {
         Ok(record) => Ok(Some(record)),
         Err(lampas_model::Error::UnknownChunk(id)) => Err(Error::UnknownRecord { chunk: id }),
         Err(source) => Err(Error::Record {
@@ -2297,26 +2302,22 @@ fn merge_physical_device(target: &mut PhysicalDeviceInfo, incoming: PhysicalDevi
     if incoming.shader_abort.is_some() {
         target.shader_abort = incoming.shader_abort;
     }
+    if incoming.ycbcr_image_mipmaps.is_some() {
+        target.ycbcr_image_mipmaps = incoming.ycbcr_image_mipmaps;
+    }
     for format in incoming.ycbcr_image_mipmap_formats {
-        let key = (
-            format.format,
-            format.image_type,
-            format.tiling,
-            format.usage,
-            format.flags,
-        );
+        let same = |candidate: &lampas_model::vulkan::YcbcrImageMipmapFormat| {
+            candidate.format == format.format
+                && candidate.image_type == format.image_type
+                && candidate.tiling == format.tiling
+                && candidate.usage == format.usage
+                && candidate.flags == format.flags
+                && candidate.pnext == format.pnext
+        };
         if let Some(existing) = target
             .ycbcr_image_mipmap_formats
             .iter_mut()
-            .find(|candidate| {
-                (
-                    candidate.format,
-                    candidate.image_type,
-                    candidate.tiling,
-                    candidate.usage,
-                    candidate.flags,
-                ) == key
-            })
+            .find(|candidate| same(candidate))
         {
             *existing = format;
         } else {

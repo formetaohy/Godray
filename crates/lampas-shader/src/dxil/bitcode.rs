@@ -21,6 +21,7 @@ pub const TYPE_INTEGER: u32 = 7;
 pub const TYPE_POINTER: u32 = 8;
 pub const TYPE_FUNCTION_OLD: u32 = 9;
 pub const TYPE_HALF: u32 = 10;
+pub const TYPE_BFLOAT: u32 = 23;
 pub const TYPE_ARRAY: u32 = 11;
 pub const TYPE_VECTOR: u32 = 12;
 pub const TYPE_METADATA: u32 = 16;

@@ -331,8 +331,7 @@ fn layout_float_scalar(
     width: u32,
     encoding: crate::interface::FloatEncoding,
 ) -> Option<ScalarType> {
-    let scalar = float_scalar(width, encoding)?;
-    (scalar.width >= 8).then_some(scalar)
+    float_scalar(width, encoding)
 }
 
 fn scalar_type_of(types: &TypeIndex, type_id: u32) -> Option<ScalarType> {
@@ -634,6 +633,11 @@ impl Disassembly {
         }
         output
     }
+}
+
+pub fn scan_features(words: &[u32]) -> Result<Vec<String>> {
+    let analysis = load_analysis_module(words)?;
+    Ok(collect_features(&analysis.module, &analysis.edits))
 }
 
 fn collect_features(module: &Module, edits: &PreservedEdits) -> Vec<String> {
@@ -1555,7 +1559,8 @@ impl<'a> LayoutSolver<'a> {
         match self.types.node(type_id)?.clone() {
             TypeNode::Int { .. } | TypeNode::Float { .. } => self.scalar_bytes(type_id),
             TypeNode::Vector { component, count } if (2..=4).contains(&count) => {
-                self.scalar_bytes(component)?.checked_mul(count)
+                let bits = self.scalar_bits(component)?.checked_mul(count)?;
+                Some(bits.div_ceil(8))
             }
             TypeNode::Matrix { column, count } => {
                 let column_size = self.size(column)?;
@@ -1617,9 +1622,17 @@ impl<'a> LayoutSolver<'a> {
     fn alignment_of(&mut self, type_id: u32) -> Option<u32> {
         match self.types.node(type_id)?.clone() {
             TypeNode::Int { .. } | TypeNode::Float { .. } => self.scalar_bytes(type_id),
-            TypeNode::Vector { component, count } if (2..=4).contains(&count) => self
-                .scalar_bytes(component)?
-                .checked_mul(count.checked_next_power_of_two()?),
+            TypeNode::Vector { component, count } if (2..=4).contains(&count) => {
+                if self
+                    .scalar_bits(component)
+                    .is_some_and(|bits| !bits.is_multiple_of(8))
+                {
+                    Some(1)
+                } else {
+                    self.scalar_bytes(component)?
+                        .checked_mul(count.checked_next_power_of_two()?)
+                }
+            }
             TypeNode::Matrix { column, .. } => self.alignment(column),
             TypeNode::Array { element, .. } => self.alignment(element),
             TypeNode::Struct { members } => {
@@ -1645,14 +1658,18 @@ impl<'a> LayoutSolver<'a> {
         }
     }
 
-    fn scalar_bytes(&self, type_id: u32) -> Option<u32> {
+    fn scalar_bits(&self, type_id: u32) -> Option<u32> {
         match self.types.node(type_id)? {
-            TypeNode::Int { width, .. } if matches!(*width, 8 | 16 | 32 | 64) => Some(width / 8),
+            TypeNode::Int { width, .. } if matches!(*width, 8 | 16 | 32 | 64) => Some(*width),
             TypeNode::Float { width, encoding } => {
-                layout_float_scalar(*width, *encoding).map(|_| width.div_ceil(8))
+                layout_float_scalar(*width, *encoding).map(ScalarType::bits)
             }
             _ => None,
         }
+    }
+
+    fn scalar_bytes(&self, type_id: u32) -> Option<u32> {
+        self.scalar_bits(type_id).map(|bits| bits.div_ceil(8))
     }
 
     fn array_stride(&self, type_id: u32) -> Option<u32> {
@@ -1844,9 +1861,12 @@ impl<'a> LayoutBuilder<'a> {
                 let scalar = self.scalar(component)?;
                 let row_major = matrix.row_major.unwrap_or(false);
                 let vector_count = if row_major { count } else { rows };
-                let stride = matrix
-                    .stride
-                    .unwrap_or(scalar.size().checked_mul(vector_count)?);
+                let stride = matrix.stride.unwrap_or(
+                    scalar
+                        .bits()
+                        .checked_mul(vector_count)
+                        .map(|bits| bits.div_ceil(8))?,
+                );
                 Some(LayoutType::Matrix {
                     scalar,
                     rows,

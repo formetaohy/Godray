@@ -235,12 +235,13 @@ fn live_writer_matches_dedup_runs_aborts_empty_content_and_interleaves_pairs() {
 fn format_versions_write_distinct_headers_and_read_across_the_compatibility_window() {
     for (version, len, code) in [
         (FormatVersion::Legacy, BASE_HEADER_LEN, 0u16),
-        (FormatVersion::Current, HEADER_LEN, 1u16),
+        (FormatVersion::V1, HEADER_LEN, 1u16),
+        (FormatVersion::V2, HEADER_LEN, 2u16),
     ] {
-        let scratch = Scratch::new(if version == FormatVersion::Legacy {
-            "legacy-version"
-        } else {
-            "current-version"
+        let scratch = Scratch::new(match version {
+            FormatVersion::Legacy => "legacy-version",
+            FormatVersion::V1 => "v1-version",
+            FormatVersion::V2 => "v2-version",
         });
         let writer = LiveWriter::new_with_version(
             &scratch.path,
@@ -278,7 +279,7 @@ fn format_versions_write_distinct_headers_and_read_across_the_compatibility_wind
         }
         assert_eq!(chunks, vec![(ids::WARNING, b"warning".to_vec())]);
         drop(reader);
-        if version == FormatVersion::Legacy {
+        if version != FormatVersion::LATEST {
             lampas_format::append_record(
                 &scratch.path,
                 SectionKind::Objects,
@@ -288,10 +289,10 @@ fn format_versions_write_distinct_headers_and_read_across_the_compatibility_wind
             )
             .unwrap();
             let raw = RawFile::open(&scratch.path).unwrap();
-            assert_eq!(raw.version(), FormatVersion::Legacy);
+            assert_eq!(raw.version(), version);
             drop(raw);
             let mut reader = CaptureReader::open(&scratch.path, Verification::Complete).unwrap();
-            assert_eq!(reader.header().version, FormatVersion::Legacy);
+            assert_eq!(reader.header().version, version);
             while reader.next_metadata_chunk().unwrap().is_some() {}
             assert_eq!(
                 u16::from_le_bytes(
@@ -299,7 +300,7 @@ fn format_versions_write_distinct_headers_and_read_across_the_compatibility_wind
                         .try_into()
                         .unwrap()
                 ),
-                FormatVersion::Legacy.code()
+                version.code()
             );
         }
     }

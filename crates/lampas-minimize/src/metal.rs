@@ -372,9 +372,11 @@ impl Plan for MetalPlan {
             .iter()
             .filter(|root| self.roots.contains(root))
             .count();
+        let version = source.version();
         spools.finish(
             output,
             GraphicsApi::Metal,
+            version,
             original,
             kept,
             self.roots.len(),

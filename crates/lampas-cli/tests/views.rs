@@ -314,7 +314,7 @@ fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
     assert_eq!(summary.code, 0, "{}", summary.text);
     let parsed: serde_json::Value = serde_json::from_str(&summary.text).unwrap();
     assert_eq!(parsed["api"], "Direct3D 11");
-    assert_eq!(parsed["format_version"], 1);
+    assert_eq!(parsed["format_version"], 2);
     assert_eq!(parsed["frame"], 1);
     assert_eq!(parsed["content_resources"], 1);
     assert_eq!(parsed["content_bytes"], 64);
@@ -347,7 +347,7 @@ fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
     assert_eq!(validate.code, 0, "{}", validate.text);
     let parsed: serde_json::Value = serde_json::from_str(&validate.text).unwrap();
     assert_eq!(parsed["valid"], true);
-    assert_eq!(parsed["format_version"], 1);
+    assert_eq!(parsed["format_version"], 2);
     assert_eq!(parsed["content_capture"]["captured"], 1);
     assert_eq!(parsed["content_capture"]["reused"], 1);
     assert_eq!(parsed["content_dedup"]["blocks"], 1);

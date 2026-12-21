@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 
 use lampas_core::binary::{Reader, Writer};
+use lampas_format::FormatVersion;
 
 use crate::codec::{get_vec, put_vec};
 use crate::error::Result;
@@ -61,29 +62,45 @@ pub struct YcbcrImageMipmapFormat {
 
 impl YcbcrImageMipmapFormat {
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        self.encode_versioned(writer, FormatVersion::LATEST)
+    }
+
+    pub fn encode_versioned(&self, writer: &mut Writer, version: FormatVersion) -> Result<()> {
         writer.u32(self.format);
         writer.u32(self.image_type);
         writer.u32(self.tiling);
         writer.u32(self.usage);
         writer.u32(self.flags);
-        put_vec(writer, &self.pnext, |writer, value| {
-            writer.u32(*value);
-            Ok(())
-        })?;
+        if version >= FormatVersion::V2 {
+            put_vec(writer, &self.pnext, |writer, value| {
+                writer.u32(*value);
+                Ok(())
+            })?;
+        }
         writer.bool(self.multi_level_views);
         writer.bool(self.multi_level_ycbcr_conversion);
         writer.bool(self.precise_level_dimensions);
         Ok(())
     }
 
-    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+    pub fn decode(reader: &mut Reader<'_>, version: FormatVersion) -> Result<Self> {
+        let format = reader.u32()?;
+        let image_type = reader.u32()?;
+        let tiling = reader.u32()?;
+        let usage = reader.u32()?;
+        let flags = reader.u32()?;
+        let pnext = if version >= FormatVersion::V2 {
+            get_vec(reader, |reader| Ok(reader.u32()?))?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
-            format: reader.u32()?,
-            image_type: reader.u32()?,
-            tiling: reader.u32()?,
-            usage: reader.u32()?,
-            flags: reader.u32()?,
-            pnext: get_vec(reader, |reader| Ok(reader.u32()?))?,
+            format,
+            image_type,
+            tiling,
+            usage,
+            flags,
+            pnext,
             multi_level_views: reader.bool()?,
             multi_level_ycbcr_conversion: reader.bool()?,
             precise_level_dimensions: reader.bool()?,

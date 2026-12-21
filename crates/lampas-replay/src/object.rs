@@ -4277,7 +4277,7 @@ impl Scene {
             create.p_next = (control as *const vk::ImageCompressionControlEXT<'_>).cast();
         }
         let planar_format = lampas_image::PixelFormat::from_vulkan_raw(format.as_raw() as u32)
-            .is_some_and(lampas_image::PixelFormat::is_multiplanar);
+            .is_some_and(lampas_image::PixelFormat::requires_ycbcr_conversion);
         let ycbcr_mipmapped = planar_format && image.mip_levels > 1;
         let effective_mips = if ycbcr_mipmapped
             && !context.has_extension("VK_NV_ycbcr_image_mipmaps")

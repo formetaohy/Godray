@@ -723,6 +723,7 @@ pub(crate) fn capability_feature(
         5438 => "CooperativeMatrixGetCoordinateEXT",
         5439 => "TensorAddressingNV",
         5447 => "CooperativeMatrixDecodeVectorNV",
+        6022 => "CooperativeMatrixKHR",
         6024 => "ReplicatedCompositesEXT",
         6030 => "FMAKHR",
         6226 => "BFloat16ArithmeticEXT",

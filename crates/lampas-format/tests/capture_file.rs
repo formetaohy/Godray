@@ -374,7 +374,7 @@ fn cursors_and_raw_files_reject_skips_malformed_ranges_and_chunk_claims() {
 
     let directory_claim = scratch.file("directory-claim.lcap");
     let mut bytes = Header::new(
-        lampas_format::FormatVersion::Current,
+        lampas_format::FormatVersion::LATEST,
         GraphicsApi::Vulkan,
         DigestScheme::Whole,
         1u32 << 28,

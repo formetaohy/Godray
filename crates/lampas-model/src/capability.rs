@@ -41,6 +41,7 @@ pub enum CapabilityAction {
     SkipQueries,
     LowerShader,
     ClampViewLevels,
+    RequireSupport,
 }
 
 impl CapabilityAction {
@@ -50,6 +51,7 @@ impl CapabilityAction {
             Self::SkipQueries => "skip-queries",
             Self::LowerShader => "lower-shader",
             Self::ClampViewLevels => "clamp-view-levels",
+            Self::RequireSupport => "require-support",
         }
     }
 }
@@ -192,12 +194,49 @@ impl CapabilityNegotiation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VulkanCapabilityRequirement {
+    pub capability: &'static str,
+    pub fields: &'static [u32],
+}
+
+impl VulkanCapabilityRequirement {
+    pub fn satisfied(self, available: impl Fn(u32) -> bool) -> bool {
+        self.fields.iter().any(|field| available(*field))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VulkanCapabilityRule {
     pub capability: &'static str,
     pub extension: &'static str,
     pub feature_structure: i32,
     pub action: CapabilityAction,
     pub message: &'static str,
+    pub requires: &'static [&'static str],
+    pub requirements: &'static [VulkanCapabilityRequirement],
+}
+
+impl VulkanCapabilityRule {
+    pub fn uses_feature(&self, feature: &str) -> bool {
+        self.requirements
+            .iter()
+            .any(|requirement| requirement.capability == feature)
+    }
+
+    pub fn uses_any(&self, features: &[String]) -> bool {
+        self.requirements.iter().any(|requirement| {
+            features
+                .iter()
+                .any(|feature| feature == requirement.capability)
+        })
+    }
+}
+
+const fn requirement(
+    capability: &'static str,
+    fields: &'static [u32],
+) -> VulkanCapabilityRequirement {
+    VulkanCapabilityRequirement { capability, fields }
 }
 
 const SHADER_SPLIT_BARRIER_FEATURES: i32 = 1_000_305_000;
@@ -205,6 +244,18 @@ const SHADER_ABORT_FEATURES: i32 = 1_000_233_000;
 const SHADER_CONSTANT_DATA_FEATURES: i32 = 1_000_231_000;
 const ELAPSED_TIMER_QUERY_FEATURES: i32 = 1_000_173_000;
 const YCBCR_IMAGE_MIPMAPS_FEATURES: i32 = 1_000_714_000;
+const SHADER_BFLOAT16_FEATURES: i32 = 1_000_141_000;
+const SHADER_FLOAT8_FEATURES: i32 = 1_000_567_000;
+const SHADER_OCP_MICROSCALING_FEATURES: i32 = 1_000_672_000;
+const SHADER_REPLICATED_COMPOSITES_FEATURES: i32 = 1_000_564_000;
+const SHADER_FMA_FEATURES: i32 = 1_000_579_000;
+const SHADER_64BIT_INDEXING_FEATURES: i32 = 1_000_627_000;
+const RAW_ACCESS_CHAINS_FEATURES: i32 = 1_000_555_000;
+const COOPERATIVE_MATRIX_FEATURES: i32 = 1_000_506_000;
+const COOPERATIVE_MATRIX_MAINTENANCE1_FEATURES: i32 = 1_000_659_000;
+const COOPERATIVE_MATRIX_LAYOUTS_FEATURES: i32 = 1_000_670_000;
+const COOPERATIVE_MATRIX2_FEATURES: i32 = 1_000_593_000;
+const COOPERATIVE_MATRIX_DECODE_VECTOR_FEATURES: i32 = 1_000_689_000;
 
 pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
     VulkanCapabilityRule {
@@ -213,6 +264,8 @@ pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
         feature_structure: SHADER_SPLIT_BARRIER_FEATURES,
         action: CapabilityAction::LowerShader,
         message: "the replay device does not support VK_EXT_shader_split_barrier, so replay lowers split barrier shaders to ordinary control barriers",
+        requires: &[],
+        requirements: &[requirement("SplitBarrierEXT", &[0])],
     },
     VulkanCapabilityRule {
         capability: "shader-abort",
@@ -220,6 +273,8 @@ pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
         feature_structure: SHADER_ABORT_FEATURES,
         action: CapabilityAction::LowerShader,
         message: "the replay device does not support VK_KHR_shader_abort, so replay replaces shader abort instructions with unreachable termination and cannot report shader abort messages",
+        requires: &["VK_KHR_device_fault", "VK_KHR_shader_constant_data"],
+        requirements: &[requirement("AbortKHR", &[0])],
     },
     VulkanCapabilityRule {
         capability: "shader-constant-data",
@@ -227,6 +282,8 @@ pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
         feature_structure: SHADER_CONSTANT_DATA_FEATURES,
         action: CapabilityAction::LowerShader,
         message: "the replay device does not support VK_KHR_shader_constant_data, so replay lowers constant data declarations to regular constants",
+        requires: &[],
+        requirements: &[requirement("ConstantDataKHR", &[0])],
     },
     VulkanCapabilityRule {
         capability: "elapsed-timer-query",
@@ -234,6 +291,8 @@ pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
         feature_structure: ELAPSED_TIMER_QUERY_FEATURES,
         action: CapabilityAction::SkipQueries,
         message: "the replay device does not support VK_QCOM_elapsed_timer_query, so replay skips elapsed timer query pools and their commands",
+        requires: &[],
+        requirements: &[],
     },
     VulkanCapabilityRule {
         capability: "ycbcr-image-mipmaps",
@@ -241,6 +300,142 @@ pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
         feature_structure: YCBCR_IMAGE_MIPMAPS_FEATURES,
         action: CapabilityAction::ClampViewLevels,
         message: "the replay device does not support VK_NV_ycbcr_image_mipmaps, so replay clamps multi-level YCbCr images and views to a single level",
+        requires: &[],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-bfloat16",
+        extension: "VK_KHR_shader_bfloat16",
+        feature_structure: SHADER_BFLOAT16_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_KHR_shader_bfloat16, so replay clears bfloat16 features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[
+            requirement("BFloat16TypeKHR", &[0]),
+            requirement("BFloat16ArithmeticEXT", &[0]),
+            requirement("BFloat16DotProductKHR", &[1]),
+            requirement("BFloat16CooperativeMatrixKHR", &[2]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-float8",
+        extension: "VK_EXT_shader_float8",
+        feature_structure: SHADER_FLOAT8_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_EXT_shader_float8, so replay clears float8 features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[
+            requirement("Float8EXT", &[0]),
+            requirement("Float8CooperativeMatrixEXT", &[1]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-ocp-microscaling",
+        extension: "VK_EXT_shader_ocp_microscaling_types",
+        feature_structure: SHADER_OCP_MICROSCALING_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_EXT_shader_ocp_microscaling_types, so replay clears microscaling type features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[
+            requirement("Float4EXT", &[0]),
+            requirement("Float6EXT", &[1]),
+            requirement("Float8UnsignedE8M0EXT", &[2]),
+            requirement("MXInt8EXT", &[3]),
+            requirement("BitcastExtractEXT", &[0, 1]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-replicated-composites",
+        extension: "VK_EXT_shader_replicated_composites",
+        feature_structure: SHADER_REPLICATED_COMPOSITES_FEATURES,
+        action: CapabilityAction::LowerShader,
+        message: "the replay device does not support VK_EXT_shader_replicated_composites, so replay expands replicated composite instructions into ordinary composites",
+        requires: &[],
+        requirements: &[requirement("ReplicatedCompositesEXT", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-fma",
+        extension: "VK_KHR_shader_fma",
+        feature_structure: SHADER_FMA_FEATURES,
+        action: CapabilityAction::LowerShader,
+        message: "the replay device does not support VK_KHR_shader_fma, so replay lowers fused multiply-add instructions to separate multiply and add instructions with different rounding",
+        requires: &[],
+        requirements: &[requirement("FMAKHR", &[0, 1, 2])],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-64bit-indexing",
+        extension: "VK_EXT_shader_64bit_indexing",
+        feature_structure: SHADER_64BIT_INDEXING_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_EXT_shader_64bit_indexing, so replay clears 64-bit indexing features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[requirement("Shader64BitIndexingEXT", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "raw-access-chains",
+        extension: "VK_NV_raw_access_chains",
+        feature_structure: RAW_ACCESS_CHAINS_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_NV_raw_access_chains, so replay clears raw access chain features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[requirement("RawAccessChainsNV", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "cooperative-matrix",
+        extension: "VK_KHR_cooperative_matrix",
+        feature_structure: COOPERATIVE_MATRIX_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_KHR_cooperative_matrix, so replay clears cooperative matrix features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[requirement("CooperativeMatrixKHR", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "cooperative-matrix-maintenance1",
+        extension: "VK_EXT_cooperative_matrix_maintenance1",
+        feature_structure: COOPERATIVE_MATRIX_MAINTENANCE1_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_EXT_cooperative_matrix_maintenance1, so replay clears cooperative matrix maintenance features that the captured shaders do not use",
+        requires: &["VK_KHR_cooperative_matrix"],
+        requirements: &[
+            requirement("CooperativeMatrixReductionsEXT", &[1]),
+            requirement("CooperativeMatrixConversionsEXT", &[2]),
+            requirement("CooperativeMatrixPerElementOperationsEXT", &[3]),
+            requirement("CooperativeMatrixGetCoordinateEXT", &[4]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "cooperative-matrix-layouts",
+        extension: "VK_ARM_cooperative_matrix_layouts",
+        feature_structure: COOPERATIVE_MATRIX_LAYOUTS_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_ARM_cooperative_matrix_layouts, so replay clears cooperative matrix layout features that the captured shaders do not use",
+        requires: &["VK_KHR_cooperative_matrix"],
+        requirements: &[requirement("CooperativeMatrixLayoutsARM", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "cooperative-matrix2",
+        extension: "VK_NV_cooperative_matrix2",
+        feature_structure: COOPERATIVE_MATRIX2_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_NV_cooperative_matrix2, so replay clears cooperative matrix tensor features that the captured shaders do not use",
+        requires: &["VK_KHR_cooperative_matrix"],
+        requirements: &[
+            requirement("CooperativeMatrixTensorAddressingNV", &[5]),
+            requirement("CooperativeMatrixBlockLoadsNV", &[6]),
+            requirement("CooperativeMatrixConversionsNV", &[3]),
+            requirement("CooperativeMatrixReductionsNV", &[2]),
+            requirement("CooperativeMatrixPerElementOperationsNV", &[4]),
+            requirement("TensorAddressingNV", &[5]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "cooperative-matrix-decode-vector",
+        extension: "VK_NV_cooperative_matrix_decode_vector",
+        feature_structure: COOPERATIVE_MATRIX_DECODE_VECTOR_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_NV_cooperative_matrix_decode_vector, so replay clears vector decode features that the captured shaders do not use",
+        requires: &["VK_NV_cooperative_matrix2"],
+        requirements: &[requirement("CooperativeMatrixDecodeVectorNV", &[0])],
     },
 ];
 
@@ -255,6 +450,51 @@ pub fn vulkan_capability_degraded(
         rule.action,
         message,
     )
+}
+
+pub fn vulkan_capability_required(
+    rule: &VulkanCapabilityRule,
+    message: impl Into<String>,
+) -> CapabilityDiagnostic {
+    CapabilityDiagnostic::required(
+        GraphicsApi::Vulkan,
+        rule.capability,
+        rule.extension,
+        rule.action,
+        message,
+    )
+}
+
+pub fn vulkan_rule_by_extension(extension: &str) -> Option<&'static VulkanCapabilityRule> {
+    VULKAN_CAPABILITY_RULES
+        .iter()
+        .find(|rule| rule.extension == extension)
+}
+
+pub fn vulkan_shader_capability_risk(rule: &VulkanCapabilityRule) -> CapabilityDiagnostic {
+    if rule.action == CapabilityAction::RequireSupport {
+        CapabilityDiagnostic {
+            api: GraphicsApi::Vulkan,
+            code: CODE_REPLAY_RISK,
+            capability: rule.capability,
+            subject: rule.extension.to_owned(),
+            requirement: CapabilityRequirement::Required,
+            action: rule.action,
+            severity: CapabilitySeverity::Warning,
+            message: format!(
+                "the capture uses shaders that require {}, which replay cannot lower; replay fails on a device that does not offer it",
+                rule.extension
+            ),
+        }
+    } else {
+        CapabilityDiagnostic::risk(
+            GraphicsApi::Vulkan,
+            rule.capability,
+            rule.extension,
+            rule.action,
+            rule.message,
+        )
+    }
 }
 
 pub fn vulkan_capture_capability_risks(extensions: &[String]) -> Vec<CapabilityDiagnostic> {

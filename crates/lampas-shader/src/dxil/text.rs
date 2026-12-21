@@ -22,6 +22,7 @@ pub enum IrType {
     Float,
     Double,
     Half,
+    BFloat,
     Pointer,
     Named(String),
     Vector(Box<IrType>, u64),
@@ -37,6 +38,7 @@ impl IrType {
             Self::Float => "float".to_owned(),
             Self::Double => "double".to_owned(),
             Self::Half => "half".to_owned(),
+            Self::BFloat => "bfloat".to_owned(),
             Self::Pointer => "i8*".to_owned(),
             Self::Named(name) => name.clone(),
             Self::Vector(element, count) => format!("<{count} x {}>", element.render()),
@@ -1170,6 +1172,7 @@ pub(crate) fn parse_type(input: &str) -> Option<(IrType, &str)> {
         "float" => IrType::Float,
         "double" => IrType::Double,
         "half" => IrType::Half,
+        "bfloat" | "bf16" => IrType::BFloat,
         "ptr" => IrType::Pointer,
         "label" | "metadata" | "token" | "x86_mmx" => IrType::Other,
         word if word.starts_with('i') && word[1..].parse::<u32>().is_ok_and(|width| width > 0) => {

@@ -1031,6 +1031,7 @@ kernel void cs(uint idx [[thread_index_in_threadgroup]],
         result.points[2].subgroup.map(|op| op.op),
         Some(SubgroupOp::Add)
     );
+    assert_eq!(result.points[2].subgroup.map(|op| op.source), Some(Some(1)));
     assert_eq!(result.points[3].role, TraceRole::SubgroupLane);
     assert!(result.source.contains("[[threadgroup_position_in_grid]]"));
     assert!(result.source.contains("metal::uint((group).x) == 2u"));
@@ -1049,4 +1050,230 @@ kernel void cs(uint idx [[thread_index_in_threadgroup]],
             .contains("__lampas_trace_buffer[__lampas_trace_base + 1u] = (metal::uint(idx) + 1u);")
     );
     assert_eq!(result.source.matches("4294967294u").count(), 2);
+}
+
+#[test]
+fn workgroup_trace_links_simdgroup_source_values_and_lanes() {
+    let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void cs(uint idx [[thread_index_in_threadgroup]],
+               uint3 group [[threadgroup_position_in_grid]],
+               device uint* out [[buffer(0)]])
+{
+    uint value = idx * 3u;
+    uint picked = simd_shuffle(value, 5u);
+    uint broadcast = simd_broadcast(value, 0x2u);
+    out[idx] = picked + broadcast;
+}
+"#;
+    let result = instrument(
+        source,
+        &TraceConfig {
+            function: "cs".to_owned(),
+            stage: TraceStage::Compute,
+            scope: lampas_shader::trace::TraceScope::Workgroup {
+                workgroup: [0, 0, 0],
+            },
+            capacity: 8,
+            reserved_buffers: Vec::new(),
+        },
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .expect("instrumented simdgroup kernel");
+    use lampas_shader::trace::{SubgroupOp, SubgroupOperation};
+    assert_eq!(result.points.len(), 4, "{:?}", result.points);
+    assert_eq!(result.points[0].subgroup, None);
+    assert_eq!(
+        result.points[1].subgroup,
+        Some(SubgroupOperation {
+            op: SubgroupOp::Shuffle,
+            source: Some(0),
+            lane: Some(5),
+        })
+    );
+    assert_eq!(
+        result.points[2].subgroup,
+        Some(SubgroupOperation {
+            op: SubgroupOp::Broadcast,
+            source: Some(0),
+            lane: Some(2),
+        })
+    );
+}
+
+#[test]
+fn workgroup_trace_instruments_compound_and_composite_shared_writes() {
+    let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void cs(uint idx [[thread_index_in_threadgroup]],
+               uint3 group [[threadgroup_position_in_grid]],
+               device float* out [[buffer(0)]])
+{
+    threadgroup uint shared_data[32];
+    threadgroup float4 shared_vec[4];
+    shared_data[idx] = idx + 1u;
+    shared_data[idx] += 2u;
+    shared_vec[0].x = 1.5f;
+    shared_vec[0].y += 0.5f;
+    out[idx] = float(shared_data[idx]) + shared_vec[0].x;
+}
+"#;
+    let result = instrument(
+        source,
+        &TraceConfig {
+            function: "cs".to_owned(),
+            stage: TraceStage::Compute,
+            scope: lampas_shader::trace::TraceScope::Workgroup {
+                workgroup: [0, 0, 0],
+            },
+            capacity: 8,
+            reserved_buffers: Vec::new(),
+        },
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .expect("instrumented composite shared writes");
+    use lampas_shader::trace::{ScalarKind, TraceAccess, TraceMemory};
+    assert_eq!(result.points.len(), 4, "{:?}", result.points);
+    for point in &result.points {
+        assert_eq!(point.memory, TraceMemory::Workgroup);
+        assert_eq!(point.access, TraceAccess::Write);
+    }
+    assert_eq!(result.points[0].kind, ScalarKind::Uint32);
+    assert_eq!(result.points[1].kind, ScalarKind::Uint32);
+    assert_eq!(result.points[2].kind, ScalarKind::Float32);
+    assert_eq!(result.points[2].components, 1);
+    assert_eq!(result.points[3].kind, ScalarKind::Float32);
+    assert_eq!(result.points[3].components, 1);
+    assert!(
+        result
+            .source
+            .contains("auto __lampas_trace_shared1 = (shared_data[idx]);")
+    );
+    assert!(
+        result
+            .source
+            .contains("auto __lampas_trace_shared2 = (1.5f);")
+    );
+    assert!(
+        result
+            .source
+            .contains("auto __lampas_trace_shared3 = (shared_vec[0].y);")
+    );
+}
+
+#[test]
+fn msl_reflection_decodes_bfloat_and_packed_numeric_formats() {
+    use lampas_shader::{LayoutType, ScalarKind, ScalarType};
+    let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Encoded {
+    bfloat scale;
+    bfloat3 direction;
+    packed_numeric_type<metal_fp4_e2m1_format, 8> weights;
+    packed_numeric_type<metal_fp8_e5m2_format, 4> codes;
+    vec<bfloat, 2> pair;
+};
+kernel void cs(constant Encoded &params [[buffer(0)]], device float* out [[buffer(1)]]) {
+    out[0] = float(params.scale);
+}
+"#;
+    let reflection = lampas_shader::msl::reflection(
+        source,
+        "cs",
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let buffer = &reflection.constant_buffers[0];
+    assert_eq!(buffer.layout.type_name(), "Encoded");
+    let members = buffer.layout.members();
+    assert_eq!(members.len(), 5);
+    assert_eq!(
+        members[0].ty,
+        LayoutType::Scalar(ScalarType {
+            kind: ScalarKind::BFloat16,
+            width: 16,
+        })
+    );
+    assert_eq!((members[0].offset, members[0].ty.size()), (0, 2));
+    assert_eq!(
+        members[1].ty,
+        LayoutType::Padded {
+            inner: Box::new(LayoutType::Vector {
+                scalar: ScalarType {
+                    kind: ScalarKind::BFloat16,
+                    width: 16,
+                },
+                count: 3,
+            }),
+            size: 8,
+            align: 8,
+        }
+    );
+    assert_eq!(members[1].offset, 8);
+    assert_eq!(
+        members[2].ty,
+        LayoutType::Vector {
+            scalar: ScalarType {
+                kind: ScalarKind::Float4E2M1,
+                width: 4,
+            },
+            count: 8,
+        }
+    );
+    assert_eq!((members[2].offset, members[2].ty.size()), (16, 4));
+    assert_eq!(
+        members[3].ty,
+        LayoutType::Vector {
+            scalar: ScalarType {
+                kind: ScalarKind::Float8E5M2,
+                width: 8,
+            },
+            count: 4,
+        }
+    );
+    assert_eq!((members[3].offset, members[3].ty.size()), (20, 4));
+    assert_eq!(
+        members[4].ty,
+        LayoutType::Vector {
+            scalar: ScalarType {
+                kind: ScalarKind::BFloat16,
+                width: 16,
+            },
+            count: 2,
+        }
+    );
+    assert_eq!(members[4].offset, 24);
+    assert_eq!(buffer.layout.size(), 32);
+}
+
+#[test]
+fn msl_trace_instruments_bfloat_values() {
+    let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+fragment float4 shade(float4 pos [[position]]) {
+    bfloat scale = bfloat(pos.x);
+    float value = float(scale);
+    return float4(value);
+}
+"#;
+    let result = instrument(
+        source,
+        &fragment_config(),
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .expect("bfloat shader instruments");
+    assert!(
+        result
+            .points
+            .iter()
+            .any(|point| point.kind == ScalarKind::BFloat16),
+        "{:?}",
+        result.points
+    );
+    assert!(result.source.contains("as_type<metal::uint>(float(scale))"));
 }

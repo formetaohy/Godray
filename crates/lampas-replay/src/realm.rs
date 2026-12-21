@@ -3,7 +3,7 @@ use std::ffi::CStr;
 
 use ash::vk::{self, Handle};
 use lampas_frame::Capture;
-use lampas_model::capability::CapabilityDiagnostic;
+use lampas_model::capability::{CapabilityDiagnostic, CapabilitySeverity};
 use lampas_model::vulkan::SamplerCustomBorderColor;
 
 use crate::device::{DevicePlan, Profile, Requirements};
@@ -160,6 +160,14 @@ impl Realm {
             &mut feature_warnings,
             &mut capability_diagnostics,
         )?;
+        let errors: Vec<&str> = capability_diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == CapabilitySeverity::Error)
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        if !errors.is_empty() {
+            return Err(Error::UnsupportedCapability(errors.join("; ")));
+        }
         let unsupported = profile.missing_features(entry, instance, physical)?;
         if !unsupported.is_empty() {
             return Err(Error::UnsupportedFeatures {

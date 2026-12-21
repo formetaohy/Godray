@@ -80,7 +80,7 @@ fn stream_stats_account_merge_saturate_and_report_capture_ratio() {
 
     let capture = CaptureStats {
         api: GraphicsApi::Vulkan,
-        version: lampas_format::FormatVersion::Current,
+        version: lampas_format::FormatVersion::LATEST,
         chunks: 9,
         stream: left,
     };

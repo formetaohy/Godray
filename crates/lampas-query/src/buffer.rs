@@ -138,8 +138,9 @@ fn matrix_layout(
     }
     let vectors = if row_major { columns } else { rows };
     let stride = scalar
-        .size()
+        .bits()
         .checked_mul(vectors)
+        .map(|bits| bits.div_ceil(8))
         .ok_or_else(|| Error::InvalidFormat(spec.to_owned()))?;
     Ok(LayoutType::Matrix {
         scalar,
@@ -166,10 +167,29 @@ fn dimensions_layout(
     }
 }
 
+fn block_scaled_format(name: &str) -> Option<LayoutType> {
+    let (kind, width) = match name {
+        "mxfp4" | "mxfp4e2m1" => (ScalarKind::Float4E2M1, 4),
+        "mxfp6e2m3" => (ScalarKind::Float6E2M3, 6),
+        "mxfp6e3m2" => (ScalarKind::Float6E3M2, 6),
+        "mxfp8" | "mxfp8e4m3" => (ScalarKind::Float8E4M3, 8),
+        "mxfp8e5m2" => (ScalarKind::Float8E5M2, 8),
+        "mxint8block" | "mxint8_32" => (ScalarKind::MxInt8, 8),
+        _ => return None,
+    };
+    Some(LayoutType::BlockScaled {
+        scalar: ScalarType { kind, width },
+        block: 32,
+    })
+}
+
 pub fn parse_format(spec: &str, row_major: bool) -> Result<LayoutType, Error> {
     let lower = spec.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return Err(Error::InvalidFormat(spec.to_owned()));
+    }
+    if let Some(layout) = block_scaled_format(&lower) {
+        return Ok(layout);
     }
     if let Some(scalar) = scalar_type(&lower) {
         return Ok(LayoutType::Scalar(scalar));
@@ -452,6 +472,11 @@ fn collect_columns(layout: &LayoutType, prefix: &str, out: &mut Vec<String>) {
                 });
             }
         }
+        LayoutType::BlockScaled { block, .. } => {
+            for index in 0..*block {
+                out.push(index_path(prefix, index));
+            }
+        }
         LayoutType::Matrix { rows, columns, .. } => {
             for row in 0..*rows {
                 for column in 0..*columns {
@@ -493,23 +518,25 @@ fn flatten(layout: &LayoutType, value: &LayoutValue, prefix: &str, cells: &mut V
     match layout {
         LayoutType::Padded { inner, .. } => flatten(inner, value, prefix, cells),
         LayoutType::Scalar(_) | LayoutType::Opaque { .. } => cells.push(value.render()),
-        LayoutType::Vector { count, .. } => match value {
-            LayoutValue::Vector(values) => {
-                for index in 0..*count {
-                    cells.push(
-                        values
-                            .get(index as usize)
-                            .map_or_else(|| "?".to_owned(), LayoutValue::render),
-                    );
+        LayoutType::Vector { count, .. } | LayoutType::BlockScaled { block: count, .. } => {
+            match value {
+                LayoutValue::Vector(values) => {
+                    for index in 0..*count {
+                        cells.push(
+                            values
+                                .get(index as usize)
+                                .map_or_else(|| "?".to_owned(), LayoutValue::render),
+                        );
+                    }
+                }
+                other => {
+                    let rendered = other.render();
+                    for _ in 0..*count {
+                        cells.push(rendered.clone());
+                    }
                 }
             }
-            other => {
-                let rendered = other.render();
-                for _ in 0..*count {
-                    cells.push(rendered.clone());
-                }
-            }
-        },
+        }
         LayoutType::Matrix { rows, columns, .. } => match value {
             LayoutValue::Matrix(values) => {
                 for row in 0..*rows {
@@ -1330,5 +1357,55 @@ mod tests {
                 .to_string()
                 .contains("requires page")
         );
+    }
+
+    #[test]
+    fn parses_and_decodes_packed_sub_byte_and_block_formats() {
+        assert_eq!(
+            parse_format("mxfp4", false).unwrap(),
+            LayoutType::BlockScaled {
+                scalar: scalar(ScalarKind::Float4E2M1, 4),
+                block: 32,
+            }
+        );
+        assert_eq!(
+            parse_format("mxfp6e3m2", false).unwrap(),
+            LayoutType::BlockScaled {
+                scalar: scalar(ScalarKind::Float6E3M2, 6),
+                block: 32,
+            }
+        );
+        assert_eq!(
+            parse_format("mxint8block", false).unwrap(),
+            LayoutType::BlockScaled {
+                scalar: scalar(ScalarKind::MxInt8, 8),
+                block: 32,
+            }
+        );
+        let packed = parse_format("f4e2m1x4", false).unwrap();
+        assert_eq!(packed.size(), 2);
+        let view = BufferView::build(request(packed, vec![0x42, 0x67])).unwrap();
+        assert_eq!(view.columns, vec!["x", "y", "z", "w"]);
+        assert_eq!(view.rows[0].cells, vec!["1.0", "2.0", "6.0", "4.0"]);
+        assert_eq!(view.stride, 2);
+
+        let f6 = parse_format("f6e2m3x2", false).unwrap();
+        assert_eq!(f6.size(), 2);
+        let mut data = vec![0u8; 2];
+        data[0] = 0x08;
+        data[1] = 0x03;
+        let view = BufferView::build(request(f6, data)).unwrap();
+        assert_eq!(view.rows[0].cells, vec!["1.0", "1.5"]);
+
+        let block = parse_format("mxfp4", false).unwrap();
+        let mut bytes = vec![128u8];
+        bytes.extend(std::iter::repeat_n(0x42u8, 16));
+        let view = BufferView::build(request(block, bytes)).unwrap();
+        assert_eq!(view.columns.len(), 32);
+        assert_eq!(view.columns[0], "value[0]");
+        assert_eq!(view.columns[31], "value[31]");
+        assert_eq!(view.rows[0].cells[0], "2.0");
+        assert_eq!(view.rows[0].cells[1], "4.0");
+        assert_eq!(view.stride, 17);
     }
 }

@@ -257,6 +257,7 @@ fn natural_align(layout: &LayoutType) -> u32 {
             .map(|member| natural_align(&member.ty))
             .max()
             .unwrap_or(1),
+        LayoutType::BlockScaled { .. } => 1,
         LayoutType::Opaque { size, .. } => (*size).max(1),
         LayoutType::Padded { align, .. } => (*align).max(1),
     }
@@ -281,6 +282,7 @@ fn natural_layout(module: &Module, ty: u32, depth: u32) -> Option<LayoutType> {
             scalar(width, ScalarKind::UnsignedInt)
         }
         IrType::Half => scalar(16, ScalarKind::Float),
+        IrType::BFloat => scalar(16, ScalarKind::BFloat16),
         IrType::Float => scalar(32, ScalarKind::Float),
         IrType::Double => scalar(64, ScalarKind::Float),
         IrType::Pointer(pointee) => natural_layout(module, pointee, depth + 1),

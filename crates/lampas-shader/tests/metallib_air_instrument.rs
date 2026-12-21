@@ -57,7 +57,7 @@ fn build_kernel_module() -> (air::ir::Module, u32) {
     module.globals.push(global);
     module.value_kinds.push(ValueKind::Global(0));
     module.value_types.push(function_ptr);
-    for value in [0i64, 1, 4] {
+    for value in [0i64, 1, 4, 8] {
         module.constants.push(ConstantEntry {
             ty: i32_ty,
             constant: Constant::Integer { value, width: 32 },
@@ -144,12 +144,22 @@ fn build_kernel_module() -> (air::ir::Module, u32) {
     let layout_count = make_int(&mut module, 0);
     let layout_type = string(&mut module, "uint");
     let layout_name = string(&mut module, "out");
+    let second_offset = make_int(&mut module, 4);
+    let second_size = make_int(&mut module, 8);
+    let second_count = make_int(&mut module, 0);
+    let second_type = string(&mut module, "bfloat4");
+    let second_name = string(&mut module, "scale");
     let layout_node = module.metadata.node(vec![
         layout_offset,
         layout_size,
         layout_count,
         layout_type,
         layout_name,
+        second_offset,
+        second_size,
+        second_count,
+        second_type,
+        second_name,
     ]);
     let struct_key = string(&mut module, "air.struct_type_info");
     let arg0 = vec![
@@ -210,11 +220,15 @@ fn air_interface_and_reflection_cover_metadata_arguments() {
     assert_eq!(entry.arguments[0].location_index, Some(0));
     assert_eq!(entry.arguments[0].arg_name.as_deref(), Some("out"));
     let layout = entry.arguments[0].layout.as_ref().expect("layout");
-    assert_eq!(layout.fields.len(), 1);
+    assert_eq!(layout.fields.len(), 2);
     assert_eq!(layout.fields[0].offset, 0);
     assert_eq!(layout.fields[0].size, 4);
     assert_eq!(layout.fields[0].type_name, "uint");
     assert_eq!(layout.fields[0].name, "out");
+    assert_eq!(layout.fields[1].offset, 4);
+    assert_eq!(layout.fields[1].size, 8);
+    assert_eq!(layout.fields[1].type_name, "bfloat4");
+    assert_eq!(layout.fields[1].name, "scale");
     assert_eq!(entry.arguments[1].kind, "air.thread_position_in_grid");
 
     let reflection = air::interface::reflection(&decoded, "main").expect("reflection");
@@ -224,6 +238,22 @@ fn air_interface_and_reflection_cover_metadata_arguments() {
     assert_eq!(
         reflection.bindings[0].kind,
         lampas_shader::BindingKind::StorageBuffer { read_only: false }
+    );
+    let layout = reflection.bindings[0]
+        .layout
+        .as_ref()
+        .expect("buffer layout");
+    let members = layout.members();
+    assert_eq!(members.len(), 2);
+    assert_eq!(
+        members[1].ty,
+        lampas_shader::LayoutType::Vector {
+            scalar: lampas_shader::ScalarType {
+                kind: lampas_shader::ScalarKind::BFloat16,
+                width: 16,
+            },
+            count: 4,
+        }
     );
 }
 

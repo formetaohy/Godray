@@ -5,8 +5,9 @@ use lampas_core::GraphicsApi;
 use lampas_frame::Capture;
 use lampas_model::capability::{
     CapabilityAction, CapabilityDiagnostic, VULKAN_CAPABILITY_RULES, vulkan_capability_degraded,
+    vulkan_capability_required, vulkan_rule_by_extension,
 };
-use lampas_model::vulkan::{DeviceQueue, FeatureBlock};
+use lampas_model::vulkan::{DeviceQueue, FeatureBlock, Object, SHADER_CODE_TYPE_SPIRV};
 
 use crate::error::Error;
 
@@ -344,6 +345,7 @@ pub struct Profile {
     blocks: Vec<FeatureBlock>,
     queues: Vec<DeviceQueue>,
     reserved_external_compute_queues: Option<u32>,
+    shader_features: Vec<String>,
 }
 
 impl DevicePlan {
@@ -590,6 +592,31 @@ impl Profile {
         let device = capture.devices.get(device_index).ok_or(Error::NoDevice)?;
         let instance = capture.instance.as_ref();
         let (core, blocks) = split_core(&device.enabled_features);
+        let mut shader_features = Vec::new();
+        for entry in capture.objects.iter() {
+            match &entry.object {
+                Object::Shader(shader) => {
+                    if let Ok(features) = lampas_shader::scan_features(&shader.code) {
+                        shader_features.extend(features);
+                    }
+                }
+                Object::ShaderObject(shader) if shader.code_type == SHADER_CODE_TYPE_SPIRV => {
+                    let words: Vec<u32> = shader
+                        .code
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|chunk| u32::from_le_bytes(*chunk))
+                        .collect();
+                    if let Ok(features) = lampas_shader::scan_features(&words) {
+                        shader_features.extend(features);
+                    }
+                }
+                _ => {}
+            }
+        }
+        shader_features.sort();
+        shader_features.dedup();
         let mut profile = Self {
             instance_api_version: instance
                 .map(|instance| instance.api_version)
@@ -604,6 +631,7 @@ impl Profile {
             blocks,
             queues: device.queue_families.clone(),
             reserved_external_compute_queues: device.reserved_external_compute_queues,
+            shader_features,
         };
         profile
             .enabled_extensions
@@ -916,6 +944,207 @@ impl Profile {
         diagnostics.push(diagnostic);
     }
 
+    fn rule_used_by_shader(&self, rule: &lampas_model::capability::VulkanCapabilityRule) -> bool {
+        rule.uses_any(&self.shader_features)
+    }
+
+    fn capability_unavailable(
+        &self,
+        warnings: &mut Vec<String>,
+        diagnostics: &mut Vec<CapabilityDiagnostic>,
+        rule: &lampas_model::capability::VulkanCapabilityRule,
+    ) {
+        let diagnostic = if rule.action == CapabilityAction::RequireSupport
+            && self.rule_used_by_shader(rule)
+        {
+            vulkan_capability_required(
+                rule,
+                format!(
+                    "the replay device does not support {}, which the captured shaders require, and replay cannot lower those shaders",
+                    rule.extension
+                ),
+            )
+        } else {
+            vulkan_capability_degraded(rule, rule.message)
+        };
+        Self::degrade(warnings, diagnostics, diagnostic);
+    }
+
+    fn settle_supported_features(
+        &mut self,
+        supported: &[(u32, Vec<u32>)],
+        warnings: &mut Vec<String>,
+        diagnostics: &mut Vec<CapabilityDiagnostic>,
+    ) {
+        struct RuleState {
+            rule: &'static lampas_model::capability::VulkanCapabilityRule,
+            structure: u32,
+            captured: Vec<u32>,
+            device: Vec<u32>,
+        }
+        let mut states: Vec<RuleState> = Vec::new();
+        for rule in VULKAN_CAPABILITY_RULES {
+            let structure = u32::try_from(rule.feature_structure).unwrap_or(u32::MAX);
+            let Some(block) = self
+                .blocks
+                .iter()
+                .find(|block| block.structure_type == structure)
+            else {
+                continue;
+            };
+            let captured = block.values.clone();
+            if !captured.iter().any(|value| *value != 0) {
+                continue;
+            }
+            let device = supported
+                .iter()
+                .find(|(queried, _)| *queried == structure)
+                .map(|(_, values)| values.clone())
+                .unwrap_or_default();
+            states.push(RuleState {
+                rule,
+                structure,
+                captured,
+                device,
+            });
+        }
+        let field_available = |state: &RuleState, field: u32| -> bool {
+            let index = field as usize;
+            state.captured.get(index).copied().unwrap_or(0) != 0
+                && state.device.get(index).copied().unwrap_or(0) != 0
+        };
+        let mandatory_satisfied = |state: &RuleState| -> bool {
+            state
+                .rule
+                .requirements
+                .iter()
+                .filter(|requirement| {
+                    self.shader_features
+                        .iter()
+                        .any(|feature| feature == requirement.capability)
+                })
+                .all(|requirement| requirement.satisfied(|field| field_available(state, field)))
+        };
+        let fully_supported = |state: &RuleState| -> bool {
+            state.captured.iter().enumerate().all(|(index, value)| {
+                *value == 0 || state.device.get(index).copied().unwrap_or(0) != 0
+            })
+        };
+        fn capability_available(
+            extension: &str,
+            states: &[RuleState],
+            enabled: &[String],
+            mandatory_satisfied: &impl Fn(&RuleState) -> bool,
+            fully_supported: &impl Fn(&RuleState) -> bool,
+        ) -> bool {
+            let Some(rule) = vulkan_rule_by_extension(extension) else {
+                return enabled.iter().any(|name| name == extension);
+            };
+            let state = states
+                .iter()
+                .find(|state| state.rule.extension == rule.extension);
+            if state.is_none() && !enabled.iter().any(|name| name == rule.extension) {
+                return false;
+            }
+            if let Some(state) = state {
+                let available = if state.rule.action == CapabilityAction::RequireSupport {
+                    mandatory_satisfied(state)
+                } else {
+                    fully_supported(state)
+                };
+                if !available {
+                    return false;
+                }
+            }
+            rule.requires.iter().all(|dependency| {
+                capability_available(
+                    dependency,
+                    states,
+                    enabled,
+                    mandatory_satisfied,
+                    fully_supported,
+                )
+            })
+        }
+        enum Decision {
+            Keep,
+            Clear,
+            Drop,
+        }
+        let decisions: Vec<(
+            &'static lampas_model::capability::VulkanCapabilityRule,
+            Decision,
+        )> = states
+            .iter()
+            .map(|state| {
+                let rule = state.rule;
+                let available = capability_available(
+                    rule.extension,
+                    &states,
+                    &self.enabled_extensions,
+                    &mandatory_satisfied,
+                    &fully_supported,
+                );
+                let decision = if !available {
+                    Decision::Drop
+                } else if rule.action == CapabilityAction::RequireSupport && !fully_supported(state)
+                {
+                    if mandatory_satisfied(state)
+                        && state.captured.iter().enumerate().any(|(index, value)| {
+                            *value != 0 && field_available(state, index as u32)
+                        })
+                    {
+                        Decision::Clear
+                    } else {
+                        Decision::Drop
+                    }
+                } else {
+                    Decision::Keep
+                };
+                (rule, decision)
+            })
+            .collect();
+        for (rule, decision) in decisions {
+            let structure = u32::try_from(rule.feature_structure).unwrap_or(u32::MAX);
+            match decision {
+                Decision::Keep => {}
+                Decision::Clear => {
+                    let Some(state) = states.iter().find(|state| state.structure == structure)
+                    else {
+                        continue;
+                    };
+                    if let Some(block) = self
+                        .blocks
+                        .iter_mut()
+                        .find(|block| block.structure_type == structure)
+                    {
+                        for (index, value) in block.values.iter_mut().enumerate() {
+                            if *value != 0 && state.device.get(index).copied().unwrap_or(0) == 0 {
+                                *value = 0;
+                            }
+                        }
+                    }
+                    let message = format!(
+                        "the replay device does not support every captured {} feature, so replay clears the captured feature bits that the captured shaders do not use",
+                        rule.extension
+                    );
+                    Self::degrade(
+                        warnings,
+                        diagnostics,
+                        vulkan_capability_degraded(rule, message),
+                    );
+                }
+                Decision::Drop => {
+                    self.enabled_extensions
+                        .retain(|name| name != rule.extension);
+                    self.blocks
+                        .retain(|block| block.structure_type != structure);
+                    self.capability_unavailable(warnings, diagnostics, rule);
+                }
+            }
+        }
+    }
+
     pub fn relax_extensions(
         &mut self,
         available: &[String],
@@ -959,11 +1188,11 @@ impl Profile {
             if !needed {
                 continue;
             }
-            let mut available_rule = available_extension(rule.extension);
-            if available_rule && rule.extension == "VK_KHR_shader_abort" {
-                available_rule = available_extension("VK_KHR_device_fault")
-                    && available_extension("VK_KHR_shader_constant_data");
-            }
+            let available_rule = available_extension(rule.extension)
+                && rule
+                    .requires
+                    .iter()
+                    .all(|dependency| available_extension(dependency));
             if available_rule {
                 continue;
             }
@@ -971,8 +1200,7 @@ impl Profile {
                 .retain(|name| name != rule.extension);
             self.blocks
                 .retain(|block| block.structure_type != feature_structure);
-            let diagnostic = vulkan_capability_degraded(rule, rule.message);
-            Self::degrade(warnings, diagnostics, diagnostic);
+            self.capability_unavailable(warnings, diagnostics, rule);
         }
         if self
             .enabled_extensions
@@ -1071,8 +1299,7 @@ impl Profile {
                         .retain(|name| name != rule.extension);
                     self.blocks
                         .retain(|block| block.structure_type != feature_structure);
-                    let diagnostic = vulkan_capability_degraded(rule, rule.message);
-                    Self::degrade(warnings, diagnostics, diagnostic);
+                    self.capability_unavailable(warnings, diagnostics, rule);
                 }
             }
             return Ok(());
@@ -1093,6 +1320,12 @@ impl Profile {
             unsafe { instance.get_physical_device_features2(physical, &mut *head) };
         }
         let supported_core = chain.values(0).to_vec();
+        let queried_features: Vec<(u32, Vec<u32>)> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| (block.structure_type, chain.values(index + 1).to_vec()))
+            .collect();
         for (field, label, capability) in compression {
             if self.core.get(field).copied().unwrap_or(0) != 0
                 && supported_core.get(field).copied().unwrap_or(0) == 0
@@ -1189,69 +1422,7 @@ impl Profile {
             self.blocks
                 .retain(|block| block.structure_type != PERFORMANCE_QUERY_FEATURES);
         }
-        let mut optional_states: Vec<(
-            &'static lampas_model::capability::VulkanCapabilityRule,
-            bool,
-            bool,
-        )> = Vec::new();
-        for rule in VULKAN_CAPABILITY_RULES {
-            let feature_structure = u32::try_from(rule.feature_structure).unwrap_or(u32::MAX);
-            let Some(position) = self
-                .blocks
-                .iter()
-                .position(|block| block.structure_type == feature_structure)
-            else {
-                continue;
-            };
-            let captured = self.blocks[position].values.first().copied().unwrap_or(0) != 0;
-            if !captured {
-                continue;
-            }
-            let supported = chain.values(position + 1).first().copied().unwrap_or(0) != 0;
-            optional_states.push((rule, supported, false));
-        }
-        let mut rule_available: std::collections::BTreeMap<&'static str, bool> =
-            std::collections::BTreeMap::new();
-        for (rule, supported, dependent) in &mut optional_states {
-            *dependent = rule.extension == "VK_KHR_shader_abort";
-            if *dependent {
-                continue;
-            }
-            let available = *supported;
-            rule_available.insert(rule.extension, available);
-        }
-        for (rule, supported, dependent) in &optional_states {
-            if !*dependent {
-                continue;
-            }
-            let dependencies_ok = self
-                .enabled_extensions
-                .iter()
-                .any(|name| name == "VK_KHR_device_fault")
-                && self
-                    .enabled_extensions
-                    .iter()
-                    .any(|name| name == "VK_KHR_shader_constant_data")
-                && rule_available
-                    .get("VK_KHR_shader_constant_data")
-                    .copied()
-                    .unwrap_or(true);
-            let available = *supported && dependencies_ok;
-            rule_available.insert(rule.extension, available);
-        }
-        for (rule, _, _) in &optional_states {
-            let available = rule_available.get(rule.extension).copied().unwrap_or(false);
-            if available {
-                continue;
-            }
-            let feature_structure = u32::try_from(rule.feature_structure).unwrap_or(u32::MAX);
-            self.enabled_extensions
-                .retain(|name| name != rule.extension);
-            self.blocks
-                .retain(|block| block.structure_type != feature_structure);
-            let diagnostic = vulkan_capability_degraded(rule, rule.message);
-            Self::degrade(warnings, diagnostics, diagnostic);
-        }
+        self.settle_supported_features(&queried_features, warnings, diagnostics);
         Ok(())
     }
     pub fn performance_query_enabled(&self) -> bool {
@@ -1667,6 +1838,7 @@ mod tests {
             )],
             queues: Vec::new(),
             reserved_external_compute_queues: None,
+            shader_features: Vec::new(),
         }
     }
 
@@ -1742,6 +1914,7 @@ mod tests {
             ],
             queues: Vec::new(),
             reserved_external_compute_queues: None,
+            shader_features: Vec::new(),
         };
         profile.normalize();
         assert!(profile.enabled_extensions.is_empty());
@@ -1781,6 +1954,7 @@ mod tests {
             )],
             queues: Vec::new(),
             reserved_external_compute_queues: None,
+            shader_features: Vec::new(),
         };
         profile.normalize();
         assert_eq!(profile.enabled_extensions, ["VK_KHR_dynamic_rendering"]);
@@ -1791,7 +1965,13 @@ mod tests {
     #[test]
     fn missing_degradable_extensions_emit_structured_diagnostics() {
         for rule in VULKAN_CAPABILITY_RULES {
+            assert!(
+                !rule.requirements.is_empty()
+                    || rule.extension == "VK_QCOM_elapsed_timer_query"
+                    || rule.extension == "VK_NV_ycbcr_image_mipmaps"
+            );
             let mut profile = Profile {
+                shader_features: Vec::new(),
                 instance_api_version: vk::API_VERSION_1_3,
                 device_api_version: vk::API_VERSION_1_3,
                 device_flags: 0,
@@ -1824,6 +2004,158 @@ mod tests {
                 lampas_model::capability::CapabilitySeverity::Warning
             );
             assert_eq!(warnings, vec![diagnostics[0].message.clone()]);
+        }
+    }
+
+    #[test]
+    fn required_shader_capabilities_fail_when_captured_shaders_use_them() {
+        for rule in VULKAN_CAPABILITY_RULES {
+            if rule.action != CapabilityAction::RequireSupport {
+                continue;
+            }
+            let feature = rule.requirements.first().unwrap().capability;
+            let mut profile = Profile {
+                instance_api_version: vk::API_VERSION_1_3,
+                device_api_version: vk::API_VERSION_1_3,
+                device_flags: 0,
+                enabled_extensions: vec![rule.extension.to_owned()],
+                instance_extensions: Vec::new(),
+                core: vec![0; CORE_WORDS],
+                blocks: vec![FeatureBlock::of(
+                    rule.feature_structure as u32,
+                    rule.extension,
+                    vec![1],
+                )],
+                queues: Vec::new(),
+                reserved_external_compute_queues: None,
+                shader_features: vec![feature.to_owned()],
+            };
+            let mut warnings = Vec::new();
+            let mut diagnostics = Vec::new();
+            profile.relax_extensions(
+                &["VK_KHR_swapchain".to_owned()],
+                &mut warnings,
+                &mut diagnostics,
+            );
+            let diagnostic = diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.capability == rule.capability)
+                .expect("missing required capability diagnostic");
+            assert_eq!(
+                diagnostic.severity,
+                lampas_model::capability::CapabilitySeverity::Error
+            );
+            assert!(
+                diagnostic.message.contains(rule.extension),
+                "{}",
+                diagnostic.message
+            );
+            assert!(profile.enabled_extensions.is_empty());
+            assert!(profile.blocks.is_empty());
+        }
+    }
+
+    #[test]
+    fn capability_rules_cover_unique_transitive_dependencies() {
+        for (index, rule) in VULKAN_CAPABILITY_RULES.iter().enumerate() {
+            assert!(
+                VULKAN_CAPABILITY_RULES[..index]
+                    .iter()
+                    .all(|other| other.extension != rule.extension
+                        && other.capability != rule.capability)
+            );
+            for dependency in rule.requires {
+                assert!(
+                    vulkan_rule_by_extension(dependency).is_some()
+                        || *dependency == "VK_KHR_device_fault",
+                    "{} requires unknown rule or external extension {dependency}",
+                    rule.extension
+                );
+                assert_ne!(rule.extension, *dependency);
+            }
+        }
+        fn reaches(
+            rule: &lampas_model::capability::VulkanCapabilityRule,
+            target: &str,
+            visited: &mut Vec<&'static str>,
+        ) -> bool {
+            if rule.requires.contains(&target) {
+                return true;
+            }
+            if visited.contains(&rule.extension) {
+                return false;
+            }
+            visited.push(rule.extension);
+            let reached = rule.requires.iter().any(|dependency| {
+                vulkan_rule_by_extension(dependency)
+                    .is_some_and(|candidate| reaches(candidate, target, visited))
+            });
+            visited.pop();
+            reached
+        }
+        for rule in VULKAN_CAPABILITY_RULES {
+            for dependency in rule.requires {
+                if let Some(candidate) = vulkan_rule_by_extension(dependency) {
+                    assert!(
+                        !reaches(candidate, rule.extension, &mut Vec::new()),
+                        "{} has a dependency cycle through {dependency}",
+                        rule.extension
+                    );
+                }
+            }
+        }
+        let mut profile = Profile {
+            instance_api_version: vk::API_VERSION_1_3,
+            device_api_version: vk::API_VERSION_1_3,
+            device_flags: 0,
+            enabled_extensions: vec![
+                "VK_KHR_shader_abort".to_owned(),
+                "VK_KHR_shader_constant_data".to_owned(),
+                "VK_KHR_device_fault".to_owned(),
+            ],
+            instance_extensions: Vec::new(),
+            core: vec![0; CORE_WORDS],
+            blocks: vec![
+                FeatureBlock::of(
+                    lampas_model::capability::VULKAN_CAPABILITY_RULES[1].feature_structure as u32,
+                    "shader abort",
+                    vec![1],
+                ),
+                FeatureBlock::of(
+                    lampas_model::capability::VULKAN_CAPABILITY_RULES[2].feature_structure as u32,
+                    "constant data",
+                    vec![1],
+                ),
+            ],
+            queues: Vec::new(),
+            reserved_external_compute_queues: None,
+            shader_features: Vec::new(),
+        };
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        profile.relax_extensions(
+            &[
+                "VK_KHR_shader_abort".to_owned(),
+                "VK_KHR_device_fault".to_owned(),
+            ],
+            &mut warnings,
+            &mut diagnostics,
+        );
+        assert!(
+            profile
+                .enabled_extensions
+                .iter()
+                .all(|extension| extension != "VK_KHR_shader_abort"
+                    && extension != "VK_KHR_shader_constant_data")
+        );
+        assert_eq!(diagnostics.len(), 2);
+    }
+
+    #[test]
+    fn replicated_composites_and_fma_rules_degrade_by_lowering() {
+        for extension in ["VK_EXT_shader_replicated_composites", "VK_KHR_shader_fma"] {
+            let rule = vulkan_rule_by_extension(extension).unwrap();
+            assert_eq!(rule.action, CapabilityAction::LowerShader);
         }
     }
 
@@ -1926,6 +2258,131 @@ mod tests {
             warnings
                 .iter()
                 .any(|warning| warning.contains("Missing is not available"))
+        );
+    }
+
+    fn capability_profile(
+        extension: &str,
+        structure: i32,
+        features: Vec<u32>,
+        shader_features: &[&str],
+    ) -> Profile {
+        Profile {
+            shader_features: shader_features
+                .iter()
+                .map(|feature| (*feature).to_owned())
+                .collect(),
+            instance_api_version: vk::API_VERSION_1_3,
+            device_api_version: vk::API_VERSION_1_3,
+            device_flags: 0,
+            enabled_extensions: vec![extension.to_owned()],
+            instance_extensions: Vec::new(),
+            core: vec![0; CORE_WORDS],
+            blocks: vec![FeatureBlock::of(structure as u32, extension, features)],
+            queues: Vec::new(),
+            reserved_external_compute_queues: None,
+        }
+    }
+
+    #[test]
+    fn required_feature_bits_clear_unused_fields_and_keep_supported_ones() {
+        let rule = vulkan_rule_by_extension("VK_KHR_cooperative_matrix").unwrap();
+        let structure = rule.feature_structure;
+        let mut profile = capability_profile(
+            rule.extension,
+            structure,
+            vec![1, 1],
+            &["CooperativeMatrixKHR"],
+        );
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        profile.settle_supported_features(
+            &[(structure as u32, vec![1, 0])],
+            &mut warnings,
+            &mut diagnostics,
+        );
+        assert_eq!(profile.enabled_extensions, [rule.extension]);
+        assert_eq!(profile.blocks.len(), 1);
+        assert_eq!(profile.blocks[0].values, vec![1, 0]);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(
+            diagnostics[0].severity,
+            lampas_model::capability::CapabilitySeverity::Warning
+        );
+        assert_eq!(diagnostics[0].capability, rule.capability);
+        assert_eq!(warnings, vec![diagnostics[0].message.clone()]);
+    }
+
+    #[test]
+    fn required_feature_bits_fail_when_used_capability_is_unsupported() {
+        let rule = vulkan_rule_by_extension("VK_KHR_cooperative_matrix").unwrap();
+        let structure = rule.feature_structure;
+        let mut profile = capability_profile(
+            rule.extension,
+            structure,
+            vec![1, 0],
+            &["CooperativeMatrixKHR"],
+        );
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        profile.settle_supported_features(
+            &[(structure as u32, vec![0, 0])],
+            &mut warnings,
+            &mut diagnostics,
+        );
+        assert!(profile.enabled_extensions.is_empty());
+        assert!(profile.blocks.is_empty());
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(
+            diagnostics[0].severity,
+            lampas_model::capability::CapabilitySeverity::Error
+        );
+        assert_eq!(
+            diagnostics[0].requirement,
+            lampas_model::capability::CapabilityRequirement::Required
+        );
+        assert!(diagnostics[0].message.contains(rule.extension));
+    }
+
+    #[test]
+    fn required_feature_bits_accept_alternative_backing_fields() {
+        let rule = vulkan_rule_by_extension("VK_EXT_shader_ocp_microscaling_types").unwrap();
+        let structure = rule.feature_structure;
+        let mut profile = capability_profile(
+            rule.extension,
+            structure,
+            vec![0, 1, 0, 0],
+            &["BitcastExtractEXT"],
+        );
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        profile.settle_supported_features(
+            &[(structure as u32, vec![0, 1, 0, 0])],
+            &mut warnings,
+            &mut diagnostics,
+        );
+        assert_eq!(profile.enabled_extensions, [rule.extension]);
+        assert_eq!(profile.blocks[0].values, vec![0, 1, 0, 0]);
+        assert!(warnings.is_empty());
+        assert!(diagnostics.is_empty());
+
+        let mut unsupported = capability_profile(
+            rule.extension,
+            structure,
+            vec![0, 1, 0, 0],
+            &["BitcastExtractEXT"],
+        );
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        unsupported.settle_supported_features(
+            &[(structure as u32, vec![0, 0, 0, 0])],
+            &mut warnings,
+            &mut diagnostics,
+        );
+        assert!(unsupported.enabled_extensions.is_empty());
+        assert_eq!(
+            diagnostics[0].severity,
+            lampas_model::capability::CapabilitySeverity::Error
         );
     }
 }

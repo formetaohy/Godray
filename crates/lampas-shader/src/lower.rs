@@ -14,12 +14,20 @@ const OP_CONSTANT_DATA_KHR: u16 = 5147;
 const OP_SPEC_CONSTANT_DATA_KHR: u16 = 5148;
 const OP_CONTROL_BARRIER_ARRIVE_EXT: u16 = 6142;
 const OP_CONTROL_BARRIER_WAIT_EXT: u16 = 6143;
+const CAPABILITY_REPLICATED_COMPOSITES_EXT: u32 = 6024;
+const CAPABILITY_FMA_KHR: u32 = 6030;
+const OP_CONSTANT_COMPOSITE_REPLICATE_EXT: u16 = 4461;
+const OP_SPEC_CONSTANT_COMPOSITE_REPLICATE_EXT: u16 = 4462;
+const OP_COMPOSITE_CONSTRUCT_REPLICATE_EXT: u16 = 4463;
+const OP_FMA_KHR: u16 = 4427;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Supports {
     pub split_barrier: bool,
     pub shader_abort: bool,
     pub constant_data: bool,
+    pub replicated_composites: bool,
+    pub shader_fma: bool,
 }
 
 struct RawInstruction {
@@ -178,6 +186,8 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
     let mut lower_split = false;
     let mut lower_abort = false;
     let mut lower_constant = false;
+    let mut lower_replicated = false;
+    let mut lower_fma = false;
     for instruction in &instructions {
         match instruction.opcode {
             opcode if is_opcode(opcode, Op::Capability) => match capability(&instruction.words) {
@@ -188,6 +198,10 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
                 Some(CAPABILITY_CONSTANT_DATA_KHR) if !supports.constant_data => {
                     lower_constant = true;
                 }
+                Some(CAPABILITY_REPLICATED_COMPOSITES_EXT) if !supports.replicated_composites => {
+                    lower_replicated = true;
+                }
+                Some(CAPABILITY_FMA_KHR) if !supports.shader_fma => lower_fma = true,
                 _ => {}
             },
             opcode if is_opcode(opcode, Op::Extension) => {
@@ -206,6 +220,14 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
                 {
                     lower_constant = true;
                 }
+                if !supports.replicated_composites
+                    && extension_matches(&instruction.words, &["SPV_EXT_replicated_composites"])
+                {
+                    lower_replicated = true;
+                }
+                if !supports.shader_fma && extension_matches(&instruction.words, &["SPV_KHR_fma"]) {
+                    lower_fma = true;
+                }
             }
             OP_CONTROL_BARRIER_ARRIVE_EXT | OP_CONTROL_BARRIER_WAIT_EXT
                 if !supports.split_barrier =>
@@ -216,15 +238,27 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
             OP_CONSTANT_DATA_KHR | OP_SPEC_CONSTANT_DATA_KHR if !supports.constant_data => {
                 lower_constant = true;
             }
+            OP_CONSTANT_COMPOSITE_REPLICATE_EXT
+            | OP_SPEC_CONSTANT_COMPOSITE_REPLICATE_EXT
+            | OP_COMPOSITE_CONSTRUCT_REPLICATE_EXT
+                if !supports.replicated_composites =>
+            {
+                lower_replicated = true;
+            }
+            OP_FMA_KHR if !supports.shader_fma => lower_fma = true,
             _ => {}
         }
     }
-    if !lower_split && !lower_abort && !lower_constant {
+    if !lower_split && !lower_abort && !lower_constant && !lower_replicated && !lower_fma {
         return Ok(None);
     }
 
     let mut int_types: HashMap<u32, IntegerType> = HashMap::new();
     let mut array_types: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut vector_counts: HashMap<u32, u32> = HashMap::new();
+    let mut matrix_counts: HashMap<u32, u32> = HashMap::new();
+    let mut struct_counts: HashMap<u32, u32> = HashMap::new();
+    let mut spec_constants: HashSet<u32> = HashSet::new();
     let mut constants: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut lowered_spec_ids: HashSet<u32> = HashSet::new();
     for instruction in &instructions {
@@ -233,11 +267,23 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
             int_types.insert(words[1], IntegerType { width: words[2] });
         } else if is_opcode(instruction.opcode, Op::TypeArray) && words.len() >= 4 {
             array_types.insert(words[1], (words[2], words[3]));
-        } else if (is_opcode(instruction.opcode, Op::Constant)
-            || is_opcode(instruction.opcode, Op::SpecConstant))
-            && let Some((_, id, literals)) = parse_constant(words)
+        } else if is_opcode(instruction.opcode, Op::TypeVector) && words.len() >= 4 {
+            vector_counts.insert(words[1], words[3]);
+        } else if is_opcode(instruction.opcode, Op::TypeMatrix) && words.len() >= 4 {
+            matrix_counts.insert(words[1], words[3]);
+        } else if is_opcode(instruction.opcode, Op::TypeStruct) && words.len() >= 2 {
+            struct_counts.insert(words[1], words.len() as u32 - 2);
+        } else if is_opcode(instruction.opcode, Op::Constant)
+            || is_opcode(instruction.opcode, Op::SpecConstant)
         {
-            constants.insert(id, literals);
+            if is_opcode(instruction.opcode, Op::SpecConstant)
+                && let Some(id) = words.get(2).copied()
+            {
+                spec_constants.insert(id);
+            }
+            if let Some((_, id, literals)) = parse_constant(words) {
+                constants.insert(id, literals);
+            }
         } else if instruction.opcode == OP_SPEC_CONSTANT_DATA_KHR
             && lower_constant
             && let Some(id) = words.get(2).copied()
@@ -245,6 +291,40 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
             lowered_spec_ids.insert(id);
         }
     }
+    let component_count = |type_id: u32| -> Result<u32> {
+        if let Some(count) = vector_counts.get(&type_id) {
+            return Ok(*count);
+        }
+        if let Some(count) = matrix_counts.get(&type_id) {
+            return Ok(*count);
+        }
+        if let Some(count) = struct_counts.get(&type_id) {
+            return Ok(*count);
+        }
+        if let Some((_, length_id)) = array_types.get(&type_id) {
+            if spec_constants.contains(length_id) {
+                return Err(Error::Lowering(
+                    "replicated composite array length is a specialization constant".to_owned(),
+                ));
+            }
+            let length = constants
+                .get(length_id)
+                .and_then(|literals| constant_value(literals, 32))
+                .ok_or_else(|| {
+                    Error::Lowering(format!(
+                        "replicated composite array length %{length_id} has no literal value"
+                    ))
+                })?;
+            return u32::try_from(length).map_err(|_| {
+                Error::Lowering(
+                    "replicated composite array length exceeds addressable size".to_owned(),
+                )
+            });
+        }
+        Err(Error::Lowering(format!(
+            "replicated composite result type %{type_id} is not a statically sized composite"
+        )))
+    };
     let mut element_constants: HashMap<(u32, u64), u32> = HashMap::new();
     for instruction in &instructions {
         if is_opcode(instruction.opcode, Op::Constant)
@@ -264,6 +344,8 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
                     (value == CAPABILITY_SPLIT_BARRIER_EXT && lower_split)
                         || (value == CAPABILITY_ABORT_KHR && lower_abort)
                         || (value == CAPABILITY_CONSTANT_DATA_KHR && lower_constant)
+                        || (value == CAPABILITY_REPLICATED_COMPOSITES_EXT && lower_replicated)
+                        || (value == CAPABILITY_FMA_KHR && lower_fma)
                 });
                 if skip {
                     continue;
@@ -274,7 +356,13 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
                     && extension_matches(&instruction.words, &["SPV_EXT_split_barrier"]))
                     || (lower_abort && extension_matches(&instruction.words, &["SPV_KHR_abort"]))
                     || (lower_constant
-                        && extension_matches(&instruction.words, &["SPV_KHR_constant_data"]));
+                        && extension_matches(&instruction.words, &["SPV_KHR_constant_data"]))
+                    || (lower_replicated
+                        && extension_matches(
+                            &instruction.words,
+                            &["SPV_EXT_replicated_composites"],
+                        ))
+                    || (lower_fma && extension_matches(&instruction.words, &["SPV_KHR_fma"]));
                 if skip {
                     continue;
                 }
@@ -291,6 +379,59 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
             }
             OP_ABORT_KHR if lower_abort => {
                 output.extend_from_slice(&make_instruction(Op::Unreachable as u32, &[]));
+                continue;
+            }
+            OP_CONSTANT_COMPOSITE_REPLICATE_EXT
+            | OP_SPEC_CONSTANT_COMPOSITE_REPLICATE_EXT
+            | OP_COMPOSITE_CONSTRUCT_REPLICATE_EXT
+                if lower_replicated =>
+            {
+                let source = &instruction.words;
+                if source.len() != 4 {
+                    return Err(Error::Lowering(
+                        "replicated composite instruction has wrong operand count".to_owned(),
+                    ));
+                }
+                let result_type = source[1];
+                let result_id = source[2];
+                let value = source[3];
+                let count = component_count(result_type)?;
+                let opcode = match instruction.opcode {
+                    OP_CONSTANT_COMPOSITE_REPLICATE_EXT => Op::ConstantComposite as u32,
+                    OP_SPEC_CONSTANT_COMPOSITE_REPLICATE_EXT => Op::SpecConstantComposite as u32,
+                    OP_COMPOSITE_CONSTRUCT_REPLICATE_EXT => Op::CompositeConstruct as u32,
+                    _ => unreachable!("matched replicated composite opcode"),
+                };
+                let mut operands = Vec::with_capacity(count as usize + 2);
+                operands.push(result_type);
+                operands.push(result_id);
+                for _ in 0..count {
+                    operands.push(value);
+                }
+                output.extend_from_slice(&make_instruction(opcode, &operands));
+                continue;
+            }
+            OP_FMA_KHR if lower_fma => {
+                let source = &instruction.words;
+                if source.len() != 6 {
+                    return Err(Error::Lowering(
+                        "fused multiply-add instruction has wrong operand count".to_owned(),
+                    ));
+                }
+                let result_type = source[1];
+                let result_id = source[2];
+                let intermediate = bound;
+                bound = bound
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Lowering("shader id bound overflowed".to_owned()))?;
+                output.extend_from_slice(&make_instruction(
+                    Op::FMul as u32,
+                    &[result_type, intermediate, source[3], source[4]],
+                ));
+                output.extend_from_slice(&make_instruction(
+                    Op::FAdd as u32,
+                    &[result_type, result_id, intermediate, source[5]],
+                ));
                 continue;
             }
             OP_CONSTANT_DATA_KHR | OP_SPEC_CONSTANT_DATA_KHR if lower_constant => {

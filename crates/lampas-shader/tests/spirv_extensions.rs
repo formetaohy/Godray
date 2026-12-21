@@ -659,6 +659,7 @@ fn cooperative_matrix_maintenance_layout_and_coordinate_work() {
         vec![
             "CooperativeMatrixConversionsEXT".to_owned(),
             "CooperativeMatrixGetCoordinateEXT".to_owned(),
+            "CooperativeMatrixKHR".to_owned(),
             "CooperativeMatrixLayoutsARM".to_owned(),
             "CooperativeMatrixPerElementOperationsEXT".to_owned(),
             "CooperativeMatrixReductionsEXT".to_owned(),
@@ -806,6 +807,7 @@ fn cooperative_matrix_decode_vector_tensor_addressing_is_preserved() {
         vec![
             "CooperativeMatrixBlockLoadsNV".to_owned(),
             "CooperativeMatrixDecodeVectorNV".to_owned(),
+            "CooperativeMatrixKHR".to_owned(),
             "CooperativeMatrixTensorAddressingNV".to_owned(),
             "TensorAddressingNV".to_owned(),
         ]

@@ -31,6 +31,11 @@ pub const COMP_TYPE_U64: i64 = 7;
 pub const COMP_TYPE_F16: i64 = 8;
 pub const COMP_TYPE_F32: i64 = 9;
 pub const COMP_TYPE_F64: i64 = 10;
+pub const COMP_TYPE_I8: i64 = 19;
+pub const COMP_TYPE_U8: i64 = 20;
+pub const COMP_TYPE_F8_E4M3: i64 = 21;
+pub const COMP_TYPE_F8_E5M2: i64 = 22;
+pub const COMP_TYPE_BFLOAT16: i64 = 23;
 
 pub const NODE_LAUNCH_TYPE: i64 = 13;
 pub const NODE_IS_PROGRAM_ENTRY: i64 = 14;
@@ -779,20 +784,24 @@ pub fn scalar_for(comp_type: i64) -> Option<ScalarType> {
             kind: ScalarKind::Float,
             width: 64,
         },
-        19 => ScalarType {
+        COMP_TYPE_I8 => ScalarType {
             kind: ScalarKind::SignedInt,
             width: 8,
         },
-        20 => ScalarType {
+        COMP_TYPE_U8 => ScalarType {
             kind: ScalarKind::UnsignedInt,
             width: 8,
         },
-        21 | 22 => ScalarType {
-            kind: ScalarKind::Float,
+        COMP_TYPE_F8_E4M3 => ScalarType {
+            kind: ScalarKind::Float8E4M3,
             width: 8,
         },
-        23 => ScalarType {
-            kind: ScalarKind::Float,
+        COMP_TYPE_F8_E5M2 => ScalarType {
+            kind: ScalarKind::Float8E5M2,
+            width: 8,
+        },
+        COMP_TYPE_BFLOAT16 => ScalarType {
+            kind: ScalarKind::BFloat16,
             width: 16,
         },
         _ => return None,
@@ -815,6 +824,10 @@ fn scalar_of_type(module: &Module, ty: u32) -> Option<ScalarType> {
         }),
         Some(IrType::Half) => Some(ScalarType {
             kind: ScalarKind::Float,
+            width: 16,
+        }),
+        Some(IrType::BFloat) => Some(ScalarType {
+            kind: ScalarKind::BFloat16,
             width: 16,
         }),
         Some(IrType::Float) => Some(ScalarType {
@@ -842,7 +855,8 @@ struct LayoutCtx<'a> {
 fn footprint(ty: &LayoutType) -> u32 {
     match ty {
         LayoutType::Scalar(scalar) => scalar.size(),
-        LayoutType::Vector { scalar, count } => scalar.size().saturating_mul(*count),
+        LayoutType::Vector { scalar, count } => crate::layout::packed_bytes(*scalar, *count),
+        LayoutType::BlockScaled { .. } => ty.size(),
         LayoutType::Matrix {
             scalar,
             rows,
@@ -854,7 +868,7 @@ fn footprint(ty: &LayoutType) -> u32 {
             let lanes = if *row_major { *columns } else { *rows };
             stride
                 .saturating_mul(vectors.saturating_sub(1))
-                .saturating_add(scalar.size().saturating_mul(lanes))
+                .saturating_add(crate::layout::packed_bytes(*scalar, lanes))
         }
         LayoutType::Array {
             stride,
@@ -876,6 +890,7 @@ fn member_align(ty: &LayoutType) -> u32 {
     match ty {
         LayoutType::Scalar(scalar) => scalar.size().max(1),
         LayoutType::Vector { scalar, .. } => scalar.size().max(1),
+        LayoutType::BlockScaled { .. } => 1,
         _ => 16,
     }
 }
@@ -952,7 +967,7 @@ impl LayoutCtx<'_> {
             });
         }
         match self.module.ty(ty)?.clone() {
-            IrType::Integer(_) | IrType::Half | IrType::Float | IrType::Double => {
+            IrType::Integer(_) | IrType::Half | IrType::BFloat | IrType::Float | IrType::Double => {
                 Some(LayoutType::Scalar(self.scalar(ty, annotation)?))
             }
             IrType::Vector { count, element } => {

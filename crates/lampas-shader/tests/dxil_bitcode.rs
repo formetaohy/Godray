@@ -383,3 +383,29 @@ fn node_entry_attributes() {
     let metadata = metadata::decode(&module).expect("decode");
     assert!(metadata.nodes.is_empty());
 }
+
+#[test]
+fn metadata_component_types_map_native_low_precision_scalars() {
+    use lampas_shader::ScalarType;
+    let scalar = |kind, width| Some(ScalarType { kind, width });
+    assert_eq!(
+        metadata::scalar_for(metadata::COMP_TYPE_I8),
+        scalar(ScalarKind::SignedInt, 8)
+    );
+    assert_eq!(
+        metadata::scalar_for(metadata::COMP_TYPE_U8),
+        scalar(ScalarKind::UnsignedInt, 8)
+    );
+    assert_eq!(
+        metadata::scalar_for(metadata::COMP_TYPE_F8_E4M3),
+        scalar(ScalarKind::Float8E4M3, 8)
+    );
+    assert_eq!(
+        metadata::scalar_for(metadata::COMP_TYPE_F8_E5M2),
+        scalar(ScalarKind::Float8E5M2, 8)
+    );
+    assert_eq!(
+        metadata::scalar_for(metadata::COMP_TYPE_BFLOAT16),
+        scalar(ScalarKind::BFloat16, 16)
+    );
+}

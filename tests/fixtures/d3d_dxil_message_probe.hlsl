@@ -1,4 +1,4 @@
-#include "../../assets/lampas_message.hlsl"
+#include "../../crates/lampas-shader/tests/fixtures/lampas_message.hlsl"
 
 struct VOut {
     float4 pos : SV_Position;

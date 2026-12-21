@@ -72,7 +72,7 @@ impl LiveWriter {
             content_kind,
             None,
             budget,
-            FormatVersion::Current,
+            FormatVersion::LATEST,
         )
     }
 
@@ -87,13 +87,14 @@ impl LiveWriter {
         Self::build(destination, api, kinds, content_kind, None, budget, version)
     }
 
-    pub(crate) fn with_limits(
+    pub(crate) fn with_limits_version(
         destination: &Path,
         api: GraphicsApi,
         kinds: &[SectionKind],
         content_kind: Option<SectionKind>,
         limits: Option<Limits>,
         budget: Option<u64>,
+        version: FormatVersion,
     ) -> Self {
         Self::build(
             destination,
@@ -102,7 +103,7 @@ impl LiveWriter {
             content_kind,
             limits,
             budget,
-            FormatVersion::Current,
+            version,
         )
     }
 

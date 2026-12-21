@@ -15,7 +15,7 @@ use lampas_model::vulkan::{
 fn validation() -> Validation {
     Validation {
         api: "Vulkan",
-        format_version: lampas_format::FormatVersion::Current,
+        format_version: lampas_format::FormatVersion::LATEST,
         chunks: 0,
         raw_bytes: 0,
         stored_bytes: 0,
@@ -97,7 +97,7 @@ fn validate_reports_complete_and_minimal_contracts() {
     let expected = "\
 valid capture.lcap
 api Vulkan
-formatVersion 1
+formatVersion 2
 chunks 12
 raw 1KiB stored 512B ratio 50%
 compressed 5
@@ -218,7 +218,7 @@ fn report_summary_and_resources_expose_capture_structure() {
         "file capture.lcap\n",
         "size 4KiB chunks=3\n",
         "api Vulkan\n",
-        "formatVersion 1\n",
+        "formatVersion 2\n",
         "frames 1..2\n",
         "events 0 draw=0 dispatch=0 copy=0 clear=0 pass=0 barrier=0 query=0 marker=0\n",
         "objects 2 buffer=1 shader=1\n",

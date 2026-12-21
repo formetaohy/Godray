@@ -46,6 +46,8 @@ pub enum Error {
     InvalidName(String),
     #[error("this device does not support features the captured device enabled: {features}")]
     UnsupportedFeatures { features: String },
+    #[error("{0}")]
+    UnsupportedCapability(String),
     #[error("no Vulkan device")]
     NoDevice,
     #[error(

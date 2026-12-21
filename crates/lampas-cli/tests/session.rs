@@ -890,7 +890,7 @@ fn vulkan_extension_summary_pipelines_and_instrumentation_commands_report_captur
     let summary: serde_json::Value = serde_json::from_str(&replies[3].text).unwrap();
     assert_eq!(replies[3].code, 0, "{}", replies[3].text);
     assert_eq!(summary["api"], "Vulkan");
-    assert_eq!(summary["format_version"], 1);
+    assert_eq!(summary["format_version"], 2);
     assert_eq!(summary["frame"], 1);
     assert_eq!(summary["content_capture"]["captured"], 2);
     assert_eq!(summary["content_capture"]["reused_bytes"], 32);
@@ -898,7 +898,7 @@ fn vulkan_extension_summary_pipelines_and_instrumentation_commands_report_captur
     let validate: serde_json::Value = serde_json::from_str(&replies[4].text).unwrap();
     assert_eq!(replies[4].code, 0, "{}", replies[4].text);
     assert_eq!(validate["valid"], true);
-    assert_eq!(validate["format_version"], 1);
+    assert_eq!(validate["format_version"], 2);
     assert_eq!(validate["content_capture"]["captured"], 2);
     assert_eq!(validate["content_capture"]["skipped_bytes"], 8);
     assert_eq!(validate["content_dedup"]["blocks"], 0);

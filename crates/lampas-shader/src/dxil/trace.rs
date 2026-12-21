@@ -560,6 +560,7 @@ fn value_shape(ty: &IrType, signedness: Signedness) -> Option<(ScalarKind, u32)>
     match ty {
         IrType::Bool => Some((ScalarKind::Bool, 1)),
         IrType::Half => Some((ScalarKind::Float16, 1)),
+        IrType::BFloat => Some((ScalarKind::BFloat16, 1)),
         IrType::Int(16) => Some((
             if signedness == Signedness::Signed {
                 ScalarKind::Int16
@@ -945,6 +946,21 @@ impl Emitter<'_> {
                 } else {
                     let bits = half_literal(value)?.to_bits() as i32;
                     words.push(bits.to_string());
+                }
+            }
+            (IrType::BFloat, _) => {
+                if value.starts_with('%') {
+                    let narrow = format!("%tr.b{point}_{component}");
+                    let wide = format!("%tr.z{point}_{component}");
+                    let bits = format!("%tr.f{point}_{component}");
+                    lines.push(format!("  {narrow} = bitcast bfloat {value} to i16"));
+                    lines.push(format!("  {wide} = zext i16 {narrow} to i32"));
+                    lines.push(format!("  {bits} = shl i32 {wide}, 16"));
+                    words.push(bits);
+                } else {
+                    let hex = value.strip_prefix("0xR")?;
+                    let bits = u16::from_str_radix(hex, 16).ok()? as i32;
+                    words.push((bits << 16).to_string());
                 }
             }
             (IrType::Float, _) => {
@@ -1470,6 +1486,27 @@ attributes #2 = { nounwind }
             ))
         );
         assert_eq!(result.points[0].source, None);
+    }
+
+    #[test]
+    fn instruments_bfloat_values_as_float32_bits() {
+        let ir = COMPUTE_IR.replace(
+            "  %3 = mul i32 %2, 3",
+            "  %bf = fptrunc float 1.000000e+00 to bfloat\n  %3 = mul i32 %2, 3",
+        );
+        let result = instrument(&ir, Invocation::Compute { x: 1, y: 2, z: 0 }, 8, 1 << 7)
+            .expect("bfloat shader instruments");
+        assert!(
+            result
+                .points
+                .iter()
+                .any(|point| point.kind == ScalarKind::BFloat16),
+            "{:?}",
+            result.points
+        );
+        assert!(result.ir.contains("bitcast bfloat %bf to i16"));
+        assert!(result.ir.contains("zext i16"));
+        assert!(result.ir.contains("shl i32"));
     }
 
     #[test]

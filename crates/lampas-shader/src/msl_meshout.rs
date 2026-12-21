@@ -305,7 +305,7 @@ fn leaf_expression(base: &str, path: &[String]) -> String {
 }
 
 fn word_expressions(value: &str, scalar: ScalarType) -> Result<Vec<String>> {
-    use ScalarKind::{Bool, Float, SignedInt, UnsignedInt};
+    use ScalarKind::{BFloat16, Bool, Float, SignedInt, UnsignedInt};
     let words = match (scalar.kind, scalar.width) {
         (Float, 32) => vec![format!("as_type<metal::uint>({value})")],
         (Float, 64) => vec![
@@ -313,6 +313,9 @@ fn word_expressions(value: &str, scalar: ScalarType) -> Result<Vec<String>> {
             format!("as_type<metal::uint2>({value}).y"),
         ],
         (Float, 16) => vec![format!("metal::uint(as_type<metal::ushort>({value}))")],
+        (BFloat16, _) => vec![format!(
+            "metal::uint(as_type<metal::ushort>((bfloat)({value})))"
+        )],
         (Bool, _) => vec![format!("metal::uint({value} ? 1u : 0u)")],
         (SignedInt | UnsignedInt, 32) => vec![format!("metal::uint({value})")],
         (SignedInt | UnsignedInt, 16) => vec![format!("metal::uint(metal::ushort({value}))")],

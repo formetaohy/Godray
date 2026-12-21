@@ -49,5 +49,5 @@ pub use meshout::{
 };
 pub use reflect::{
     ConstantData, Disassembly, EntryPoint, PushConstantBlock, ReflectedType, Reflection,
-    ShaderStage,
+    ShaderStage, scan_features,
 };

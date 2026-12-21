@@ -450,9 +450,11 @@ impl Plan for Direct3DPlan {
             .iter()
             .filter(|root| self.roots.contains(root))
             .count();
+        let version = source.version();
         spools.finish(
             output,
             GraphicsApi::Direct3D12,
+            version,
             original,
             kept,
             self.roots.len(),

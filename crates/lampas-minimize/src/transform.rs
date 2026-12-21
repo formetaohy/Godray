@@ -4,7 +4,7 @@ use std::path::Path;
 use lampas_core::ObjectId;
 use lampas_format::{
     Category, ChunkSpool, OwnedSection, RawChunk, RawFile, SectionKind, SpoolTarget, ids,
-    write_owned_limited,
+    write_owned_limited_version,
 };
 use lampas_model::Record;
 
@@ -44,6 +44,7 @@ pub(crate) fn rewrite_capture(
     let mut source = RawFile::open(input)?;
     let original = source.file_len;
     let api = source.api;
+    let version = source.version();
     let target = SpoolTarget::beside(output);
     let mut objects = ChunkSpool::new(&target);
     let mut contents = ChunkSpool::new(&target);
@@ -79,7 +80,7 @@ pub(crate) fn rewrite_capture(
             spool: frames,
         },
     ];
-    let written = write_owned_limited(output, api, sections, max_bytes)
+    let written = write_owned_limited_version(output, api, version, sections, max_bytes)
         .map(|written| written.stats.stored_bytes)?;
     Ok(Rewrite {
         written,
@@ -109,7 +110,7 @@ fn decoded_record(source: &mut RawFile, chunk: &RawChunk) -> Result<Option<Recor
         return Ok(None);
     }
     let data = source.chunk_payload(chunk)?;
-    let record = Record::decode(chunk.id, &data)?;
+    let record = Record::decode_versioned(chunk.id, &data, source.version())?;
     Ok(Some(record))
 }
 
@@ -358,7 +359,9 @@ fn copy_recordings(
     for (position, chunk) in chunks.iter().enumerate() {
         if chunk.id == ids::COMMAND_INDEX {
             let (payload, _) = source.assembled_payload(&chunks, position)?;
-            if let Record::CommandIndex { runs: indexed } = Record::decode(chunk.id, &payload)? {
+            if let Record::CommandIndex { runs: indexed } =
+                Record::decode_versioned(chunk.id, &payload, source.version())?
+            {
                 runs = indexed;
                 index_chunk = Some(chunk);
             }
