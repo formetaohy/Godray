@@ -1,0 +1,156 @@
+mod common;
+
+pub use common::TempDir;
+use common::{lampas, text};
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+pub fn run_ok(registry: &Path, arguments: &[&str], label: &str) -> String {
+    let output = lampas(registry, arguments);
+    let stdout = text(&output.stdout);
+    let stderr = text(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{label} failed:\nstdout:{stdout}\nstderr:{stderr}"
+    );
+    stdout
+}
+
+pub enum LaunchFailure {
+    Unsupported(String),
+    Failed(String),
+}
+
+pub struct Target {
+    registry: PathBuf,
+    pub name: String,
+}
+
+fn output_log(registry: &Path, name: &str) -> Option<String> {
+    std::fs::read_to_string(registry.join(name).join("output.log")).ok()
+}
+
+fn log_tail(log: &str) -> String {
+    let lines: Vec<&str> = log.lines().collect();
+    lines[lines.len().saturating_sub(40)..].join("\n")
+}
+
+fn unsupported_probe_error(line: &str) -> bool {
+    let Some(reason) = line.trim().strip_prefix("probe error: ") else {
+        return false;
+    };
+    reason.contains("unsupported")
+        || reason.starts_with("vulkan loader: ")
+        || reason.starts_with("vkCreateInstance: ")
+        || reason.starts_with("vkCreateDevice: ")
+        || reason.starts_with("vkCreateWin32SurfaceKHR: ")
+        || reason.starts_with("surface formats: ")
+        || reason.starts_with("surface capabilities: ")
+        || reason.starts_with("device: ")
+        || reason.starts_with("dxgi factory: ")
+        || reason.starts_with("swapchain: ")
+        || reason.starts_with("D3D12 runtime 1.621 not configured")
+}
+
+fn probe_failure(log: Option<&str>) -> Option<LaunchFailure> {
+    let log = log?;
+    let line = log
+        .lines()
+        .find(|line| line.contains("probe error: "))?
+        .trim();
+    Some(if unsupported_probe_error(line) {
+        LaunchFailure::Unsupported(line.to_owned())
+    } else {
+        LaunchFailure::Failed(format!("probe failed: {line}\n{}", log_tail(log)))
+    })
+}
+
+pub fn launch(
+    registry: &Path,
+    api: &str,
+    name: &str,
+    probe: &str,
+    arguments: &[&str],
+) -> Result<Target, LaunchFailure> {
+    let output = Command::new(env!("CARGO_BIN_EXE_lampas"))
+        .args(["launch", "--name", name, "--apis", api, "--"])
+        .arg(env!("CARGO_BIN_EXE_lampas-probe"))
+        .arg(probe)
+        .args(arguments)
+        .env("LAMPAS_TARGET_DIR", registry)
+        .output()
+        .unwrap();
+    if !output.status.success() {
+        return Err(LaunchFailure::Failed(format!(
+            "launch failed:\nstdout:{}\nstderr:{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        )));
+    }
+    let target = Target {
+        registry: registry.to_path_buf(),
+        name: name.to_owned(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let output = lampas(registry, &["targets"]);
+        if text(&output.stdout).contains(&format!("target {name} pid ")) {
+            return Ok(target);
+        }
+        let log = output_log(registry, name);
+        if let Some(failure) = probe_failure(log.as_deref()) {
+            return Err(failure);
+        }
+        if Instant::now() >= deadline {
+            let log = log.unwrap_or_default();
+            return Err(LaunchFailure::Failed(format!(
+                "target {name} never appeared in the registry:\n{}",
+                log_tail(&log)
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+impl Target {
+    pub fn capture(&self, path: &Path, frames: u32, timeout: u32) -> String {
+        let path = path.to_string_lossy().into_owned();
+        let frames = frames.to_string();
+        let timeout = timeout.to_string();
+        let output = lampas(
+            &self.registry,
+            &[
+                "capture",
+                "--target",
+                &self.name,
+                "--frames",
+                &frames,
+                "--timeout",
+                &timeout,
+                "--out",
+                &path,
+            ],
+        );
+        let stdout = text(&output.stdout);
+        let stderr = text(&output.stderr);
+        if !output.status.success() {
+            let log = output_log(&self.registry, &self.name).unwrap_or_default();
+            panic!(
+                "capture failed:\nstdout:{stdout}\nstderr:{stderr}\n{}",
+                log_tail(&log)
+            );
+        }
+        stdout
+    }
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        let _ = lampas(
+            &self.registry,
+            &["stop", "--target", &self.name, "--timeout", "5"],
+        );
+    }
+}

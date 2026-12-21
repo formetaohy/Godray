@@ -1,8 +1,6 @@
-use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use crate::support::{Window, pump_messages, running, wide};
+use std::path::Path;
+use std::path::PathBuf;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY,
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
@@ -10,108 +8,8 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IDC_ARROW,
-    LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SW_HIDE,
-    SW_SHOWMINNOACTIVE, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW,
-};
-
-static KEEP_RUNNING: AtomicBool = AtomicBool::new(true);
-
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-unsafe extern "system" fn window_proc(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe {
-        match message {
-            WM_CLOSE => {
-                let _ = DestroyWindow(window);
-                LRESULT(0)
-            }
-            WM_DESTROY => {
-                KEEP_RUNNING.store(false, Ordering::SeqCst);
-                PostQuitMessage(0);
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(window, message, wparam, lparam),
-        }
-    }
-}
-
-struct Window {
-    handle: HWND,
-}
-
-impl Window {
-    fn create() -> Result<Self, String> {
-        unsafe {
-            let instance = GetModuleHandleW(None).map_err(|error| format!("module: {error}"))?;
-            let class_name = wide("lampas-d3d11-geometry-probe");
-            let class = WNDCLASSW {
-                lpfnWndProc: Some(window_proc),
-                hInstance: instance.into(),
-                hCursor: LoadCursorW(None, IDC_ARROW)
-                    .map_err(|error| format!("cursor: {error}"))?,
-                lpszClassName: windows::core::PCWSTR(class_name.as_ptr()),
-                ..Default::default()
-            };
-            if RegisterClassW(&class) == 0 {
-                return Err("RegisterClassW failed".to_owned());
-            }
-            let title = wide("lampas d3d11 geometry probe");
-            let handle = CreateWindowExW(
-                Default::default(),
-                windows::core::PCWSTR(class_name.as_ptr()),
-                windows::core::PCWSTR(title.as_ptr()),
-                WS_OVERLAPPEDWINDOW,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                WIDTH as i32,
-                HEIGHT as i32,
-                None,
-                None,
-                Some(instance.into()),
-                None,
-            )
-            .map_err(|error| format!("window: {error}"))?;
-            let mode = match std::env::var_os("LAMPAS_PROBE_SHOW") {
-                Some(_) => SW_SHOWMINNOACTIVE,
-                None => SW_HIDE,
-            };
-            let _ = ShowWindow(handle, mode);
-            Ok(Self { handle })
-        }
-    }
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyWindow(self.handle);
-        }
-    }
-}
-
-fn pump_messages() {
-    unsafe {
-        let mut message: MSG = std::mem::zeroed();
-        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
-}
 
 fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|error| format!("reading {}: {error}", path.display()))
@@ -321,7 +219,7 @@ fn run(mode: &str, directory: &Path) -> Result<(), String> {
         },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
         BufferCount: 2,
-        OutputWindow: window.handle,
+        OutputWindow: window.windows_handle(),
         Windowed: windows::core::BOOL(1),
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
         Flags: 0,
@@ -426,7 +324,7 @@ fn run(mode: &str, directory: &Path) -> Result<(), String> {
     } else {
         None
     };
-    while KEEP_RUNNING.load(Ordering::SeqCst) {
+    while running() {
         pump_messages();
         unsafe {
             context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
@@ -569,11 +467,5 @@ pub(super) fn main() -> std::process::ExitCode {
     let directory = std::env::var("LAMPAS_PROBE_SHADER_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
-    match run(&mode, &directory) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("probe error: {message}");
-            ExitCode::FAILURE
-        }
-    }
+    crate::support::run(|| run(&mode, &directory))
 }

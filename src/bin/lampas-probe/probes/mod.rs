@@ -1,5 +1,4 @@
 use std::process::ExitCode;
-
 mod d3d11_access;
 mod d3d11_geometry;
 mod d3d11_mapped;

@@ -1,116 +1,10 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::support::{Window, pump_messages, running};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 use ash::vk;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IDC_ARROW,
-    LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SW_HIDE,
-    SW_SHOWMINNOACTIVE, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW,
-};
-
-static KEEP_RUNNING: AtomicBool = AtomicBool::new(true);
-
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;
 const INDEX_BUFFER_SIZE: u64 = 64;
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-unsafe extern "system" fn window_proc(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe {
-        match message {
-            WM_CLOSE => {
-                DestroyWindow(window);
-                0
-            }
-            WM_DESTROY => {
-                KEEP_RUNNING.store(false, Ordering::SeqCst);
-                PostQuitMessage(0);
-                0
-            }
-            _ => DefWindowProcW(window, message, wparam, lparam),
-        }
-    }
-}
-
-struct Window {
-    handle: HWND,
-}
-
-impl Window {
-    fn create() -> Result<Self, String> {
-        unsafe {
-            let instance = GetModuleHandleW(std::ptr::null());
-            let class_name = wide("lampas-vk-maintenance5-probe");
-            let class = WNDCLASSW {
-                style: 0,
-                lpfnWndProc: Some(window_proc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: instance as _,
-                hIcon: std::ptr::null_mut(),
-                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-                hbrBackground: std::ptr::null_mut(),
-                lpszMenuName: std::ptr::null(),
-                lpszClassName: class_name.as_ptr(),
-            };
-            if RegisterClassW(&class) == 0 {
-                return Err("RegisterClassW failed".to_owned());
-            }
-            let title = wide("lampas vk maintenance5 probe");
-            let handle = CreateWindowExW(
-                0,
-                class_name.as_ptr(),
-                title.as_ptr(),
-                WS_OVERLAPPEDWINDOW,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                WIDTH as i32,
-                HEIGHT as i32,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                instance as _,
-                std::ptr::null(),
-            );
-            if handle.is_null() {
-                return Err("CreateWindowExW failed".to_owned());
-            }
-            let mode = match std::env::var_os("LAMPAS_PROBE_SHOW") {
-                Some(_) => SW_SHOWMINNOACTIVE,
-                None => SW_HIDE,
-            };
-            ShowWindow(handle, mode);
-            Ok(Self { handle })
-        }
-    }
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        unsafe {
-            DestroyWindow(self.handle);
-        }
-    }
-}
-
-fn pump_messages() {
-    unsafe {
-        let mut message: MSG = std::mem::zeroed();
-        while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
-}
 
 struct Found {
     physical: vk::PhysicalDevice,
@@ -415,11 +309,9 @@ fn run() -> Result<(), String> {
     let render_semaphore =
         unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
             .map_err(|error| format!("render semaphore: {error}"))?;
-    let limit = std::env::var("LAMPAS_PROBE_FRAMES")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok());
+    let limit = crate::support::frame_limit();
     let mut frames = 0u32;
-    while KEEP_RUNNING.load(Ordering::SeqCst) {
+    while running() {
         pump_messages();
         let (image_index, _) = unsafe {
             swapchain_device.acquire_next_image(
@@ -502,11 +394,5 @@ fn run() -> Result<(), String> {
 }
 
 pub(super) fn main() -> std::process::ExitCode {
-    match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("probe error: {message}");
-            std::process::ExitCode::FAILURE
-        }
-    }
+    crate::support::run(run)
 }

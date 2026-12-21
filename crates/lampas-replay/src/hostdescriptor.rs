@@ -26,7 +26,12 @@ pub fn apply_before(
     scene: &Scene,
     frame: u32,
 ) -> Result<(), Error> {
-    for write in writes_before_frame(&capture.host_descriptor_writes, frame) {
+    let selected = writes_before_frame(&capture.host_descriptor_writes, frame);
+    if selected.is_empty() {
+        return Ok(());
+    }
+    federation.wait_idle()?;
+    for write in selected {
         apply_one(federation, capture, scene, write)?;
     }
     Ok(())

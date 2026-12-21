@@ -1,18 +1,8 @@
+use crate::support::{Window, pump_messages, running};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 use ash::vk;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IDC_ARROW,
-    LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SW_HIDE,
-    SW_SHOWMINNOACTIVE, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW,
-};
-
-static KEEP_RUNNING: AtomicBool = AtomicBool::new(true);
-
 const DESCRIPTOR_HEAP_EXTENSION: &std::ffi::CStr = c"VK_EXT_descriptor_heap";
 const UNTYPED_POINTERS_EXTENSION: &std::ffi::CStr = c"VK_KHR_shader_untyped_pointers";
 const NV_RAY_TRACING_EXTENSION: &std::ffi::CStr = c"VK_NV_ray_tracing";
@@ -34,102 +24,6 @@ const SOURCE_CONSTANT_OFFSET: u32 = 0;
 const SOURCE_PUSH_DATA: u32 = 5;
 const RESOURCE_TYPE_UNIFORM_BUFFER: u32 = 0x20;
 const RESOURCE_TYPE_READ_WRITE_STORAGE_BUFFER: u32 = 0x80;
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-unsafe extern "system" fn window_proc(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe {
-        match message {
-            WM_CLOSE => {
-                DestroyWindow(window);
-                0
-            }
-            WM_DESTROY => {
-                KEEP_RUNNING.store(false, Ordering::SeqCst);
-                PostQuitMessage(0);
-                0
-            }
-            _ => DefWindowProcW(window, message, wparam, lparam),
-        }
-    }
-}
-
-struct Window {
-    handle: HWND,
-}
-
-impl Window {
-    fn create() -> Result<Self, String> {
-        unsafe {
-            let instance = GetModuleHandleW(std::ptr::null());
-            let class_name = wide("lampas-vk-descriptor-heap-probe");
-            let class = WNDCLASSW {
-                style: 0,
-                lpfnWndProc: Some(window_proc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: instance as _,
-                hIcon: std::ptr::null_mut(),
-                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-                hbrBackground: std::ptr::null_mut(),
-                lpszMenuName: std::ptr::null(),
-                lpszClassName: class_name.as_ptr(),
-            };
-            if RegisterClassW(&class) == 0 {
-                return Err("RegisterClassW failed".to_owned());
-            }
-            let title = wide("lampas vk descriptor heap probe");
-            let handle = CreateWindowExW(
-                0,
-                class_name.as_ptr(),
-                title.as_ptr(),
-                WS_OVERLAPPEDWINDOW,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                64,
-                64,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                instance as _,
-                std::ptr::null(),
-            );
-            if handle.is_null() {
-                return Err("CreateWindowExW failed".to_owned());
-            }
-            let mode = match std::env::var_os("LAMPAS_PROBE_SHOW") {
-                Some(_) => SW_SHOWMINNOACTIVE,
-                None => SW_HIDE,
-            };
-            ShowWindow(handle, mode);
-            Ok(Self { handle })
-        }
-    }
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        unsafe {
-            DestroyWindow(self.handle);
-        }
-    }
-}
-
-fn pump_messages() {
-    unsafe {
-        let mut message: MSG = std::mem::zeroed();
-        while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -404,6 +298,7 @@ fn untyped_image_shader(buffer_index: u32) -> Vec<u32> {
     const LOAD: u32 = 61;
     const STORE: u32 = 62;
     const DECORATE: u32 = 71;
+    const MEMBER_DECORATE: u32 = 72;
     const COMPOSITE_EXTRACT: u32 = 81;
     const SAMPLED_IMAGE: u32 = 86;
     const IMAGE_SAMPLE_EXPLICIT_LOD: u32 = 88;
@@ -424,6 +319,8 @@ fn untyped_image_shader(buffer_index: u32) -> Vec<u32> {
     let mut words = shader_header(&[10, 11]);
     words.extend(inst(DECORATE, &[10, 11, 5123]));
     words.extend(inst(DECORATE, &[11, 11, 5122]));
+    words.extend(inst(DECORATE, &[12, 2]));
+    words.extend(inst(MEMBER_DECORATE, &[12, 0, 35, 0]));
     words.extend(inst(DECORATE_ID, &[9, ARRAY_STRIDE_ID_EXT, 26]));
     words.extend(inst(DECORATE_ID, &[15, ARRAY_STRIDE_ID_EXT, 27]));
     words.extend(inst(DECORATE_ID, &[17, ARRAY_STRIDE_ID_EXT, 28]));
@@ -1661,11 +1558,9 @@ fn run() -> Result<(), String> {
         mapping_heap_buffer,
         sampler_heap_buffer,
     );
-    let limit = std::env::var("LAMPAS_PROBE_FRAMES")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok());
+    let limit = crate::support::frame_limit();
     let mut frames = 0u32;
-    while KEEP_RUNNING.load(Ordering::SeqCst) {
+    while running() {
         pump_messages();
         let (image_index, _) = unsafe {
             swapchain_device.acquire_next_image(
@@ -1801,11 +1696,5 @@ fn run() -> Result<(), String> {
 }
 
 pub(super) fn main() -> std::process::ExitCode {
-    match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("probe error: {message}");
-            std::process::ExitCode::FAILURE
-        }
-    }
+    crate::support::run(run)
 }

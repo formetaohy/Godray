@@ -1,5 +1,7 @@
 #[cfg(windows)]
 mod probes;
+#[cfg(windows)]
+mod support;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {

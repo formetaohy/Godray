@@ -1779,16 +1779,7 @@ unsafe extern "system" fn video_list_reset(this: *mut c_void, allocator: *mut c_
         unsafe { video_slot(wrapper.inner, video_abi::VIDEO_LIST_RESET) };
     let result = unsafe { call(wrapper.inner, allocator) };
     if result.0 >= 0 {
-        wrapper
-            .commands
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        wrapper
-            .command_stacks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        super::reset_command_list_recording(wrapper, None);
     }
     result
 }

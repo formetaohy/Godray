@@ -321,11 +321,5 @@ fn run() -> Result<(), String> {
 }
 
 pub(super) fn main() -> std::process::ExitCode {
-    match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("probe error: {message}");
-            std::process::ExitCode::FAILURE
-        }
-    }
+    crate::support::run(run)
 }
