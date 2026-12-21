@@ -15,7 +15,7 @@ use lampas_shader::access_trace::{
 use lampas_shader::message::{
     HEADER_BYTES as MESSAGE_HEADER_BYTES, RECORD_BYTES as MESSAGE_RECORD_BYTES,
 };
-use lampas_shader::trace::{RECORD_BYTES, TraceStage};
+use lampas_shader::trace::TraceStage;
 use objc2::AllocAnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};

@@ -68,6 +68,9 @@ jobs:
         with:
           tool: nextest
 
+      - name: Build workspace
+        run: cargo build --workspace --all-features --locked
+
       - name: Test
         run: cargo nextest run --workspace --all-features --locked
 

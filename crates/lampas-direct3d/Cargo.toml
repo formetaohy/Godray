@@ -12,7 +12,6 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 lampas-core = { workspace = true }
-lampas-environment = { workspace = true }
 lampas-format = { workspace = true }
 lampas-image = { workspace = true }
 lampas-model = { workspace = true }
@@ -21,6 +20,7 @@ thiserror = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 lampas-control = { workspace = true }
+lampas-environment = { workspace = true }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

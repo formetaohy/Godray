@@ -318,6 +318,18 @@ pub fn read_stream_output_vertices(
 }
 
 #[cfg(not(windows))]
+pub fn stream_output_vertices_d3d11(
+    _capture: &crate::d3d11::Capture,
+    _frame: u32,
+    _validate: bool,
+    _commands: &[lampas_model::direct3d11::Command],
+) -> Result<std::collections::BTreeMap<lampas_core::ObjectId, u64>, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 11 replay is only available on Windows".to_owned(),
+    ))
+}
+
+#[cfg(not(windows))]
 pub fn replay_d3d11(
     _capture: &crate::d3d11::Capture,
     _frame: u32,
