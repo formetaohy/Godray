@@ -195,6 +195,7 @@ fn metal_profile_report_renders_gpu_timestamps_by_event() {
         submissions: 1,
         total_nanos: 3_000_000,
         diagnostics: Vec::new(),
+        capabilities: Vec::new(),
         validation: Some(lampas_metal::ValidationReport {
             messages: Vec::new(),
             errors: 0,

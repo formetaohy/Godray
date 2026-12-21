@@ -4625,14 +4625,25 @@ pub fn profile_view(
     frame: u32,
     profile: &lampas_metal::Profile,
 ) -> crate::view::ProfileView {
+    let capabilities: Vec<crate::view::ReplayCapabilityView> = profile
+        .capabilities
+        .iter()
+        .map(crate::view::ReplayCapabilityView::from)
+        .collect();
     let gpu = match &profile.samples {
-        Some(samples) => Some(crate::view::GpuProfileView::new(
-            &profile_gpu(capture, frame, samples).with_diagnostics(profile.diagnostics.clone()),
-        )),
-        None if !profile.diagnostics.is_empty() => Some(crate::view::GpuProfileView::new(
-            &lampas_model::profile::GpuProfile::default()
-                .with_diagnostics(profile.diagnostics.clone()),
-        )),
+        Some(samples) => Some(
+            crate::view::GpuProfileView::new(
+                &profile_gpu(capture, frame, samples).with_diagnostics(profile.diagnostics.clone()),
+            )
+            .with_capabilities(capabilities.clone()),
+        ),
+        None if !profile.diagnostics.is_empty() || !profile.capabilities.is_empty() => Some(
+            crate::view::GpuProfileView::new(
+                &lampas_model::profile::GpuProfile::default()
+                    .with_diagnostics(profile.diagnostics.clone()),
+            )
+            .with_capabilities(capabilities),
+        ),
         None => None,
     };
     crate::view::ProfileView::new(

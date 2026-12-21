@@ -3,6 +3,7 @@ use std::ffi::CStr;
 use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
+use lampas_model::capability::CapabilityDiagnostic;
 
 use crate::device::{DevicePlan, Requirements};
 use crate::error::Error;
@@ -13,6 +14,7 @@ pub struct Federation {
     instance: ash::Instance,
     pub realms: Vec<Realm>,
     pub validation: Option<Validation>,
+    pub capabilities: Vec<CapabilityDiagnostic>,
     pub warnings: Vec<String>,
     api_version: u32,
 }
@@ -394,14 +396,19 @@ impl Federation {
             }
             return Err(error);
         }
+        let mut capabilities = Vec::new();
         for realm in &realms {
             warnings.extend(realm.warnings.iter().cloned());
+            capabilities.extend(realm.capabilities.iter().cloned());
         }
+        capabilities.sort();
+        capabilities.dedup();
         Ok(Self {
             entry,
             instance,
             realms,
             validation,
+            capabilities,
             warnings,
             api_version: shared.instance_api_version().max(supported_api),
         })

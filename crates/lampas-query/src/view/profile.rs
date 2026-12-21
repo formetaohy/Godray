@@ -33,6 +33,8 @@ pub struct GpuProfileView {
     pub spans: Vec<ProfileSpanView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<crate::view::ReplayCapabilityView>,
 }
 
 impl GpuProfileView {
@@ -63,7 +65,16 @@ impl GpuProfileView {
             measured: profile.measured,
             spans,
             diagnostics: profile.diagnostics.clone(),
+            capabilities: Vec::new(),
         }
+    }
+
+    pub fn with_capabilities(
+        mut self,
+        capabilities: Vec<crate::view::ReplayCapabilityView>,
+    ) -> Self {
+        self.capabilities = capabilities;
+        self
     }
 }
 

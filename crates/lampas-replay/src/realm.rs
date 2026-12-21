@@ -3,6 +3,7 @@ use std::ffi::CStr;
 
 use ash::vk::{self, Handle};
 use lampas_frame::Capture;
+use lampas_model::capability::CapabilityDiagnostic;
 use lampas_model::vulkan::SamplerCustomBorderColor;
 
 use crate::device::{DevicePlan, Profile, Requirements};
@@ -55,6 +56,8 @@ pub struct Realm {
     pub device_index: usize,
     pub name: String,
     pub format_capabilities: crate::device::FormatCapabilities,
+    pub extensions: Vec<String>,
+    pub capabilities: Vec<CapabilityDiagnostic>,
     pub warnings: Vec<String>,
     performance_query_available: std::sync::atomic::AtomicBool,
     border_colors: std::sync::Mutex<BorderColorTable>,
@@ -131,6 +134,7 @@ impl Realm {
             });
         }
         let mut feature_warnings = Vec::new();
+        let mut capability_diagnostics = Vec::new();
         let available: Vec<String> =
             unsafe { instance.enumerate_device_extension_properties(physical) }
                 .map_err(|source| Error::Vulkan {
@@ -144,8 +148,18 @@ impl Realm {
                         .into_owned()
                 })
                 .collect();
-        profile.relax_extensions(&available, &mut feature_warnings);
-        profile.relax_features(entry, instance, physical, &mut feature_warnings)?;
+        profile.relax_extensions(
+            &available,
+            &mut feature_warnings,
+            &mut capability_diagnostics,
+        );
+        profile.relax_features(
+            entry,
+            instance,
+            physical,
+            &mut feature_warnings,
+            &mut capability_diagnostics,
+        )?;
         let unsupported = profile.missing_features(entry, instance, physical)?;
         if !unsupported.is_empty() {
             return Err(Error::UnsupportedFeatures {
@@ -320,6 +334,7 @@ impl Realm {
             Ok(mut realm) => {
                 realm.format_capabilities = format_capabilities;
                 realm.warnings = feature_warnings;
+                realm.capabilities = capability_diagnostics;
                 Ok(realm)
             }
             Err(error) => Err(error),
@@ -484,6 +499,8 @@ impl Realm {
             device_index,
             name,
             format_capabilities: crate::device::FormatCapabilities::default(),
+            extensions: profile.enabled_extensions().to_vec(),
+            capabilities: Vec::new(),
             warnings: Vec::new(),
             performance_query_available: std::sync::atomic::AtomicBool::new(
                 profile.performance_query_enabled(),
@@ -947,6 +964,10 @@ impl Realm {
         check("vkAllocateMemory", unsafe {
             self.device.allocate_memory(&allocate, None)
         })
+    }
+
+    pub fn has_extension(&self, name: &str) -> bool {
+        self.extensions.iter().any(|extension| extension == name)
     }
 
     pub fn performance_query_supported(&self) -> bool {

@@ -1,5 +1,6 @@
 pub mod acceleration;
 pub mod access;
+pub mod capability;
 pub mod constants;
 pub mod database;
 pub mod diagnostics;
@@ -21,6 +22,7 @@ pub mod view;
 
 pub use crate::adapter::direct3d::fault::debug_message_line;
 pub use acceleration::{acceleration_json, acceleration_text};
+pub use capability::capability_risks;
 pub use constants::{constants_report, constants_report_with_dynamic, constants_text};
 pub use database::{databases_text, databases_view};
 pub use diagnostics::diagnostics_report;

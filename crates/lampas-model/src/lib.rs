@@ -1,4 +1,5 @@
 pub mod annotation;
+pub mod capability;
 pub mod codec;
 pub mod diagnostic;
 pub mod direct3d;

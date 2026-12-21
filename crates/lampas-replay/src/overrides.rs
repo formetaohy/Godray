@@ -148,7 +148,10 @@ pub(crate) fn apply_scene(
                 if let Some(handle) = scene.shaders.remove(&id) {
                     unsafe { context.device.destroy_shader_module(handle, None) };
                 }
-                let info = vk::ShaderModuleCreateInfo::default().code(words);
+                let subject = format!("shader #{}", id.raw());
+                let lowered = crate::lower::lower_words(context, words, &subject)?;
+                let code = lowered.as_deref().unwrap_or(words);
+                let info = vk::ShaderModuleCreateInfo::default().code(code);
                 let handle = check("vkCreateShaderModule", unsafe {
                     context.device.create_shader_module(&info, None)
                 })?;

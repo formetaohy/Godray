@@ -164,7 +164,10 @@ pub(crate) fn apply_instrumentation(
                 shader_object_groups.entry(anchor).or_default().push(module);
             }
             _ => {
-                let create = vk::ShaderModuleCreateInfo::default().code(&module.spirv);
+                let subject = format!("instrumented shader #{}", module.module.raw());
+                let lowered = crate::lower::lower_words(context, &module.spirv, &subject)?;
+                let code = lowered.as_deref().unwrap_or(&module.spirv);
+                let create = vk::ShaderModuleCreateInfo::default().code(code);
                 let handle = check("vkCreateShaderModule", unsafe {
                     context.device.create_shader_module(&create, None)
                 })?;

@@ -11,8 +11,10 @@ pub enum Error {
     Io(#[from] io::Error),
     #[error("not a Lampas capture: magic {0:?}")]
     Magic([u8; 8]),
-    #[error("capture header carries non zero reserved bytes")]
-    HeaderPadding,
+    #[error("capture format version {found} is outside the supported range {min}..={max}")]
+    UnsupportedVersion { found: u16, min: u16, max: u16 },
+    #[error("capture header carries unknown flags 0x{0:08x}")]
+    HeaderFlags(u32),
     #[error("unknown capture digest scheme {0}")]
     DigestScheme(u8),
     #[error("capture header length {found} does not match the {expected} byte header")]

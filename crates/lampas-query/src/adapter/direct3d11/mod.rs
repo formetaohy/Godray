@@ -1,4 +1,5 @@
 pub mod access;
+pub mod capability;
 pub mod constants;
 pub mod diagnostics;
 pub mod history;
@@ -14,6 +15,7 @@ pub use crate::adapter::direct3d::fault_report_text;
 pub use crate::adapter::direct3d::instrumentation_text;
 pub use crate::adapter::direct3d::instrumentation_view;
 pub use access::{probe_event, probe_frame};
+pub use capability::capability_risks;
 pub use constants::{
     constants_report, constants_report_with_dynamic, constants_text, constants_text_with_dynamic,
 };

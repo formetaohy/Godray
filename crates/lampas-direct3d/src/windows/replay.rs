@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 
-use lampas_core::ObjectId;
+use lampas_core::{GraphicsApi, ObjectId};
 use lampas_model::ContentStage;
+use lampas_model::capability::{CapabilityAction, CapabilityDiagnostic, CapabilityNegotiation};
 use lampas_model::direct3d as md;
 use lampas_model::profile::{ProfileCommand, ProfileKind, ProfileSample};
 use lampas_shader::trace::{Invocation, TraceStage};
@@ -59,6 +60,7 @@ pub struct Comparison {
     pub proven: bool,
     pub validation: Option<ValidationReport>,
     pub warnings: Vec<String>,
+    pub capabilities: Vec<CapabilityDiagnostic>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -540,6 +542,166 @@ enum ReplayCommandList {
     Video(video::VideoList),
 }
 
+fn negotiate_replay_capabilities(
+    capture: &Capture,
+    device: &ID3D12Device,
+) -> Result<Vec<CapabilityDiagnostic>, Error> {
+    let api = GraphicsApi::Direct3D12;
+    let mut negotiation = CapabilityNegotiation::new();
+    if capture.debug_break.is_some() {
+        let (always_break, force_nop) = captured_debug_break_flags(capture);
+        if always_break || force_nop {
+            let replay = replay_debug_break_support(device);
+            if always_break {
+                negotiation.require(
+                    api,
+                    "debug-break",
+                    "DebugBreakAlwaysBreak",
+                    CapabilityAction::ClearFeature,
+                    replay.halt_supported,
+                    "replay device does not support Direct3D 12 DebugBreak always-break pipeline flags captured by this frame",
+                );
+            }
+            if force_nop {
+                negotiation.require(
+                    api,
+                    "debug-break",
+                    "DebugBreakForceNop",
+                    CapabilityAction::ClearFeature,
+                    replay.halt_supported
+                        || replay.live_debugging_supported
+                        || replay.cpu_supported,
+                    "replay device does not support Direct3D 12 DebugBreak pipeline flags captured by this frame",
+                );
+            }
+        }
+    }
+    if let Some(captured) = capture.depth_uav
+        && captured.supported
+    {
+        let replay = replay_depth_uav_support(device);
+        let supported = negotiation.require(
+            api,
+            "depth-uav",
+            "UAV of depth-stencil textures",
+            CapabilityAction::ClearFeature,
+            replay.supported,
+            "replay device does not support Direct3D 12 UAVs of depth-stencil textures captured by this frame",
+        );
+        if supported {
+            let uses_d32s8 = capture.resources.values().any(|resource| {
+                resource.resource.supports_depth_uav()
+                    && matches!(
+                        resource.resource.pixel_format(),
+                        Some(lampas_image::PixelFormat::D32SfloatS8Uint)
+                    )
+            });
+            if uses_d32s8 {
+                let captured_layout = if captured.d32s8_interleaved {
+                    "interleaved"
+                } else {
+                    "separate"
+                };
+                let replay_layout = if replay.d32s8_interleaved {
+                    "interleaved"
+                } else {
+                    "separate"
+                };
+                negotiation.require(
+                    api,
+                    "depth-uav-d32s8-layout",
+                    "D32S8 depth-stencil layout",
+                    CapabilityAction::ClearFeature,
+                    captured.d32s8_interleaved == replay.d32s8_interleaved,
+                    format!(
+                        "capture used {captured_layout} D32S8 depth-stencil layout, but the replay device uses {replay_layout} layout"
+                    ),
+                );
+            }
+            for resource in capture.resources.values() {
+                if !resource.resource.supports_depth_uav() {
+                    continue;
+                }
+                let Some(format) = resource.resource.pixel_format() else {
+                    continue;
+                };
+                let Some(formats) = depth_uav_view_formats(format, captured.d32s8_interleaved)
+                else {
+                    continue;
+                };
+                for view_format in formats {
+                    let message = format!(
+                        "replay device does not support Direct3D 12 depth-stencil UAV view format 0x{view_format:x} required by captured resource {}",
+                        resource.id.raw()
+                    );
+                    negotiation.require(
+                        api,
+                        "depth-uav",
+                        format!("view format 0x{view_format:x}"),
+                        CapabilityAction::ClearFeature,
+                        replay_format_supports_uav(device, view_format),
+                        message,
+                    );
+                }
+            }
+        }
+    }
+    let usage = captured_group_shared_usage(capture);
+    if !usage.is_empty() {
+        let limits = replay_variable_group_shared_limits(device);
+        for (kind, bytes) in usage {
+            let limit = limits.limit_for_shader_kind(kind);
+            negotiation.require(
+                api,
+                "variable-group-shared",
+                format!("shader kind {kind} group shared memory"),
+                CapabilityAction::ClearFeature,
+                bytes <= limit,
+                format!(
+                    "replay device group shared memory limit {limit} is smaller than the {bytes} bytes required by a captured shader"
+                ),
+            );
+        }
+    }
+    if captured_allow_clusters(capture) {
+        negotiation.require(
+            api,
+            "raytracing2-clusters",
+            "clustered geometry raytracing pipeline flags",
+            CapabilityAction::ClearFeature,
+            replay_raytracing2_support(device).clusters_and_ptlas_supported,
+            "replay device does not support Direct3D 12 clustered geometry raytracing pipeline flags captured by this frame",
+        );
+    }
+    if capture_uses_byte_offset_views(capture) {
+        let supported = replay_byte_offset_views_support(device).supported;
+        negotiation.require(
+            api,
+            "byte-offset-views",
+            "byte-offset buffer views",
+            CapabilityAction::ClearFeature,
+            supported,
+            "replay device does not support Direct3D 12 byte-offset buffer views captured by this frame",
+        );
+        if supported {
+            let device15 = unsafe {
+                agility::supports_interface(Interface::as_raw(device), &agility::IID_DEVICE15)
+            };
+            negotiation.require(
+                api,
+                "byte-offset-views",
+                "ID3D12Device15",
+                CapabilityAction::ClearFeature,
+                device15,
+                "replay device does not expose ID3D12Device15 for byte-offset buffer views captured by this frame",
+            );
+        }
+    }
+    if let Some(message) = negotiation.failure() {
+        return Err(Error::Windows(message.to_owned()));
+    }
+    Ok(negotiation.into_diagnostics())
+}
 struct ReplayState {
     device: ID3D12Device,
     internal: Internal,
@@ -576,6 +738,7 @@ struct ReplayState {
     info_queue: Option<ID3D12InfoQueue>,
     multisampler: Option<Multisampler>,
     warnings: Vec<String>,
+    capabilities: Vec<CapabilityDiagnostic>,
     state_override: lampas_model::StateOverride,
     _runtime_factory: Option<agility::DeviceFactory>,
 }
@@ -671,32 +834,6 @@ fn captured_debug_break_flags(capture: &Capture) -> (bool, bool) {
     (always_break, force_nop)
 }
 
-fn verify_debug_break_support(capture: &Capture, device: &ID3D12Device) -> Result<(), Error> {
-    if capture.debug_break.is_none() {
-        return Ok(());
-    }
-    let (always_break, force_nop) = captured_debug_break_flags(capture);
-    if !always_break && !force_nop {
-        return Ok(());
-    }
-    let replay = replay_debug_break_support(device);
-    if always_break && !replay.halt_supported {
-        return Err(Error::Windows(
-            "replay device does not support Direct3D 12 DebugBreak always-break pipeline flags captured by this frame"
-                .to_owned(),
-        ));
-    }
-    if force_nop
-        && !(replay.halt_supported || replay.live_debugging_supported || replay.cpu_supported)
-    {
-        return Err(Error::Windows(
-            "replay device does not support Direct3D 12 DebugBreak pipeline flags captured by this frame"
-                .to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct DepthUavFeatureData {
@@ -750,64 +887,6 @@ fn replay_format_supports_uav(device: &ID3D12Device, format: u32) -> bool {
     };
     let required = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0 | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0;
     result.is_ok() && support.Support2.0 & required == required
-}
-
-fn verify_depth_uav_support(capture: &Capture, device: &ID3D12Device) -> Result<(), Error> {
-    let Some(captured) = capture.depth_uav else {
-        return Ok(());
-    };
-    if !captured.supported {
-        return Ok(());
-    }
-    let replay = replay_depth_uav_support(device);
-    if !replay.supported {
-        return Err(Error::Windows(
-            "replay device does not support Direct3D 12 UAVs of depth-stencil textures captured by this frame"
-                .to_owned(),
-        ));
-    }
-    let uses_d32s8 = capture.resources.values().any(|resource| {
-        resource.resource.supports_depth_uav()
-            && matches!(
-                resource.resource.pixel_format(),
-                Some(lampas_image::PixelFormat::D32SfloatS8Uint)
-            )
-    });
-    if uses_d32s8 && captured.d32s8_interleaved != replay.d32s8_interleaved {
-        return Err(Error::Windows(format!(
-            "capture used {} D32S8 depth-stencil layout, but the replay device uses {} layout",
-            if captured.d32s8_interleaved {
-                "interleaved"
-            } else {
-                "separate"
-            },
-            if replay.d32s8_interleaved {
-                "interleaved"
-            } else {
-                "separate"
-            }
-        )));
-    }
-    for resource in capture.resources.values() {
-        if !resource.resource.supports_depth_uav() {
-            continue;
-        }
-        let Some(format) = resource.resource.pixel_format() else {
-            continue;
-        };
-        let Some(formats) = depth_uav_view_formats(format, captured.d32s8_interleaved) else {
-            continue;
-        };
-        for view_format in formats {
-            if !replay_format_supports_uav(device, view_format) {
-                return Err(Error::Windows(format!(
-                    "replay device does not support Direct3D 12 depth-stencil UAV view format 0x{view_format:x} required by captured resource {}",
-                    resource.id.raw()
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 #[repr(C)]
@@ -938,26 +1017,6 @@ fn captured_group_shared_usage(capture: &Capture) -> Vec<(u32, u32)> {
     usage
 }
 
-fn verify_variable_group_shared_limits(
-    capture: &Capture,
-    device: &ID3D12Device,
-) -> Result<(), Error> {
-    let usage = captured_group_shared_usage(capture);
-    if usage.is_empty() {
-        return Ok(());
-    }
-    let limits = replay_variable_group_shared_limits(device);
-    for (kind, bytes) in usage {
-        let limit = limits.limit_for_shader_kind(kind);
-        if bytes > limit {
-            return Err(Error::Windows(format!(
-                "replay device group shared memory limit {limit} is smaller than the {bytes} bytes required by a captured shader"
-            )));
-        }
-    }
-    Ok(())
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Raytracing2FeatureData {
@@ -1025,19 +1084,6 @@ fn captured_allow_clusters(capture: &Capture) -> bool {
     })
 }
 
-fn verify_raytracing2_support(capture: &Capture, device: &ID3D12Device) -> Result<(), Error> {
-    if !captured_allow_clusters(capture) {
-        return Ok(());
-    }
-    if !replay_raytracing2_support(device).clusters_and_ptlas_supported {
-        return Err(Error::Windows(
-            "replay device does not support Direct3D 12 clustered geometry raytracing pipeline flags captured by this frame"
-                .to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 fn replay_byte_offset_views_support(device: &ID3D12Device) -> md::ByteOffsetViewsSupport {
     let mut data = agility::Options22FeatureData::default();
     let result = unsafe {
@@ -1090,25 +1136,6 @@ fn capture_uses_byte_offset_views(capture: &Capture) -> bool {
                     .any(descriptor_uses_byte_offset_views)
             })
         })
-}
-
-fn verify_byte_offset_views_support(capture: &Capture, device: &ID3D12Device) -> Result<(), Error> {
-    if !capture_uses_byte_offset_views(capture) {
-        return Ok(());
-    }
-    if !replay_byte_offset_views_support(device).supported {
-        return Err(Error::Windows(
-            "replay device does not support Direct3D 12 byte-offset buffer views captured by this frame"
-                .to_owned(),
-        ));
-    }
-    if !unsafe { agility::supports_interface(Interface::as_raw(device), &agility::IID_DEVICE15) } {
-        return Err(Error::Windows(
-            "replay device does not expose ID3D12Device15 for byte-offset buffer views captured by this frame"
-                .to_owned(),
-        ));
-    }
-    Ok(())
 }
 
 fn bytes_to_guid(bytes: [u8; 16]) -> windows::core::GUID {
@@ -1627,11 +1654,7 @@ impl ReplayState {
             .as_ref()
             .map_or(0xc000, |info| info.feature_level);
         let device = create_replay_device(factory.as_ref(), capture, feature)?;
-        verify_depth_uav_support(capture, &device)?;
-        verify_debug_break_support(capture, &device)?;
-        verify_byte_offset_views_support(capture, &device)?;
-        verify_raytracing2_support(capture, &device)?;
-        verify_variable_group_shared_limits(capture, &device)?;
+        let initial_capabilities = negotiate_replay_capabilities(capture, &device)?;
         apply_annotation_mode(&device, capture.annotation_mode)?;
         apply_dump_file(&device, capture.dump_file.as_ref())?;
         let info_queue = if validate {
@@ -1684,6 +1707,7 @@ impl ReplayState {
             info_queue,
             multisampler: None,
             warnings: Vec::new(),
+            capabilities: Vec::new(),
             state_override: state_override.clone(),
             _runtime_factory: factory,
         };
@@ -1809,6 +1833,7 @@ impl ReplayState {
             state.memory_heaps.insert(id, heap);
         }
         let mut warnings = Vec::new();
+        let mut capabilities = initial_capabilities;
         for (&id, resource) in &capture.resources {
             if resource.created > frame {
                 continue;
@@ -1817,10 +1842,19 @@ impl ReplayState {
                 .protected_objects
                 .get(&id)
                 .and_then(|session| state.protected_sessions.get(session));
-            let replay = create_resource(&state, &resource.resource, protected, &mut warnings)?;
+            let replay = create_resource(
+                &state,
+                &resource.resource,
+                protected,
+                &mut warnings,
+                &mut capabilities,
+            )?;
             state.resources.insert(id, replay);
         }
+        capabilities.sort();
+        capabilities.dedup();
         state.warnings = warnings;
+        state.capabilities = capabilities;
         for (&id, root) in &capture.root_signatures {
             let signature = create_root_signature(&state.device, root)?;
             state.roots.insert(id, signature);
@@ -2316,10 +2350,12 @@ fn build_relocation(capture: &Capture, state: &ReplayState) -> Result<Relocation
     Ok(relocation)
 }
 
-fn push_warning(warnings: &mut Vec<String>, message: &str) {
-    if !warnings.iter().any(|existing| existing == message) {
-        warnings.push(message.to_owned());
+fn push_warning(warnings: &mut Vec<String>, message: &str) -> bool {
+    if warnings.iter().any(|existing| existing == message) {
+        return false;
     }
+    warnings.push(message.to_owned());
+    true
 }
 
 fn heap_is_cross_adapter(state: &ReplayState, heap: ObjectId) -> bool {
@@ -2381,6 +2417,7 @@ fn create_resource(
     desc: &md::ResourceDesc,
     protected: Option<&ID3D12ProtectedResourceSession>,
     warnings: &mut Vec<String>,
+    capabilities: &mut Vec<CapabilityDiagnostic>,
 ) -> Result<ReplayResource, Error> {
     let mut effective = desc.clone();
     let cross_adapter_placed = matches!(
@@ -2388,26 +2425,35 @@ fn create_resource(
         md::ResourcePlacement::Placed { heap, .. } if heap_is_cross_adapter(state, *heap)
     );
     if !cross_adapter_placed && strip_cross_adapter_resource_flags(&mut effective) {
-        push_warning(
-            warnings,
-            "shared or cross-adapter Direct3D 12 resources were recreated locally without cross-adapter sharing flags",
-        );
+        let message = "shared or cross-adapter Direct3D 12 resources were recreated locally without cross-adapter sharing flags";
+        if push_warning(warnings, message) {
+            capabilities.push(CapabilityDiagnostic::degraded(
+                GraphicsApi::Direct3D12,
+                "cross-adapter-sharing",
+                "cross-adapter resource flags",
+                CapabilityAction::ClearFeature,
+                message,
+            ));
+        }
     }
     if standard_swizzle_requires_fallback(
         &effective,
         standard_swizzle_supported(&state.device),
         cross_adapter_placed,
     ) {
-        if apply_standard_swizzle_fallback(&mut effective) {
-            push_warning(
-                warnings,
-                "replay device does not support the Direct3D 12 64KB standard swizzle texture layout, so standard swizzle textures were recreated with layout UNKNOWN and video reference-only resources gained DENY_SHADER_RESOURCE",
-            );
+        let message = if apply_standard_swizzle_fallback(&mut effective) {
+            "replay device does not support the Direct3D 12 64KB standard swizzle texture layout, so standard swizzle textures were recreated with layout UNKNOWN and video reference-only resources gained DENY_SHADER_RESOURCE"
         } else {
-            push_warning(
-                warnings,
-                "replay device does not support the Direct3D 12 64KB standard swizzle texture layout, so standard swizzle textures were recreated with layout UNKNOWN and their captured content uploaded linearly",
-            );
+            "replay device does not support the Direct3D 12 64KB standard swizzle texture layout, so standard swizzle textures were recreated with layout UNKNOWN and their captured content uploaded linearly"
+        };
+        if push_warning(warnings, message) {
+            capabilities.push(CapabilityDiagnostic::degraded(
+                GraphicsApi::Direct3D12,
+                "standard-swizzle",
+                "64KB standard swizzle texture layout",
+                CapabilityAction::ClearFeature,
+                message,
+            ));
         }
     }
     let guid_layout = matches!(
@@ -2418,10 +2464,16 @@ fn create_resource(
     let use_guid_device =
         guid_layout && unsafe { agility::supports_interface(raw_device, &agility::IID_DEVICE16) };
     if guid_layout && !use_guid_device {
-        push_warning(
-            warnings,
-            "replay device does not expose ID3D12Device16, so GUID texture layout resources were recreated with layout UNKNOWN and their captured content",
-        );
+        let message = "replay device does not expose ID3D12Device16, so GUID texture layout resources were recreated with layout UNKNOWN and their captured content";
+        if push_warning(warnings, message) {
+            capabilities.push(CapabilityDiagnostic::degraded(
+                GraphicsApi::Direct3D12,
+                "guid-texture-layout",
+                "ID3D12Device16",
+                CapabilityAction::ClearFeature,
+                message,
+            ));
+        }
         if let md::ResourceKind::Texture(texture) = &mut effective.kind {
             texture.layout = 0;
             texture.layout_guid = None;
@@ -11097,6 +11149,7 @@ pub fn replay(
         (comparison, readback)
     };
     comparison.warnings = state.warnings.clone();
+    comparison.capabilities = state.capabilities.clone();
     if let Some(info) = &state.info_queue {
         comparison.validation = Some(collect_validation(info)?);
     }

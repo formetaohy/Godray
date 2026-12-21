@@ -1,7 +1,11 @@
 use std::ffi::{CStr, c_void};
 
 use ash::vk::{self, Handle};
+use lampas_core::GraphicsApi;
 use lampas_frame::Capture;
+use lampas_model::capability::{
+    CapabilityAction, CapabilityDiagnostic, VULKAN_CAPABILITY_RULES, vulkan_capability_degraded,
+};
 use lampas_model::vulkan::{DeviceQueue, FeatureBlock};
 
 use crate::error::Error;
@@ -463,6 +467,110 @@ const ASTC_DECODE_FEATURES: u32 = 1_000_067_001;
 const ACCELERATION_STRUCTURE_FEATURES: u32 = 1_000_150_013;
 const PERFORMANCE_QUERY_FEATURES: u32 = 1_000_116_000;
 const PERFORMANCE_QUERY_EXTENSION: &str = "VK_KHR_performance_query";
+const VULKAN13_FEATURES: u32 = 53;
+const VULKAN14_FEATURES: u32 = 55;
+const API_VERSION_1_4: u32 = (1 << 22) | (4 << 12);
+
+const PROMOTED_VULKAN_1_1_INSTANCE_EXTENSIONS: &[&str] = &[
+    "VK_KHR_get_physical_device_properties2",
+    "VK_KHR_device_group_creation",
+    "VK_KHR_external_memory_capabilities",
+    "VK_KHR_external_semaphore_capabilities",
+    "VK_KHR_external_fence_capabilities",
+];
+
+const PROMOTED_VULKAN_1_1_DEVICE_EXTENSIONS: &[&str] = &[
+    "VK_KHR_multiview",
+    "VK_KHR_device_group",
+    "VK_KHR_shader_draw_parameters",
+    "VK_KHR_maintenance1",
+    "VK_KHR_external_memory",
+    "VK_KHR_external_semaphore",
+    "VK_KHR_16bit_storage",
+    "VK_KHR_descriptor_update_template",
+    "VK_KHR_external_fence",
+    "VK_KHR_maintenance2",
+    "VK_KHR_variable_pointers",
+    "VK_KHR_dedicated_allocation",
+    "VK_KHR_storage_buffer_storage_class",
+    "VK_KHR_relaxed_block_layout",
+    "VK_KHR_get_memory_requirements2",
+    "VK_KHR_sampler_ycbcr_conversion",
+    "VK_KHR_bind_memory2",
+    "VK_KHR_maintenance3",
+];
+
+const PROMOTED_VULKAN_1_2_DEVICE_EXTENSIONS: &[&str] = &[
+    "VK_KHR_sampler_mirror_clamp_to_edge",
+    "VK_KHR_shader_float16_int8",
+    "VK_KHR_imageless_framebuffer",
+    "VK_KHR_create_renderpass2",
+    "VK_EXT_sampler_filter_minmax",
+    "VK_KHR_image_format_list",
+    "VK_EXT_descriptor_indexing",
+    "VK_EXT_shader_viewport_index_layer",
+    "VK_KHR_draw_indirect_count",
+    "VK_KHR_shader_subgroup_extended_types",
+    "VK_KHR_8bit_storage",
+    "VK_KHR_shader_atomic_int64",
+    "VK_KHR_driver_properties",
+    "VK_KHR_shader_float_controls",
+    "VK_KHR_depth_stencil_resolve",
+    "VK_KHR_timeline_semaphore",
+    "VK_KHR_vulkan_memory_model",
+    "VK_EXT_scalar_block_layout",
+    "VK_KHR_spirv_1_4",
+    "VK_KHR_separate_depth_stencil_layouts",
+    "VK_EXT_separate_stencil_usage",
+    "VK_KHR_uniform_buffer_standard_layout",
+    "VK_KHR_buffer_device_address",
+    "VK_EXT_host_query_reset",
+];
+
+const PROMOTED_VULKAN_1_3_DEVICE_EXTENSIONS: &[&str] = &[
+    "VK_KHR_dynamic_rendering",
+    "VK_EXT_texture_compression_astc_hdr",
+    "VK_EXT_inline_uniform_block",
+    "VK_EXT_pipeline_creation_feedback",
+    "VK_KHR_shader_terminate_invocation",
+    "VK_EXT_subgroup_size_control",
+    "VK_EXT_tooling_info",
+    "VK_EXT_extended_dynamic_state",
+    "VK_EXT_shader_demote_to_helper_invocation",
+    "VK_KHR_shader_integer_dot_product",
+    "VK_EXT_texel_buffer_alignment",
+    "VK_KHR_shader_non_semantic_info",
+    "VK_EXT_private_data",
+    "VK_EXT_pipeline_creation_cache_control",
+    "VK_KHR_synchronization2",
+    "VK_KHR_zero_initialize_workgroup_memory",
+    "VK_EXT_ycbcr_2plane_444_formats",
+    "VK_EXT_image_robustness",
+    "VK_KHR_copy_commands2",
+    "VK_EXT_4444_formats",
+    "VK_KHR_format_feature_flags2",
+    "VK_EXT_extended_dynamic_state2",
+    "VK_KHR_maintenance4",
+];
+
+const PROMOTED_VULKAN_1_4_DEVICE_EXTENSIONS: &[&str] = &[
+    "VK_EXT_pipeline_robustness",
+    "VK_KHR_push_descriptor",
+    "VK_KHR_global_priority",
+    "VK_KHR_dynamic_rendering_local_read",
+    "VK_EXT_host_image_copy",
+    "VK_KHR_map_memory2",
+    "VK_KHR_shader_subgroup_rotate",
+    "VK_EXT_pipeline_protected_access",
+    "VK_KHR_maintenance5",
+    "VK_KHR_vertex_attribute_divisor",
+    "VK_KHR_load_store_op_none",
+    "VK_KHR_shader_float_controls2",
+    "VK_KHR_index_type_uint8",
+    "VK_KHR_line_rasterization",
+    "VK_KHR_shader_expect_assume",
+    "VK_KHR_maintenance6",
+];
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Requirements {
@@ -508,6 +616,13 @@ impl Profile {
     }
 
     fn normalize(&mut self) {
+        self.promote_vulkan12();
+        self.promote_vulkan13();
+        self.promote_vulkan14();
+        self.promote_extensions();
+    }
+
+    fn promote_vulkan12(&mut self) {
         const VULKAN12: u32 =
             vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES.as_raw() as u32;
         macro_rules! word {
@@ -642,6 +757,129 @@ impl Profile {
         }
     }
 
+    fn promote_vulkan13(&mut self) {
+        const SPANS: [(u32, usize, usize); 13] = [
+            (1_000_004_003, 12, 1),
+            (1_000_006_600, 10, 1),
+            (1_000_013_800, 1, 2),
+            (1_000_021_500, 6, 1),
+            (1_000_022_502, 7, 2),
+            (1_000_027_600, 5, 1),
+            (1_000_028_000, 13, 1),
+            (1_000_029_500, 4, 1),
+            (1_000_029_700, 3, 1),
+            (1_000_031_407, 9, 1),
+            (1_000_032_500, 11, 1),
+            (1_000_033_500, 0, 1),
+            (1_000_041_300, 14, 1),
+        ];
+        self.promote_feature_blocks(
+            VULKAN13_FEATURES,
+            "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES",
+            vk::API_VERSION_1_3,
+            &SPANS,
+        );
+    }
+
+    fn promote_vulkan14(&mut self) {
+        const SPANS: [(u32, usize, usize); 13] = [
+            (1_000_006_801, 18, 1),
+            (1_000_038_800, 0, 1),
+            (1_000_023_200, 14, 1),
+            (1_000_027_000, 19, 1),
+            (1_000_041_600, 1, 2),
+            (1_000_046_600, 17, 1),
+            (1_000_047_000, 15, 1),
+            (1_000_019_002, 11, 2),
+            (1_000_052_800, 3, 1),
+            (1_000_026_500, 13, 1),
+            (1_000_025_900, 5, 6),
+            (1_000_054_400, 4, 1),
+            (1_000_054_500, 16, 1),
+        ];
+        self.promote_feature_blocks(
+            VULKAN14_FEATURES,
+            "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES",
+            API_VERSION_1_4,
+            &SPANS,
+        );
+    }
+
+    fn promote_feature_blocks(
+        &mut self,
+        target_type: u32,
+        target_name: &'static str,
+        min_api_version: u32,
+        spans: &[(u32, usize, usize)],
+    ) {
+        let existing = self
+            .blocks
+            .iter()
+            .position(|block| block.structure_type == target_type);
+        let mut promotions: Vec<(usize, usize, Vec<u32>)> = Vec::new();
+        let mut removals: Vec<usize> = Vec::new();
+        for (index, block) in self.blocks.iter().enumerate() {
+            if Some(index) == existing {
+                continue;
+            }
+            let Some((_, start, width)) = spans
+                .iter()
+                .find(|(kind, _, _)| *kind == block.structure_type)
+            else {
+                continue;
+            };
+            let mut values = vec![0u32; *width];
+            for (word, value) in block.values.iter().enumerate().take(*width) {
+                values[word] = *value;
+            }
+            promotions.push((*start, *width, values));
+            removals.push(index);
+        }
+        if promotions.is_empty() {
+            return;
+        }
+        let target_index = match existing {
+            Some(index) => index,
+            None if self.device_api_version >= min_api_version => {
+                self.blocks
+                    .push(FeatureBlock::of(target_type, target_name, Vec::new()));
+                self.blocks.len() - 1
+            }
+            None => return,
+        };
+        let block = &mut self.blocks[target_index];
+        for (start, width, values) in &promotions {
+            let needed = start + width;
+            block.values.resize(block.values.len().max(needed), 0);
+            for (word, value) in values.iter().enumerate() {
+                if *value != 0 {
+                    block.values[start + word] = *value;
+                }
+            }
+        }
+        for index in removals.into_iter().rev() {
+            self.blocks.remove(index);
+        }
+    }
+
+    fn promote_extensions(&mut self) {
+        for (version, extensions) in [
+            (vk::API_VERSION_1_1, PROMOTED_VULKAN_1_1_DEVICE_EXTENSIONS),
+            (vk::API_VERSION_1_2, PROMOTED_VULKAN_1_2_DEVICE_EXTENSIONS),
+            (vk::API_VERSION_1_3, PROMOTED_VULKAN_1_3_DEVICE_EXTENSIONS),
+            (API_VERSION_1_4, PROMOTED_VULKAN_1_4_DEVICE_EXTENSIONS),
+        ] {
+            if self.device_api_version >= version {
+                self.enabled_extensions
+                    .retain(|name| !extensions.contains(&name.as_str()));
+            }
+        }
+        if self.instance_api_version >= vk::API_VERSION_1_1 {
+            self.instance_extensions
+                .retain(|name| !PROMOTED_VULKAN_1_1_INSTANCE_EXTENSIONS.contains(&name.as_str()));
+        }
+    }
+
     pub fn shared(capture: &Capture) -> Result<Self, Error> {
         let mut profile = Self::of(capture, 0)?;
         let mut device_api_version = profile.device_api_version;
@@ -669,12 +907,105 @@ impl Profile {
         self.core[pipeline_statistics] = 1;
     }
 
+    fn degrade(
+        warnings: &mut Vec<String>,
+        diagnostics: &mut Vec<CapabilityDiagnostic>,
+        diagnostic: CapabilityDiagnostic,
+    ) {
+        warnings.push(diagnostic.message.clone());
+        diagnostics.push(diagnostic);
+    }
+
+    pub fn relax_extensions(
+        &mut self,
+        available: &[String],
+        warnings: &mut Vec<String>,
+        diagnostics: &mut Vec<CapabilityDiagnostic>,
+    ) {
+        let available_extension = |name: &str| available.iter().any(|candidate| candidate == name);
+        if self
+            .enabled_extensions
+            .iter()
+            .any(|name| name == PERFORMANCE_QUERY_EXTENSION)
+            && !available_extension(PERFORMANCE_QUERY_EXTENSION)
+        {
+            self.enabled_extensions
+                .retain(|name| name != PERFORMANCE_QUERY_EXTENSION);
+            self.blocks
+                .retain(|block| block.structure_type != PERFORMANCE_QUERY_FEATURES);
+            let message = "the replay device does not support VK_KHR_performance_query, so replay skips performance query pools and their commands while profile --counters still reports the captured counter results".to_owned();
+            Self::degrade(
+                warnings,
+                diagnostics,
+                CapabilityDiagnostic::degraded(
+                    GraphicsApi::Vulkan,
+                    "performance-query",
+                    PERFORMANCE_QUERY_EXTENSION,
+                    CapabilityAction::SkipQueries,
+                    message,
+                ),
+            );
+        }
+        for rule in VULKAN_CAPABILITY_RULES {
+            let feature_structure = u32::try_from(rule.feature_structure).unwrap_or(u32::MAX);
+            let needed = self
+                .enabled_extensions
+                .iter()
+                .any(|name| name == rule.extension)
+                || self
+                    .blocks
+                    .iter()
+                    .any(|block| block.structure_type == feature_structure);
+            if !needed {
+                continue;
+            }
+            let mut available_rule = available_extension(rule.extension);
+            if available_rule && rule.extension == "VK_KHR_shader_abort" {
+                available_rule = available_extension("VK_KHR_device_fault")
+                    && available_extension("VK_KHR_shader_constant_data");
+            }
+            if available_rule {
+                continue;
+            }
+            self.enabled_extensions
+                .retain(|name| name != rule.extension);
+            self.blocks
+                .retain(|block| block.structure_type != feature_structure);
+            let diagnostic = vulkan_capability_degraded(rule, rule.message);
+            Self::degrade(warnings, diagnostics, diagnostic);
+        }
+        if self
+            .enabled_extensions
+            .iter()
+            .any(|name| name == "VK_KHR_device_fault")
+            && !available_extension("VK_KHR_device_fault")
+        {
+            self.enabled_extensions
+                .retain(|name| name != "VK_KHR_device_fault");
+            self.blocks
+                .retain(|block| block.structure_type != 1_000_573_000);
+            let message = "the replay device does not support VK_KHR_device_fault, so replay drops captured device fault reporting".to_owned();
+            Self::degrade(
+                warnings,
+                diagnostics,
+                CapabilityDiagnostic::degraded(
+                    GraphicsApi::Vulkan,
+                    "device-fault",
+                    "VK_KHR_device_fault",
+                    CapabilityAction::ClearFeature,
+                    message,
+                ),
+            );
+        }
+    }
+
     pub fn relax_features(
         &mut self,
         entry: &ash::Entry,
         instance: &ash::Instance,
         physical: vk::PhysicalDevice,
         warnings: &mut Vec<String>,
+        diagnostics: &mut Vec<CapabilityDiagnostic>,
     ) -> Result<(), Error> {
         self.blocks.retain(|block| {
             block.structure_type != ASTC_HDR_FEATURES
@@ -689,24 +1020,59 @@ impl Profile {
             acceleration_structure_host_commands
         ) - HEADER_BYTES)
             / 4;
+        let compression = [
+            (bc, "textureCompressionBC", "texture-compression-bc"),
+            (etc2, "textureCompressionETC2", "texture-compression-etc2"),
+            (
+                astc,
+                "textureCompressionASTC_LDR",
+                "texture-compression-astc-ldr",
+            ),
+        ];
         if let FeatureQuery::Core = self.feature_query() {
             let supported = unsafe { instance.get_physical_device_features(physical) };
             let base = std::ptr::from_ref(&supported).cast::<u32>();
             let words = unsafe {
                 std::slice::from_raw_parts(base, size_of::<vk::PhysicalDeviceFeatures>() / 4)
             };
-            for (field, label) in [
-                (bc, "textureCompressionBC"),
-                (etc2, "textureCompressionETC2"),
-                (astc, "textureCompressionASTC_LDR"),
-            ] {
+            for (field, label, capability) in compression {
                 if self.core.get(field).copied().unwrap_or(0) != 0
                     && words.get(field).copied().unwrap_or(0) == 0
                 {
                     self.core[field] = 0;
-                    warnings.push(format!(
+                    let message = format!(
                         "the replay device does not support {label}, so replay decodes affected compressed images into uncompressed formats"
-                    ));
+                    );
+                    Self::degrade(
+                        warnings,
+                        diagnostics,
+                        CapabilityDiagnostic::degraded(
+                            GraphicsApi::Vulkan,
+                            capability,
+                            label,
+                            CapabilityAction::ClearFeature,
+                            message,
+                        ),
+                    );
+                }
+            }
+            for rule in VULKAN_CAPABILITY_RULES {
+                let feature_structure = u32::try_from(rule.feature_structure).unwrap_or(u32::MAX);
+                let needed = self
+                    .enabled_extensions
+                    .iter()
+                    .any(|name| name == rule.extension)
+                    || self
+                        .blocks
+                        .iter()
+                        .any(|block| block.structure_type == feature_structure);
+                if needed {
+                    self.enabled_extensions
+                        .retain(|name| name != rule.extension);
+                    self.blocks
+                        .retain(|block| block.structure_type != feature_structure);
+                    let diagnostic = vulkan_capability_degraded(rule, rule.message);
+                    Self::degrade(warnings, diagnostics, diagnostic);
                 }
             }
             return Ok(());
@@ -727,18 +1093,25 @@ impl Profile {
             unsafe { instance.get_physical_device_features2(physical, &mut *head) };
         }
         let supported_core = chain.values(0).to_vec();
-        for (field, label) in [
-            (bc, "textureCompressionBC"),
-            (etc2, "textureCompressionETC2"),
-            (astc, "textureCompressionASTC_LDR"),
-        ] {
+        for (field, label, capability) in compression {
             if self.core.get(field).copied().unwrap_or(0) != 0
                 && supported_core.get(field).copied().unwrap_or(0) == 0
             {
                 self.core[field] = 0;
-                warnings.push(format!(
+                let message = format!(
                     "the replay device does not support {label}, so replay decodes affected compressed images into uncompressed formats"
-                ));
+                );
+                Self::degrade(
+                    warnings,
+                    diagnostics,
+                    CapabilityDiagnostic::degraded(
+                        GraphicsApi::Vulkan,
+                        capability,
+                        label,
+                        CapabilityAction::ClearFeature,
+                        message,
+                    ),
+                );
             }
         }
         if let Some(position) = self
@@ -747,14 +1120,26 @@ impl Profile {
             .position(|block| block.structure_type == ACCELERATION_STRUCTURE_FEATURES)
         {
             let supported = chain.values(position + 1);
-            let block = &mut self.blocks[position];
-            if block.values.get(host_commands).copied().unwrap_or(0) != 0
+            if self.blocks[position]
+                .values
+                .get(host_commands)
+                .copied()
+                .unwrap_or(0)
+                != 0
                 && supported.get(host_commands).copied().unwrap_or(0) == 0
             {
-                block.values[host_commands] = 0;
-                warnings.push(
-                    "the replay device does not support acceleration structure host commands, so replay cleared that feature"
-                        .to_owned(),
+                self.blocks[position].values[host_commands] = 0;
+                let message = "the replay device does not support acceleration structure host commands, so replay cleared that feature".to_owned();
+                Self::degrade(
+                    warnings,
+                    diagnostics,
+                    CapabilityDiagnostic::degraded(
+                        GraphicsApi::Vulkan,
+                        "acceleration-structure-host-commands",
+                        "accelerationStructureHostCommands",
+                        CapabilityAction::ClearFeature,
+                        message,
+                    ),
                 );
             }
         }
@@ -765,21 +1150,36 @@ impl Profile {
             .position(|block| block.structure_type == PERFORMANCE_QUERY_FEATURES)
         {
             let supported = chain.values(position + 1).to_vec();
-            let block = &mut self.blocks[position];
             for (field, label) in [
                 (0, "performanceCounterQueryPools"),
                 (1, "performanceCounterMultipleQueryPools"),
             ] {
-                if block.values.get(field).copied().unwrap_or(0) != 0
+                if self.blocks[position]
+                    .values
+                    .get(field)
+                    .copied()
+                    .unwrap_or(0)
+                    != 0
                     && supported.get(field).copied().unwrap_or(0) == 0
                 {
-                    block.values[field] = 0;
+                    self.blocks[position].values[field] = 0;
                     if field == 0 {
                         clear_performance_query = true;
                     }
-                    warnings.push(format!(
+                    let message = format!(
                         "the replay device does not support {label}, so replay cleared that feature and cannot recreate some performance query pools"
-                    ));
+                    );
+                    Self::degrade(
+                        warnings,
+                        diagnostics,
+                        CapabilityDiagnostic::degraded(
+                            GraphicsApi::Vulkan,
+                            "performance-query",
+                            label,
+                            CapabilityAction::SkipQueries,
+                            message,
+                        ),
+                    );
                 }
             }
         }
@@ -789,29 +1189,71 @@ impl Profile {
             self.blocks
                 .retain(|block| block.structure_type != PERFORMANCE_QUERY_FEATURES);
         }
+        let mut optional_states: Vec<(
+            &'static lampas_model::capability::VulkanCapabilityRule,
+            bool,
+            bool,
+        )> = Vec::new();
+        for rule in VULKAN_CAPABILITY_RULES {
+            let feature_structure = u32::try_from(rule.feature_structure).unwrap_or(u32::MAX);
+            let Some(position) = self
+                .blocks
+                .iter()
+                .position(|block| block.structure_type == feature_structure)
+            else {
+                continue;
+            };
+            let captured = self.blocks[position].values.first().copied().unwrap_or(0) != 0;
+            if !captured {
+                continue;
+            }
+            let supported = chain.values(position + 1).first().copied().unwrap_or(0) != 0;
+            optional_states.push((rule, supported, false));
+        }
+        let mut rule_available: std::collections::BTreeMap<&'static str, bool> =
+            std::collections::BTreeMap::new();
+        for (rule, supported, dependent) in &mut optional_states {
+            *dependent = rule.extension == "VK_KHR_shader_abort";
+            if *dependent {
+                continue;
+            }
+            let available = *supported;
+            rule_available.insert(rule.extension, available);
+        }
+        for (rule, supported, dependent) in &optional_states {
+            if !*dependent {
+                continue;
+            }
+            let dependencies_ok = self
+                .enabled_extensions
+                .iter()
+                .any(|name| name == "VK_KHR_device_fault")
+                && self
+                    .enabled_extensions
+                    .iter()
+                    .any(|name| name == "VK_KHR_shader_constant_data")
+                && rule_available
+                    .get("VK_KHR_shader_constant_data")
+                    .copied()
+                    .unwrap_or(true);
+            let available = *supported && dependencies_ok;
+            rule_available.insert(rule.extension, available);
+        }
+        for (rule, _, _) in &optional_states {
+            let available = rule_available.get(rule.extension).copied().unwrap_or(false);
+            if available {
+                continue;
+            }
+            let feature_structure = u32::try_from(rule.feature_structure).unwrap_or(u32::MAX);
+            self.enabled_extensions
+                .retain(|name| name != rule.extension);
+            self.blocks
+                .retain(|block| block.structure_type != feature_structure);
+            let diagnostic = vulkan_capability_degraded(rule, rule.message);
+            Self::degrade(warnings, diagnostics, diagnostic);
+        }
         Ok(())
     }
-
-    pub fn relax_extensions(&mut self, available: &[String], warnings: &mut Vec<String>) {
-        if self
-            .enabled_extensions
-            .iter()
-            .any(|name| name == PERFORMANCE_QUERY_EXTENSION)
-            && !available
-                .iter()
-                .any(|name| name == PERFORMANCE_QUERY_EXTENSION)
-        {
-            self.enabled_extensions
-                .retain(|name| name != PERFORMANCE_QUERY_EXTENSION);
-            self.blocks
-                .retain(|block| block.structure_type != PERFORMANCE_QUERY_FEATURES);
-            warnings.push(
-                "the replay device does not support VK_KHR_performance_query, so replay skips performance query pools and their commands while profile --counters still reports the captured counter results"
-                    .to_owned(),
-            );
-        }
-    }
-
     pub fn performance_query_enabled(&self) -> bool {
         self.enabled_extensions
             .iter()
@@ -948,6 +1390,10 @@ impl Profile {
             self.enabled_extensions
                 .push("VK_KHR_timeline_semaphore".to_owned());
         }
+    }
+
+    pub fn enabled_extensions(&self) -> &[String] {
+        &self.enabled_extensions
     }
 
     pub fn instance_api_version(&self) -> u32 {
@@ -1229,7 +1675,12 @@ mod tests {
         let mut profile = performance_query_profile(vec![1, 0]);
         assert!(profile.performance_query_enabled());
         let mut warnings = Vec::new();
-        profile.relax_extensions(&["VK_KHR_swapchain".to_owned()], &mut warnings);
+        let mut diagnostics = Vec::new();
+        profile.relax_extensions(
+            &["VK_KHR_swapchain".to_owned()],
+            &mut warnings,
+            &mut diagnostics,
+        );
         assert!(!profile.performance_query_enabled());
         assert!(profile.enabled_extensions.is_empty());
         assert!(profile.blocks.is_empty());
@@ -1238,18 +1689,142 @@ mod tests {
                 .iter()
                 .any(|warning| warning.contains("VK_KHR_performance_query"))
         );
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].capability, "performance-query");
+        assert_eq!(
+            diagnostics[0].action,
+            lampas_model::capability::CapabilityAction::SkipQueries
+        );
         assert!(!performance_query_profile(vec![0, 1]).performance_query_enabled());
         let mut profile = performance_query_profile(vec![1, 1]);
         let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
         profile.relax_extensions(
             &[
                 PERFORMANCE_QUERY_EXTENSION.to_owned(),
                 "VK_KHR_swapchain".to_owned(),
             ],
             &mut warnings,
+            &mut diagnostics,
         );
         assert!(profile.performance_query_enabled());
         assert!(warnings.is_empty());
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn promoted_extensions_fold_into_vulkan13_and_vulkan14_feature_blocks() {
+        let mut profile = Profile {
+            instance_api_version: API_VERSION_1_4,
+            device_api_version: API_VERSION_1_4,
+            device_flags: 0,
+            enabled_extensions: [
+                "VK_KHR_dynamic_rendering",
+                "VK_KHR_synchronization2",
+                "VK_KHR_maintenance4",
+                "VK_KHR_maintenance5",
+                "VK_KHR_maintenance6",
+                "VK_EXT_host_image_copy",
+                "VK_KHR_push_descriptor",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            instance_extensions: vec!["VK_KHR_get_physical_device_properties2".to_owned()],
+            core: vec![0; CORE_WORDS],
+            blocks: vec![
+                FeatureBlock::of(1_000_004_003, "dynamic rendering", vec![1]),
+                FeatureBlock::of(1_000_031_407, "synchronization2", vec![1]),
+                FeatureBlock::of(1_000_041_300, "maintenance4", vec![1]),
+                FeatureBlock::of(1_000_047_000, "maintenance5", vec![1]),
+                FeatureBlock::of(1_000_054_500, "maintenance6", vec![1]),
+                FeatureBlock::of(1_000_027_000, "host image copy", vec![1]),
+            ],
+            queues: Vec::new(),
+            reserved_external_compute_queues: None,
+        };
+        profile.normalize();
+        assert!(profile.enabled_extensions.is_empty());
+        assert!(profile.instance_extensions.is_empty());
+        let vulkan13 = profile
+            .blocks
+            .iter()
+            .find(|block| block.structure_type == VULKAN13_FEATURES)
+            .unwrap();
+        assert_eq!(vulkan13.values.get(12).copied(), Some(1));
+        assert_eq!(vulkan13.values.get(9).copied(), Some(1));
+        assert_eq!(vulkan13.values.get(14).copied(), Some(1));
+        let vulkan14 = profile
+            .blocks
+            .iter()
+            .find(|block| block.structure_type == VULKAN14_FEATURES)
+            .unwrap();
+        assert_eq!(vulkan14.values.get(15).copied(), Some(1));
+        assert_eq!(vulkan14.values.get(16).copied(), Some(1));
+        assert_eq!(vulkan14.values.get(19).copied(), Some(1));
+        assert_eq!(profile.blocks.len(), 2);
+    }
+
+    #[test]
+    fn promoted_extensions_stay_required_below_their_core_version() {
+        let mut profile = Profile {
+            instance_api_version: vk::API_VERSION_1_2,
+            device_api_version: vk::API_VERSION_1_2,
+            device_flags: 0,
+            enabled_extensions: vec!["VK_KHR_dynamic_rendering".to_owned()],
+            instance_extensions: Vec::new(),
+            core: vec![0; CORE_WORDS],
+            blocks: vec![FeatureBlock::of(
+                1_000_004_003,
+                "dynamic rendering",
+                vec![1],
+            )],
+            queues: Vec::new(),
+            reserved_external_compute_queues: None,
+        };
+        profile.normalize();
+        assert_eq!(profile.enabled_extensions, ["VK_KHR_dynamic_rendering"]);
+        assert_eq!(profile.blocks.len(), 1);
+        assert_eq!(profile.blocks[0].structure_type, 1_000_004_003);
+    }
+
+    #[test]
+    fn missing_degradable_extensions_emit_structured_diagnostics() {
+        for rule in VULKAN_CAPABILITY_RULES {
+            let mut profile = Profile {
+                instance_api_version: vk::API_VERSION_1_3,
+                device_api_version: vk::API_VERSION_1_3,
+                device_flags: 0,
+                enabled_extensions: vec![rule.extension.to_owned()],
+                instance_extensions: Vec::new(),
+                core: vec![0; CORE_WORDS],
+                blocks: vec![FeatureBlock::of(
+                    rule.feature_structure as u32,
+                    rule.extension,
+                    vec![1],
+                )],
+                queues: Vec::new(),
+                reserved_external_compute_queues: None,
+            };
+            let mut warnings = Vec::new();
+            let mut diagnostics = Vec::new();
+            profile.relax_extensions(
+                &["VK_KHR_swapchain".to_owned()],
+                &mut warnings,
+                &mut diagnostics,
+            );
+            assert!(profile.enabled_extensions.is_empty());
+            assert!(profile.blocks.is_empty());
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].capability, rule.capability);
+            assert_eq!(diagnostics[0].subject, rule.extension);
+            assert_eq!(diagnostics[0].action, rule.action);
+            assert_eq!(
+                diagnostics[0].severity,
+                lampas_model::capability::CapabilitySeverity::Warning
+            );
+            assert_eq!(warnings, vec![diagnostics[0].message.clone()]);
+        }
     }
 
     #[test]

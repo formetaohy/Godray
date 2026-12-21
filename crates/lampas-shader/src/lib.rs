@@ -14,6 +14,7 @@ pub mod gsout;
 mod heap;
 pub mod interface;
 pub mod layout;
+pub mod lower;
 pub mod meshout;
 pub mod message;
 pub mod metallib;

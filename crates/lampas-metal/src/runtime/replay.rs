@@ -5,8 +5,9 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use lampas_core::ObjectId;
+use lampas_core::{GraphicsApi, ObjectId};
 use lampas_model::ContentStage;
+use lampas_model::capability::{CapabilityAction, CapabilityDiagnostic, CapabilityNegotiation};
 use lampas_model::metal as md;
 use lampas_shader::access_trace::{
     HEADER_BYTES as ACCESS_HEADER_BYTES, RECORD_BYTES as ACCESS_RECORD_BYTES,
@@ -1041,11 +1042,26 @@ fn create_sample_buffer(
         })
 }
 
+fn degrade_profile_counter(
+    negotiation: &mut CapabilityNegotiation,
+    subject: &'static str,
+    message: impl Into<String>,
+) {
+    negotiation.degrade(
+        GraphicsApi::Metal,
+        "profile-counters",
+        subject,
+        CapabilityAction::ClearFeature,
+        false,
+        message,
+    );
+}
+
 fn plan_profiler(
     device: &ProtocolObject<dyn MTLDevice>,
     commands: &[md::Command],
     counters: bool,
-    diagnostics: &mut Vec<String>,
+    negotiation: &mut CapabilityNegotiation,
 ) -> Result<Option<MetalProfiler>, file::Error> {
     let mut writes = BTreeMap::new();
     let mut slots = Vec::new();
@@ -1143,8 +1159,10 @@ fn plan_profiler(
     }
     if !boundaries.supported(device) {
         if counters {
-            diagnostics.push(
-                "Metal profile counters require counter sampling at the frame's encoder boundaries, which this device does not support".to_owned(),
+            degrade_profile_counter(
+                negotiation,
+                "encoder-boundary-counter-sampling",
+                "Metal profile counters require counter sampling at the frame's encoder boundaries, which this device does not support",
             );
         }
         return Ok(None);
@@ -1152,8 +1170,10 @@ fn plan_profiler(
     let timestamp_name = unsafe { objc2_metal::MTLCommonCounterSetTimestamp };
     let Some(timestamp_set) = counter_set(device, timestamp_name) else {
         if counters {
-            diagnostics.push(
-                "Metal profile counters require the timestamp counter set, which this device does not expose".to_owned(),
+            degrade_profile_counter(
+                negotiation,
+                "timestamp-counter-set",
+                "Metal profile counters require the timestamp counter set, which this device does not expose",
             );
         }
         return Ok(None);
@@ -1166,16 +1186,22 @@ fn plan_profiler(
                 match create_sample_buffer(device, &set, "lampas-profile-counters", next) {
                     Ok(buffer) => Some(buffer),
                     Err(error) => {
-                        diagnostics.push(format!(
-                            "Metal profile statistic counter sampling is unavailable: {error}"
-                        ));
+                        degrade_profile_counter(
+                            negotiation,
+                            "statistic-counter-set",
+                            format!(
+                                "Metal profile statistic counter sampling is unavailable: {error}"
+                            ),
+                        );
                         None
                     }
                 }
             }
             None => {
-                diagnostics.push(
-                    "Metal profile counters require the statistic counter set, which this device does not expose".to_owned(),
+                degrade_profile_counter(
+                    negotiation,
+                    "statistic-counter-set",
+                    "Metal profile counters require the statistic counter set, which this device does not expose",
                 );
                 None
             }
@@ -1190,16 +1216,22 @@ fn plan_profiler(
                 match create_sample_buffer(device, &set, "lampas-profile-stage-utilization", next) {
                     Ok(buffer) => Some(buffer),
                     Err(error) => {
-                        diagnostics.push(format!(
-                        "Metal profile stage utilization counter sampling is unavailable: {error}"
-                    ));
+                        degrade_profile_counter(
+                            negotiation,
+                            "stage-utilization-counter-set",
+                            format!(
+                                "Metal profile stage utilization counter sampling is unavailable: {error}"
+                            ),
+                        );
                         None
                     }
                 }
             }
             None => {
-                diagnostics.push(
-                    "Metal profile counters require the stage utilization counter set, which this device does not expose".to_owned(),
+                degrade_profile_counter(
+                    negotiation,
+                    "stage-utilization-counter-set",
+                    "Metal profile counters require the stage utilization counter set, which this device does not expose",
                 );
                 None
             }
@@ -12006,6 +12038,45 @@ pub fn event_content(
     replay.read_resource(capture, resource).map_err(metal)
 }
 
+fn negotiate_replay_capabilities(
+    device: &ProtocolObject<dyn MTLDevice>,
+    capture: &file::Capture,
+    commands: &[md::Command],
+) -> Result<Vec<CapabilityDiagnostic>, file::Error> {
+    let mut negotiation = CapabilityNegotiation::new();
+    let uses_raytracing = commands.iter().any(|command| {
+        matches!(
+            command,
+            md::Command::BeginAccelerationStructure
+                | md::Command::BuildAccelerationStructure { .. }
+                | md::Command::RefitAccelerationStructure { .. }
+                | md::Command::CopyAccelerationStructure { .. }
+                | md::Command::CopyAndCompactAccelerationStructure { .. }
+                | md::Command::WriteCompactedAccelerationStructureSize { .. }
+                | md::Command::SetRenderAccelerationStructure { .. }
+                | md::Command::SetComputeAccelerationStructure { .. }
+        )
+    }) || capture.resources.values().any(|resource| {
+        matches!(
+            &resource.resource.kind,
+            md::ResourceKind::AccelerationStructure(_)
+        )
+    });
+    if uses_raytracing {
+        negotiation.require(
+            GraphicsApi::Metal,
+            "raytracing",
+            "MTLDevice.supportsRaytracing",
+            CapabilityAction::ClearFeature,
+            device.supportsRaytracing(),
+            "replay device does not support Metal raytracing required by the captured frame",
+        );
+    }
+    if let Some(message) = negotiation.failure().map(str::to_owned) {
+        return Err(metal(message));
+    }
+    Ok(negotiation.into_diagnostics())
+}
 pub fn replay(
     capture: &file::Capture,
     frame: u32,
@@ -12045,12 +12116,15 @@ pub fn replay(
                 proven: false,
                 validation: Some(report.clone()),
                 warnings: capture.warnings.clone(),
+                capabilities: Vec::new(),
             },
             image: None,
             target: options.target.or_else(|| capture.presented_image(frame)),
         });
     }
     let replay = Replay::create_with_state(capture, frame, &options.state)?;
+    let capabilities =
+        negotiate_replay_capabilities(&replay.device, capture, &frame_data.commands)?;
     replay.upload(capture, frame)?;
     replay.apply_indirect_commands(capture, frame)?;
     replay.execute(capture, frame, &frame_data.commands, options.boundary)?;
@@ -12066,6 +12140,7 @@ pub fn replay(
         proven: false,
         validation: None,
         warnings: capture.warnings.clone(),
+        capabilities: Vec::new(),
     };
     if options.compare && options.boundary.is_none() {
         for resource in capture.content_end_resources(frame) {
@@ -12160,6 +12235,7 @@ pub fn replay(
         comparison.identical = comparison.proven && comparison.differing == 0;
     }
     comparison.validation = validation;
+    comparison.capabilities = capabilities;
     let image_target = options.target.or_else(|| capture.presented_image(frame));
     let image = match image_target {
         Some(id) => replay.read_image(capture, id).map_err(metal)?,
@@ -12533,6 +12609,7 @@ pub fn profile(
             validation: validation.clone(),
             samples: None,
             diagnostics: Vec::new(),
+            capabilities: Vec::new(),
         });
     }
     let total = Instant::now();
@@ -12545,12 +12622,12 @@ pub fn profile(
     let phase = Instant::now();
     replay.apply_indirect_commands(capture, frame)?;
     let indirect_nanos = phase.elapsed().as_nanos() as u64;
-    let mut diagnostics = Vec::new();
+    let mut negotiation = CapabilityNegotiation::new();
     let profiler = plan_profiler(
         &replay.device,
         &frame_data.commands,
         counters,
-        &mut diagnostics,
+        &mut negotiation,
     )?;
     let calibration = profiler
         .as_ref()
@@ -12570,6 +12647,12 @@ pub fn profile(
     };
     let replay_nanos = phase.elapsed().as_nanos() as u64;
     let total_nanos = total.elapsed().as_nanos() as u64;
+    let diagnostics = negotiation
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| diagnostic.message.clone())
+        .collect();
+    let capabilities = negotiation.into_diagnostics();
     Ok(Profile {
         frame,
         phases: vec![
@@ -12597,5 +12680,6 @@ pub fn profile(
         validation,
         samples,
         diagnostics,
+        capabilities,
     })
 }

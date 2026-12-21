@@ -33,6 +33,7 @@ pub fn append_records(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut source = RawFile::open(path)?;
     let api = source.api;
+    let version = source.version();
     let directory = source.directory.clone();
     let kinds: Vec<SectionKind> = directory.entries().iter().map(|entry| entry.kind).collect();
     if !kinds.contains(&section) {
@@ -64,7 +65,7 @@ pub fn append_records(
         .iter()
         .map(|(kind, spool)| Section { kind: *kind, spool })
         .collect();
-    let writer = LiveWriter::new(&target, api, &kinds, None, None);
+    let writer = LiveWriter::new_with_version(&target, api, &kinds, None, None, version);
     let outcome = writer
         .finish(&sections)
         .and_then(|_| replace_file(&target, path));

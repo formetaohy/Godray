@@ -33,9 +33,9 @@ pub use geometry::{
 pub use image::{ImageChannelDifferenceView, ImageDifferenceView};
 pub use profile::{GpuProfileView, ProfilePhaseView, ProfileSpanView, ProfileView};
 pub use replay::{
-    ReplayCompareState, ReplayCompareView, ReplayCoverageView, ReplayDifferenceView,
-    ReplayFirstDifferenceView, ReplayImageDifferenceView, ReplayImageView, ReplayQueryView,
-    ReplayView,
+    ReplayCapabilityView, ReplayCompareState, ReplayCompareView, ReplayCoverageView,
+    ReplayDifferenceView, ReplayFirstDifferenceView, ReplayImageDifferenceView, ReplayImageView,
+    ReplayQueryView, ReplayView,
 };
 pub use shader::{
     BindingReflectionView, EntryReflectionView, HeapBindingReflectionView, LayoutEntryView,

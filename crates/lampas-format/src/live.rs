@@ -10,7 +10,7 @@ use xxhash_rust::xxh3::Xxh3;
 use crate::chunk::{END_PAYLOAD_LEN, MAX_CHUNK_BYTES, ids};
 use crate::error::Error;
 use crate::header::DigestScheme;
-use crate::header::{HEADER_LEN, Header};
+use crate::header::{FormatVersion, Header};
 use crate::policy::Category;
 use crate::section::{SectionDirectory, SectionEntry, SectionKind};
 use crate::spool::{ChunkSpool, DEDUP_KEY_BYTES, DedupBlock, Encoded, chunk_header};
@@ -32,6 +32,7 @@ struct Core {
     destination: PathBuf,
     temporary: PathBuf,
     api: GraphicsApi,
+    version: FormatVersion,
     kinds: Vec<SectionKind>,
     content_kind: Option<SectionKind>,
     limits: Option<Limits>,
@@ -64,7 +65,26 @@ impl LiveWriter {
         content_kind: Option<SectionKind>,
         budget: Option<u64>,
     ) -> Self {
-        Self::with_limits(destination, api, kinds, content_kind, None, budget)
+        Self::build(
+            destination,
+            api,
+            kinds,
+            content_kind,
+            None,
+            budget,
+            FormatVersion::Current,
+        )
+    }
+
+    pub fn new_with_version(
+        destination: &Path,
+        api: GraphicsApi,
+        kinds: &[SectionKind],
+        content_kind: Option<SectionKind>,
+        budget: Option<u64>,
+        version: FormatVersion,
+    ) -> Self {
+        Self::build(destination, api, kinds, content_kind, None, budget, version)
     }
 
     pub(crate) fn with_limits(
@@ -75,17 +95,38 @@ impl LiveWriter {
         limits: Option<Limits>,
         budget: Option<u64>,
     ) -> Self {
+        Self::build(
+            destination,
+            api,
+            kinds,
+            content_kind,
+            limits,
+            budget,
+            FormatVersion::Current,
+        )
+    }
+
+    fn build(
+        destination: &Path,
+        api: GraphicsApi,
+        kinds: &[SectionKind],
+        content_kind: Option<SectionKind>,
+        limits: Option<Limits>,
+        budget: Option<u64>,
+        version: FormatVersion,
+    ) -> Self {
         Self {
             core: Arc::new(Mutex::new(Core {
                 destination: destination.to_owned(),
                 temporary: temporary_path(destination),
                 api,
+                version,
                 kinds: kinds.to_vec(),
                 content_kind,
                 limits,
                 budget,
                 sink: None,
-                position: HEADER_LEN as u64,
+                position: version.header_len() as u64,
                 directory_len: SectionDirectory::encoded_len(kinds.len()),
                 entries: BTreeMap::new(),
                 section_digests: BTreeMap::new(),
@@ -288,12 +329,13 @@ impl Core {
             .create_new(true)
             .open(&self.temporary)?;
         let mut sink = Sink::new(file, limits);
-        let header = Header {
-            api: self.api,
-            digest: DigestScheme::Sections,
-            directory_len: u32::try_from(self.directory_len)
+        let header = Header::new(
+            self.version,
+            self.api,
+            DigestScheme::Sections,
+            u32::try_from(self.directory_len)
                 .expect("lampas section directory fits the capture format"),
-        };
+        );
         if let Err(error) = sink.write_all(&header.encode()) {
             self.failed = true;
             return Err(error.into());
@@ -304,7 +346,7 @@ impl Core {
             self.failed = true;
             return Err(error.into());
         }
-        self.position = HEADER_LEN as u64 + record.len() as u64;
+        self.position = self.version.header_len() as u64 + record.len() as u64;
         self.stats = StreamStats {
             chunks: 1,
             raw_bytes: self.directory_len as u64,
@@ -547,8 +589,9 @@ impl Core {
                 .ok_or(Error::SectionMissing(kind.name()))?;
             entries.push(entry);
         }
+        let header_len = self.version.header_len();
         let directory = SectionDirectory::new(entries)?;
-        let start = HEADER_LEN as u64 + (CHUNK_HEADER_LEN + self.directory_len) as u64;
+        let start = header_len as u64 + (CHUNK_HEADER_LEN + self.directory_len) as u64;
         directory.require_layout(start)?;
         let payload = {
             let mut writer = lampas_core::binary::Writer::new();
@@ -559,7 +602,7 @@ impl Core {
             return Err(Error::SectionOrder("directory"));
         }
         let sink = self.sink.as_mut().expect("lampas live writer stays open");
-        if let Err(error) = sink.seek(HEADER_LEN as u64 + 16) {
+        if let Err(error) = sink.seek(header_len as u64 + 16) {
             self.failed = true;
             return Err(error.into());
         }
@@ -568,7 +611,7 @@ impl Core {
             self.failed = true;
             return Err(error.into());
         }
-        if let Err(error) = sink.seek((HEADER_LEN + CHUNK_HEADER_LEN) as u64) {
+        if let Err(error) = sink.seek((header_len + CHUNK_HEADER_LEN) as u64) {
             self.failed = true;
             return Err(error.into());
         }
@@ -584,13 +627,14 @@ impl Core {
             self.failed = true;
             return Err(error.into());
         }
-        let header = Header {
-            api: self.api,
-            digest: DigestScheme::Sections,
-            directory_len: u32::try_from(self.directory_len)
+        let header = Header::new(
+            self.version,
+            self.api,
+            DigestScheme::Sections,
+            u32::try_from(self.directory_len)
                 .expect("lampas section directory fits the capture format"),
-        };
-        let mut prefix = header.encode().to_vec();
+        );
+        let mut prefix = header.encode();
         prefix.extend_from_slice(&chunk_record(ids::SECTION_DIRECTORY, &payload));
         let mut digests = Vec::with_capacity(directory.entries().len());
         for entry in directory.entries() {

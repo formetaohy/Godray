@@ -1,5 +1,6 @@
 pub mod acceleration;
 pub mod access;
+pub mod capability;
 pub mod constants;
 pub mod diagnostics;
 pub mod fault;
@@ -16,6 +17,7 @@ pub mod timing;
 pub mod view;
 
 pub use acceleration::{acceleration_json, acceleration_text};
+pub use capability::capability_risks;
 pub use constants::{
     constants_report, constants_report_with_dynamic, constants_text, constants_text_with_dynamic,
 };

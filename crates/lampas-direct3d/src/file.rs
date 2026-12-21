@@ -518,6 +518,7 @@ impl Capture {
             warnings: Vec::new(),
             stats: CaptureStats {
                 api,
+                version: lampas_format::FormatVersion::Current,
                 chunks: 0,
                 stream: lampas_format::StreamStats::default(),
             },
@@ -3788,6 +3789,7 @@ pub fn summary(capture: &Capture) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "capture {}\n", capture.path.display());
     let _ = writeln!(out, "graphics {}\n", GraphicsApi::Direct3D12);
+    let _ = writeln!(out, "formatVersion {}\n", capture.stats.version.code());
     if let Some(info) = &capture.info {
         let _ = writeln!(out, "executable {}\n", info.executable);
         let _ = writeln!(out, "featureLevel 0x{:x}\n", info.feature_level);
@@ -3930,6 +3932,7 @@ pub fn validate_text(capture: &Capture) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "valid {}\n", capture.path.display());
     let _ = writeln!(out, "api {}\n", GraphicsApi::Direct3D12);
+    let _ = writeln!(out, "formatVersion {}\n", capture.stats.version.code());
     let _ = writeln!(out, "chunks {}\n", capture.chunks);
     let _ = writeln!(
         out,

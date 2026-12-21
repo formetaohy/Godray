@@ -6,6 +6,7 @@ use lampas_core::GraphicsApi;
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::error::Error;
+use crate::header::Header;
 use crate::policy::Category;
 use crate::reader::{
     RawHeader, decode_payload, parse_raw_header, read_directory_checked, read_file_header,
@@ -54,13 +55,14 @@ pub struct RawFile {
     pub api: GraphicsApi,
     pub directory: SectionDirectory,
     pub file_len: u64,
+    header: Header,
 }
 
 impl RawFile {
     pub fn open(path: &Path) -> Result<Self, Error> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
-        let header = read_file_header(&mut reader, None)?;
+        let (header, _) = read_file_header(&mut reader, None)?;
         let api = header.api;
         let mut hasher = Xxh3::new();
         let (directory, _, file_len) =
@@ -70,7 +72,16 @@ impl RawFile {
             api,
             directory,
             file_len,
+            header,
         })
+    }
+
+    pub fn header(&self) -> Header {
+        self.header
+    }
+
+    pub fn version(&self) -> crate::header::FormatVersion {
+        self.header.version
     }
 
     pub fn scan(&mut self, section: SectionEntry) -> Result<Vec<RawChunk>, Error> {

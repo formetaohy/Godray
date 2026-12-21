@@ -20,7 +20,7 @@ use lampas_model::vulkan::indirect::{
 use lampas_model::vulkan::layout::{ALL_ASPECTS, aspect_mask, single_aspect_layout};
 use lampas_model::vulkan::{
     Command, Content, ContentSnapshot, ImageViewAddress, ImageViewHandleKey, LayoutTransition,
-    Object, SubresourceLayouts, SubresourceRange,
+    Object, SHADER_CODE_TYPE_SPIRV, SubresourceLayouts, SubresourceRange,
 };
 
 use crate::context::{
@@ -1015,7 +1015,7 @@ impl Scene {
                     scene.create_buffer_view(context, entry.id, view)?;
                 }
                 Object::ImageView(view) => {
-                    scene.create_view(context, entry.id, view)?;
+                    scene.create_view(context, entry.id, view, warnings)?;
                 }
                 Object::TensorView(view) => {
                     scene.create_tensor_view(context, entry.id, view)?;
@@ -4310,6 +4310,7 @@ impl Scene {
         context: &Context,
         id: ObjectId,
         view: &lampas_model::vulkan::ImageView,
+        warnings: &mut Vec<String>,
     ) -> Result<(), Error> {
         let image = *self
             .images
@@ -4322,10 +4323,23 @@ impl Scene {
         } else {
             view.aspects
         });
+        let requested_levels = view.level_count.max(1);
+        let level_count = if view.ycbcr_conversion.is_some()
+            && requested_levels > 1
+            && !context.has_extension("VK_NV_ycbcr_image_mipmaps")
+        {
+            warnings.push(format!(
+                "image view #{id} uses a multi-level YCbCr conversion, but the replay device does not support VK_NV_ycbcr_image_mipmaps, so replay recreates it with levelCount 1 instead of {requested_levels}",
+                id = id.raw()
+            ));
+            1
+        } else {
+            requested_levels
+        };
         let range = vk::ImageSubresourceRange::default()
             .aspect_mask(aspects)
             .base_mip_level(view.base_mip_level)
-            .level_count(view.level_count.max(1))
+            .level_count(level_count)
             .base_array_layer(view.base_array_layer)
             .layer_count(view.layer_count.max(1));
         let components = vk::ComponentMapping {
@@ -4390,7 +4404,7 @@ impl Scene {
             SubresourceRange {
                 aspect: aspects.as_raw(),
                 base_mip_level: view.base_mip_level,
-                level_count: view.level_count.max(1),
+                level_count,
                 base_array_layer: view.base_array_layer,
                 layer_count: view.layer_count.max(1),
             },
@@ -4508,7 +4522,10 @@ impl Scene {
         if shader.code.is_empty() {
             return Err(Error::MissingShaderCode(id));
         }
-        let info = vk::ShaderModuleCreateInfo::default().code(&shader.code);
+        let subject = format!("shader #{}", id.raw());
+        let lowered = crate::lower::lower_words(context, &shader.code, &subject)?;
+        let code = lowered.as_deref().unwrap_or(&shader.code);
+        let info = vk::ShaderModuleCreateInfo::default().code(code);
         let handle = check("vkCreateShaderModule", unsafe {
             context.device.create_shader_module(&info, None)
         })?;
@@ -4572,6 +4589,14 @@ impl Scene {
             }
             lampas_model::vulkan::QueryKind::Timestamp => vk::QueryType::TIMESTAMP,
             lampas_model::vulkan::QueryKind::TimeElapsed => {
+                if !context.has_extension("VK_QCOM_elapsed_timer_query") {
+                    warnings.push(format!(
+                        "query pool #{id} holds elapsed timer queries, but the replay device does not support VK_QCOM_elapsed_timer_query, so replay skips its queries",
+                        id = id.raw()
+                    ));
+                    self.query_pools.insert(id, None);
+                    return Ok(());
+                }
                 vk::QueryType::from_raw(lampas_model::vulkan::QUERY_TYPE_TIME_ELAPSED_QCOM as i32)
             }
             lampas_model::vulkan::QueryKind::TransformFeedback => {
@@ -4868,16 +4893,31 @@ impl Scene {
                 }
             })
             .collect();
+        let lowered_codes: Vec<Option<Vec<u8>>> = entries
+            .iter()
+            .map(|(id, shader)| {
+                if shader.code_type != SHADER_CODE_TYPE_SPIRV {
+                    Ok(None)
+                } else {
+                    crate::lower::lower_bytes(
+                        context,
+                        &shader.code,
+                        &format!("shader object #{}", id.raw()),
+                    )
+                }
+            })
+            .collect::<Result<_, Error>>()?;
         let infos: Vec<vk::ShaderCreateInfoEXT<'_>> = entries
             .iter()
             .enumerate()
             .map(|(index, (_, shader))| {
+                let code = lowered_codes[index].as_deref().unwrap_or(&shader.code);
                 let mut info = vk::ShaderCreateInfoEXT::default()
                     .flags(vk::ShaderCreateFlagsEXT::from_raw(shader.flags))
                     .stage(vk::ShaderStageFlags::from_raw(shader.stage))
                     .next_stage(vk::ShaderStageFlags::from_raw(shader.next_stage))
                     .code_type(vk::ShaderCodeTypeEXT::from_raw(shader.code_type as i32))
-                    .code(&shader.code)
+                    .code(code)
                     .name(&entry_points[index])
                     .set_layouts(&set_layouts[index])
                     .push_constant_ranges(&push_constants[index])

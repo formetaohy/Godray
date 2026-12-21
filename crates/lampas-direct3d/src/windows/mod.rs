@@ -76,6 +76,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use lampas_core::ObjectId;
+#[cfg(not(windows))]
+use lampas_model::capability::CapabilityDiagnostic;
 
 #[cfg(windows)]
 pub(super) const CAPTURE_API_DIRECT3D12: u8 = 1;
@@ -225,6 +227,7 @@ pub struct Comparison {
     pub proven: bool,
     pub validation: Option<ValidationReport>,
     pub warnings: Vec<String>,
+    pub capabilities: Vec<CapabilityDiagnostic>,
 }
 
 #[cfg(not(windows))]

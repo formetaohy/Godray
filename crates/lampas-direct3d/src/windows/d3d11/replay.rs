@@ -3,7 +3,8 @@ use std::ffi::{CString, c_void};
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
 
-use lampas_core::ObjectId;
+use lampas_core::{GraphicsApi, ObjectId};
+use lampas_model::capability::{CapabilityAction, CapabilityDiagnostic};
 use lampas_model::direct3d11 as md;
 use lampas_model::profile::{ProfileKind, ProfileSample, pipeline_statistics};
 use windows::Win32::Foundation::{HANDLE, HMODULE, RECT};
@@ -61,6 +62,7 @@ fn replay_resource_desc(
     standard_swizzle: bool,
     has_device3: bool,
     warnings: &mut Vec<String>,
+    capabilities: &mut Vec<CapabilityDiagnostic>,
 ) -> md::ResourceDesc {
     let mut desc = desc.clone();
     match &mut desc.kind {
@@ -78,11 +80,25 @@ fn replay_resource_desc(
             if needs_typeless && let Some(typeless) = family {
                 texture.format = typeless;
             }
-            downgrade_texture_layout(id, texture, standard_swizzle, has_device3, warnings);
+            downgrade_texture_layout(
+                id,
+                texture,
+                standard_swizzle,
+                has_device3,
+                warnings,
+                capabilities,
+            );
         }
         md::ResourceKind::Texture3D(texture) => {
             texture.misc_flags &= !SHARED_RESOURCE_FLAGS;
-            downgrade_texture_layout_3d(id, texture, standard_swizzle, has_device3, warnings);
+            downgrade_texture_layout_3d(
+                id,
+                texture,
+                standard_swizzle,
+                has_device3,
+                warnings,
+                capabilities,
+            );
         }
     }
     desc
@@ -94,6 +110,7 @@ fn downgrade_texture_layout(
     standard_swizzle: bool,
     has_device3: bool,
     warnings: &mut Vec<String>,
+    capabilities: &mut Vec<CapabilityDiagnostic>,
 ) {
     if texture.layout == md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
         && (!standard_swizzle || !has_device3)
@@ -102,17 +119,31 @@ fn downgrade_texture_layout(
             .iter()
             .any(|warning| warning.contains("standard swizzle"))
         {
-            warnings.push(
-                "replay device does not support the Direct3D 11 64KB standard swizzle texture layout, so standard swizzle textures were recreated with layout UNDEFINED and their captured content uploaded linearly".to_owned(),
-            );
+            let message = "replay device does not support the Direct3D 11 64KB standard swizzle texture layout, so standard swizzle textures were recreated with layout UNDEFINED and their captured content uploaded linearly";
+            warnings.push(message.to_owned());
+            capabilities.push(CapabilityDiagnostic::degraded(
+                GraphicsApi::Direct3D11,
+                "standard-swizzle",
+                "64KB standard swizzle texture layout",
+                CapabilityAction::ClearFeature,
+                message,
+            ));
         }
         texture.layout = md::TEXTURE_LAYOUT_UNDEFINED;
         if texture.usage == D3D11_USAGE_DEFAULT.0 as u32 {
             texture.cpu_access_flags = 0;
         }
     } else if texture.layout != md::TEXTURE_LAYOUT_UNDEFINED && !has_device3 {
-        warnings.push(format!(
+        let message = format!(
             "replay device does not expose ID3D11Device3, so texture {id} was recreated with layout UNDEFINED"
+        );
+        warnings.push(message.clone());
+        capabilities.push(CapabilityDiagnostic::degraded(
+            GraphicsApi::Direct3D11,
+            "texture-layout-device3",
+            format!("texture {id}"),
+            CapabilityAction::ClearFeature,
+            message,
         ));
         texture.layout = md::TEXTURE_LAYOUT_UNDEFINED;
     }
@@ -124,6 +155,7 @@ fn downgrade_texture_layout_3d(
     standard_swizzle: bool,
     has_device3: bool,
     warnings: &mut Vec<String>,
+    capabilities: &mut Vec<CapabilityDiagnostic>,
 ) {
     if texture.layout == md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
         && (!standard_swizzle || !has_device3)
@@ -132,22 +164,35 @@ fn downgrade_texture_layout_3d(
             .iter()
             .any(|warning| warning.contains("standard swizzle"))
         {
-            warnings.push(
-                "replay device does not support the Direct3D 11 64KB standard swizzle texture layout, so standard swizzle textures were recreated with layout UNDEFINED and their captured content uploaded linearly".to_owned(),
-            );
+            let message = "replay device does not support the Direct3D 11 64KB standard swizzle texture layout, so standard swizzle textures were recreated with layout UNDEFINED and their captured content uploaded linearly";
+            warnings.push(message.to_owned());
+            capabilities.push(CapabilityDiagnostic::degraded(
+                GraphicsApi::Direct3D11,
+                "standard-swizzle",
+                "64KB standard swizzle texture layout",
+                CapabilityAction::ClearFeature,
+                message,
+            ));
         }
         texture.layout = md::TEXTURE_LAYOUT_UNDEFINED;
         if texture.usage == D3D11_USAGE_DEFAULT.0 as u32 {
             texture.cpu_access_flags = 0;
         }
     } else if texture.layout != md::TEXTURE_LAYOUT_UNDEFINED && !has_device3 {
-        warnings.push(format!(
+        let message = format!(
             "replay device does not expose ID3D11Device3, so texture3d {id} was recreated with layout UNDEFINED"
+        );
+        warnings.push(message.clone());
+        capabilities.push(CapabilityDiagnostic::degraded(
+            GraphicsApi::Direct3D11,
+            "texture-layout-device3",
+            format!("texture3d {id}"),
+            CapabilityAction::ClearFeature,
+            message,
         ));
         texture.layout = md::TEXTURE_LAYOUT_UNDEFINED;
     }
 }
-
 unsafe fn release_interface(pointer: *mut c_void) {
     let vtable = unsafe { *(pointer as *const *const usize) };
     let release: unsafe extern "system" fn(*mut c_void) -> u32 =
@@ -655,6 +700,7 @@ pub(super) struct Scene {
     device3: Option<ID3D11Device3>,
     standard_swizzle: bool,
     warnings: Vec<String>,
+    capabilities: Vec<CapabilityDiagnostic>,
     resources: BTreeMap<ObjectId, (md::ResourceDesc, ResourceHandle)>,
     tile_pool_sizes: BTreeMap<ObjectId, u64>,
     class_linkages: BTreeMap<ObjectId, ID3D11ClassLinkage>,
@@ -737,6 +783,7 @@ impl Scene {
             device3,
             standard_swizzle,
             warnings: Vec::new(),
+            capabilities: Vec::new(),
             resources: BTreeMap::new(),
             tile_pool_sizes: BTreeMap::new(),
             class_linkages: BTreeMap::new(),
@@ -790,6 +837,7 @@ impl Scene {
 
     fn create_resources(&mut self, capture: &Capture) -> Result<(), Error> {
         let mut warnings = Vec::new();
+        let mut capabilities = Vec::new();
         for (&id, entry) in &capture.resources {
             let replay_desc = replay_resource_desc(
                 capture,
@@ -798,6 +846,7 @@ impl Scene {
                 self.standard_swizzle,
                 self.device3.is_some(),
                 &mut warnings,
+                &mut capabilities,
             );
             let reserve = match &replay_desc.kind {
                 md::ResourceKind::Buffer(desc) => {
@@ -1084,6 +1133,9 @@ impl Scene {
             }
         }
         self.warnings.extend(warnings);
+        capabilities.sort();
+        capabilities.dedup();
+        self.capabilities = capabilities;
         Ok(())
     }
 
@@ -6160,6 +6212,7 @@ pub fn replay(
     };
     comparison.validation = scene.validation();
     comparison.warnings = scene.warnings.clone();
+    comparison.capabilities = scene.capabilities.clone();
     Ok(ReplayOutcome {
         comparison,
         readback,

@@ -15,6 +15,7 @@ use lampas_model::vulkan::{
 fn validation() -> Validation {
     Validation {
         api: "Vulkan",
+        format_version: lampas_format::FormatVersion::Current,
         chunks: 0,
         raw_bytes: 0,
         stored_bytes: 0,
@@ -96,6 +97,7 @@ fn validate_reports_complete_and_minimal_contracts() {
     let expected = "\
 valid capture.lcap
 api Vulkan
+formatVersion 1
 chunks 12
 raw 1KiB stored 512B ratio 50%
 compressed 5
@@ -113,6 +115,12 @@ blocker \"bad thing\"
 warning plain
 ";
     assert_eq!(text, expected);
+    let mut legacy = validation();
+    legacy.format_version = lampas_format::FormatVersion::Legacy;
+    assert!(
+        validate(&legacy, Path::new("legacy.lcap")).contains("\nformatVersion 0\n"),
+        "legacy capture validation should report format version 0"
+    );
     let mut fractional = validation();
     fractional.ratio = 0.125;
     assert!(validate(&fractional, Path::new("c")).contains("ratio 12.5%"));
@@ -210,6 +218,7 @@ fn report_summary_and_resources_expose_capture_structure() {
         "file capture.lcap\n",
         "size 4KiB chunks=3\n",
         "api Vulkan\n",
+        "formatVersion 1\n",
         "frames 1..2\n",
         "events 0 draw=0 dispatch=0 copy=0 clear=0 pass=0 barrier=0 query=0 marker=0\n",
         "objects 2 buffer=1 shader=1\n",

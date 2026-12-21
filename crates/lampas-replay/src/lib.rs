@@ -19,6 +19,7 @@ pub mod hostimage;
 pub mod hostrt;
 pub mod indirect;
 pub mod instrument;
+mod lower;
 pub mod mapping;
 pub mod mesh;
 pub mod message;

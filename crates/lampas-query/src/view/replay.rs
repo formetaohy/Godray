@@ -180,6 +180,33 @@ impl ReplayQueryView {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReplayCapabilityView {
+    pub api: &'static str,
+    pub code: &'static str,
+    pub capability: &'static str,
+    pub subject: String,
+    pub requirement: &'static str,
+    pub action: &'static str,
+    pub severity: &'static str,
+    pub message: String,
+}
+
+impl From<&lampas_model::capability::CapabilityDiagnostic> for ReplayCapabilityView {
+    fn from(diagnostic: &lampas_model::capability::CapabilityDiagnostic) -> Self {
+        Self {
+            api: diagnostic.api.name(),
+            code: diagnostic.code,
+            capability: diagnostic.capability,
+            subject: diagnostic.subject.clone(),
+            requirement: diagnostic.requirement.name(),
+            action: diagnostic.action.name(),
+            severity: diagnostic.severity.name(),
+            message: diagnostic.message.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ReplayView {
     pub path: String,
@@ -195,6 +222,8 @@ pub struct ReplayView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validation: Option<ValidationView>,
     pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<ReplayCapabilityView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub overrides: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -218,6 +247,7 @@ impl ReplayView {
             queries: None,
             validation: None,
             warnings: Vec::new(),
+            capabilities: Vec::new(),
             overrides: Vec::new(),
             output: None,
         }
@@ -245,6 +275,11 @@ impl ReplayView {
 
     pub fn with_warnings(mut self, warnings: Vec<String>) -> Self {
         self.warnings = warnings;
+        self
+    }
+
+    pub fn with_capabilities(mut self, capabilities: Vec<ReplayCapabilityView>) -> Self {
+        self.capabilities = capabilities;
         self
     }
 
@@ -296,6 +331,16 @@ mod tests {
                 messages: vec!["error probe".to_owned()],
             }))
             .with_warnings(vec!["warning probe".to_owned()])
+            .with_capabilities(vec![ReplayCapabilityView {
+                api: "Vulkan",
+                code: "replay-capability-degraded",
+                capability: "shader-split-barrier",
+                subject: "VK_EXT_shader_split_barrier".to_owned(),
+                requirement: "degradable",
+                action: "clear-feature",
+                severity: "warning",
+                message: "degraded probe".to_owned(),
+            }])
             .with_output(Some("out.png".to_owned()));
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(json["api"], "Vulkan");
@@ -314,6 +359,12 @@ mod tests {
         assert_eq!(json["image"]["width"], 32);
         assert_eq!(json["validation"]["errors"], 1);
         assert_eq!(json["warnings"][0], "warning probe");
+        assert_eq!(
+            json["capabilities"][0]["capability"],
+            "shader-split-barrier"
+        );
+        assert_eq!(json["capabilities"][0]["action"], "clear-feature");
+        assert_eq!(json["capabilities"][0]["requirement"], "degradable");
         assert_eq!(json["output"], "out.png");
         assert!(json.get("boundary").is_none());
         assert!(json.get("queries").is_none());

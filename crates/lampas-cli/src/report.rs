@@ -67,6 +67,7 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
         format!("{} chunks={}", bytes(capture.file_bytes), capture.chunks),
     );
     fact("api", capture.api.name().to_owned());
+    fact("formatVersion", capture.stats.version.code().to_string());
     fact("origin", capture.environment.describe());
     if let Some(info) = &capture.info {
         fact("tool", format!("lampas {}", info.tool_version));
@@ -1775,6 +1776,7 @@ pub fn issues(frame: &Frame) {
 
 pub struct Validation {
     pub api: &'static str,
+    pub format_version: lampas_format::FormatVersion,
     pub chunks: u64,
     pub raw_bytes: u64,
     pub stored_bytes: u64,
@@ -1806,6 +1808,7 @@ impl Validation {
         let stats = capture.stats;
         Self {
             api: stats.api.name(),
+            format_version: stats.version,
             chunks: stats.chunks,
             raw_bytes: stats.stream.raw_bytes,
             stored_bytes: stats.stream.stored_bytes,
@@ -1849,6 +1852,10 @@ pub fn validate(validation: &Validation, path: &Path) -> String {
     let mut out = String::new();
     out.push_str(&format!("valid {}\n", path.display()));
     out.push_str(&format!("api {}\n", validation.api));
+    out.push_str(&format!(
+        "formatVersion {}\n",
+        validation.format_version.code()
+    ));
     out.push_str(&format!("chunks {}\n", validation.chunks));
     out.push_str(&format!(
         "raw {} stored {} ratio {}%\n",
@@ -2388,6 +2395,22 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
     }
     if let Some(path) = output {
         out.push_str(&format!("output {}\n", path.display()));
+    }
+    if !report.capabilities.is_empty() {
+        out.push_str(&format!("capabilities {}\n", report.capabilities.len()));
+        for capability in &report.capabilities {
+            out.push_str(&format!(
+                "capability api={} severity={} code={} capability={} subject={} requirement={} action={} message={}\n",
+                capability.api.name(),
+                capability.severity.name(),
+                quote(capability.code),
+                quote(capability.capability),
+                quote(&capability.subject),
+                capability.requirement.name(),
+                capability.action.name(),
+                quote(&capability.message)
+            ));
+        }
     }
     out.push_str(&format!("warnings {}\n", report.warnings.len()));
     for warning in &report.warnings {

@@ -789,6 +789,7 @@ impl Capture {
             chunks: 0,
             stats: lampas_format::CaptureStats {
                 api,
+                version: lampas_format::FormatVersion::Current,
                 chunks: 0,
                 stream: lampas_format::StreamStats::default(),
             },

@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
 use lampas_core::ObjectId;
+use lampas_model::capability::CapabilityDiagnostic;
 use serde::Serialize;
 
 use crate::adapter::format::quote;
@@ -145,6 +146,7 @@ pub struct AuditInput<'a> {
     pub capture_warnings: &'a [String],
     pub blockers: &'a [String],
     pub frame_warnings: &'a [String],
+    pub capabilities: &'a [CapabilityDiagnostic],
 }
 
 fn diagnostic_severity(name: &str) -> AuditSeverity {
@@ -203,6 +205,20 @@ pub fn audit_report(frame: u32, input: AuditInput<'_>) -> AuditReport {
             None,
             "warning",
             warning.clone(),
+        ));
+    }
+    for diagnostic in input.capabilities {
+        let severity = match diagnostic.severity {
+            lampas_model::capability::CapabilitySeverity::Info => AuditSeverity::Info,
+            lampas_model::capability::CapabilitySeverity::Warning => AuditSeverity::Warning,
+            lampas_model::capability::CapabilitySeverity::Error => AuditSeverity::Error,
+        };
+        findings.push(AuditFinding::new(
+            severity,
+            "replay-capability",
+            None,
+            format!("{}.{}", diagnostic.code, diagnostic.capability),
+            diagnostic.message.clone(),
         ));
     }
     for diagnostic in &input.diagnostics.diagnostics {
@@ -397,6 +413,13 @@ mod tests {
         let blockers = vec!["blocked feature".to_owned()];
         let capture_warnings = vec!["capture warning".to_owned()];
         let frame_warnings = vec!["frame warning".to_owned()];
+        let capabilities = vec![CapabilityDiagnostic::risk(
+            lampas_core::GraphicsApi::Vulkan,
+            "shader-split-barrier",
+            "VK_EXT_shader_split_barrier",
+            lampas_model::capability::CapabilityAction::ClearFeature,
+            "capability risk",
+        )];
         let input = AuditInput {
             diagnostics: &diagnostics,
             sync: &sync,
@@ -404,12 +427,19 @@ mod tests {
             capture_warnings: &capture_warnings,
             blockers: &blockers,
             frame_warnings: &frame_warnings,
+            capabilities: &capabilities,
         };
         let report = audit_report(3, input);
-        assert_eq!(report.total, 8);
+        assert_eq!(report.total, 9);
         assert_eq!(report.counts.critical, 2);
         assert_eq!(report.counts.error, 2);
         assert_eq!(report.counts.warning, 4);
+        assert_eq!(report.counts.info, 1);
+        assert!(report.findings.iter().any(|finding| {
+            finding.category == "replay-capability"
+                && finding.code == "replay-capability-risk.shader-split-barrier"
+                && finding.severity == AuditSeverity::Info
+        }));
         assert!(report.findings.windows(2).all(|pair| {
             pair[0].severity >= pair[1].severity
                 && (pair[0].severity != pair[1].severity || pair[0].category <= pair[1].category)

@@ -295,13 +295,22 @@ fn reader_rejects_corrupted_headers_payloads_digests_and_trailing_data() {
         Err(Error::Magic(_))
     ));
 
-    let bad_padding = scratch.file("bad-padding.lcap");
+    let future_version = scratch.file("future-version.lcap");
     let mut bytes = pristine.clone();
-    bytes[10] = 1;
-    std::fs::write(&bad_padding, &bytes).unwrap();
+    bytes[10..12].copy_from_slice(&9u16.to_le_bytes());
+    std::fs::write(&future_version, &bytes).unwrap();
     assert!(matches!(
-        CaptureReader::open(&bad_padding, Verification::Structural),
-        Err(Error::HeaderPadding)
+        CaptureReader::open(&future_version, Verification::Structural),
+        Err(Error::UnsupportedVersion { found: 9, .. })
+    ));
+
+    let unknown_flags = scratch.file("unknown-flags.lcap");
+    let mut bytes = pristine.clone();
+    bytes[24] = 1;
+    std::fs::write(&unknown_flags, &bytes).unwrap();
+    assert!(matches!(
+        CaptureReader::open(&unknown_flags, Verification::Structural),
+        Err(Error::HeaderFlags(1))
     ));
 
     let truncated = scratch.file("truncated.lcap");
@@ -364,13 +373,13 @@ fn cursors_and_raw_files_reject_skips_malformed_ranges_and_chunk_claims() {
     drop(reader);
 
     let directory_claim = scratch.file("directory-claim.lcap");
-    let mut bytes = Header {
-        api: GraphicsApi::Vulkan,
-        digest: DigestScheme::Whole,
-        directory_len: 1u32 << 28,
-    }
-    .encode()
-    .to_vec();
+    let mut bytes = Header::new(
+        lampas_format::FormatVersion::Current,
+        GraphicsApi::Vulkan,
+        DigestScheme::Whole,
+        1u32 << 28,
+    )
+    .encode();
     bytes.extend_from_slice(&999u32.to_le_bytes());
     bytes.push(0);
     bytes.extend_from_slice(&0u16.to_le_bytes());

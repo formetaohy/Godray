@@ -696,6 +696,13 @@ pub(crate) fn dispatch(
                 .with_image(image_view)
                 .with_validation(validation)
                 .with_warnings(warnings)
+                .with_capabilities(
+                    comparison
+                        .capabilities
+                        .iter()
+                        .map(lampas_query::view::ReplayCapabilityView::from)
+                        .collect(),
+                )
                 .with_overrides(
                     override_lines
                         .iter()

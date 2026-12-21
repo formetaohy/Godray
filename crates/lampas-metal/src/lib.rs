@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use lampas_core::ObjectId;
 use lampas_image::{ImageAspect, PixelFormat};
+use lampas_model::capability::CapabilityDiagnostic;
 
 pub mod access;
 pub mod access_trace;
@@ -138,6 +139,7 @@ pub struct Comparison {
     pub proven: bool,
     pub validation: Option<ValidationReport>,
     pub warnings: Vec<String>,
+    pub capabilities: Vec<CapabilityDiagnostic>,
 }
 
 #[derive(Clone, Debug)]
@@ -183,6 +185,7 @@ pub struct Profile {
     pub validation: Option<ValidationReport>,
     pub samples: Option<Vec<lampas_model::profile::ProfileSample>>,
     pub diagnostics: Vec<String>,
+    pub capabilities: Vec<CapabilityDiagnostic>,
 }
 
 #[cfg(target_os = "macos")]

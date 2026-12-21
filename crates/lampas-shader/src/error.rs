@@ -6,6 +6,8 @@ pub enum Error {
     Misaligned(usize),
     #[error("spir-v parse failure: {0}")]
     Parse(String),
+    #[error("shader lowering failed: {0}")]
+    Lowering(String),
     #[error("spir-v module has no memory model")]
     NoMemoryModel,
     #[error("spir-v module declares no entry point")]

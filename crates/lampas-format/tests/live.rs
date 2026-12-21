@@ -6,8 +6,8 @@ use lampas_format::chunk::ids;
 use lampas_format::policy::Category;
 use lampas_format::spool::{ChunkSpool, DedupBlock, SpoolTarget};
 use lampas_format::{
-    CHUNK_HEADER_LEN, CaptureReader, HEADER_LEN, LiveWriter, Section, SectionDirectory,
-    SectionKind, Verification,
+    BASE_HEADER_LEN, CHUNK_HEADER_LEN, CaptureReader, FormatVersion, HEADER_LEN, LiveWriter,
+    RawFile, Section, SectionDirectory, SectionKind, Verification,
 };
 
 struct Scratch {
@@ -229,4 +229,78 @@ fn live_writer_matches_dedup_runs_aborts_empty_content_and_interleaves_pairs() {
     writer.abort();
     assert_eq!(std::fs::read_dir(&abort_scratch.dir).unwrap().count(), 0);
     assert!(!abort_scratch.path.exists());
+}
+
+#[test]
+fn format_versions_write_distinct_headers_and_read_across_the_compatibility_window() {
+    for (version, len, code) in [
+        (FormatVersion::Legacy, BASE_HEADER_LEN, 0u16),
+        (FormatVersion::Current, HEADER_LEN, 1u16),
+    ] {
+        let scratch = Scratch::new(if version == FormatVersion::Legacy {
+            "legacy-version"
+        } else {
+            "current-version"
+        });
+        let writer = LiveWriter::new_with_version(
+            &scratch.path,
+            GraphicsApi::Vulkan,
+            &[SectionKind::Objects],
+            None,
+            None,
+            version,
+        );
+        let target = SpoolTarget::beside(&scratch.path);
+        let mut objects = ChunkSpool::new(&target);
+        objects
+            .push(ids::WARNING, Category::Metadata, b"warning")
+            .unwrap();
+        writer
+            .finish(&[Section {
+                kind: SectionKind::Objects,
+                spool: &objects,
+            }])
+            .unwrap();
+        let bytes = std::fs::read(&scratch.path).unwrap();
+        assert_eq!(&bytes[..8], b"LAMPACAP");
+        assert!(bytes.len() >= len);
+        assert_eq!(u16::from_le_bytes(bytes[10..12].try_into().unwrap()), code);
+        assert_eq!(
+            u64::from_le_bytes(bytes[12..20].try_into().unwrap()),
+            len as u64
+        );
+        let mut reader = CaptureReader::open(&scratch.path, Verification::Complete).unwrap();
+        assert_eq!(reader.header().version, version);
+        assert_eq!(reader.stats().version, version);
+        let mut chunks = Vec::new();
+        while let Some(chunk) = reader.next_metadata_chunk().unwrap() {
+            chunks.push((chunk.id, chunk.data));
+        }
+        assert_eq!(chunks, vec![(ids::WARNING, b"warning".to_vec())]);
+        drop(reader);
+        if version == FormatVersion::Legacy {
+            lampas_format::append_record(
+                &scratch.path,
+                SectionKind::Objects,
+                ids::WARNING,
+                Category::Metadata,
+                b"appended",
+            )
+            .unwrap();
+            let raw = RawFile::open(&scratch.path).unwrap();
+            assert_eq!(raw.version(), FormatVersion::Legacy);
+            drop(raw);
+            let mut reader = CaptureReader::open(&scratch.path, Verification::Complete).unwrap();
+            assert_eq!(reader.header().version, FormatVersion::Legacy);
+            while reader.next_metadata_chunk().unwrap().is_some() {}
+            assert_eq!(
+                u16::from_le_bytes(
+                    std::fs::read(&scratch.path).unwrap()[10..12]
+                        .try_into()
+                        .unwrap()
+                ),
+                FormatVersion::Legacy.code()
+            );
+        }
+    }
 }

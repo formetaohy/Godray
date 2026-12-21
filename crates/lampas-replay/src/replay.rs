@@ -5,6 +5,7 @@ use ash::vk::Handle;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_image::PixelFormat;
+use lampas_model::capability::{CapabilityAction, CapabilityDiagnostic};
 use lampas_model::vulkan::indirect::{
     GeneratedCommandsInfoExt, GeneratedCommandsPipelineInfo, GeneratedCommandsShaderInfo,
     STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
@@ -230,6 +231,7 @@ pub struct Report {
     pub comparison: Option<Comparison>,
     pub queries: QueryComparison,
     pub warnings: Vec<String>,
+    pub capabilities: Vec<CapabilityDiagnostic>,
     pub submissions: usize,
     pub command_buffers: usize,
     pub secondary: SecondaryStats,
@@ -374,6 +376,7 @@ fn finish_replay(
         comparison,
         queries,
         warnings: std::mem::take(&mut replayer.warnings),
+        capabilities: std::mem::take(&mut replayer.capabilities),
         submissions: capture
             .frame_ops_for(frame)
             .filter(|operation| matches!(operation, lampas_frame::FrameOp::Submit(_)))
@@ -456,13 +459,11 @@ pub fn profile_frame(
     })?;
     let mut profile = profile_report(&model, data);
     if options.profile_counters {
-        for warning in &replayer.warnings {
-            if (warning.contains("performance query")
-                || warning.contains("performance counters")
-                || warning.contains("VK_KHR_performance_query"))
-                && !profile.diagnostics.contains(warning)
+        for diagnostic in &replayer.capabilities {
+            if diagnostic.capability == "performance-query"
+                && !profile.diagnostics.contains(&diagnostic.message)
             {
-                profile.diagnostics.push(warning.clone());
+                profile.diagnostics.push(diagnostic.message.clone());
             }
         }
     }
@@ -670,6 +671,7 @@ fn execute_core_with(
     trace("plan custom border colors");
     let mut warnings = capture.warnings.clone();
     warnings.extend(federation.warnings.iter().cloned());
+    let mut capabilities = federation.capabilities.clone();
     let mut performance_query_locks = Vec::new();
     for entry in capture.objects.iter() {
         let Object::QueryPool(pool) = &entry.object else {
@@ -692,9 +694,17 @@ fn execute_core_with(
                 Ok(None) => {}
                 Err(error) => {
                     federation.realm(realm).block_performance_query();
-                    warnings.push(format!(
+                    let message = format!(
                         "the replay device could not acquire the VK_KHR_performance_query profiling lock ({error}), so replay skips performance query pools and their commands while profile --counters still reports the captured counter results"
+                    );
+                    capabilities.push(CapabilityDiagnostic::degraded(
+                        lampas_core::GraphicsApi::Vulkan,
+                        "performance-query",
+                        "profiling-lock",
+                        CapabilityAction::SkipQueries,
+                        message.clone(),
                     ));
+                    warnings.push(message);
                 }
             }
         }
@@ -833,6 +843,7 @@ fn execute_core_with(
         federation,
         recording_realm: 0,
         warnings,
+        capabilities,
 
         bound_layouts: HashMap::new(),
         bound_pipelines: HashMap::new(),
@@ -1279,6 +1290,7 @@ struct Replayer {
     federation: crate::federation::Federation,
     recording_realm: usize,
     warnings: Vec<String>,
+    capabilities: Vec<CapabilityDiagnostic>,
     bound_layouts: HashMap<vk::CommandBuffer, vk::PipelineLayout>,
     bound_pipelines: HashMap<(vk::CommandBuffer, u32), ObjectId>,
     state_override: lampas_model::StateOverride,

@@ -2841,6 +2841,13 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     }
                 }))
                 .with_warnings(report.warnings.clone())
+                .with_capabilities(
+                    report
+                        .capabilities
+                        .iter()
+                        .map(lampas_query::view::ReplayCapabilityView::from)
+                        .collect(),
+                )
                 .with_overrides(report.overrides.clone())
                 .with_output(out.as_ref().map(|path| path.display().to_string()));
                 crate::views::json(&view)?

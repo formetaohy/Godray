@@ -297,6 +297,8 @@ fn audit_report(
             let passes = lampas_query::adapter::vulkan::passes_view(&data, &model);
             let query = lampas_query::adapter::vulkan::query_frame(&data, &model);
             let graph = lampas_query::pass_graph(&query, &passes);
+            let capabilities = lampas_query::adapter::vulkan::capability_risks(&data);
+
             Ok(lampas_query::audit_report(
                 index,
                 lampas_query::AuditInput {
@@ -306,6 +308,7 @@ fn audit_report(
                     capture_warnings: &data.warnings,
                     blockers: &data.blockers,
                     frame_warnings: &model.warnings,
+                    capabilities: &capabilities,
                 },
             ))
         }
@@ -318,6 +321,7 @@ fn audit_report(
             let passes = lampas_query::adapter::direct3d::view::passes_view(&data, index);
             let query = lampas_query::adapter::direct3d::query_frame(&data, index);
             let graph = lampas_query::pass_graph(&query, &passes);
+            let capabilities = lampas_query::adapter::direct3d::capability_risks(&data);
             Ok(lampas_query::audit_report(
                 index,
                 lampas_query::AuditInput {
@@ -327,6 +331,7 @@ fn audit_report(
                     capture_warnings: &data.warnings,
                     blockers: &data.blockers,
                     frame_warnings: &[],
+                    capabilities: &capabilities,
                 },
             ))
         }
@@ -339,6 +344,7 @@ fn audit_report(
             let passes = lampas_query::adapter::direct3d11::passes_view(&data, index);
             let query = lampas_query::adapter::direct3d11::query_frame(&data, index);
             let graph = lampas_query::pass_graph(&query, &passes);
+            let capabilities = lampas_query::adapter::direct3d11::capability_risks(&data);
             Ok(lampas_query::audit_report(
                 index,
                 lampas_query::AuditInput {
@@ -348,6 +354,7 @@ fn audit_report(
                     capture_warnings: &data.warnings,
                     blockers: &data.blockers,
                     frame_warnings: &[],
+                    capabilities: &capabilities,
                 },
             ))
         }
@@ -360,6 +367,7 @@ fn audit_report(
             let passes = lampas_query::adapter::metal::passes_view(&data, index);
             let query = lampas_query::adapter::metal::query_frame(&data, index);
             let graph = lampas_query::pass_graph(&query, &passes);
+            let capabilities = lampas_query::adapter::metal::capability_risks(&data);
             Ok(lampas_query::audit_report(
                 index,
                 lampas_query::AuditInput {
@@ -369,6 +377,7 @@ fn audit_report(
                     capture_warnings: &data.warnings,
                     blockers: &data.blockers,
                     frame_warnings: &[],
+                    capabilities: &capabilities,
                 },
             ))
         }
@@ -470,6 +479,7 @@ fn embedded_content_reuse(reuses: &lampas_model::ContentReuseMap) -> Vec<Content
 struct SummaryView {
     path: String,
     api: &'static str,
+    format_version: u16,
     frame: u32,
     frames: Vec<u32>,
     resources: usize,
@@ -545,6 +555,7 @@ struct ValidateView {
     valid: bool,
     path: String,
     api: &'static str,
+    format_version: u16,
     chunks: u64,
     raw_bytes: u64,
     stored_bytes: u64,
@@ -588,6 +599,7 @@ fn summary_view(
             SummaryView {
                 path: capture.display().to_string(),
                 api: data.api.name(),
+                format_version: data.stats.version.code(),
                 frame: index,
                 frames: data.frames.clone(),
                 resources: data.objects.len(),
@@ -615,6 +627,7 @@ fn summary_view(
             SummaryView {
                 path: capture.display().to_string(),
                 api: api.name(),
+                format_version: data.stats.version.code(),
                 frame: index,
                 frames: data.frames.keys().copied().collect(),
                 resources: data.resources.len(),
@@ -647,6 +660,7 @@ fn summary_view(
             SummaryView {
                 path: capture.display().to_string(),
                 api: api.name(),
+                format_version: data.stats.version.code(),
                 frame: index,
                 frames: data.frames.keys().copied().collect(),
                 resources: data.resources.len(),
@@ -679,6 +693,7 @@ fn summary_view(
             SummaryView {
                 path: capture.display().to_string(),
                 api: api.name(),
+                format_version: data.stats.version.code(),
                 frame: index,
                 frames: data.frames.keys().copied().collect(),
                 resources: data.resources.len(),
@@ -721,6 +736,7 @@ fn validate_view(
                 valid: true,
                 path: capture.display().to_string(),
                 api: validation.api,
+                format_version: validation.format_version.code(),
                 chunks: validation.chunks,
                 raw_bytes: validation.raw_bytes,
                 stored_bytes: validation.stored_bytes,
@@ -745,6 +761,7 @@ fn validate_view(
                 valid: true,
                 path: capture.display().to_string(),
                 api: api.name(),
+                format_version: data.stats.version.code(),
                 chunks: data.chunks,
                 raw_bytes: data.stats.stream.raw_bytes,
                 stored_bytes: data.stored_bytes,
@@ -774,6 +791,7 @@ fn validate_view(
                 valid: true,
                 path: capture.display().to_string(),
                 api: api.name(),
+                format_version: data.stats.version.code(),
                 chunks: data.chunks,
                 raw_bytes: data.stats.stream.raw_bytes,
                 stored_bytes: data.stored_bytes,
@@ -803,6 +821,7 @@ fn validate_view(
                 valid: true,
                 path: capture.display().to_string(),
                 api: api.name(),
+                format_version: data.stats.version.code(),
                 chunks: data.chunks,
                 raw_bytes: data.stats.stream.raw_bytes,
                 stored_bytes: data.stored_bytes,
