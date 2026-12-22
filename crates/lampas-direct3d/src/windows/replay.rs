@@ -556,9 +556,31 @@ struct TraceState {
     batch: Option<TraceBatchTarget>,
 }
 
-struct TraceBatchTarget {
-    initialize: bool,
-    tag_offset: u64,
+enum TraceBatchTarget {
+    Overdraw {
+        initialize: bool,
+        tag_offset: u64,
+    },
+    Slice {
+        initialize: bool,
+        offset: u64,
+        total: u64,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum TraceBatchPlacement<'a> {
+    Overdraw {
+        shared: &'a TraceBatchShared,
+        initialize: bool,
+        tag_offset: u64,
+    },
+    Slice {
+        shared: &'a TraceBatchShared,
+        initialize: bool,
+        offset: u64,
+        total: u64,
+    },
 }
 
 struct TraceBatch {
@@ -5101,7 +5123,101 @@ fn apply_compute_root_arguments(
     }
 }
 
+fn apply_set_program(
+    state: &ReplayState,
+    list: &ID3D12GraphicsCommandList,
+    program: &md::SetProgram,
+) -> Result<u8, Error> {
+    let list10: ID3D12GraphicsCommandList10 = list.cast().map_err(|error| {
+        Error::Windows(format!("ID3D12GraphicsCommandList10 unavailable: {error}"))
+    })?;
+    let mut native = D3D12_SET_PROGRAM_DESC::default();
+    let program_kind = match program {
+        md::SetProgram::GenericPipeline { program_identifier } => {
+            native.Type = D3D12_PROGRAM_TYPE_GENERIC_PIPELINE;
+            native.Anonymous = D3D12_SET_PROGRAM_DESC_0 {
+                GenericPipeline: D3D12_SET_GENERIC_PIPELINE_DESC {
+                    ProgramIdentifier: state.relocation.program_identifier(program_identifier)?,
+                },
+            };
+            0
+        }
+        md::SetProgram::RaytracingPipeline { program_identifier } => {
+            native.Type = D3D12_PROGRAM_TYPE_RAYTRACING_PIPELINE;
+            native.Anonymous = D3D12_SET_PROGRAM_DESC_0 {
+                RaytracingPipeline: D3D12_SET_RAYTRACING_PIPELINE_DESC {
+                    ProgramIdentifier: state.relocation.program_identifier(program_identifier)?,
+                },
+            };
+            1
+        }
+        md::SetProgram::WorkGraph {
+            program_identifier,
+            flags,
+            backing_memory,
+            node_local_root_arguments_table,
+        } => {
+            let backing_memory = match backing_memory {
+                Some(range) => D3D12_GPU_VIRTUAL_ADDRESS_RANGE {
+                    StartAddress: state.buffer_address(range.address)?,
+                    SizeInBytes: range.size,
+                },
+                None => D3D12_GPU_VIRTUAL_ADDRESS_RANGE::default(),
+            };
+            let node_table = match node_local_root_arguments_table {
+                Some(range) => D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE {
+                    StartAddress: state.buffer_address(range.address)?,
+                    SizeInBytes: range.size,
+                    StrideInBytes: range.stride,
+                },
+                None => D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE::default(),
+            };
+            native.Type = D3D12_PROGRAM_TYPE_WORK_GRAPH;
+            native.Anonymous = D3D12_SET_PROGRAM_DESC_0 {
+                WorkGraph: D3D12_SET_WORK_GRAPH_DESC {
+                    ProgramIdentifier: state.relocation.program_identifier(program_identifier)?,
+                    Flags: D3D12_SET_WORK_GRAPH_FLAGS(*flags as i32),
+                    BackingMemory: backing_memory,
+                    NodeLocalRootArgumentsTable: node_table,
+                },
+            };
+            2
+        }
+        md::SetProgram::MlirProgram {
+            program_identifier,
+            flags,
+        } => {
+            let native = agility::SetProgramDesc {
+                kind: 6,
+                data: agility::SetProgramDescData {
+                    mlir_program: agility::SetMlirProgramDesc {
+                        program_identifier: state
+                            .relocation
+                            .program_identifier(program_identifier)?,
+                        flags: *flags as i32,
+                    },
+                },
+            };
+            unsafe { agility::set_program_raw(Interface::as_raw(&list10), &native) };
+            3
+        }
+    };
+    if !matches!(program, md::SetProgram::MlirProgram { .. }) {
+        unsafe { list10.SetProgram(&native) };
+    }
+    Ok(program_kind)
+}
+
 fn restore_trace_state(state: &ReplayState, list: &ID3D12GraphicsCommandList) -> Result<(), Error> {
+    if let Some(id) = state.graphics.state_object
+        && state.state_object_types.get(&id).copied() == Some(3)
+    {
+        let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+            Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+        })?;
+        let object = state.state_object(id)?;
+        unsafe { list4.SetPipelineState1(object) };
+    }
     if let Some(id) = state.graphics.pipeline {
         let pipeline = state
             .pipelines
@@ -5109,12 +5225,34 @@ fn restore_trace_state(state: &ReplayState, list: &ID3D12GraphicsCommandList) ->
             .ok_or(Error::MissingPipeline { pipeline: id.raw() })?;
         unsafe { list.SetPipelineState(pipeline) };
     }
-    if let Some(id) = state.graphics.root_signature {
-        let root = state.roots.get(&id).ok_or(Error::MissingRootSignature {
-            root_signature: id.raw(),
-        })?;
-        unsafe { list.SetGraphicsRootSignature(root) };
-        apply_graphics_root_arguments(state, list, &state.graphics.root_arguments);
+    if let Some(program) = &state.graphics.program {
+        apply_set_program(state, list, program)?;
+    }
+    if state.graphics.state_object.is_none()
+        && state.graphics.pipeline.is_none()
+        && state.graphics.program.is_none()
+    {
+        unsafe { list.SetPipelineState(None::<&ID3D12PipelineState>) };
+    }
+    match state.graphics.root_signature {
+        Some(id) => {
+            let root = state.roots.get(&id).ok_or(Error::MissingRootSignature {
+                root_signature: id.raw(),
+            })?;
+            unsafe { list.SetGraphicsRootSignature(root) };
+            apply_graphics_root_arguments(state, list, &state.graphics.root_arguments);
+        }
+        None => unsafe { list.SetGraphicsRootSignature(None::<&ID3D12RootSignature>) },
+    }
+    match state.compute.root_signature {
+        Some(id) => {
+            let root = state.roots.get(&id).ok_or(Error::MissingRootSignature {
+                root_signature: id.raw(),
+            })?;
+            unsafe { list.SetComputeRootSignature(root) };
+            apply_compute_root_arguments(state, list, &state.compute.root_arguments);
+        }
+        None => unsafe { list.SetComputeRootSignature(None::<&ID3D12RootSignature>) },
     }
     Ok(())
 }
@@ -5125,46 +5263,70 @@ fn apply_trace(
     trace: &TraceState,
 ) -> Result<(), Error> {
     let raw = Interface::as_raw(&trace.buffer);
-    match &trace.batch {
-        Some(target) if target.initialize => {
-            unsafe {
-                list.CopyBufferRegion(
-                    &trace.buffer,
+    let base_address = unsafe { trace.buffer.GetGPUVirtualAddress() };
+    let address = match &trace.batch {
+        Some(TraceBatchTarget::Overdraw {
+            initialize,
+            tag_offset,
+        }) => {
+            if *initialize {
+                unsafe {
+                    list.CopyBufferRegion(
+                        &trace.buffer,
+                        0,
+                        &trace.upload,
+                        *tag_offset,
+                        lampas_shader::overdraw::LOG_HEADER_BYTES,
+                    )
+                };
+                let barrier = transition_barrier(
+                    raw,
                     0,
-                    &trace.upload,
-                    target.tag_offset,
-                    lampas_shader::overdraw::LOG_HEADER_BYTES,
-                )
-            };
-            let barrier = transition_barrier(
-                raw,
-                0,
-                D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
-                0,
-            );
-            unsafe { list.ResourceBarrier(&[barrier]) };
+                    D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                    0,
+                );
+                unsafe { list.ResourceBarrier(&[barrier]) };
+            } else {
+                let to_dest = transition_barrier(
+                    raw,
+                    0,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                    D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+                    0,
+                );
+                unsafe { list.ResourceBarrier(&[to_dest]) };
+                unsafe {
+                    list.CopyBufferRegion(&trace.buffer, 4, &trace.upload, *tag_offset + 4, 4)
+                };
+                let to_uav = transition_barrier(
+                    raw,
+                    0,
+                    D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                    0,
+                );
+                unsafe { list.ResourceBarrier(&[to_uav]) };
+            }
+            base_address
         }
-        Some(target) => {
-            let to_dest = transition_barrier(
-                raw,
-                0,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
-                D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
-                0,
-            );
-            unsafe { list.ResourceBarrier(&[to_dest]) };
-            unsafe {
-                list.CopyBufferRegion(&trace.buffer, 4, &trace.upload, target.tag_offset + 4, 4)
-            };
-            let to_uav = transition_barrier(
-                raw,
-                0,
-                D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
-                0,
-            );
-            unsafe { list.ResourceBarrier(&[to_uav]) };
+        Some(TraceBatchTarget::Slice {
+            initialize,
+            offset,
+            total,
+        }) => {
+            if *initialize {
+                unsafe { list.CopyBufferRegion(&trace.buffer, 0, &trace.upload, 0, *total) };
+                let barrier = transition_barrier(
+                    raw,
+                    0,
+                    D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                    0,
+                );
+                unsafe { list.ResourceBarrier(&[barrier]) };
+            }
+            base_address + *offset
         }
         None => {
             unsafe { list.CopyBufferRegion(&trace.buffer, 0, &trace.upload, 0, trace.size) };
@@ -5176,9 +5338,9 @@ fn apply_trace(
                 0,
             );
             unsafe { list.ResourceBarrier(&[barrier]) };
+            base_address
         }
-    }
-    let address = unsafe { trace.buffer.GetGPUVirtualAddress() };
+    };
     match &trace.binding {
         TraceBinding::Pipeline { pipeline, compute } => {
             unsafe { list.SetPipelineState(pipeline) };
@@ -5604,7 +5766,7 @@ fn build_trace_state(
     state: &mut ReplayState,
     capture: &Capture,
     plan: &d3d_trace::TracePlan,
-    batch: Option<(&TraceBatchShared, bool, u64)>,
+    batch: Option<TraceBatchPlacement<'_>>,
     cache: Option<&mut TracePipelineCache>,
 ) -> Result<TraceState, Error> {
     match &plan.target {
@@ -5983,16 +6145,42 @@ fn build_trace_state_finish(
     root_parameter: u32,
     root_signature: ID3D12RootSignature,
     binding: TraceBinding,
-    batch: Option<(&TraceBatchShared, bool, u64)>,
+    batch: Option<TraceBatchPlacement<'_>>,
 ) -> Result<TraceState, Error> {
     let size = plan.instrumented.buffer_bytes;
-    if let Some((shared, initialize, tag_offset)) = batch {
+    if let Some(placement) = batch {
         if !plan.instrumented.zero_initialized || plan.instrumented.counter_offset.is_some() {
             return Err(Error::Windows(
                 "Direct3D 12 batched trace requires a zero-initialized buffer without a counter"
                     .to_owned(),
             ));
         }
+        let (shared, target) = match placement {
+            TraceBatchPlacement::Overdraw {
+                shared,
+                initialize,
+                tag_offset,
+            } => (
+                shared,
+                TraceBatchTarget::Overdraw {
+                    initialize,
+                    tag_offset,
+                },
+            ),
+            TraceBatchPlacement::Slice {
+                shared,
+                initialize,
+                offset,
+                total,
+            } => (
+                shared,
+                TraceBatchTarget::Slice {
+                    initialize,
+                    offset,
+                    total,
+                },
+            ),
+        };
         return Ok(TraceState {
             event: plan.event,
             root_parameter,
@@ -6001,10 +6189,7 @@ fn build_trace_state_finish(
             upload: shared.upload.clone(),
             size,
             binding,
-            batch: Some(TraceBatchTarget {
-                initialize,
-                tag_offset,
-            }),
+            batch: Some(target),
         });
     }
     let buffer = create_trace_buffer(&state.device, size)?;
@@ -8763,90 +8948,8 @@ fn record_command(
             unsafe { list4.DispatchRays(&native) };
         }
         md::Command::SetProgram { program } => {
+            let program_kind = apply_set_program(state, list, program)?;
             state.graphics.program = Some(program.clone());
-            let list10: ID3D12GraphicsCommandList10 = list.cast().map_err(|error| {
-                Error::Windows(format!("ID3D12GraphicsCommandList10 unavailable: {error}"))
-            })?;
-            let mut native = D3D12_SET_PROGRAM_DESC::default();
-            let program_kind = match program {
-                md::SetProgram::GenericPipeline { program_identifier } => {
-                    native.Type = D3D12_PROGRAM_TYPE_GENERIC_PIPELINE;
-                    native.Anonymous = D3D12_SET_PROGRAM_DESC_0 {
-                        GenericPipeline: D3D12_SET_GENERIC_PIPELINE_DESC {
-                            ProgramIdentifier: state
-                                .relocation
-                                .program_identifier(program_identifier)?,
-                        },
-                    };
-                    0
-                }
-                md::SetProgram::RaytracingPipeline { program_identifier } => {
-                    native.Type = D3D12_PROGRAM_TYPE_RAYTRACING_PIPELINE;
-                    native.Anonymous = D3D12_SET_PROGRAM_DESC_0 {
-                        RaytracingPipeline: D3D12_SET_RAYTRACING_PIPELINE_DESC {
-                            ProgramIdentifier: state
-                                .relocation
-                                .program_identifier(program_identifier)?,
-                        },
-                    };
-                    1
-                }
-                md::SetProgram::WorkGraph {
-                    program_identifier,
-                    flags,
-                    backing_memory,
-                    node_local_root_arguments_table,
-                } => {
-                    let backing_memory = match backing_memory {
-                        Some(range) => D3D12_GPU_VIRTUAL_ADDRESS_RANGE {
-                            StartAddress: state.buffer_address(range.address)?,
-                            SizeInBytes: range.size,
-                        },
-                        None => D3D12_GPU_VIRTUAL_ADDRESS_RANGE::default(),
-                    };
-                    let node_table = match node_local_root_arguments_table {
-                        Some(range) => D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE {
-                            StartAddress: state.buffer_address(range.address)?,
-                            SizeInBytes: range.size,
-                            StrideInBytes: range.stride,
-                        },
-                        None => D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE::default(),
-                    };
-                    native.Type = D3D12_PROGRAM_TYPE_WORK_GRAPH;
-                    native.Anonymous = D3D12_SET_PROGRAM_DESC_0 {
-                        WorkGraph: D3D12_SET_WORK_GRAPH_DESC {
-                            ProgramIdentifier: state
-                                .relocation
-                                .program_identifier(program_identifier)?,
-                            Flags: D3D12_SET_WORK_GRAPH_FLAGS(*flags as i32),
-                            BackingMemory: backing_memory,
-                            NodeLocalRootArgumentsTable: node_table,
-                        },
-                    };
-                    2
-                }
-                md::SetProgram::MlirProgram {
-                    program_identifier,
-                    flags,
-                } => {
-                    let native = agility::SetProgramDesc {
-                        kind: 6,
-                        data: agility::SetProgramDescData {
-                            mlir_program: agility::SetMlirProgramDesc {
-                                program_identifier: state
-                                    .relocation
-                                    .program_identifier(program_identifier)?,
-                                flags: *flags as i32,
-                            },
-                        },
-                    };
-                    unsafe { agility::set_program_raw(Interface::as_raw(&list10), &native) };
-                    3
-                }
-            };
-            if !matches!(program, md::SetProgram::MlirProgram { .. }) {
-                unsafe { list10.SetProgram(&native) };
-            }
             state.bound_program = Some(program_kind);
         }
         md::Command::DispatchGraph { input } => {
@@ -12137,7 +12240,11 @@ fn run_overdraw_batch_inner(
             &mut state,
             capture,
             &planned.plan,
-            Some((&shared, initialize, tag_offset)),
+            Some(TraceBatchPlacement::Overdraw {
+                shared: &shared,
+                initialize,
+                tag_offset,
+            }),
             Some(&mut pipeline_cache),
         ) {
             Ok(trace) => {
@@ -12451,6 +12558,272 @@ fn merge_stage_access(
         .sort_by_key(|entry| (entry.address, entry.size));
 }
 
+fn decode_access_trace(
+    bytes: &[u8],
+    stage: TraceStage,
+    capacity: u32,
+    unresolved: bool,
+    dxbc_access: Option<&[lampas_shader::dxbc::access_trace::SiteAccess]>,
+    static_access: Option<&lampas_shader::access::AccessSet>,
+) -> Result<(lampas_shader::access_trace::StageAccess, u32, bool), Error> {
+    let shader_stage = stage.shader_stage();
+    let (mut stage_access, total, truncated) = if let Some(sites) = dxbc_access {
+        let decoded = lampas_shader::dxbc::access_trace::decode(bytes, sites).map_err(|error| {
+            Error::Windows(format!(
+                "Direct3D 12 dynamic access trace decoding: {error}"
+            ))
+        })?;
+        let stage_access = lampas_shader::access_trace::StageAccess {
+            stage: shader_stage,
+            bindings: decoded
+                .accesses
+                .iter()
+                .map(|site| lampas_shader::access_trace::BindingElementAccess {
+                    binding: site.binding,
+                    element: 0,
+                    access: site.access,
+                })
+                .collect(),
+            heaps: Vec::new(),
+            addresses: Vec::new(),
+            unresolved: false,
+            truncated: false,
+        };
+        (stage_access, decoded.total, false)
+    } else {
+        let decoded =
+            lampas_shader::access_trace::decode_records(bytes, capacity).map_err(|error| {
+                Error::Windows(format!(
+                    "Direct3D 12 dynamic access trace decoding: {error}"
+                ))
+            })?;
+        let stage_access = decoded
+            .stages
+            .into_iter()
+            .find(|entry| entry.stage == shader_stage)
+            .unwrap_or(lampas_shader::access_trace::StageAccess {
+                stage: shader_stage,
+                bindings: Vec::new(),
+                heaps: Vec::new(),
+                addresses: Vec::new(),
+                unresolved: false,
+                truncated: false,
+            });
+        (stage_access, decoded.total, decoded.truncated)
+    };
+    stage_access.unresolved |= unresolved || truncated;
+    stage_access.truncated |= truncated;
+    validate_access_stage(&mut stage_access, static_access);
+    Ok((stage_access, total, truncated))
+}
+
+fn align_access_offset(offset: u64) -> Option<u64> {
+    let mask = ACCESS_BATCH_ALIGNMENT - 1;
+    offset.checked_add(mask).map(|value| value & !mask)
+}
+
+fn read_device_buffer(
+    state: &mut ReplayState,
+    buffer: &ID3D12Resource,
+    size: u64,
+) -> Result<Vec<u8>, Error> {
+    let readback = create_buffer(
+        &state.device,
+        md::HeapType::Readback,
+        size.max(1),
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    )?;
+    state.internal.begin()?;
+    let list = state.internal.list.clone();
+    let raw = Interface::as_raw(buffer);
+    let barrier = transition_barrier(
+        raw,
+        0,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+        D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
+        0,
+    );
+    unsafe {
+        list.ResourceBarrier(&[barrier]);
+        list.CopyBufferRegion(&readback, 0, buffer, 0, size);
+    }
+    state.internal.close()?;
+    state.internal.finish()?;
+    map_read(&readback, size)
+}
+
+fn merge_event_stage(
+    results: &mut std::collections::BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>,
+    event: u32,
+    stage: lampas_shader::access_trace::StageAccess,
+    total: u32,
+    truncated: bool,
+) {
+    let entry = results.entry(event).or_default();
+    entry.total = entry.total.saturating_add(total);
+    entry.truncated |= truncated;
+    if let Some(existing) = entry
+        .stages
+        .iter_mut()
+        .find(|entry| entry.stage == stage.stage)
+    {
+        merge_stage_access(existing, stage);
+    } else {
+        entry.stages.push(stage);
+    }
+}
+
+const ACCESS_BATCH_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
+const ACCESS_BATCH_ALIGNMENT: u64 = 256;
+
+struct AccessBatchRequest {
+    event: u32,
+    stage: TraceStage,
+    unresolved: bool,
+    capacity: u32,
+    static_access: Option<lampas_shader::access::AccessSet>,
+    plan: d3d_trace::TracePlan,
+}
+
+struct AccessBatchSlot {
+    event: u32,
+    stage: TraceStage,
+    offset: u64,
+    size: u64,
+    capacity: u32,
+    unresolved: bool,
+    dxbc_access: Option<Vec<lampas_shader::dxbc::access_trace::SiteAccess>>,
+    static_access: Option<lampas_shader::access::AccessSet>,
+}
+
+fn run_access_batch(
+    capture: &Capture,
+    frame: u32,
+    requests: &[AccessBatchRequest],
+    validate: bool,
+) -> Result<Vec<(lampas_shader::access_trace::StageAccess, u32, bool)>, Error> {
+    let frame_ref = capture.check_replayable(frame)?;
+    let mut placements = Vec::with_capacity(requests.len());
+    let mut total = 0u64;
+    for request in requests {
+        let size = request.plan.instrumented.buffer_bytes;
+        if size == 0 {
+            return Err(Error::Windows(
+                "Direct3D 12 dynamic access trace produced an empty buffer".to_owned(),
+            ));
+        }
+        let offset = align_access_offset(total).ok_or_else(|| {
+            Error::Windows("Direct3D 12 dynamic access batch size overflows".to_owned())
+        })?;
+        total = offset.checked_add(size).ok_or_else(|| {
+            Error::Windows("Direct3D 12 dynamic access batch size overflows".to_owned())
+        })?;
+        placements.push((offset, size));
+    }
+    let mut state = ReplayState::create(capture, frame, validate)?;
+    initialize_frame_state(&mut state, capture, frame)?;
+    let buffer = create_trace_buffer(&state.device, total)?;
+    let upload = create_buffer(
+        &state.device,
+        md::HeapType::Upload,
+        total,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    )?;
+    let zero_bytes = usize::try_from(total).map_err(|_| {
+        Error::Windows("Direct3D 12 dynamic access batch does not fit this host".to_owned())
+    })?;
+    map_write(&upload, &vec![0u8; zero_bytes])?;
+    let shared = TraceBatchShared {
+        buffer: buffer.clone(),
+        upload,
+    };
+    let mut traces = BTreeMap::new();
+    let mut slots = Vec::with_capacity(requests.len());
+    let mut pipeline_cache = TracePipelineCache::new();
+    for (index, (request, &(offset, size))) in requests.iter().zip(&placements).enumerate() {
+        let placement = TraceBatchPlacement::Slice {
+            shared: &shared,
+            initialize: index == 0,
+            offset,
+            total,
+        };
+        let trace = build_trace_state(
+            &mut state,
+            capture,
+            &request.plan,
+            Some(placement),
+            Some(&mut pipeline_cache),
+        )?;
+        traces.insert(request.event, trace);
+        slots.push(AccessBatchSlot {
+            event: request.event,
+            stage: request.stage,
+            offset,
+            size,
+            capacity: request.capacity,
+            unresolved: request.unresolved,
+            dxbc_access: request.plan.dxbc_access.clone(),
+            static_access: request.static_access.clone(),
+        });
+    }
+    let max_event = slots.iter().map(|slot| slot.event).max().ok_or_else(|| {
+        Error::Windows("Direct3D 12 dynamic access batch has no events".to_owned())
+    })?;
+    state.trace_batch = Some(TraceBatch {
+        buffer: buffer.clone(),
+        capacity: 0,
+        slots: Vec::new(),
+        traces,
+    });
+    upload_start(&mut state, capture, frame)?;
+    run_commands_until(&mut state, capture, frame, frame_ref, Some(max_event), None)?;
+    if let Some(info) = &state.info_queue {
+        let report = collect_validation(info)?;
+        if report.errors > 0 {
+            return Err(Error::Windows(format!(
+                "Direct3D 12 dynamic access trace raised {} validation error(s): {}",
+                report.errors,
+                report.messages.join("\n")
+            )));
+        }
+    }
+    let batch = state
+        .trace_batch
+        .take()
+        .expect("Direct3D 12 access batch state exists");
+    let bytes = read_device_buffer(&mut state, &batch.buffer, total)?;
+    drop(state);
+    drop(batch);
+    let mut decoded_stages = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let start = usize::try_from(slot.offset).map_err(|_| {
+            Error::Windows(
+                "Direct3D 12 dynamic access trace offset does not fit this host".to_owned(),
+            )
+        })?;
+        let length = usize::try_from(slot.size).map_err(|_| {
+            Error::Windows(
+                "Direct3D 12 dynamic access trace size does not fit this host".to_owned(),
+            )
+        })?;
+        let end = start.checked_add(length).ok_or_else(|| {
+            Error::Windows("Direct3D 12 dynamic access trace range overflows".to_owned())
+        })?;
+        let slice = bytes.get(start..end).ok_or_else(|| {
+            Error::Windows("Direct3D 12 dynamic access trace buffer is truncated".to_owned())
+        })?;
+        decoded_stages.push(decode_access_trace(
+            slice,
+            slot.stage,
+            slot.capacity,
+            slot.unresolved,
+            slot.dxbc_access.as_deref(),
+            slot.static_access.as_ref(),
+        )?);
+    }
+    Ok(decoded_stages)
+}
+
 pub fn dynamic_access(
     capture: &Capture,
     frame: u32,
@@ -12508,56 +12881,14 @@ pub fn dynamic_access(
                         )));
                     }
                 }
-                let shader_stage = stage.shader_stage();
-                let (mut stage_access, total, truncated) =
-                    if let Some(sites) = trace.dxbc_access.as_deref() {
-                        let decoded = lampas_shader::dxbc::access_trace::decode(&bytes, sites)
-                            .map_err(|error| {
-                                Error::Windows(format!(
-                                    "Direct3D 12 dynamic access trace decoding: {error}"
-                                ))
-                            })?;
-                        let stage_access = lampas_shader::access_trace::StageAccess {
-                            stage: shader_stage,
-                            bindings: decoded
-                                .accesses
-                                .iter()
-                                .map(|site| lampas_shader::access_trace::BindingElementAccess {
-                                    binding: site.binding,
-                                    element: 0,
-                                    access: site.access,
-                                })
-                                .collect(),
-                            heaps: Vec::new(),
-                            addresses: Vec::new(),
-                            unresolved: false,
-                            truncated: false,
-                        };
-                        (stage_access, decoded.total, false)
-                    } else {
-                        let decoded = lampas_shader::access_trace::decode_records(&bytes, capacity)
-                            .map_err(|error| {
-                                Error::Windows(format!(
-                                    "Direct3D 12 dynamic access trace decoding: {error}"
-                                ))
-                            })?;
-                        let stage_access = decoded
-                            .stages
-                            .into_iter()
-                            .find(|entry| entry.stage == shader_stage)
-                            .unwrap_or(lampas_shader::access_trace::StageAccess {
-                                stage: shader_stage,
-                                bindings: Vec::new(),
-                                heaps: Vec::new(),
-                                addresses: Vec::new(),
-                                unresolved: false,
-                                truncated: false,
-                            });
-                        (stage_access, decoded.total, decoded.truncated)
-                    };
-                stage_access.unresolved |= unresolved || truncated;
-                stage_access.truncated |= truncated;
-                validate_access_stage(&mut stage_access, static_access.as_ref());
+                let (stage_access, total, truncated) = decode_access_trace(
+                    &bytes,
+                    stage,
+                    capacity,
+                    unresolved,
+                    trace.dxbc_access.as_deref(),
+                    static_access.as_ref(),
+                )?;
                 result.total = result.total.saturating_add(total);
                 result.truncated |= truncated;
                 stage_access
@@ -12583,6 +12914,12 @@ pub fn dynamic_access_frame(
     validate: bool,
     capacity: u32,
 ) -> Result<std::collections::BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>, Error> {
+    if capacity == 0 || capacity > lampas_shader::access_trace::MAX_CAPACITY {
+        return Err(Error::Windows(format!(
+            "shader access trace capacity {capacity} is outside 1..={}",
+            lampas_shader::access_trace::MAX_CAPACITY
+        )));
+    }
     let frame_ref = capture.check_replayable(frame)?;
     let events: Vec<u32> = frame_ref
         .commands()
@@ -12601,14 +12938,90 @@ pub fn dynamic_access_frame(
         })
         .map(|(index, _)| index as u32 + 1)
         .collect();
-    let mut traces = std::collections::BTreeMap::new();
+    let mut results = std::collections::BTreeMap::new();
+    let mut passes: Vec<Vec<AccessBatchRequest>> = Vec::new();
     for event in events {
-        let trace = dynamic_access(capture, frame, event, validate, capacity)?;
-        if !trace.stages.is_empty() {
-            traces.insert(event, trace);
+        let targets = d3d_trace::access_targets(capture, frame, event)?;
+        if targets.is_empty() {
+            continue;
+        }
+        results
+            .entry(event)
+            .or_insert_with(lampas_shader::access_trace::DynamicAccess::default);
+        let mut trace_ordinal = 0usize;
+        for target in targets {
+            let stage = target.stage;
+            let plan = d3d_trace::plan_access(capture, frame, event, &target, capacity)?;
+            let d3d_trace::AccessPlan {
+                trace,
+                unresolved,
+                static_access,
+            } = plan;
+            match trace {
+                None => {
+                    let mut stage_access = lampas_shader::access_trace::StageAccess {
+                        stage: stage.shader_stage(),
+                        bindings: Vec::new(),
+                        heaps: Vec::new(),
+                        addresses: Vec::new(),
+                        unresolved,
+                        truncated: false,
+                    };
+                    validate_access_stage(&mut stage_access, static_access.as_ref());
+                    merge_event_stage(&mut results, event, stage_access, 0, false);
+                }
+                Some(trace) => {
+                    if trace.instrumented.buffer_bytes == 0 {
+                        return Err(Error::Windows(format!(
+                            "Direct3D 12 dynamic access trace for event {event} produced an empty buffer"
+                        )));
+                    }
+                    while passes.len() <= trace_ordinal {
+                        passes.push(Vec::new());
+                    }
+                    passes[trace_ordinal].push(AccessBatchRequest {
+                        event,
+                        stage,
+                        unresolved,
+                        capacity,
+                        static_access,
+                        plan: trace,
+                    });
+                    trace_ordinal += 1;
+                }
+            }
         }
     }
-    Ok(traces)
+    for pass in passes {
+        let mut batch: Vec<AccessBatchRequest> = Vec::new();
+        let mut batch_bytes = 0u64;
+        for request in pass {
+            let size =
+                align_access_offset(request.plan.instrumented.buffer_bytes).ok_or_else(|| {
+                    Error::Windows("Direct3D 12 dynamic access batch size overflows".to_owned())
+                })?;
+            if !batch.is_empty() && batch_bytes.saturating_add(size) > ACCESS_BATCH_BUDGET_BYTES {
+                let decoded = run_access_batch(capture, frame, &batch, validate)?;
+                for (request, (stage_access, total, truncated)) in batch.iter().zip(decoded) {
+                    merge_event_stage(&mut results, request.event, stage_access, total, truncated);
+                }
+                batch.clear();
+                batch_bytes = 0;
+            }
+            batch_bytes = batch_bytes.saturating_add(size);
+            batch.push(request);
+        }
+        if !batch.is_empty() {
+            let decoded = run_access_batch(capture, frame, &batch, validate)?;
+            for (request, (stage_access, total, truncated)) in batch.iter().zip(decoded) {
+                merge_event_stage(&mut results, request.event, stage_access, total, truncated);
+            }
+        }
+    }
+    for result in results.values_mut() {
+        result.stages.sort_by_key(|entry| entry.stage.vulkan_flag());
+    }
+    Ok(results)
 }
 
 fn plan_profile(

@@ -197,6 +197,7 @@ pub fn draw_state_issues(event: u32, report: &DrawReport) -> Vec<PipelineIssue> 
     let mut issues = Vec::new();
     if let Some(depth) = &report.depth_stencil
         && report.depth.is_none()
+        && !report.render_targets.is_empty()
     {
         let mut enabled = Vec::new();
         if depth.depth_test {
@@ -322,6 +323,16 @@ mod tests {
             stencil_write_mask: 0xff,
             front: face(),
             back: face(),
+        });
+        assert!(
+            draw_state_issues(7, &report)
+                .iter()
+                .all(|issue| issue.code != "depth-without-attachment"),
+            "draws without color targets must not report depth state"
+        );
+        report.render_targets.push(crate::AttachmentReport {
+            label: "color".to_owned(),
+            resource: None,
         });
         report.viewport_rects.push(ViewportStateReport {
             x: 0.0,

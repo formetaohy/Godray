@@ -34,6 +34,7 @@ mod vk_audit;
 mod vk_data_graph;
 mod vk_dense_geometry;
 mod vk_descriptor_heap;
+mod vk_device_address_commands;
 mod vk_device_group;
 mod vk_dgc;
 mod vk_execution_graph;
@@ -93,6 +94,10 @@ const PROBES: &[Probe] = &[
     ("vk_audit", vk_audit::main),
     ("vk_data_graph", vk_data_graph::main),
     ("vk_dense_geometry", vk_dense_geometry::main),
+    (
+        "vk_device_address_commands",
+        vk_device_address_commands::main,
+    ),
     ("vk_descriptor_heap", vk_descriptor_heap::main),
     ("vk_device_group", vk_device_group::main),
     ("vk_dgc", vk_dgc::main),

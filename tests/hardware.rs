@@ -2501,6 +2501,68 @@ fn vulkan_image_tiling_control_probe_captures_replays_hardware() {
 }
 
 #[test]
+fn vulkan_device_address_commands_probe_captures_replays_hardware() {
+    let directory = support::TempDir::new("vulkan-device-address-commands");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "vulkan",
+        "device-address-commands",
+        "vk_device_address_commands",
+        &[],
+        &[],
+    ) else {
+        return;
+    };
+    let capture_path = directory.path().join("device-address-commands.lcap");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if !target.capture_or_skip(&capture_path, 2, 30) {
+        return;
+    }
+    drop(target);
+    support::run_ok(
+        &registry,
+        &["validate", &capture_arg],
+        "device address commands validation",
+    );
+    let events = support::run_ok(
+        &registry,
+        &["events", &capture_arg],
+        "device address commands events",
+    );
+    for needle in [
+        "UpdateMemory(",
+        "FillMemory(",
+        "CopyMemory(",
+        "DrawIndexedIndirect(",
+    ] {
+        assert!(
+            events.contains(needle),
+            "device address commands capture omits {needle}:\n{events}"
+        );
+    }
+    let audit = support::run_ok(
+        &registry,
+        &["audit", &capture_arg],
+        "device address commands audit",
+    );
+    assert!(
+        audit.contains("code=replay-capability-risk.device-address-commands"),
+        "device address commands audit omits the capability risk:\n{audit}"
+    );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &capture_arg, "--validate"],
+        "device address commands replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validate active messages=0"),
+        "device address commands replay is not clean:\n{replay}"
+    );
+}
+
+#[test]
 fn vulkan_unsized_uniform_buffer_probe_captures_replays_and_queries_hardware() {
     let directory = support::TempDir::new("vulkan-unsized-ubo");
     let registry = directory.path().join("registry");
@@ -2664,6 +2726,36 @@ fn direct3d12_probes_capture_replay_and_query_hardware() {
                     >= 2,
                 "d3d12_access capture omits clear UAV events:\n{events}"
             );
+            let capture = lampas_direct3d::file::Capture::load(
+                &capture_path,
+                lampas_format::Verification::Complete,
+            )
+            .expect("d3d12_access capture loads");
+            let frame = *capture
+                .frame_indices()
+                .first()
+                .expect("d3d12_access capture holds a frame");
+            let frame_access =
+                lampas_direct3d::windows::dynamic_access_frame(&capture, frame, true, 1 << 12)
+                    .expect("d3d12_access frame dynamic access");
+            let commands: Vec<_> = capture.frames[&frame].commands().collect();
+            let dispatches: Vec<u32> = commands
+                .iter()
+                .enumerate()
+                .filter(|(_, command)| matches!(command, md::Command::Dispatch { .. }))
+                .map(|(index, _)| index as u32 + 1)
+                .collect();
+            assert_eq!(dispatches.len(), 3, "d3d12_access dispatch events");
+            for event in dispatches {
+                let single =
+                    lampas_direct3d::windows::dynamic_access(&capture, frame, event, true, 1 << 12)
+                        .expect("d3d12_access single event dynamic access");
+                assert_eq!(
+                    frame_access.get(&event),
+                    Some(&single),
+                    "batched dynamic access diverged for event {event}"
+                );
+            }
         }
         for attempt in 0..2 {
             let replay = support::run_ok(
