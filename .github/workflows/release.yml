@@ -213,6 +213,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
+          tar -czf "lampas-${GITHUB_REF_NAME#v}-android.tar.gz" arm64-v8a x86_64
+          rm -rf arm64-v8a x86_64
           sha256sum * > SHA256SUMS
           cd ..
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
