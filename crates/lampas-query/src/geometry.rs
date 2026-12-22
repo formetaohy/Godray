@@ -610,7 +610,7 @@ impl Input {
                 location: attribute.location,
                 binding: attribute.binding,
                 format: attribute.format.bare_name(),
-                format_name: attribute.format.name(),
+                format_name: attribute.format.bare_name(),
                 components: component_count(attribute.channels),
             })
             .collect();
@@ -935,7 +935,7 @@ fn attribute_plan(attribute: &Attribute) -> Result<AttributePlan, Error> {
     let channels = attribute.format.aspect_channels(ImageAspect::Color).ok_or(
         Error::UnsupportedVertexFormat {
             location: attribute.location,
-            format: attribute.format.name(),
+            format: attribute.format.bare_name(),
         },
     )?;
     Ok(AttributePlan {

@@ -21,7 +21,7 @@ use crate::adapter::Error;
 use crate::adapter::debug::DebugSearch;
 use crate::adapter::direct3d11::command_description;
 use crate::adapter::direct3d11::sampling::resource_format;
-use crate::adapter::geometry_contents::{EventBuffers, geometry_contents};
+use crate::adapter::geometry_contents::{BufferWriteSpans, EventBuffers};
 use crate::adapter::names;
 use crate::adapter::push_access;
 use crate::geometry::{GeometryIssue, analysis_issues, empty_draw};
@@ -107,7 +107,7 @@ fn pixel_info(kind: &md::ResourceKind) -> (Option<PixelInfo>, Option<String>) {
         };
         PixelInfo {
             format,
-            format_name: format.name().to_owned(),
+            format_name: format.bare_name().to_owned(),
             extent,
             mip_levels: mips,
             layers,
@@ -2164,9 +2164,16 @@ fn geometry_output(
             crate::adapter::query_report::geometry_stages_text(&stages)
         ));
     }
-    let mut buffers = EventBuffers::new(capture, frame, event);
+    let query = query_frame(capture, frame);
+    let writes = BufferWriteSpans::from_query(&query);
+    let position =
+        BufferWriteSpans::position(&query, event).ok_or_else(|| Error::MissingEvent {
+            path: capture.path.clone(),
+            event,
+        })?;
+    let mut buffers = EventBuffers::new(capture, frame, event, position, &writes);
     let input = geometry_input(capture, frame, event, &mut buffers)?;
-    let contents = geometry_contents(&mut buffers, &input)?;
+    buffers.ensure(&input.ranges())?;
     let selection = crate::geometry::Selection {
         instance,
         sub: sub.unwrap_or(0),
@@ -2175,14 +2182,14 @@ fn geometry_output(
     };
     let (mut text, mut view) = match sub {
         Some(_) => {
-            let geometry = input.decode(&contents, selection)?;
+            let geometry = input.decode_with(|id| buffers.data(id).ok(), selection)?;
             (
                 crate::adapter::query_report::geometry_text(&geometry),
                 crate::view::GeometryView::draw(&geometry),
             )
         }
         None if input.draws.len() == 1 => {
-            let geometry = input.decode(&contents, selection)?;
+            let geometry = input.decode_with(|id| buffers.data(id).ok(), selection)?;
             (
                 crate::adapter::query_report::geometry_text(&geometry),
                 crate::view::GeometryView::draw(&geometry),
@@ -2194,8 +2201,8 @@ fn geometry_output(
             let mut geometries = Vec::new();
             if let Some(count) = count {
                 for sub in 0..input.draws.len() as u32 {
-                    let geometry = input.decode(
-                        &contents,
+                    let geometry = input.decode_with(
+                        |id| buffers.data(id).ok(),
                         crate::geometry::Selection {
                             instance,
                             sub,
@@ -2263,27 +2270,28 @@ pub fn geometry_text(
 
 pub fn geometry_issues(capture: &Capture, frame: u32) -> Result<Vec<GeometryIssue>, Error> {
     let query = query_frame(capture, frame);
+    let writes = BufferWriteSpans::from_query(&query);
     let mut issues = Vec::new();
-    for event in &query.events {
+    for (position, event) in query.events.iter().enumerate() {
         if !matches!(
             event.kind,
             crate::EventKind::Draw | crate::EventKind::ExecuteIndirect
         ) {
             continue;
         }
-        let mut buffers = EventBuffers::new(capture, frame, event.id);
+        let mut buffers = EventBuffers::new(capture, frame, event.id, position, &writes);
         let Ok(input) = geometry_input(capture, frame, event.id, &mut buffers) else {
             continue;
         };
-        let Ok(contents) = geometry_contents(&mut buffers, &input) else {
+        if buffers.ensure(&input.ranges()).is_err() {
             continue;
-        };
+        }
         if let Some(issue) = empty_draw(event.id, &event.label, &input.draws) {
             issues.push(issue);
         }
         for sub in 0..input.draws.len() as u32 {
-            let Ok(geometry) = input.decode(
-                &contents,
+            let Ok(geometry) = input.decode_with(
+                |id| buffers.data(id).ok(),
                 crate::geometry::Selection {
                     instance: 0,
                     sub,

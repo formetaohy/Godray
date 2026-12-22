@@ -17,6 +17,8 @@ fn layout_name(layout: u32) -> String {
         .unwrap_or_else(|| format!("{layout:#x}"))
 }
 
+const UNDEFINED_LAYOUT: u32 = 0;
+
 fn resource_metadata(capture: &Capture, resource: ObjectId) -> (Option<String>, Option<String>) {
     let kind = capture
         .objects
@@ -308,6 +310,7 @@ pub fn sync_report(capture: &Capture, frame: &Frame) -> SyncReport {
                     tracked_layouts.remove(&resource);
                 } else {
                     if let Some(&tracked) = tracked_layouts.get(&resource)
+                        && transition.previous != UNDEFINED_LAYOUT
                         && tracked != transition.previous
                     {
                         let expected = layout_name(tracked);

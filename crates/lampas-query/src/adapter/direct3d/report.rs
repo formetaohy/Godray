@@ -29,7 +29,7 @@ use super::stateobject::{
 use crate::adapter::Error;
 use crate::adapter::debug::DebugSearch;
 use crate::adapter::direct3d::descriptor_resource_id;
-use crate::adapter::geometry_contents::{EventBuffers, geometry_contents};
+use crate::adapter::geometry_contents::{BufferWriteSpans, EventBuffers};
 use crate::adapter::names;
 use crate::geometry::{GeometryIssue, analysis_issues, empty_draw, mesh_issues};
 use lampas_direct3d::windows::root_signature::{
@@ -80,7 +80,7 @@ pub fn query_frame_with_access(
                 };
                 PixelInfo {
                     format,
-                    format_name: format.name().to_owned(),
+                    format_name: format.bare_name().to_owned(),
                     extent,
                     mip_levels: u32::from(texture.mip_levels.max(1)),
                     layers,
@@ -2110,9 +2110,16 @@ fn geometry_output(
             Ok(text)
         };
     }
-    let mut buffers = EventBuffers::new(capture, frame, event);
+    let query = query_frame(capture, frame);
+    let writes = BufferWriteSpans::from_query(&query);
+    let position =
+        BufferWriteSpans::position(&query, event).ok_or_else(|| Error::MissingEvent {
+            path: capture.path.clone(),
+            event,
+        })?;
+    let mut buffers = EventBuffers::new(capture, frame, event, position, &writes);
     let input = geometry_input(capture, frame, event, &mut buffers)?;
-    let contents = geometry_contents(&mut buffers, &input)?;
+    buffers.ensure(&input.ranges())?;
     let selection = crate::geometry::Selection {
         instance,
         sub: sub.unwrap_or(0),
@@ -2121,14 +2128,14 @@ fn geometry_output(
     };
     let (mut text, mut view) = match sub {
         Some(_) => {
-            let geometry = input.decode(&contents, selection)?;
+            let geometry = input.decode_with(|id| buffers.data(id).ok(), selection)?;
             (
                 crate::adapter::query_report::geometry_text(&geometry),
                 crate::view::GeometryView::draw(&geometry),
             )
         }
         None if input.draws.len() == 1 => {
-            let geometry = input.decode(&contents, selection)?;
+            let geometry = input.decode_with(|id| buffers.data(id).ok(), selection)?;
             (
                 crate::adapter::query_report::geometry_text(&geometry),
                 crate::view::GeometryView::draw(&geometry),
@@ -2140,8 +2147,8 @@ fn geometry_output(
             let mut geometries = Vec::new();
             if let Some(count) = count {
                 for sub in 0..input.draws.len() as u32 {
-                    let geometry = input.decode(
-                        &contents,
+                    let geometry = input.decode_with(
+                        |id| buffers.data(id).ok(),
                         crate::geometry::Selection {
                             instance,
                             sub,
@@ -2209,8 +2216,9 @@ pub fn geometry_text(
 
 pub fn geometry_issues(capture: &Capture, frame: u32) -> Result<Vec<GeometryIssue>, Error> {
     let query = query_frame(capture, frame);
+    let writes = BufferWriteSpans::from_query(&query);
     let mut issues = Vec::new();
-    for event in &query.events {
+    for (position, event) in query.events.iter().enumerate() {
         if !matches!(
             event.kind,
             crate::EventKind::Draw
@@ -2253,19 +2261,19 @@ pub fn geometry_issues(capture: &Capture, frame: u32) -> Result<Vec<GeometryIssu
         ) {
             continue;
         }
-        let mut buffers = EventBuffers::new(capture, frame, event.id);
+        let mut buffers = EventBuffers::new(capture, frame, event.id, position, &writes);
         let Ok(input) = geometry_input(capture, frame, event.id, &mut buffers) else {
             continue;
         };
-        let Ok(contents) = geometry_contents(&mut buffers, &input) else {
+        if buffers.ensure(&input.ranges()).is_err() {
             continue;
-        };
+        }
         if let Some(issue) = empty_draw(event.id, &event.label, &input.draws) {
             issues.push(issue);
         }
         for sub in 0..input.draws.len() as u32 {
-            let Ok(geometry) = input.decode(
-                &contents,
+            let Ok(geometry) = input.decode_with(
+                |id| buffers.data(id).ok(),
                 crate::geometry::Selection {
                     instance: 0,
                     sub,
@@ -2743,6 +2751,33 @@ pub(crate) fn d3d12_binding_slot(
     name: &str,
 ) -> Option<BindingReport> {
     for scope in scopes {
+        if kind == "sampler"
+            && let Some(sampler) = scope.signature.static_samplers.iter().find(|sampler| {
+                sampler.register_space == space
+                    && sampler.shader_register == register
+                    && sampler.visible_to(visibility)
+            })
+        {
+            return Some(BindingReport {
+                stage,
+                kind,
+                set: space,
+                binding: register,
+                name: name.to_owned(),
+                resource: None,
+                offset: 0,
+                size: None,
+                detail: Some(format!(
+                    "{} static filter={:#x} address={}/{}/{}",
+                    scope.label,
+                    sampler.filter,
+                    sampler.address_u,
+                    sampler.address_v,
+                    sampler.address_w
+                )),
+                access: None,
+            });
+        }
         for (index, parameter) in scope.signature.parameters.iter().enumerate() {
             if !parameter.visible_to(visibility) {
                 continue;
@@ -2959,7 +2994,23 @@ fn d3d12_add_reflection_bindings_scoped(
             } else {
                 slots.to_string()
             };
-            report.bindings.push(BindingReport {
+            let mut entry = d3d12_binding_slot(
+                state,
+                scopes,
+                visibility,
+                stage,
+                kind,
+                range_type,
+                binding.space,
+                binding.register,
+                &binding.name,
+            )
+            .map(|mut entry| {
+                let detail = entry.detail.take().unwrap_or_default();
+                entry.detail = Some(format!("array={count} {detail}"));
+                entry
+            })
+            .unwrap_or_else(|| BindingReport {
                 stage,
                 kind,
                 set: binding.space,
@@ -2971,6 +3022,18 @@ fn d3d12_add_reflection_bindings_scoped(
                 detail: Some(format!("array={count} unbound")),
                 access: None,
             });
+            entry.access = role(binding.register);
+            if entry.size.is_none() {
+                entry.size = cbuffer_size;
+            }
+            if let Some(node) = node {
+                let node = format!("node={}", crate::adapter::format::quote(node));
+                entry.detail = Some(match entry.detail.take() {
+                    Some(detail) => format!("{detail} {node}"),
+                    None => node,
+                });
+            }
+            report.bindings.push(entry);
             continue;
         }
         for slot in 0..slots {

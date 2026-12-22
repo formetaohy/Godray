@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use lampas_core::ObjectId;
 use lampas_model::ContentStage;
@@ -6,9 +6,7 @@ use lampas_model::ContentStage;
 use crate::adapter::Error;
 
 pub(crate) trait GeometryCapture {
-    fn frame(&self, frame: u32) -> crate::Frame;
-
-    fn content_start(&self, frame: u32, buffer: ObjectId) -> Option<&[u8]>;
+    fn content(&self, frame: u32, buffer: ObjectId, stage: ContentStage) -> Option<&[u8]>;
 
     fn replay_buffers(
         &self,
@@ -19,12 +17,8 @@ pub(crate) trait GeometryCapture {
 }
 
 impl GeometryCapture for lampas_direct3d::file::Capture {
-    fn frame(&self, frame: u32) -> crate::Frame {
-        crate::adapter::direct3d::query_frame(self, frame)
-    }
-
-    fn content_start(&self, frame: u32, buffer: ObjectId) -> Option<&[u8]> {
-        self.content(frame, buffer, ContentStage::Start)
+    fn content(&self, frame: u32, buffer: ObjectId, stage: ContentStage) -> Option<&[u8]> {
+        self.content(frame, buffer, stage)
     }
 
     fn replay_buffers(
@@ -51,12 +45,8 @@ impl GeometryCapture for lampas_direct3d::file::Capture {
 }
 
 impl GeometryCapture for lampas_direct3d::d3d11::Capture {
-    fn frame(&self, frame: u32) -> crate::Frame {
-        crate::adapter::direct3d11::query_frame(self, frame)
-    }
-
-    fn content_start(&self, frame: u32, buffer: ObjectId) -> Option<&[u8]> {
-        self.content(frame, buffer, ContentStage::Start)
+    fn content(&self, frame: u32, buffer: ObjectId, stage: ContentStage) -> Option<&[u8]> {
+        self.content(frame, buffer, stage)
     }
 
     fn replay_buffers(
@@ -82,54 +72,118 @@ impl GeometryCapture for lampas_direct3d::d3d11::Capture {
     }
 }
 
+impl GeometryCapture for lampas_metal::file::Capture {
+    fn content(&self, frame: u32, buffer: ObjectId, stage: ContentStage) -> Option<&[u8]> {
+        self.content(frame, buffer, stage)
+    }
+
+    fn replay_buffers(
+        &self,
+        frame: u32,
+        event: u32,
+        buffers: &[ObjectId],
+    ) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
+        if event <= 1 {
+            return Err(Error::UnsupportedQuery(format!(
+                "buffer contents before event {event} require a captured start snapshot"
+            )));
+        }
+        let mut contents = BTreeMap::new();
+        for &buffer in buffers {
+            let data = lampas_metal::event_content(self, frame, event - 1, buffer, false).map_err(
+                |error| {
+                    Error::UnsupportedQuery(format!(
+                        "Metal buffer {} before event {event} replay failed: {error}",
+                        buffer.raw()
+                    ))
+                },
+            )?;
+            contents.insert(buffer, data);
+        }
+        Ok(contents)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BufferWriteSpans {
+    first: BTreeMap<ObjectId, usize>,
+    last: BTreeMap<ObjectId, usize>,
+}
+
+impl BufferWriteSpans {
+    pub(crate) fn from_query(query: &crate::Frame) -> Self {
+        let mut first = BTreeMap::new();
+        let mut last = BTreeMap::new();
+        for (position, event) in query.events.iter().enumerate() {
+            for access in &event.accesses {
+                if !access.access.is_write() {
+                    continue;
+                }
+                first.entry(access.resource).or_insert(position);
+                last.insert(access.resource, position);
+            }
+        }
+        Self { first, last }
+    }
+
+    pub(crate) fn position(query: &crate::Frame, event: u32) -> Option<usize> {
+        query.events.iter().position(|entry| entry.id == event)
+    }
+
+    fn content_stage(&self, buffer: ObjectId, position: usize) -> Option<ContentStage> {
+        let Some(&first) = self.first.get(&buffer) else {
+            return Some(ContentStage::Start);
+        };
+        if first >= position {
+            return Some(ContentStage::Start);
+        }
+        let last = *self.last.get(&buffer)?;
+        (last < position).then_some(ContentStage::End)
+    }
+}
+
 pub(crate) struct EventBuffers<'a> {
     capture: &'a dyn GeometryCapture,
     frame: u32,
     event: u32,
-    written: BTreeSet<ObjectId>,
-    contents: BTreeMap<ObjectId, Vec<u8>>,
+    position: usize,
+    writes: &'a BufferWriteSpans,
+    replayed: BTreeMap<ObjectId, Vec<u8>>,
 }
 
 impl<'a> EventBuffers<'a> {
-    pub(crate) fn new(capture: &'a dyn GeometryCapture, frame: u32, event: u32) -> Self {
-        let query = capture.frame(frame);
-        let mut written = BTreeSet::new();
-        for candidate in &query.events {
-            if candidate.id >= event {
-                continue;
-            }
-            for access in &candidate.accesses {
-                if access.access.is_write() {
-                    written.insert(access.resource);
-                }
-            }
-        }
+    pub(crate) fn new(
+        capture: &'a dyn GeometryCapture,
+        frame: u32,
+        event: u32,
+        position: usize,
+        writes: &'a BufferWriteSpans,
+    ) -> Self {
         Self {
             capture,
             frame,
             event,
-            written,
-            contents: BTreeMap::new(),
+            position,
+            writes,
+            replayed: BTreeMap::new(),
         }
     }
 
     pub(crate) fn ensure(&mut self, buffers: &[ObjectId]) -> Result<(), Error> {
         let mut replayed = Vec::new();
         for &buffer in buffers {
-            if self.contents.contains_key(&buffer) || replayed.contains(&buffer) {
+            if self.replayed.contains_key(&buffer) || replayed.contains(&buffer) {
                 continue;
             }
-            if self.written.contains(&buffer) {
-                replayed.push(buffer);
-            } else {
-                let data =
-                    self.capture
-                        .content_start(self.frame, buffer)
-                        .ok_or(Error::GeometryQuery(
-                            crate::geometry::Error::MissingBufferContent { buffer },
-                        ))?;
-                self.contents.insert(buffer, data.to_vec());
+            if self
+                .writes
+                .content_stage(buffer, self.position)
+                .and_then(|stage| self.capture.content(self.frame, buffer, stage))
+                .is_some()
+            {
+                continue;
             }
+            replayed.push(buffer);
         }
         if replayed.is_empty() {
             return Ok(());
@@ -137,36 +191,26 @@ impl<'a> EventBuffers<'a> {
         let readback = self
             .capture
             .replay_buffers(self.frame, self.event, &replayed)?;
-        self.contents.extend(readback);
         for buffer in replayed {
-            if !self.contents.contains_key(&buffer) {
+            let Some(data) = readback.get(&buffer) else {
                 return Err(Error::GeometryQuery(
                     crate::geometry::Error::MissingBufferContent { buffer },
                 ));
-            }
+            };
+            self.replayed.insert(buffer, data.clone());
         }
         Ok(())
     }
 
     pub(crate) fn data(&self, buffer: ObjectId) -> Result<&[u8], Error> {
-        self.contents
-            .get(&buffer)
-            .map(Vec::as_slice)
+        if let Some(data) = self.replayed.get(&buffer) {
+            return Ok(data);
+        }
+        self.writes
+            .content_stage(buffer, self.position)
+            .and_then(|stage| self.capture.content(self.frame, buffer, stage))
             .ok_or(Error::GeometryQuery(
                 crate::geometry::Error::MissingBufferContent { buffer },
             ))
     }
-}
-
-pub(crate) fn geometry_contents(
-    buffers: &mut EventBuffers<'_>,
-    input: &crate::geometry::Input,
-) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
-    let ranges = input.ranges();
-    buffers.ensure(&ranges)?;
-    let mut contents = BTreeMap::new();
-    for buffer in ranges {
-        contents.insert(buffer, buffers.data(buffer)?.to_vec());
-    }
-    Ok(contents)
 }

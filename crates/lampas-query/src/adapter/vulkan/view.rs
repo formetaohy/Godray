@@ -52,7 +52,11 @@ pub fn passes_view(_capture: &Capture, frame: &Frame) -> PassesView {
                             .filter(|resolve| !resolve.is_none())
                             .map(|resolve| resolve.raw()),
                     )
-                    .with_format(attachment.format.map(|format| format.name().to_owned()));
+                    .with_format(
+                        attachment
+                            .format
+                            .map(|format| format.bare_name().to_owned()),
+                    );
                 if attachment
                     .usage
                     .contains(lampas_frame::AttachmentUsage::DEPTH_STENCIL)

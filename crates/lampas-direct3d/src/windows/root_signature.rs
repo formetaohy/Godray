@@ -185,11 +185,35 @@ pub struct RootParameterDesc {
     pub body: RootParameterBody,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StaticSamplerDesc {
+    pub filter: u32,
+    pub address_u: u32,
+    pub address_v: u32,
+    pub address_w: u32,
+    pub mip_lod_bias: f32,
+    pub max_anisotropy: u32,
+    pub comparison_func: u32,
+    pub border_color: u32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub shader_register: u32,
+    pub register_space: u32,
+    pub shader_visibility: u32,
+}
+
+impl StaticSamplerDesc {
+    pub fn visible_to(&self, visibility: u32) -> bool {
+        self.shader_visibility == 0 || self.shader_visibility == visibility
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct RootSignatureDesc {
     pub version: u32,
     pub flags: u32,
     pub parameters: Vec<RootParameterDesc>,
+    pub static_samplers: Vec<StaticSamplerDesc>,
 }
 
 impl RootParameterDesc {
@@ -294,9 +318,75 @@ pub fn parse_root_signature(blob: &[u8]) -> Result<RootSignatureDesc, String> {
         };
         parameters.push(RootParameterDesc { visibility, body });
     }
+    let static_sampler_count = word(12)? as usize;
+    let static_sampler_offset = word(16)? as usize;
+    if static_sampler_count > 4096 {
+        return Err("root signature carries too many static samplers".to_owned());
+    }
+    let mut static_samplers = Vec::with_capacity(static_sampler_count);
+    for index in 0..static_sampler_count {
+        let entry = static_sampler_offset
+            .checked_add(
+                index
+                    .checked_mul(52)
+                    .ok_or("root signature static sampler offset overflow")?,
+            )
+            .ok_or("root signature static sampler offset overflow")?;
+        static_samplers.push(StaticSamplerDesc {
+            filter: word(entry)?,
+            address_u: word(entry + 4)?,
+            address_v: word(entry + 8)?,
+            address_w: word(entry + 12)?,
+            mip_lod_bias: f32::from_bits(word(entry + 16)?),
+            max_anisotropy: word(entry + 20)?,
+            comparison_func: word(entry + 24)?,
+            border_color: word(entry + 28)?,
+            min_lod: f32::from_bits(word(entry + 32)?),
+            max_lod: f32::from_bits(word(entry + 36)?),
+            shader_register: word(entry + 40)?,
+            register_space: word(entry + 44)?,
+            shader_visibility: word(entry + 48)?,
+        });
+    }
     Ok(RootSignatureDesc {
         version,
         flags,
         parameters,
+        static_samplers,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serialized_root_signature_reads_static_samplers() {
+        let mut words = Vec::new();
+        words.extend_from_slice(&[1u32, 0, 24, 1, 24, 0]);
+        words.extend_from_slice(&[0x15, 3, 3, 3, 0, 1, 8, 0, 0, f32::MAX.to_bits(), 4, 7, 5]);
+        let blob: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let signature = parse_root_signature(&blob).expect("root signature parses");
+        assert!(signature.parameters.is_empty());
+        assert_eq!(
+            signature.static_samplers,
+            [StaticSamplerDesc {
+                filter: 0x15,
+                address_u: 3,
+                address_v: 3,
+                address_w: 3,
+                mip_lod_bias: 0.0,
+                max_anisotropy: 1,
+                comparison_func: 8,
+                border_color: 0,
+                min_lod: 0.0,
+                max_lod: f32::MAX,
+                shader_register: 4,
+                register_space: 7,
+                shader_visibility: 5,
+            }]
+        );
+        assert!(signature.static_samplers[0].visible_to(5));
+        assert!(!signature.static_samplers[0].visible_to(1));
+    }
 }

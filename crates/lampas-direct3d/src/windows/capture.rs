@@ -11871,15 +11871,28 @@ unsafe fn clear_uav_common(
         };
         record_command(wrapper, |guard| {
             let model_rects = clear_uav_rects(count, rects);
+            let (heap, index) = guard.resolve_cpu_handle(cpu_view)?;
+            let cpu_view = md::DescriptorRef {
+                heap: ObjectId::from_raw(heap),
+                index,
+            };
+            let gpu_view = guard.resolve_gpu_handle(gpu_view)?;
+            let descriptor = guard
+                .descriptor_heaps
+                .get(heap)
+                .and_then(|heap| heap.descriptors.get(index))
+                .or_else(|| {
+                    guard
+                        .descriptor_heaps
+                        .get(gpu_view.heap.raw())
+                        .and_then(|heap| heap.descriptors.get(gpu_view.index))
+                })
+                .cloned()
+                .map(Box::new);
             Ok(md::Command::ClearUnorderedAccessViewFloat {
-                gpu_view: guard.resolve_gpu_handle(gpu_view)?,
-                cpu_view: {
-                    let (heap, index) = guard.resolve_cpu_handle(cpu_view)?;
-                    md::DescriptorRef {
-                        heap: ObjectId::from_raw(heap),
-                        index,
-                    }
-                },
+                gpu_view,
+                cpu_view,
+                descriptor,
                 resource: resource_id,
                 values: unsafe { *(values as *const [f32; 4]) },
                 rects: model_rects,
@@ -11900,15 +11913,28 @@ unsafe fn clear_uav_common(
         };
         record_command(wrapper, |guard| {
             let model_rects = clear_uav_rects(count, rects);
+            let (heap, index) = guard.resolve_cpu_handle(cpu_view)?;
+            let cpu_view = md::DescriptorRef {
+                heap: ObjectId::from_raw(heap),
+                index,
+            };
+            let gpu_view = guard.resolve_gpu_handle(gpu_view)?;
+            let descriptor = guard
+                .descriptor_heaps
+                .get(heap)
+                .and_then(|heap| heap.descriptors.get(index))
+                .or_else(|| {
+                    guard
+                        .descriptor_heaps
+                        .get(gpu_view.heap.raw())
+                        .and_then(|heap| heap.descriptors.get(gpu_view.index))
+                })
+                .cloned()
+                .map(Box::new);
             Ok(md::Command::ClearUnorderedAccessViewUint {
-                gpu_view: guard.resolve_gpu_handle(gpu_view)?,
-                cpu_view: {
-                    let (heap, index) = guard.resolve_cpu_handle(cpu_view)?;
-                    md::DescriptorRef {
-                        heap: ObjectId::from_raw(heap),
-                        index,
-                    }
-                },
+                gpu_view,
+                cpu_view,
+                descriptor,
                 resource: resource_id,
                 values: unsafe { *(values as *const [u32; 4]) },
                 rects: model_rects,

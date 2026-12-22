@@ -119,7 +119,7 @@ fn convert(history: &FrameHistory) -> History {
     let plan = &history.plan;
     History {
         image: plan.image,
-        format: plan.format.name().to_owned(),
+        format: plan.format.bare_name().to_owned(),
         extent: plan.extent,
         x: plan.x,
         y: plan.y,

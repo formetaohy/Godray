@@ -56,7 +56,7 @@ pub(crate) fn image_line(
     format!(
         "image {} {width}x{height} {} {}\n",
         resource.raw(),
-        format.name(),
+        format.bare_name(),
         aspect.name()
     )
 }

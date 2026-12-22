@@ -359,6 +359,29 @@ struct ReplayResource {
     layouts: Vec<Option<u32>>,
 }
 
+struct ScratchDescriptors {
+    _cpu_heap: ID3D12DescriptorHeap,
+    cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+}
+
+impl ScratchDescriptors {
+    fn create(device: &ID3D12Device) -> Result<Self, Error> {
+        let cpu_heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .map_err(windows_error("CreateDescriptorHeap"))?;
+        Ok(Self {
+            cpu: unsafe { cpu_heap.GetCPUDescriptorHandleForHeapStart() },
+            _cpu_heap: cpu_heap,
+        })
+    }
+}
+
 struct ReplayHeap {
     heap: ID3D12DescriptorHeap,
     desc: md::DescriptorHeapDesc,
@@ -672,6 +695,7 @@ struct ReplayState {
     instrumentation: Option<InstrumentationState>,
     relocation: Relocation,
     descriptor_heaps: BTreeMap<ObjectId, ReplayHeap>,
+    scratch_descriptors: ScratchDescriptors,
     bound_heaps: Vec<ObjectId>,
     memory_heaps: BTreeMap<ObjectId, ID3D12Heap>,
     query_heaps: BTreeMap<ObjectId, ID3D12QueryHeap>,
@@ -1715,6 +1739,7 @@ impl ReplayState {
             None
         };
         let internal = Internal::new(&device)?;
+        let scratch_descriptors = ScratchDescriptors::create(&device)?;
         let mut state = Self {
             device,
             internal,
@@ -1739,6 +1764,7 @@ impl ReplayState {
             instrumentation: None,
             relocation: Relocation::default(),
             descriptor_heaps: BTreeMap::new(),
+            scratch_descriptors,
             bound_heaps: Vec::new(),
             memory_heaps: BTreeMap::new(),
             query_heaps: BTreeMap::new(),
@@ -2949,7 +2975,14 @@ fn create_descriptor(
     reference: md::DescriptorRef,
     descriptor: &md::Descriptor,
 ) -> Result<(), Error> {
-    let handle = state.cpu_handle(reference)?;
+    create_descriptor_at(state, state.cpu_handle(reference)?, descriptor)
+}
+
+fn create_descriptor_at(
+    state: &ReplayState,
+    handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+    descriptor: &md::Descriptor,
+) -> Result<(), Error> {
     let device_raw = Interface::as_raw(&state.device);
     let vtable = device_vtable(&state.device);
     match descriptor {
@@ -7623,12 +7656,18 @@ fn record_command(
         md::Command::ClearUnorderedAccessViewUint {
             gpu_view,
             cpu_view,
+            descriptor,
             resource,
             values,
             rects,
         } => {
-            let gpu = state.gpu_handle(*gpu_view)?;
-            let cpu = state.cpu_handle(*cpu_view)?;
+            let (gpu, cpu) = match descriptor.as_deref() {
+                Some(descriptor) => {
+                    create_descriptor_at(state, state.scratch_descriptors.cpu, descriptor)?;
+                    (state.gpu_handle(*gpu_view)?, state.scratch_descriptors.cpu)
+                }
+                None => (state.gpu_handle(*gpu_view)?, state.cpu_handle(*cpu_view)?),
+            };
             let entry = state
                 .resources
                 .get(resource)
@@ -7643,12 +7682,18 @@ fn record_command(
         md::Command::ClearUnorderedAccessViewFloat {
             gpu_view,
             cpu_view,
+            descriptor,
             resource,
             values,
             rects,
         } => {
-            let gpu = state.gpu_handle(*gpu_view)?;
-            let cpu = state.cpu_handle(*cpu_view)?;
+            let (gpu, cpu) = match descriptor.as_deref() {
+                Some(descriptor) => {
+                    create_descriptor_at(state, state.scratch_descriptors.cpu, descriptor)?;
+                    (state.gpu_handle(*gpu_view)?, state.scratch_descriptors.cpu)
+                }
+                None => (state.gpu_handle(*gpu_view)?, state.cpu_handle(*cpu_view)?),
+            };
             let entry = state
                 .resources
                 .get(resource)

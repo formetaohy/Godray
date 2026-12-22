@@ -1,3 +1,4 @@
+use crate::adapter::geometry_contents::{BufferWriteSpans, EventBuffers};
 use crate::adapter::io::metal_error;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -52,7 +53,7 @@ fn pixel_info(texture: &md::TextureDesc) -> (Option<PixelInfo>, Option<String>) 
         };
         PixelInfo {
             format,
-            format_name: format.name().to_owned(),
+            format_name: format.bare_name().to_owned(),
             extent,
             mip_levels: texture.mipmap_level_count.max(1),
             layers,
@@ -3036,7 +3037,15 @@ fn geometry_output(
         return Ok(text);
     }
     let input = geometry_input(capture, frame, event)?;
-    let contents = geometry_contents(capture, frame, &input, event)?;
+    let query = query_frame(capture, frame);
+    let writes = BufferWriteSpans::from_query(&query);
+    let position =
+        BufferWriteSpans::position(&query, event).ok_or_else(|| Error::MissingEvent {
+            path: capture.path.clone(),
+            event,
+        })?;
+    let mut buffers = EventBuffers::new(capture, frame, event, position, &writes);
+    buffers.ensure(&input.ranges())?;
     let selection = crate::geometry::Selection {
         instance,
         sub: sub.unwrap_or(0),
@@ -3045,14 +3054,14 @@ fn geometry_output(
     };
     let (mut text, mut view) = match sub {
         Some(_) => {
-            let geometry = input.decode(&contents, selection)?;
+            let geometry = input.decode_with(|id| buffers.data(id).ok(), selection)?;
             (
                 crate::adapter::query_report::geometry_text(&geometry),
                 crate::view::GeometryView::draw(&geometry),
             )
         }
         None if input.draws.len() == 1 => {
-            let geometry = input.decode(&contents, selection)?;
+            let geometry = input.decode_with(|id| buffers.data(id).ok(), selection)?;
             (
                 crate::adapter::query_report::geometry_text(&geometry),
                 crate::view::GeometryView::draw(&geometry),
@@ -3064,8 +3073,8 @@ fn geometry_output(
             let mut geometries = Vec::new();
             if let Some(count) = count {
                 for sub in 0..input.draws.len() as u32 {
-                    let geometry = input.decode(
-                        &contents,
+                    let geometry = input.decode_with(
+                        |id| buffers.data(id).ok(),
                         crate::geometry::Selection {
                             instance,
                             sub,
@@ -3178,8 +3187,9 @@ pub fn geometry_text(
 
 pub fn geometry_issues(capture: &Capture, frame: u32) -> Result<Vec<GeometryIssue>, Error> {
     let query = query_frame(capture, frame);
+    let writes = BufferWriteSpans::from_query(&query);
     let mut issues = Vec::new();
-    for event in &query.events {
+    for (position, event) in query.events.iter().enumerate() {
         if !matches!(event.kind, EventKind::Draw | EventKind::ExecuteIndirect) {
             continue;
         }
@@ -3197,15 +3207,16 @@ pub fn geometry_issues(capture: &Capture, frame: u32) -> Result<Vec<GeometryIssu
         let Ok(input) = geometry_input(capture, frame, event.id) else {
             continue;
         };
-        let Ok(contents) = geometry_contents(capture, frame, &input, event.id) else {
+        let mut buffers = EventBuffers::new(capture, frame, event.id, position, &writes);
+        if buffers.ensure(&input.ranges()).is_err() {
             continue;
-        };
+        }
         if let Some(issue) = empty_draw(event.id, &event.label, &input.draws) {
             issues.push(issue);
         }
         for sub in 0..input.draws.len() as u32 {
-            let Ok(geometry) = input.decode(
-                &contents,
+            let Ok(geometry) = input.decode_with(
+                |id| buffers.data(id).ok(),
                 crate::geometry::Selection {
                     instance: 0,
                     sub,
@@ -3224,52 +3235,6 @@ pub fn geometry_issues(capture: &Capture, frame: u32) -> Result<Vec<GeometryIssu
         }
     }
     Ok(issues)
-}
-
-fn geometry_contents(
-    capture: &Capture,
-    frame: u32,
-    input: &crate::geometry::Input,
-    event: u32,
-) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
-    let buffers = input.ranges();
-    let query = query_frame(capture, frame);
-    let written: BTreeSet<ObjectId> = query
-        .events
-        .iter()
-        .filter(|candidate| candidate.id < event)
-        .flat_map(|candidate| candidate.accesses.iter())
-        .filter(|access| access.access.is_write())
-        .map(|access| access.resource)
-        .collect();
-    let mut contents = BTreeMap::new();
-    for buffer in buffers {
-        let data = if written.contains(&buffer) {
-            if event <= 1 {
-                return Err(metal_error(format!(
-                    "buffer {} is written before event {event}, so geometry cannot read its value",
-                    buffer.raw()
-                )));
-            }
-            lampas_metal::event_content(capture, frame, event - 1, buffer, false).map_err(
-                |error| {
-                    metal_error(format!(
-                        "buffer {} before event {event} replay failed: {error}",
-                        buffer.raw()
-                    ))
-                },
-            )?
-        } else {
-            capture
-                .content(frame, buffer, ContentStage::Start)
-                .ok_or(Error::GeometryQuery(
-                    crate::geometry::Error::MissingBufferContent { buffer },
-                ))?
-                .to_vec()
-        };
-        contents.insert(buffer, data);
-    }
-    Ok(contents)
 }
 
 pub(super) fn mtl_vertex_format(code: u32) -> Option<PixelFormat> {
@@ -4265,7 +4230,7 @@ fn texture_format_name(capture: &Capture, texture: ObjectId) -> Option<String> {
     let md::ResourceKind::Texture(desc) = &entry.resource.kind else {
         return None;
     };
-    layout::pixel_format(desc.pixel_format).map(|format| format.name().to_owned())
+    layout::pixel_format(desc.pixel_format).map(|format| format.bare_name().to_owned())
 }
 
 fn metal_attachment(

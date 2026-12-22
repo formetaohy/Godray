@@ -364,7 +364,7 @@ pub fn statistics_text(statistics: &Statistics) -> String {
             let _ = writeln!(
                 out,
                 " format={} aspect={} extent={}x{}x{} mip={} layer={} sample={}",
-                image.format.name(),
+                image.format.bare_name(),
                 image.aspect.name(),
                 image.extent[0],
                 image.extent[1],

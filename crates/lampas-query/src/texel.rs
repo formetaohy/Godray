@@ -237,7 +237,7 @@ impl TexelView {
             stage: stage.name(),
             event,
             selection: SelectionView::new(selection),
-            format: data.format.name().to_owned(),
+            format: data.format.bare_name().to_owned(),
             aspect: data.aspect.name().to_owned(),
             aspect_kind: data.aspect,
             extent: data.extent,

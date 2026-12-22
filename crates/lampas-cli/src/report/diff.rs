@@ -7,8 +7,8 @@ fn metric(value: f64) -> String {
 pub(crate) fn image_lines(out: &mut String, prefix: &str, image: &lampas_image::ImageDifference) {
     out.push_str(&format!(
         "image {prefix} leftFormat={} rightFormat={} aspect={} extent={}x{}x{} pixels={} differingPixels={} differingRatio={} maxAbs={} maxRel={} meanAbs={} rmse={} psnr={} withinTolerance={}",
-        image.left_format.name(),
-        image.right_format.name(),
+        image.left_format.bare_name(),
+        image.right_format.bare_name(),
         image.aspect.name(),
         image.extent[0],
         image.extent[1],

@@ -2,7 +2,7 @@ use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
 use super::BufferAddress;
-use super::descriptor::DescriptorRef;
+use super::descriptor::{Descriptor, DescriptorRef};
 use super::meta_command::MetaCommandPayload;
 use super::queue::Marker;
 use super::raytracing::{
@@ -643,6 +643,25 @@ fn put_rects(writer: &mut Writer, rects: &[Rect]) -> Result<()> {
 
 fn put_descriptor_ref(writer: &mut Writer, value: DescriptorRef) {
     value.encode_ref(writer);
+}
+
+fn put_optional_descriptor(writer: &mut Writer, value: Option<&Descriptor>) -> Result<()> {
+    match value {
+        Some(descriptor) => {
+            writer.bool(true);
+            descriptor.encode(writer)?;
+        }
+        None => writer.bool(false),
+    }
+    Ok(())
+}
+
+fn get_optional_descriptor(reader: &mut Reader<'_>) -> Result<Option<Box<Descriptor>>> {
+    Ok(if reader.bool()? {
+        Some(Box::new(Descriptor::decode(reader)?))
+    } else {
+        None
+    })
 }
 
 fn get_descriptor_ref(reader: &mut Reader<'_>) -> Result<DescriptorRef> {
@@ -1525,6 +1544,7 @@ pub enum Command {
     ClearUnorderedAccessViewUint {
         gpu_view: DescriptorRef,
         cpu_view: DescriptorRef,
+        descriptor: Option<Box<Descriptor>>,
         resource: ObjectId,
         values: [u32; 4],
         rects: Vec<Rect>,
@@ -1532,6 +1552,7 @@ pub enum Command {
     ClearUnorderedAccessViewFloat {
         gpu_view: DescriptorRef,
         cpu_view: DescriptorRef,
+        descriptor: Option<Box<Descriptor>>,
         resource: ObjectId,
         values: [f32; 4],
         rects: Vec<Rect>,
@@ -2070,6 +2091,7 @@ impl Command {
             Self::ClearUnorderedAccessViewUint {
                 gpu_view,
                 cpu_view,
+                descriptor,
                 resource,
                 values,
                 rects,
@@ -2077,6 +2099,7 @@ impl Command {
                 writer.u8(29);
                 put_descriptor_ref(writer, *gpu_view);
                 put_descriptor_ref(writer, *cpu_view);
+                put_optional_descriptor(writer, descriptor.as_deref())?;
                 writer.u32(resource.raw());
                 for value in values {
                     writer.u32(*value);
@@ -2086,6 +2109,7 @@ impl Command {
             Self::ClearUnorderedAccessViewFloat {
                 gpu_view,
                 cpu_view,
+                descriptor,
                 resource,
                 values,
                 rects,
@@ -2093,6 +2117,7 @@ impl Command {
                 writer.u8(30);
                 put_descriptor_ref(writer, *gpu_view);
                 put_descriptor_ref(writer, *cpu_view);
+                put_optional_descriptor(writer, descriptor.as_deref())?;
                 writer.u32(resource.raw());
                 put_f32x4(writer, *values);
                 put_rects(writer, rects)?;
@@ -2924,6 +2949,7 @@ impl Command {
             29 => Ok(Self::ClearUnorderedAccessViewUint {
                 gpu_view: get_descriptor_ref(reader)?,
                 cpu_view: get_descriptor_ref(reader)?,
+                descriptor: get_optional_descriptor(reader)?,
                 resource: ObjectId::from_raw(reader.u32()?),
                 values: [reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?],
                 rects: super::get_rects(reader)?,
@@ -2931,6 +2957,7 @@ impl Command {
             30 => Ok(Self::ClearUnorderedAccessViewFloat {
                 gpu_view: get_descriptor_ref(reader)?,
                 cpu_view: get_descriptor_ref(reader)?,
+                descriptor: get_optional_descriptor(reader)?,
                 resource: ObjectId::from_raw(reader.u32()?),
                 values: get_f32x4(reader)?,
                 rects: super::get_rects(reader)?,

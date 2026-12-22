@@ -195,7 +195,7 @@ pub struct ImageStatisticsView {
 impl From<lampas_image::ImageStatistics> for ImageStatisticsView {
     fn from(value: lampas_image::ImageStatistics) -> Self {
         Self {
-            format: value.format.name().to_owned(),
+            format: value.format.bare_name().to_owned(),
             aspect: value.aspect.name().to_owned(),
             extent: value.extent,
             pixels: value.pixels,

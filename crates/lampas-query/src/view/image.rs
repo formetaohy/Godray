@@ -54,8 +54,8 @@ pub struct ImageDifferenceView {
 impl From<&ImageDifference> for ImageDifferenceView {
     fn from(value: &ImageDifference) -> Self {
         Self {
-            left_format: value.left_format.name().to_owned(),
-            right_format: value.right_format.name().to_owned(),
+            left_format: value.left_format.bare_name().to_owned(),
+            right_format: value.right_format.bare_name().to_owned(),
             aspect: value.aspect.name(),
             extent: value.extent,
             pixels: value.pixels,

@@ -369,7 +369,7 @@ pub fn dynamic_label(state: DynamicState) -> String {
 }
 
 pub fn pixel_name(format: lampas_image::PixelFormat) -> String {
-    format.name().trim_start_matches("VK_FORMAT_").to_owned()
+    format.bare_name().to_owned()
 }
 
 fn clear_text(clear: lampas_image::ClearValue) -> String {

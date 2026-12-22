@@ -159,7 +159,7 @@ pub fn query_frame(capture: &Capture, frame: &Frame) -> QueryFrame {
             Object::Image(image) => {
                 PixelFormat::from_vulkan_raw(image.effective_format()).map(|format| PixelInfo {
                     format,
-                    format_name: format.name().to_owned(),
+                    format_name: format.bare_name().to_owned(),
                     extent: image.extent,
                     mip_levels: image.mip_levels,
                     layers: image.array_layers,

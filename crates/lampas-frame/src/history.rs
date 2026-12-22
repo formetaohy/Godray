@@ -488,7 +488,7 @@ impl Reading {
                 let size = window.element_bytes as usize;
                 let element = bytes.get(..size).ok_or_else(|| {
                     decode(lampas_image::Error::Truncated {
-                        format: format.name(),
+                        format: format.bare_name(),
                         width: window.extent[0],
                         height: window.extent[1],
                         pitch: window.element_bytes,
@@ -761,12 +761,12 @@ pub fn plan(
     }
     let aspect = resolve_aspect(format, request.aspect).ok_or(Error::MissingAspect {
         image: request.image,
-        format: format.name(),
+        format: format.bare_name(),
         aspect: request.aspect.name(),
     })?;
     let layout = format.aspect_layout(aspect).ok_or(Error::MissingAspect {
         image: request.image,
-        format: format.name(),
+        format: format.bare_name(),
         aspect: aspect.name(),
     })?;
     let extent = format.level_extent(image.extent, request.mip_level);
@@ -1210,7 +1210,7 @@ pub fn content_readings(
         .aspect_layout(window.aspect)
         .ok_or(Error::MissingAspect {
             image,
-            format: format.name(),
+            format: format.bare_name(),
             aspect: window.aspect.name(),
         })?;
     let geometry = layout.geometry(*extent, mip_level);
@@ -1246,7 +1246,7 @@ pub fn content_readings(
         let bytes = layer.data.get(start..end).ok_or_else(|| Error::Window {
             image,
             source: lampas_image::Error::Truncated {
-                format: format.name(),
+                format: format.bare_name(),
                 width: window.extent[0],
                 height: window.extent[1],
                 pitch: layer.row_pitch,
