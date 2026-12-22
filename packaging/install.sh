@@ -77,15 +77,25 @@ chmod 755 "$wrapper"
 case ":${PATH}:" in
   *":${bin_dir}:"*) ;;
   *)
-    if [ "$os" = Darwin ]; then
-      profile="${HOME}/.zprofile"
-      if ! grep -Fqs '.local/bin' "$profile" 2>/dev/null; then
-        printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$profile"
-      fi
-      printf 'Open a new terminal or run: source %s\n' "$profile"
+    shell_name=$(basename "${SHELL:-sh}")
+    case "$shell_name" in
+      zsh) profile="${HOME}/.zshrc" ;;
+      bash) profile="${HOME}/.bashrc" ;;
+      fish)
+        profile="${HOME}/.config/fish/config.fish"
+        mkdir -p "${HOME}/.config/fish"
+        ;;
+      *) profile="${HOME}/.profile" ;;
+    esac
+    if [ "$shell_name" = fish ]; then
+      line="fish_add_path \"\$HOME/.local/bin\""
     else
-      printf 'Add %s to PATH\n' "$bin_dir"
+      line="export PATH=\"\$HOME/.local/bin:\$PATH\""
     fi
+    if ! grep -Fqs '.local/bin' "$profile" 2>/dev/null; then
+      printf '\n%s\n' "$line" >> "$profile"
+    fi
+    printf 'Open a new terminal or run: source %s\n' "$profile"
     ;;
 esac
 printf 'installed lampas %s at %s\n' "$version" "${install_dir}/lampas"
