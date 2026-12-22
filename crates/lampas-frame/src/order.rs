@@ -937,11 +937,11 @@ impl Hop {
     }
 
     fn covers_producer(self, stage: u64, writes: u64) -> bool {
-        self.first_scope & stage == stage && self.first_writes & writes == writes
+        access::stage_mask_covers(self.first_scope, stage) && self.first_writes & writes == writes
     }
 
     fn covers_consumer(self, stage: u64, accesses: u64, needs_visibility: bool) -> bool {
-        self.second_scope & stage == stage
+        access::stage_mask_covers(self.second_scope, stage)
             && (!needs_visibility || self.second_access & accesses == accesses)
     }
 }
@@ -1020,7 +1020,7 @@ fn event_proves(
     if visibility_scope == access::stage::NONE {
         return false;
     }
-    if previous.stage & visibility_scope != previous.stage {
+    if !access::stage_mask_covers(visibility_scope, previous.stage) {
         return false;
     }
     let set_pos = QueuePos {
@@ -1035,7 +1035,7 @@ fn event_proves(
         return false;
     }
     let second_stage = link.masks.second_scope_stages();
-    if second_stage & current.stage != current.stage {
+    if !access::stage_mask_covers(second_stage, current.stage) {
         return false;
     }
     if !needs_visibility {
@@ -1326,10 +1326,11 @@ fn dependency_chain_proves(
             return false;
         }
     }
-    if producer != PassSide::Before && first.first_scope & previous.stage != previous.stage {
+    if producer != PassSide::Before && !access::stage_mask_covers(first.first_scope, previous.stage)
+    {
         return false;
     }
-    if consumer != PassSide::After && last.second_scope & current.stage != current.stage {
+    if consumer != PassSide::After && !access::stage_mask_covers(last.second_scope, current.stage) {
         return false;
     }
     if producer != PassSide::Before && first.first_writes & previous.writes != previous.writes {

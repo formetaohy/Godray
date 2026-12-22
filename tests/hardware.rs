@@ -2061,3 +2061,52 @@ fn vulkan_ray_tracing_probe_reports_sbt_and_overlap_hardware() {
         "overlap omits the touching triangle instances:\n{overlap}"
     );
 }
+
+#[test]
+fn vulkan_extended_feature_probes_replay_and_audit_clean_hardware() {
+    let directory = support::TempDir::new("vulkan-extended-feature-audit");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let mut tested = 0usize;
+    for probe in ["vk_descriptor_heap", "vk_dgc", "vk_ray_tracing_nv"] {
+        let Some(target) = support::launch_or_skip(&registry, "vulkan", probe, probe, &[], &[])
+        else {
+            continue;
+        };
+        let capture_path = directory.path().join(format!("{probe}.lcap"));
+        let capture_arg = capture_path.to_string_lossy().into_owned();
+        if !target.capture_or_skip(&capture_path, 1, 30) {
+            continue;
+        }
+        drop(target);
+        support::run_ok(
+            &registry,
+            &["validate", &capture_arg],
+            &format!("{probe} capture validation"),
+        );
+        let replay = support::run_ok(
+            &registry,
+            &["replay", &capture_arg, "--validate"],
+            &format!("{probe} replay"),
+        );
+        assert!(
+            replay.contains("compare identical") && replay.contains("validate active messages=0"),
+            "{probe} replay is not clean:\n{replay}"
+        );
+        let audit = support::run_ok(
+            &registry,
+            &["audit", &capture_arg],
+            &format!("{probe} capture audit"),
+        );
+        assert!(
+            !audit.contains("severity=error")
+                && !audit.contains("code=unbound-")
+                && !audit.contains("category=frame-warning"),
+            "{probe} audit reports false positives:\n{audit}"
+        );
+        tested += 1;
+    }
+    if tested == 0 {
+        eprintln!("skipping Vulkan extended feature audit hardware test: no probe supported");
+    }
+}

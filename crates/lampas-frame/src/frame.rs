@@ -424,7 +424,7 @@ pub struct DrawState {
     pub push_constants: Vec<PushConstantRange>,
     pub dynamic: Vec<DynamicState>,
     pub shading_rate_image: Option<ShadingRateImageState>,
-    pub(crate) heap: crate::heap::HeapState,
+    pub heap: crate::heap::HeapState,
     pub(crate) shader_groups: BTreeMap<u32, u32>,
 }
 
@@ -1731,16 +1731,16 @@ fn host_acceleration_edges(kind: &lampas_model::vulkan::HostEventKind) -> Vec<Re
             destination,
             ..
         } => {
-            read!(*source, crate::access::AS_COPY_DETAIL);
-            write!(*destination, crate::access::AS_COPY_DETAIL);
+            read!(*source, crate::access::AS_COPY_READ_DETAIL);
+            write!(*destination, crate::access::AS_COPY_WRITE_DETAIL);
         }
         lampas_model::vulkan::HostEventKind::CopyAccelerationStructureToMemory {
             source, ..
-        } => read!(*source, crate::access::AS_COPY_DETAIL),
+        } => read!(*source, crate::access::AS_COPY_READ_DETAIL),
         lampas_model::vulkan::HostEventKind::CopyMemoryToAccelerationStructure {
             destination,
             ..
-        } => write!(*destination, crate::access::AS_COPY_DETAIL),
+        } => write!(*destination, crate::access::AS_COPY_WRITE_DETAIL),
         lampas_model::vulkan::HostEventKind::BuildMicromaps { micromaps } => {
             for micromap in micromaps {
                 write!(
@@ -1754,26 +1754,26 @@ fn host_acceleration_edges(kind: &lampas_model::vulkan::HostEventKind) -> Vec<Re
             destination,
             ..
         } => {
-            read!(*source, crate::access::MICROMAP_COPY_DETAIL);
-            write!(*destination, crate::access::MICROMAP_COPY_DETAIL);
+            read!(*source, crate::access::MICROMAP_COPY_READ_DETAIL);
+            write!(*destination, crate::access::MICROMAP_COPY_WRITE_DETAIL);
         }
         lampas_model::vulkan::HostEventKind::CopyMicromapToMemory { source, .. } => {
-            read!(*source, crate::access::MICROMAP_COPY_DETAIL);
+            read!(*source, crate::access::MICROMAP_COPY_READ_DETAIL);
         }
         lampas_model::vulkan::HostEventKind::CopyMemoryToMicromap { destination, .. } => {
-            write!(*destination, crate::access::MICROMAP_COPY_DETAIL);
+            write!(*destination, crate::access::MICROMAP_COPY_WRITE_DETAIL);
         }
         lampas_model::vulkan::HostEventKind::WriteAccelerationStructuresProperties {
             structures,
             ..
         } => {
             for structure in structures {
-                read!(*structure, crate::access::AS_COPY_DETAIL);
+                read!(*structure, crate::access::AS_COPY_READ_DETAIL);
             }
         }
         lampas_model::vulkan::HostEventKind::WriteMicromapsProperties { micromaps, .. } => {
             for micromap in micromaps {
-                read!(*micromap, crate::access::MICROMAP_COPY_DETAIL);
+                read!(*micromap, crate::access::MICROMAP_COPY_READ_DETAIL);
             }
         }
         _ => {}
@@ -4680,6 +4680,12 @@ impl<'a> Walker<'a> {
                             .detailed(crate::access::AS_BUILD_READ_DETAIL),
                         );
                     }
+                    if let Some(source) = build.source.filter(|source| !source.is_none()) {
+                        edges.push(
+                            ResourceEdge::read(source)
+                                .detailed(crate::access::AS_BUILD_READ_DETAIL),
+                        );
+                    }
                     if !build.destination.is_none() {
                         edges.push(
                             ResourceEdge::write(build.destination)
@@ -4702,8 +4708,9 @@ impl<'a> Walker<'a> {
                     EventKind::Copy,
                     format!("CopyAccelerationStructure(mode {mode})"),
                     vec![
-                        ResourceEdge::read(*source).detailed(crate::access::AS_COPY_DETAIL),
-                        ResourceEdge::write(*destination).detailed(crate::access::AS_COPY_DETAIL),
+                        ResourceEdge::read(*source).detailed(crate::access::AS_COPY_READ_DETAIL),
+                        ResourceEdge::write(*destination)
+                            .detailed(crate::access::AS_COPY_WRITE_DETAIL),
                     ],
                 );
             }
@@ -4713,7 +4720,7 @@ impl<'a> Walker<'a> {
                 mode,
             } => {
                 let mut edges =
-                    vec![ResourceEdge::read(*source).detailed(crate::access::AS_COPY_DETAIL)];
+                    vec![ResourceEdge::read(*source).detailed(crate::access::AS_COPY_READ_DETAIL)];
                 if !destination.buffer.is_none() {
                     edges.push(
                         ResourceEdge::write_span(
@@ -4739,8 +4746,9 @@ impl<'a> Walker<'a> {
                 destination,
                 mode,
             } => {
-                let mut edges =
-                    vec![ResourceEdge::write(*destination).detailed(crate::access::AS_COPY_DETAIL)];
+                let mut edges = vec![
+                    ResourceEdge::write(*destination).detailed(crate::access::AS_COPY_WRITE_DETAIL),
+                ];
                 if !source.buffer.is_none() {
                     edges.push(
                         ResourceEdge::read_span(
@@ -4806,9 +4814,10 @@ impl<'a> Walker<'a> {
                     EventKind::Copy,
                     format!("CopyMicromap(mode {mode})"),
                     vec![
-                        ResourceEdge::read(*source).detailed(crate::access::MICROMAP_COPY_DETAIL),
+                        ResourceEdge::read(*source)
+                            .detailed(crate::access::MICROMAP_COPY_READ_DETAIL),
                         ResourceEdge::write(*destination)
-                            .detailed(crate::access::MICROMAP_COPY_DETAIL),
+                            .detailed(crate::access::MICROMAP_COPY_WRITE_DETAIL),
                     ],
                 );
             }
@@ -4817,8 +4826,9 @@ impl<'a> Walker<'a> {
                 destination,
                 mode,
             } => {
-                let mut edges =
-                    vec![ResourceEdge::read(*source).detailed(crate::access::MICROMAP_COPY_DETAIL)];
+                let mut edges = vec![
+                    ResourceEdge::read(*source).detailed(crate::access::MICROMAP_COPY_READ_DETAIL),
+                ];
                 if !destination.buffer.is_none() {
                     edges.push(
                         ResourceEdge::write_span(
@@ -4845,7 +4855,8 @@ impl<'a> Walker<'a> {
                 mode,
             } => {
                 let mut edges = vec![
-                    ResourceEdge::write(*destination).detailed(crate::access::MICROMAP_COPY_DETAIL),
+                    ResourceEdge::write(*destination)
+                        .detailed(crate::access::MICROMAP_COPY_WRITE_DETAIL),
                 ];
                 if !source.buffer.is_none() {
                     edges.push(
@@ -4873,7 +4884,7 @@ impl<'a> Walker<'a> {
                     if !micromap.is_none() {
                         edges.push(
                             ResourceEdge::read(*micromap)
-                                .detailed(crate::access::MICROMAP_COPY_DETAIL),
+                                .detailed(crate::access::MICROMAP_COPY_READ_DETAIL),
                         );
                     }
                 }
@@ -4928,7 +4939,8 @@ impl<'a> Walker<'a> {
                 for structure in structures {
                     if !structure.is_none() {
                         edges.push(
-                            ResourceEdge::read(*structure).detailed(crate::access::AS_COPY_DETAIL),
+                            ResourceEdge::read(*structure)
+                                .detailed(crate::access::AS_COPY_READ_DETAIL),
                         );
                     }
                 }

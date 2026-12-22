@@ -1,6 +1,10 @@
-use lampas_frame::{Capture, Event, EventKind, Frame};
-use lampas_model::vulkan::Object;
-use lampas_shader::ArrayShape;
+use std::collections::BTreeSet;
+
+use lampas_core::ObjectId;
+use lampas_frame::{Capture, DrawCall, Event, EventKind, Frame};
+use lampas_model::vulkan::mapping::{MappingSource, ShaderMapping};
+use lampas_model::vulkan::{Object, PipelineStage};
+use lampas_shader::{ArrayShape, BindingKind, HeapKind};
 
 use crate::adapter::shader_access::binding_class;
 use crate::pipeline::{
@@ -18,6 +22,212 @@ fn binding_label(binding: &lampas_shader::Binding, element: Option<u32>) -> Stri
     match element {
         Some(element) => format!("{}{name}[{element}]", binding.kind.name()),
         None => format!("{}{name}", binding.kind.name()),
+    }
+}
+
+fn stage_matches(stage: &PipelineStage, active: &super::constants::ActiveStage) -> bool {
+    stage.module == active.module
+        && (stage.stage & active.flags != 0 || stage.entry_point == active.entry_point)
+}
+
+fn collect_mappings(
+    capture: &Capture,
+    id: ObjectId,
+    active: &super::constants::ActiveStage,
+    visited: &mut BTreeSet<ObjectId>,
+    out: &mut Vec<ShaderMapping>,
+) {
+    if !visited.insert(id) {
+        return;
+    }
+    let Some(entry) = capture.objects.get(id) else {
+        return;
+    };
+    match &entry.object {
+        Object::ShaderObject(object) if id == active.module => {
+            out.extend(object.mappings.iter().cloned());
+        }
+        Object::GraphicsPipeline(pipeline) => {
+            for stage in &pipeline.stages {
+                if stage_matches(stage, active) {
+                    out.extend(stage.mappings.iter().cloned());
+                }
+            }
+            for library in &pipeline.libraries {
+                collect_mappings(capture, *library, active, visited, out);
+            }
+        }
+        Object::ComputePipeline(pipeline) => {
+            if pipeline.stage.module == active.module {
+                out.extend(pipeline.stage.mappings.iter().cloned());
+            }
+        }
+        Object::RayTracingPipeline(pipeline) => {
+            for stage in &pipeline.stages {
+                if stage_matches(stage, active) {
+                    out.extend(stage.mappings.iter().cloned());
+                }
+            }
+            for library in &pipeline.libraries {
+                collect_mappings(capture, *library, active, visited, out);
+            }
+        }
+        Object::ExecutionGraphPipeline(pipeline) => {
+            for stage in &pipeline.stages {
+                if stage_matches(stage, active) {
+                    out.extend(stage.mappings.iter().cloned());
+                }
+            }
+            for library in &pipeline.libraries {
+                collect_mappings(capture, *library, active, visited, out);
+            }
+            if let Some(base) = pipeline.base_pipeline {
+                collect_mappings(capture, base, active, visited, out);
+            }
+        }
+        Object::ShaderObject(object)
+            if object.entry_point == active.entry_point && object.stage & active.flags != 0 =>
+        {
+            out.extend(object.mappings.iter().cloned());
+        }
+        _ => {}
+    }
+}
+
+fn stage_mappings(
+    capture: &Capture,
+    event: &Event,
+    active: &super::constants::ActiveStage,
+) -> Vec<ShaderMapping> {
+    let mut mappings = Vec::new();
+    if let Some(entry) = capture.objects.get(active.module)
+        && let Object::ShaderObject(object) = &entry.object
+    {
+        mappings.extend(object.mappings.iter().cloned());
+    }
+    let pipeline = event
+        .pipeline
+        .or_else(|| event.state.as_ref()?.pipeline_at(event.bind_point));
+    if let Some(pipeline) = pipeline {
+        collect_mappings(
+            capture,
+            pipeline,
+            active,
+            &mut BTreeSet::new(),
+            &mut mappings,
+        );
+    }
+    mappings
+}
+
+fn mapping_covers(mapping: &ShaderMapping, set: u32, binding: u32) -> bool {
+    if mapping.descriptor_set != set || binding < mapping.first_binding {
+        return false;
+    }
+    binding - mapping.first_binding < mapping.binding_count
+}
+
+fn push_data_covers(event: &Event, bank: u32, offset: u32, size: u32) -> bool {
+    let Some(state) = event.state.as_ref() else {
+        return false;
+    };
+    let size = size.max(1);
+    if size > 0 && state.heap.read_bytes(bank, offset, size).is_some() {
+        return true;
+    }
+    state.heap.push_data.iter().any(|range| {
+        range.bank == bank
+            && u64::from(offset) >= u64::from(range.offset)
+            && u64::from(offset) + u64::from(size)
+                <= u64::from(range.offset) + range.data.len() as u64
+    })
+}
+
+fn mapping_available(
+    event: &Event,
+    mapping: &ShaderMapping,
+    kind: BindingKind,
+    size: Option<u32>,
+) -> bool {
+    let Some(state) = event.state.as_ref() else {
+        return false;
+    };
+    let sampler = matches!(kind, BindingKind::Sampler { .. });
+    let needs_resource = !sampler;
+    let heap_ok = || {
+        (!needs_resource || state.heap.resource_heap.is_some())
+            && (!sampler || state.heap.sampler_heap.is_some())
+    };
+    match &mapping.source {
+        MappingSource::ConstantOffset { .. } => heap_ok(),
+        MappingSource::PushIndex { push_offset, .. } => {
+            heap_ok() && push_data_covers(event, mapping.push_bank, *push_offset, 4)
+        }
+        MappingSource::IndirectIndex { push_offset, .. }
+        | MappingSource::IndirectAddress { push_offset, .. } => {
+            heap_ok() && push_data_covers(event, mapping.push_bank, *push_offset, 8)
+        }
+        MappingSource::IndirectIndexArray { push_offset, .. }
+        | MappingSource::ResourceHeapData { push_offset, .. } => {
+            heap_ok() && push_data_covers(event, mapping.push_bank, *push_offset, 4)
+        }
+        MappingSource::PushData { offset } => {
+            push_data_covers(event, mapping.push_bank, *offset, size.unwrap_or(4))
+        }
+        MappingSource::PushAddress { offset } => {
+            push_data_covers(event, mapping.push_bank, *offset, 8)
+        }
+        MappingSource::ShaderRecordIndex { .. }
+        | MappingSource::ShaderRecordData { .. }
+        | MappingSource::ShaderRecordAddress { .. } => true,
+    }
+}
+
+fn heap_issues(
+    event: &Event,
+    event_id: u32,
+    stage_name: &str,
+    reflection: &lampas_shader::Reflection,
+    entry_point: &str,
+    access: &lampas_shader::access::AccessSet,
+    issues: &mut Vec<PipelineIssue>,
+) {
+    let index = reflection
+        .entry_points
+        .iter()
+        .position(|entry| entry.name == entry_point)
+        .or_else(|| (reflection.entry_points.len() == 1).then_some(0));
+    let Some(bindings) = index.and_then(|index| reflection.heap_bindings_of(index)) else {
+        return;
+    };
+    let resource = bindings
+        .iter()
+        .any(|binding| binding.heap == HeapKind::Resource)
+        && access
+            .heap_access(HeapKind::Resource, None)
+            .is_some_and(lampas_shader::access::BindingAccess::used);
+    let sampler = bindings
+        .iter()
+        .any(|binding| binding.heap == HeapKind::Sampler)
+        && access
+            .heap_access(HeapKind::Sampler, None)
+            .is_some_and(lampas_shader::access::BindingAccess::used);
+    let Some(state) = event.state.as_ref() else {
+        return;
+    };
+    if resource && state.heap.resource_heap.is_none() {
+        issues.push(PipelineIssue::new(
+            event_id,
+            "unbound-shader-heap",
+            format!("{stage_name} stage resource heap is not bound"),
+        ));
+    }
+    if sampler && state.heap.sampler_heap.is_none() {
+        issues.push(PipelineIssue::new(
+            event_id,
+            "unbound-shader-heap",
+            format!("{stage_name} stage sampler heap is not bound"),
+        ));
     }
 }
 
@@ -73,6 +283,22 @@ fn binding_issues(
         else {
             continue;
         };
+        heap_issues(
+            event,
+            event_id,
+            stage.stage.name(),
+            &reflection,
+            &stage.entry_point,
+            &access,
+            &mut issues,
+        );
+        let mappings = stage_mappings(capture, event, &stage);
+        let mapped = |binding: &lampas_shader::Binding, set: u32, index: u32| {
+            mappings.iter().any(|mapping| {
+                mapping_covers(mapping, set, index)
+                    && mapping_available(event, mapping, binding.kind, binding.buffer_size)
+            })
+        };
         for binding in super::reflection::entry_bindings(&reflection, &stage.entry_point) {
             let Some(class) = binding_class(binding.kind) else {
                 continue;
@@ -86,7 +312,10 @@ fn binding_issues(
             }
             match binding.array {
                 ArrayShape::Scalar => {
-                    if elements.access(0).used() && !bound(binding.group, binding.binding, 0) {
+                    if elements.access(0).used()
+                        && !bound(binding.group, binding.binding, 0)
+                        && !mapped(binding, binding.group, binding.binding)
+                    {
                         report(binding, None, stage.stage.name(), &mut issues);
                     }
                 }
@@ -94,6 +323,7 @@ fn binding_issues(
                     for element in 0..length {
                         if elements.access(element).used()
                             && !bound(binding.group, binding.binding, element)
+                            && !mapped(binding, binding.group, binding.binding)
                         {
                             report(binding, Some(element), stage.stage.name(), &mut issues);
                         }
@@ -101,7 +331,9 @@ fn binding_issues(
                 }
                 ArrayShape::Runtime => {
                     if elements.reads_all || elements.writes_all {
-                        if !bound_any(binding.group, binding.binding) {
+                        if !bound_any(binding.group, binding.binding)
+                            && !mapped(binding, binding.group, binding.binding)
+                        {
                             report(binding, None, stage.stage.name(), &mut issues);
                         }
                     } else {
@@ -114,6 +346,7 @@ fn binding_issues(
                         for element in indices {
                             if elements.access(element).used()
                                 && !bound(binding.group, binding.binding, element)
+                                && !mapped(binding, binding.group, binding.binding)
                             {
                                 report(binding, Some(element), stage.stage.name(), &mut issues);
                             }
@@ -138,6 +371,145 @@ fn shader_inputs(inputs: &[GeometryStageColumnView]) -> Vec<ShaderInput> {
             ))
         })
         .collect()
+}
+
+fn pipeline_attributes(
+    pipeline: Option<&lampas_model::vulkan::GraphicsPipeline>,
+    dynamic: Option<(
+        &[lampas_model::vulkan::VertexBinding],
+        &[lampas_model::vulkan::VertexAttribute],
+    )>,
+) -> Vec<lampas_model::vulkan::VertexAttribute> {
+    match (dynamic, pipeline) {
+        (Some((_, attributes)), _) => attributes.to_vec(),
+        (None, Some(pipeline)) => pipeline.vertex_attributes.clone(),
+        (None, None) => Vec::new(),
+    }
+}
+
+fn generated_vertex_issues(
+    capture: &Capture,
+    frame: &Frame,
+    event: &Event,
+    event_id: u32,
+    pipeline: Option<&lampas_model::vulkan::GraphicsPipeline>,
+    inputs: &[ShaderInput],
+    dynamic: Option<(
+        &[lampas_model::vulkan::VertexBinding],
+        &[lampas_model::vulkan::VertexAttribute],
+    )>,
+) -> Option<Vec<PipelineIssue>> {
+    let state = event.state.as_ref()?;
+    let DrawCall::Generated { invocation, .. } = event.draw.as_ref()? else {
+        return None;
+    };
+    let mut contents = std::collections::BTreeMap::new();
+    let load = |buffer| {
+        capture
+            .resource_content(frame.frame, buffer)
+            .and_then(|content| {
+                content
+                    .at(lampas_model::ContentStage::Start)
+                    .or_else(|| content.preferred())
+            })
+            .and_then(|snapshot| match &snapshot.content {
+                lampas_model::vulkan::Content::Buffer { data, .. } => Some(data.clone()),
+                _ => None,
+            })
+    };
+    for buffer in invocation.primary_buffers() {
+        let data = load(buffer)?;
+        contents.insert(buffer, data);
+    }
+    let referenced = invocation.referenced_buffers(capture, &contents).ok()?;
+    for buffer in referenced {
+        if contents.contains_key(&buffer) {
+            continue;
+        }
+        let data = load(buffer)?;
+        contents.insert(buffer, data);
+    }
+    let draws = invocation.decode(capture, &contents).ok()?;
+    let mut issues = Vec::new();
+    for draw in &draws {
+        let selected = draw
+            .pipeline
+            .and_then(|id| capture.objects.get(id))
+            .and_then(|entry| match &entry.object {
+                Object::GraphicsPipeline(pipeline) => Some(pipeline.as_ref()),
+                _ => None,
+            })
+            .or(pipeline);
+        let generated_attributes = if draw.pipeline.is_some() && draw.pipeline != event.pipeline {
+            selected.map(|pipeline| pipeline.vertex_attributes.clone())
+        } else {
+            None
+        };
+        let attributes = match generated_attributes {
+            Some(attributes) => attributes,
+            None => pipeline_attributes(selected, dynamic),
+        };
+        let vertex_attributes: Vec<VertexAttribute> = attributes
+            .iter()
+            .map(|attribute| {
+                VertexAttribute::new(
+                    format!("location={}", attribute.location),
+                    attribute.binding,
+                    u64::from(attribute.offset),
+                    lampas_image::PixelFormat::from_vulkan_raw(attribute.format)
+                        .map(|format| u64::from(format.block().bytes)),
+                )
+            })
+            .collect();
+        let pipeline_bindings = selected.map(|pipeline| pipeline.vertex_bindings.as_slice());
+        let mut buffers: Vec<VertexBuffer> = state
+            .vertex_buffers
+            .iter()
+            .filter(|binding| !binding.buffer.is_none())
+            .filter_map(|binding| {
+                let stride = binding.stride.or_else(|| {
+                    pipeline_bindings.and_then(|bindings| {
+                        bindings
+                            .iter()
+                            .find(|candidate| candidate.binding == binding.binding)
+                            .map(|candidate| u64::from(candidate.stride))
+                    })
+                });
+                stride.map(|stride| VertexBuffer::new(binding.binding, stride))
+            })
+            .collect();
+        for (binding, generated) in &draw.bindings {
+            if generated.buffer.is_none() {
+                continue;
+            }
+            let stride = generated
+                .stride
+                .or_else(|| {
+                    buffers
+                        .iter()
+                        .find(|candidate| candidate.binding == *binding)
+                        .map(|candidate| candidate.stride)
+                })
+                .or_else(|| {
+                    pipeline_bindings.and_then(|bindings| {
+                        bindings
+                            .iter()
+                            .find(|candidate| candidate.binding == *binding)
+                            .map(|candidate| u64::from(candidate.stride))
+                    })
+                })
+                .unwrap_or(0);
+            buffers.retain(|candidate| candidate.binding != *binding);
+            buffers.push(VertexBuffer::new(*binding, stride));
+        }
+        issues.extend(vertex_input_issues(
+            event_id,
+            inputs,
+            &vertex_attributes,
+            &buffers,
+        ));
+    }
+    Some(issues)
 }
 
 fn vertex_issues(
@@ -171,16 +543,9 @@ fn vertex_issues(
             _ => None,
         })
     });
-    let (vertex_bindings, vertex_attributes) = match dynamic {
-        Some((bindings, attributes)) => (bindings, attributes),
-        None if pipeline.dynamic_states.contains(&1_000_352_000) => {
-            return Vec::new();
-        }
-        None => (
-            pipeline.vertex_bindings.as_slice(),
-            pipeline.vertex_attributes.as_slice(),
-        ),
-    };
+    if dynamic.is_none() && pipeline.dynamic_states.contains(&1_000_352_000) {
+        return Vec::new();
+    }
     let Some(stage) = super::stageio::interface_stages_cached(cache, capture, frame, event_id)
         .into_iter()
         .find(|stage| stage.stage == "vertex")
@@ -191,6 +556,18 @@ fn vertex_issues(
     if inputs.is_empty() {
         return Vec::new();
     }
+    if let Some(generated) = generated_vertex_issues(
+        capture,
+        frame,
+        event,
+        event_id,
+        Some(pipeline),
+        &inputs,
+        dynamic,
+    ) {
+        return generated;
+    }
+    let vertex_attributes = pipeline_attributes(Some(pipeline), dynamic);
     let attributes: Vec<VertexAttribute> = vertex_attributes
         .iter()
         .map(|attribute| {
@@ -203,6 +580,10 @@ fn vertex_issues(
             )
         })
         .collect();
+    let vertex_bindings = match dynamic {
+        Some((bindings, _)) => bindings,
+        None => pipeline.vertex_bindings.as_slice(),
+    };
     let buffers: Vec<VertexBuffer> = event
         .state
         .as_ref()

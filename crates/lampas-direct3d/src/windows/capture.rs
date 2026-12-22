@@ -9,7 +9,7 @@ pub(super) use crate::windows::com::{
     raw_add_ref, raw_query_interface, raw_query_interface_object, raw_release,
 };
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{OsStr, c_void};
 use std::fs;
 use std::mem::ManuallyDrop;
@@ -693,6 +693,8 @@ struct State {
     finished: bool,
     mode: FrameMode,
     records: Vec<md::Record>,
+    video_prestate: VecDeque<md::VideoPrestate>,
+    video_prestate_bytes: u64,
     resources: BTreeMap<u32, LiveResource>,
     gpu_buffers: BTreeMap<u64, Vec<GpuBufferEntry>>,
     gpu_interval_overlap: bool,
@@ -1089,6 +1091,8 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         finished: false,
         mode: FrameMode::Legacy,
         records: Vec::new(),
+        video_prestate: VecDeque::new(),
+        video_prestate_bytes: 0,
         resources: BTreeMap::new(),
         gpu_buffers: BTreeMap::new(),
         gpu_interval_overlap: false,
@@ -2499,9 +2503,17 @@ fn accept_live_trigger(guard: &mut State, trigger: lampas_control::Trigger, star
     guard.settings.capture_id = Some(trigger.id);
     guard.settings.max_bytes = trigger.max_bytes;
     set_failure_path(failure_journal(&trigger.path));
+    flush_video_prestate(guard);
     RECORDING_SESSION.fetch_add(1, Ordering::AcqRel);
     RECORDING.store(true, Ordering::Release);
     true
+}
+
+fn flush_video_prestate(guard: &mut State) {
+    for prestate in guard.video_prestate.drain(..) {
+        guard.records.push(md::Record::VideoPrestate(prestate));
+    }
+    guard.video_prestate_bytes = 0;
 }
 
 fn poll_live_trigger(guard: &mut State) {
@@ -2627,6 +2639,8 @@ fn reset_capture_session(guard: &mut State) {
     guard.settings.max_bytes = None;
     guard.frames = 0;
     guard.frame_submissions = 0;
+    guard.video_prestate.clear();
+    guard.video_prestate_bytes = 0;
     guard.finished = false;
     guard.mode = if guard.dxgi.swapchains.is_empty() {
         FrameMode::Legacy
@@ -14593,10 +14607,12 @@ unsafe extern "system" fn queue_execute_command_lists(
             reject_incomplete_frame(&mut guard, frame);
         }
         if frame < guard.settings.first {
-            if guard.settings.path.is_some()
-                && let Err(message) = record_video_prestate(&mut guard, queue_id, &submitted)
-            {
-                fail_capture_session(&mut guard, &message);
+            if guard.settings.path.is_some() {
+                if let Err(message) = record_video_prestate(&mut guard, queue_id, &submitted) {
+                    fail_capture_session(&mut guard, &message);
+                }
+            } else {
+                journal_video_prestate(&mut guard, queue_id, &submitted);
             }
             for entry in &submitted {
                 entry.apply_tracking(&mut guard);
@@ -14694,11 +14710,12 @@ unsafe extern "system" fn queue_execute_command_lists(
     }
     let frame_active = frame_is_active(&guard, frame);
     if !frame_active {
-        if guard.settings.path.is_some()
-            && frame < guard.settings.first
-            && let Err(message) = record_video_prestate(&mut guard, queue_id, &submitted)
-        {
-            fail_capture_session(&mut guard, &message);
+        if guard.settings.path.is_some() && frame < guard.settings.first {
+            if let Err(message) = record_video_prestate(&mut guard, queue_id, &submitted) {
+                fail_capture_session(&mut guard, &message);
+            }
+        } else if guard.settings.path.is_none() {
+            journal_video_prestate(&mut guard, queue_id, &submitted);
         }
         for entry in &submitted {
             entry.apply_tracking(&mut guard);
@@ -15431,10 +15448,60 @@ fn record_video_prestate(
     queue_id: ObjectId,
     submitted: &[SubmittedList],
 ) -> Result<(), String> {
-    if !is_video_queue(guard, queue_id) {
+    let Some(prestate) = build_video_prestate(guard, queue_id, submitted, false)? else {
         return Ok(());
+    };
+    guard.records.push(md::Record::VideoPrestate(prestate));
+    Ok(())
+}
+
+const MAX_VIDEO_PRESTATE_ENTRIES: usize = 4096;
+const MAX_VIDEO_PRESTATE_BYTES: u64 = 32 << 20;
+
+fn journal_video_prestate(guard: &mut State, queue_id: ObjectId, submitted: &[SubmittedList]) {
+    let Ok(Some(prestate)) = build_video_prestate(guard, queue_id, submitted, true) else {
+        return;
+    };
+    let bytes = prestate
+        .contents
+        .iter()
+        .map(|content| content.data.len() as u64)
+        .sum::<u64>()
+        .saturating_add(64);
+    if bytes > MAX_VIDEO_PRESTATE_BYTES {
+        return;
+    }
+    while !guard.video_prestate.is_empty()
+        && (guard.video_prestate.len() >= MAX_VIDEO_PRESTATE_ENTRIES
+            || guard.video_prestate_bytes.saturating_add(bytes) > MAX_VIDEO_PRESTATE_BYTES)
+    {
+        if let Some(dropped) = guard.video_prestate.pop_front() {
+            let dropped_bytes = dropped
+                .contents
+                .iter()
+                .map(|content| content.data.len() as u64)
+                .sum::<u64>()
+                .saturating_add(64);
+            guard.video_prestate_bytes = guard.video_prestate_bytes.saturating_sub(dropped_bytes);
+        }
+    }
+    guard.video_prestate_bytes = guard.video_prestate_bytes.saturating_add(bytes);
+    guard.video_prestate.push_back(prestate);
+}
+
+fn build_video_prestate(
+    guard: &mut State,
+    queue_id: ObjectId,
+    submitted: &[SubmittedList],
+    journal: bool,
+) -> Result<Option<md::VideoPrestate>, String> {
+    if !is_video_queue(guard, queue_id) {
+        return Ok(None);
     }
     if submitted.iter().any(|entry| !entry.full) {
+        if journal {
+            return Ok(None);
+        }
         return Err(
             "Direct3D 12 video command list recorded before the capture window is incomplete"
                 .to_owned(),
@@ -15445,10 +15512,16 @@ fn record_video_prestate(
         .flat_map(|entry| entry.commands.iter().cloned())
         .collect();
     if commands.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let mut references = md::CommandReferences::default();
     for command in &commands {
+        if matches!(
+            command,
+            md::Command::Barrier(_) | md::Command::EnhancedBarriers { .. }
+        ) {
+            continue;
+        }
         md::collect_command_references(command, &mut references);
     }
     let mut read_ids = BTreeSet::new();
@@ -15488,6 +15561,9 @@ fn record_video_prestate(
         .iter()
         .any(|request| !request.desc.is_buffer() || !request.desc.heap.is_cpu_accessible());
     if needs_gpu_read {
+        if journal {
+            return Ok(None);
+        }
         wait_all_queues_idle(guard)?;
     }
     let contents = if requests.is_empty() {
@@ -15501,16 +15577,13 @@ fn record_video_prestate(
             })
             .collect()
     };
-    guard
-        .records
-        .push(md::Record::VideoPrestate(md::VideoPrestate {
-            submission: md::Submission::Execute {
-                queue: queue_id,
-                commands,
-            },
-            contents,
-        }));
-    Ok(())
+    Ok(Some(md::VideoPrestate {
+        submission: md::Submission::Execute {
+            queue: queue_id,
+            commands,
+        },
+        contents,
+    }))
 }
 
 fn record_present_submission(guard: &mut State, submission: md::Submission, stacks: &[u32]) {

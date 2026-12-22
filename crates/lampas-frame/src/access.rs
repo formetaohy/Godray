@@ -284,6 +284,15 @@ pub fn second_scope_stages(mask: u64) -> u64 {
     later_stages(direction)
 }
 
+pub fn stage_mask_covers(scope: u64, required: u64) -> bool {
+    let copy = required & stage::ACCELERATION_STRUCTURE_COPY != 0;
+    let rest = required & !stage::ACCELERATION_STRUCTURE_COPY;
+    rest & scope == rest
+        && (!copy
+            || scope & (stage::ACCELERATION_STRUCTURE_COPY | stage::ACCELERATION_STRUCTURE_BUILD)
+                != 0)
+}
+
 pub fn expand_access_mask(mask: u64) -> u64 {
     let mut expanded = mask;
     if mask & bits::SHADER_READ != 0 {
@@ -423,9 +432,14 @@ pub const AS_BUILD_WRITE_DETAIL: AccessDetail = AccessDetail::of(
     bits::NONE,
     bits::ACCELERATION_STRUCTURE_WRITE,
 );
-pub const AS_COPY_DETAIL: AccessDetail = AccessDetail::of(
+pub const AS_COPY_READ_DETAIL: AccessDetail = AccessDetail::of(
     stage::ACCELERATION_STRUCTURE_COPY,
     bits::ACCELERATION_STRUCTURE_READ,
+    bits::NONE,
+);
+pub const AS_COPY_WRITE_DETAIL: AccessDetail = AccessDetail::of(
+    stage::ACCELERATION_STRUCTURE_COPY,
+    bits::NONE,
     bits::ACCELERATION_STRUCTURE_WRITE,
 );
 pub const AS_TRANSFER_READ_DETAIL: AccessDetail = AccessDetail::of(
@@ -447,9 +461,14 @@ pub const AS_BUILD_MICROMAP_READ_DETAIL: AccessDetail = AccessDetail::of(
 );
 pub const MICROMAP_BUILD_WRITE_DETAIL: AccessDetail =
     AccessDetail::of(stage::MICROMAP_BUILD, bits::NONE, bits::MICROMAP_WRITE);
-pub const MICROMAP_COPY_DETAIL: AccessDetail = AccessDetail::of(
+pub const MICROMAP_COPY_READ_DETAIL: AccessDetail = AccessDetail::of(
     stage::ACCELERATION_STRUCTURE_COPY,
     bits::MICROMAP_READ,
+    bits::NONE,
+);
+pub const MICROMAP_COPY_WRITE_DETAIL: AccessDetail = AccessDetail::of(
+    stage::ACCELERATION_STRUCTURE_COPY,
+    bits::NONE,
     bits::MICROMAP_WRITE,
 );
 pub const RAY_TRACING_READ_DETAIL: AccessDetail =
