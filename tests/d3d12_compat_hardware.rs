@@ -141,3 +141,131 @@ fn direct3d12_pipeline_library_unbind_and_enhanced_barrier_range_hardware() {
         "compat capture raised pipeline findings:\n{audit}"
     );
 }
+
+#[test]
+fn direct3d12_state_object_probe_captures_replays_hardware() {
+    let directory = support::TempDir::new("d3d12-state-hardware");
+    let registry = directory.path().join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    let target = match support::launch_env(
+        &registry,
+        "direct3d",
+        "state-probe",
+        "d3d12_state",
+        &[],
+        &[],
+    ) {
+        Ok(target) => target,
+        Err(support::LaunchFailure::Unsupported(reason)) => {
+            eprintln!("skipping Direct3D 12 state hardware test: {reason}");
+            return;
+        }
+        Err(support::LaunchFailure::Failed(reason)) => {
+            panic!("state probe launch failed: {reason}")
+        }
+    };
+    let capture_path = directory.path().join("state.lcap");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if let Err(failure) = target.try_capture(&capture_path, 1, 30) {
+        match failure {
+            support::LaunchFailure::Unsupported(reason) => {
+                eprintln!("skipping Direct3D 12 state hardware test: {reason}");
+                return;
+            }
+            support::LaunchFailure::Failed(message) => {
+                panic!("state capture failed: {message}");
+            }
+        }
+    }
+    drop(target);
+    support::run_ok(&registry, &["validate", &capture_arg], "state validation");
+    let pipelines = support::run_ok(&registry, &["pipelines", &capture_arg], "state pipelines");
+    assert!(
+        pipelines.contains("state-object") && pipelines.contains("programs=1"),
+        "state capture omits the generic program state objects:\n{pipelines}"
+    );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &capture_arg, "--validate"],
+        "state replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validation errors 0"),
+        "state replay is not clean:\n{replay}"
+    );
+    let audit = support::run_ok(&registry, &["audit", &capture_arg], "state audit");
+    assert!(
+        !audit.contains("category=sync"),
+        "state capture raised sync findings:\n{audit}"
+    );
+    assert!(
+        !audit.contains("category=pipeline"),
+        "state capture raised pipeline findings:\n{audit}"
+    );
+}
+
+#[test]
+fn direct3d12_depth_uav_probe_captures_replays_hardware() {
+    let directory = support::TempDir::new("d3d12-depth-uav-hardware");
+    let registry = directory.path().join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    let target = match support::launch_env(
+        &registry,
+        "direct3d",
+        "depth-uav-probe",
+        "d3d12_depth_uav",
+        &[],
+        &[],
+    ) {
+        Ok(target) => target,
+        Err(support::LaunchFailure::Unsupported(reason)) => {
+            eprintln!("skipping Direct3D 12 depth UAV hardware test: {reason}");
+            return;
+        }
+        Err(support::LaunchFailure::Failed(reason)) => {
+            panic!("depth UAV probe launch failed: {reason}")
+        }
+    };
+    let capture_path = directory.path().join("depth-uav.lcap");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if let Err(failure) = target.try_capture(&capture_path, 1, 30) {
+        match failure {
+            support::LaunchFailure::Unsupported(reason) => {
+                eprintln!("skipping Direct3D 12 depth UAV hardware test: {reason}");
+                return;
+            }
+            support::LaunchFailure::Failed(message) => {
+                panic!("depth UAV capture failed: {message}");
+            }
+        }
+    }
+    drop(target);
+    support::run_ok(
+        &registry,
+        &["validate", &capture_arg],
+        "depth UAV validation",
+    );
+    let summary = support::run_ok(&registry, &["summary", &capture_arg], "depth UAV summary");
+    assert!(
+        summary.contains("depthUav supported"),
+        "depth UAV summary omits the depth UAV capability:\n{summary}"
+    );
+    let resources = support::run_ok(
+        &registry,
+        &["resources", &capture_arg],
+        "depth UAV resources",
+    );
+    assert!(
+        resources.contains("depth-uav-float") && resources.contains("depth-uav-16"),
+        "depth UAV capture omits the cleared depth UAV textures:\n{resources}"
+    );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &capture_arg, "--validate"],
+        "depth UAV replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validation errors 0"),
+        "depth UAV replay is not clean:\n{replay}"
+    );
+}

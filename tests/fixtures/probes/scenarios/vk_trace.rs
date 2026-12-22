@@ -128,6 +128,13 @@ fn find_physical(
 }
 
 #[repr(C)]
+struct PushConstantBankInfoRaw {
+    s_type: i32,
+    p_next: *const c_void,
+    bank: u32,
+}
+
+#[repr(C)]
 struct FeatureBlock<const N: usize> {
     s_type: i32,
     p_next: *mut std::ffi::c_void,
@@ -255,6 +262,9 @@ fn run() -> Result<(), String> {
     let cooperative_vector_mode = mode == "cooperative-vector";
     let robustness2_mode = mode == "robustness2";
     let untyped_pointers_mode = mode == "untyped-pointers";
+    let trace_16bit_mode = mode == "trace-16bit";
+    let long_vector_mode = mode == "long-vector";
+    let push_bank_mode = mode == "push-bank";
     let window = Window::create()?;
     let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;
     let application = vk::ApplicationInfo::default()
@@ -284,6 +294,8 @@ fn run() -> Result<(), String> {
         "cooperative-vector" => Some(c"VK_NV_cooperative_vector"),
         "robustness2" => Some(c"VK_EXT_robustness2"),
         "untyped-pointers" => Some(c"VK_KHR_shader_untyped_pointers"),
+        "long-vector" => Some(c"VK_EXT_shader_long_vector"),
+        "push-bank" => Some(c"VK_NV_push_constant_bank"),
         _ => None,
     };
     let found = find_physical(&instance, &surface_instance, surface, required_extension)?;
@@ -322,6 +334,9 @@ fn run() -> Result<(), String> {
     let cooperative_vector_available = has_extension(c"VK_NV_cooperative_vector");
     let robustness2_available = has_extension(c"VK_EXT_robustness2");
     let untyped_pointers_available = has_extension(c"VK_KHR_shader_untyped_pointers");
+    let long_vector_available = has_extension(c"VK_EXT_shader_long_vector");
+    let push_bank_available = has_extension(c"VK_NV_push_constant_bank");
+    let maintenance6_available = has_extension(c"VK_KHR_maintenance6");
     let mut split_barrier = FeatureBlock::<1> {
         s_type: 1_000_305_000,
         p_next: std::ptr::null_mut(),
@@ -447,6 +462,21 @@ fn run() -> Result<(), String> {
         p_next: std::ptr::null_mut(),
         flags: [0],
     };
+    let mut long_vector = FeatureBlock::<1> {
+        s_type: 1_000_635_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0],
+    };
+    let mut push_bank = FeatureBlock::<1> {
+        s_type: 1_000_580_001,
+        p_next: std::ptr::null_mut(),
+        flags: [0],
+    };
+    let mut maintenance6 = FeatureBlock::<1> {
+        s_type: 1_000_545_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0],
+    };
     let mut buffer_device_address = FeatureBlock::<3> {
         s_type: 1_000_257_000,
         p_next: std::ptr::null_mut(),
@@ -529,6 +559,15 @@ fn run() -> Result<(), String> {
     if untyped_pointers_available {
         query_tail = untyped_pointers.link(query_tail);
     }
+    if long_vector_available {
+        query_tail = long_vector.link(query_tail);
+    }
+    if push_bank_available {
+        query_tail = push_bank.link(query_tail);
+    }
+    if maintenance6_available {
+        query_tail = maintenance6.link(query_tail);
+    }
     let mut features2 = vk::PhysicalDeviceFeatures2 {
         p_next: query_tail,
         ..Default::default()
@@ -580,6 +619,83 @@ fn run() -> Result<(), String> {
             "trace unsupported: missing VK_KHR_shader_untyped_pointers shaderUntypedPointers feature"
                 .to_owned(),
         );
+    }
+    if trace_16bit_mode && (float16_int8.flags[0] == 0 || features2.features.shader_int16 == 0) {
+        return Err("trace unsupported: missing shaderFloat16 or shaderInt16 feature".to_owned());
+    }
+    #[repr(C)]
+    struct LongVectorPropertiesRaw {
+        s_type: i32,
+        p_next: *mut c_void,
+        max_vector_components: u32,
+    }
+    let mut long_vector_properties = LongVectorPropertiesRaw {
+        s_type: 1_000_635_001,
+        p_next: std::ptr::null_mut(),
+        max_vector_components: 0,
+    };
+    if long_vector_mode {
+        if !long_vector_available || long_vector.flags[0] == 0 {
+            return Err(
+                "trace unsupported: missing VK_EXT_shader_long_vector longVector feature"
+                    .to_owned(),
+            );
+        }
+        let mut properties = vk::PhysicalDeviceProperties2 {
+            p_next: (&mut long_vector_properties as *mut LongVectorPropertiesRaw).cast(),
+            ..Default::default()
+        };
+        unsafe {
+            instance.get_physical_device_properties2(found.physical, &mut properties);
+        }
+        if long_vector_properties.max_vector_components < 8 {
+            return Err(format!(
+                "trace unsupported: VK_EXT_shader_long_vector maxVectorComponents {} is below 8",
+                long_vector_properties.max_vector_components
+            ));
+        }
+    }
+    if push_bank_mode
+        && (!push_bank_available
+            || !maintenance6_available
+            || push_bank.flags[0] == 0
+            || maintenance6.flags[0] == 0)
+    {
+        return Err(
+            "trace unsupported: missing VK_NV_push_constant_bank pushConstantBank or VK_KHR_maintenance6 feature".to_owned(),
+        );
+    }
+    #[repr(C)]
+    struct PushBankPropertiesRaw {
+        s_type: i32,
+        p_next: *mut c_void,
+        max_graphics_push_constant_banks: u32,
+        max_compute_push_constant_banks: u32,
+        max_graphics_push_data_banks: u32,
+        max_compute_push_data_banks: u32,
+    }
+    if push_bank_mode {
+        let mut push_properties = PushBankPropertiesRaw {
+            s_type: 1_000_580_002,
+            p_next: std::ptr::null_mut(),
+            max_graphics_push_constant_banks: 0,
+            max_compute_push_constant_banks: 0,
+            max_graphics_push_data_banks: 0,
+            max_compute_push_data_banks: 0,
+        };
+        let mut properties = vk::PhysicalDeviceProperties2 {
+            p_next: (&mut push_properties as *mut PushBankPropertiesRaw).cast(),
+            ..Default::default()
+        };
+        unsafe {
+            instance.get_physical_device_properties2(found.physical, &mut properties);
+        }
+        if push_properties.max_compute_push_constant_banks < 2 {
+            return Err(format!(
+                "trace unsupported: VK_NV_push_constant_bank exposes {} compute push constant banks",
+                push_properties.max_compute_push_constant_banks
+            ));
+        }
     }
     if gpa_mode && (!gpa_available || gpa_features.flags[0] == 0) {
         return Err(
@@ -742,6 +858,12 @@ fn run() -> Result<(), String> {
         spirv::spirv("vk_robustness2")?
     } else if untyped_pointers_mode {
         crate::vk_raw::spirv_untyped_pointers()
+    } else if trace_16bit_mode {
+        spirv::spirv("vk_trace_16bit")?
+    } else if long_vector_mode {
+        crate::vk_raw::spirv_long_vector()
+    } else if push_bank_mode {
+        crate::vk_raw::spirv_push_bank()
     } else if gpa_mode || ycbcr_mode || performance_query_mode {
         spirv::spirv("vk_presentation")?
     } else {
@@ -851,6 +973,16 @@ fn run() -> Result<(), String> {
         feature_tail = untyped_pointers.link(feature_tail);
         device_extensions.push(c"VK_KHR_shader_untyped_pointers".as_ptr());
     }
+    if long_vector_mode {
+        feature_tail = long_vector.link(feature_tail);
+        device_extensions.push(c"VK_EXT_shader_long_vector".as_ptr());
+    }
+    if push_bank_mode {
+        feature_tail = maintenance6.link(feature_tail);
+        feature_tail = push_bank.link(feature_tail);
+        device_extensions.push(c"VK_KHR_maintenance6".as_ptr());
+        device_extensions.push(c"VK_NV_push_constant_bank".as_ptr());
+    }
     let device_create = vk::DeviceCreateInfo {
         p_next: feature_tail,
         ..Default::default()
@@ -861,6 +993,11 @@ fn run() -> Result<(), String> {
     let device = unsafe { instance.create_device(found.physical, &device_create, None) }
         .map_err(|error| format!("vkCreateDevice: {error}"))?;
     let queue = unsafe { device.get_device_queue(found.queue_family, 0) };
+    let maintenance6_device = if push_bank_mode {
+        Some(ash::khr::maintenance6::Device::new(&instance, &device))
+    } else {
+        None
+    };
     let gpa = if gpa_mode {
         let api = load_gpa(&instance, device.handle())?;
         let create_info = GpaSessionCreateInfo {
@@ -1166,10 +1303,19 @@ fn run() -> Result<(), String> {
         )
     }
     .map_err(|error| format!("descriptor set layout: {error}"))?;
+    let push_constant_range = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        .offset(0)
+        .size(8)];
     let compute_layout = unsafe {
         device.create_pipeline_layout(
             &vk::PipelineLayoutCreateInfo::default()
-                .set_layouts(std::slice::from_ref(&descriptor_layout)),
+                .set_layouts(std::slice::from_ref(&descriptor_layout))
+                .push_constant_ranges(if push_bank_mode {
+                    &push_constant_range[..]
+                } else {
+                    &[]
+                }),
             None,
         )
     }
@@ -1424,6 +1570,25 @@ fn run() -> Result<(), String> {
                 std::slice::from_ref(&descriptor_set),
                 &[],
             );
+            if let Some(maintenance6_device) = &maintenance6_device {
+                let push_values: [u32; 2] = [3, 4];
+                let push_bytes = std::slice::from_raw_parts(
+                    push_values.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(&push_values),
+                );
+                let bank_info = PushConstantBankInfoRaw {
+                    s_type: 1_000_580_000,
+                    p_next: std::ptr::null(),
+                    bank: 1,
+                };
+                let mut push_info = vk::PushConstantsInfoKHR::default()
+                    .layout(compute_layout)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                    .offset(0)
+                    .values(push_bytes);
+                push_info.p_next = (&bank_info as *const PushConstantBankInfoRaw).cast();
+                maintenance6_device.cmd_push_constants2(command_buffer, &push_info);
+            }
             device.cmd_dispatch(command_buffer, if cooperative { 1 } else { 2 }, 1, 1);
             let color = if frames.is_multiple_of(2) {
                 [0.25f32, 0.5, 0.75, 1.0]

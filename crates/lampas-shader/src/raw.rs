@@ -723,6 +723,8 @@ pub(crate) fn capability_feature(
         5117 => "BFloat16DotProductKHR",
         5118 => "BFloat16CooperativeMatrixKHR",
         5414 => "RawAccessChainsNV",
+        5423 => "PushConstantBanksNV",
+        5425 => "LongVectorEXT",
         5426 => "Shader64BitIndexingEXT",
         5429 => "CooperativeMatrixConversionsEXT",
         5430 if maintenance1 || !nv2 => "CooperativeMatrixReductionsEXT",

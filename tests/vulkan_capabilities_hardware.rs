@@ -109,6 +109,30 @@ const CAPABILITY_CASES: &[CapabilityCase] = &[
         risk: Some("replay-capability-risk.shader-untyped-pointers"),
         trace: true,
     },
+    CapabilityCase {
+        mode: "long-vector",
+        features: &["LongVectorEXT"],
+        components: &[],
+        output: Some(7),
+        risk: Some("replay-capability-risk.shader-long-vector"),
+        trace: true,
+    },
+    CapabilityCase {
+        mode: "push-bank",
+        features: &["PushConstantBanksNV"],
+        components: &[],
+        output: Some(7),
+        risk: Some("replay-capability-risk.push-constant-bank"),
+        trace: false,
+    },
+    CapabilityCase {
+        mode: "trace-16bit",
+        features: &[],
+        components: &[],
+        output: Some(18),
+        risk: None,
+        trace: true,
+    },
 ];
 
 fn assert_reflection(reflection: &str, features: &[&str], components: &[&str]) {
@@ -552,4 +576,180 @@ fn vulkan_maintenance_probe_captures_replays_and_reports_extended_sync_hardware(
         sync.contains("ASYMMETRIC_EVENT"),
         "maintenance sync omits asymmetric event flags:\n{sync}"
     );
+}
+
+fn capture_state_scenario(
+    registry: &std::path::Path,
+    scenario: &str,
+    name: &str,
+    capture: &std::path::Path,
+) -> bool {
+    let target = match support::launch_env(
+        registry,
+        "vulkan",
+        name,
+        "vk_state",
+        &[],
+        &[("LAMPAS_PROBE_SCENARIO", scenario)],
+    ) {
+        Ok(target) => target,
+        Err(support::LaunchFailure::Unsupported(reason)) => {
+            eprintln!("skipping Vulkan {scenario} state probe: {reason}");
+            return false;
+        }
+        Err(support::LaunchFailure::Failed(reason)) => {
+            panic!("{scenario} state probe launch failed: {reason}");
+        }
+    };
+    if let Err(failure) = target.try_capture(capture, 1, 30) {
+        match failure {
+            support::LaunchFailure::Unsupported(reason) => {
+                eprintln!("skipping Vulkan {scenario} state probe: {reason}");
+                return false;
+            }
+            support::LaunchFailure::Failed(message) => {
+                panic!("{scenario} state capture failed: {message}");
+            }
+        }
+    }
+    true
+}
+
+#[test]
+fn vulkan_state_capability_scenarios_capture_replay_hardware() {
+    let directory = support::TempDir::new("vulkan-state-capabilities");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let mut tested = 0usize;
+
+    let capture = directory.path().join("early-late.lcap");
+    if capture_state_scenario(&registry, "early-late", "state-early-late", &capture) {
+        let capture_arg = capture.to_string_lossy().into_owned();
+        support::run_ok(
+            &registry,
+            &["validate", &capture_arg],
+            "early-late validation",
+        );
+        let reflection = support::run_ok(
+            &registry,
+            &["reflection", &capture_arg],
+            "early-late reflection",
+        );
+        assert!(
+            reflection.contains("ShaderEarlyAndLateFragmentTestsEXT")
+                || reflection.contains("ShaderEarlyAndLateFragmentTestsAMD"),
+            "early-late reflection omits the execution feature:\n{reflection}"
+        );
+        let audit = support::run_ok(&registry, &["audit", &capture_arg], "early-late audit");
+        assert!(
+            audit.contains("replay-capability-risk.shader-early-and-late-fragment-tests-"),
+            "early-late audit omits the replay capability risk:\n{audit}"
+        );
+        let replay = support::run_ok(
+            &registry,
+            &["replay", &capture_arg, "--validate"],
+            "early-late replay",
+        );
+        assert!(
+            replay.contains("compare identical") && replay.contains("validate active messages=0"),
+            "early-late replay is not clean:\n{replay}"
+        );
+        tested += 1;
+    }
+
+    let capture = directory.path().join("restart-index.lcap");
+    if capture_state_scenario(&registry, "restart-index", "state-restart-index", &capture) {
+        let capture_arg = capture.to_string_lossy().into_owned();
+        support::run_ok(
+            &registry,
+            &["validate", &capture_arg],
+            "restart-index validation",
+        );
+        let replay = support::run_ok(
+            &registry,
+            &["replay", &capture_arg, "--validate"],
+            "restart-index replay",
+        );
+        assert!(
+            replay.contains("compare identical") && replay.contains("validate active messages=0"),
+            "restart-index replay is not clean:\n{replay}"
+        );
+        let events = support::run_ok(&registry, &["events", &capture_arg], "restart-index events");
+        let event = events
+            .lines()
+            .find_map(|line| {
+                let mut fields = line.split_whitespace();
+                let id = fields.next()?;
+                fields.next()?;
+                (fields.next()? == "draw").then(|| id.to_owned())
+            })
+            .unwrap_or_else(|| panic!("restart-index capture omits draw events:\n{events}"));
+        let draw = support::run_ok(
+            &registry,
+            &["draw", &capture_arg, &event],
+            "restart-index draw",
+        );
+        assert!(
+            draw.contains("restartIndex=305419896"),
+            "restart-index draw omits the custom primitive restart index:\n{draw}"
+        );
+        tested += 1;
+    }
+
+    let capture = directory.path().join("push-bank.lcap");
+    if capture_state_scenario(&registry, "push-bank", "state-push-bank", &capture) {
+        let capture_arg = capture.to_string_lossy().into_owned();
+        support::run_ok(
+            &registry,
+            &["validate", &capture_arg],
+            "push-bank validation",
+        );
+        let reflection = support::run_ok(
+            &registry,
+            &["reflection", &capture_arg],
+            "push-bank reflection",
+        );
+        assert!(
+            reflection.contains("bank=1") && reflection.contains("PushConstantBanksNV"),
+            "push-bank reflection omits the banked push constant block:\n{reflection}"
+        );
+        let audit = support::run_ok(&registry, &["audit", &capture_arg], "push-bank audit");
+        assert!(
+            audit.contains("replay-capability-risk.push-constant-bank"),
+            "push-bank audit omits the replay capability risk:\n{audit}"
+        );
+        let replay = support::run_ok(
+            &registry,
+            &["replay", &capture_arg, "--validate"],
+            "push-bank replay",
+        );
+        assert!(
+            replay.contains("compare identical") && replay.contains("validate active messages=0"),
+            "push-bank replay is not clean:\n{replay}"
+        );
+        let events = support::run_ok(&registry, &["events", &capture_arg], "push-bank events");
+        let event = events
+            .lines()
+            .find_map(|line| {
+                let mut fields = line.split_whitespace();
+                let id = fields.next()?;
+                fields.next()?;
+                (fields.next()? == "draw").then(|| id.to_owned())
+            })
+            .unwrap_or_else(|| panic!("push-bank capture omits draw events:\n{events}"));
+        let constants = support::run_ok(
+            &registry,
+            &["constants", &capture_arg, &event, "--stage", "fragment"],
+            "push-bank constants",
+        );
+        assert!(
+            constants.contains("bank=1") && constants.contains("value=(0.25,0.5,0.75,1.0)"),
+            "push-bank constants omit the banked values:\n{constants}"
+        );
+        tested += 1;
+    }
+
+    if tested == 0 {
+        eprintln!("skipping Vulkan state capability hardware test: no probe supported");
+    }
 }

@@ -553,6 +553,180 @@ pub fn spirv_untyped_pointers() -> Vec<u32> {
     words
 }
 
+pub fn spirv_long_vector() -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(17, &[1]));
+    words.extend(inst(17, &[5425]));
+    words.extend(inst(10, &pack_name("SPV_EXT_long_vector")));
+    words.extend(inst(14, &[0, 1]));
+    let mut entry = vec![5u32, 1];
+    entry.extend(pack_name("main"));
+    entry.push(2);
+    words.extend(inst(15, &entry));
+    words.extend(inst(16, &[1, 17, 1, 1, 1]));
+    words.extend(inst(71, &[8, 2]));
+    words.extend(inst(72, &[8, 0, 35, 0]));
+    words.extend(inst(71, &[2, 34, 0]));
+    words.extend(inst(71, &[2, 33, 0]));
+    words.extend(inst(19, &[3]));
+    words.extend(inst(33, &[4, 3]));
+    words.extend(inst(21, &[5, 32, 0]));
+    words.extend(inst(22, &[6, 32]));
+    words.extend(inst(23, &[7, 6, 8]));
+    words.extend(inst(30, &[8, 5]));
+    words.extend(inst(32, &[9, 12, 8]));
+    words.extend(inst(32, &[10, 12, 5]));
+    words.extend(inst(59, &[9, 2, 12]));
+    words.extend(inst(43, &[5, 11, 0]));
+    for (id, value) in [
+        (12u32, 0x3f80_0000u32),
+        (13, 0x4000_0000),
+        (14, 0x4040_0000),
+        (15, 0x4080_0000),
+        (16, 0x40a0_0000),
+        (17, 0x40c0_0000),
+        (18, 0x40e0_0000),
+        (19, 0x4100_0000),
+    ] {
+        words.extend(inst(43, &[6, id, value]));
+    }
+    words.extend(inst(44, &[7, 20, 12, 13, 14, 15, 16, 17, 18, 19]));
+    words.extend(inst(54, &[3, 1, 0, 4]));
+    words.extend(inst(248, &[21]));
+    words.extend(inst(81, &[6, 22, 20, 6]));
+    words.extend(inst(109, &[5, 23, 22]));
+    words.extend(inst(65, &[10, 24, 2, 11]));
+    words.extend(inst(62, &[24, 23]));
+    words.extend(inst(253, &[]));
+    words.extend(inst(56, &[]));
+    words
+}
+
+pub fn spirv_push_bank() -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(17, &[1]));
+    words.extend(inst(17, &[5423]));
+    words.extend(inst(10, &pack_name("SPV_NV_push_constant_bank")));
+    words.extend(inst(14, &[0, 1]));
+    let mut entry = vec![5u32, 1];
+    entry.extend(pack_name("main"));
+    entry.extend_from_slice(&[2, 12]);
+    words.extend(inst(15, &entry));
+    words.extend(inst(16, &[1, 17, 1, 1, 1]));
+    words.extend(inst(71, &[6, 2]));
+    words.extend(inst(72, &[6, 0, 35, 0]));
+    words.extend(inst(72, &[6, 1, 35, 4]));
+    words.extend(inst(71, &[12, 5397, 1]));
+    words.extend(inst(71, &[9, 2]));
+    words.extend(inst(72, &[9, 0, 35, 0]));
+    words.extend(inst(71, &[2, 34, 0]));
+    words.extend(inst(71, &[2, 33, 0]));
+    words.extend(inst(19, &[3]));
+    words.extend(inst(33, &[4, 3]));
+    words.extend(inst(21, &[5, 32, 0]));
+    words.extend(inst(30, &[6, 5, 5]));
+    words.extend(inst(32, &[7, 9, 6]));
+    words.extend(inst(32, &[8, 9, 5]));
+    words.extend(inst(30, &[9, 5]));
+    words.extend(inst(32, &[10, 12, 9]));
+    words.extend(inst(32, &[11, 12, 5]));
+    words.extend(inst(59, &[10, 2, 12]));
+    words.extend(inst(59, &[7, 12, 9]));
+    words.extend(inst(43, &[5, 13, 0]));
+    words.extend(inst(43, &[5, 14, 1]));
+    words.extend(inst(54, &[3, 1, 0, 4]));
+    words.extend(inst(248, &[20]));
+    words.extend(inst(65, &[8, 21, 12, 13]));
+    words.extend(inst(61, &[5, 22, 21]));
+    words.extend(inst(65, &[8, 23, 12, 14]));
+    words.extend(inst(61, &[5, 24, 23]));
+    words.extend(inst(128, &[5, 25, 22, 24]));
+    words.extend(inst(65, &[11, 26, 2, 13]));
+    words.extend(inst(62, &[26, 25]));
+    words.extend(inst(253, &[]));
+    words.extend(inst(56, &[]));
+    words
+}
+
+pub fn spirv_push_bank_fragment() -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(17, &[1]));
+    words.extend(inst(17, &[5423]));
+    words.extend(inst(10, &pack_name("SPV_NV_push_constant_bank")));
+    words.extend(inst(14, &[0, 1]));
+    let mut entry = vec![4u32, 1];
+    entry.extend(pack_name("main"));
+    entry.extend_from_slice(&[2, 12]);
+    words.extend(inst(15, &entry));
+    words.extend(inst(16, &[1, 7]));
+    words.extend(inst(71, &[7, 2]));
+    words.extend(inst(72, &[7, 0, 35, 0]));
+    words.extend(inst(71, &[12, 5397, 1]));
+    words.extend(inst(71, &[2, 30, 0]));
+    words.extend(inst(19, &[3]));
+    words.extend(inst(33, &[4, 3]));
+    words.extend(inst(22, &[5, 32]));
+    words.extend(inst(23, &[6, 5, 4]));
+    words.extend(inst(30, &[7, 6]));
+    words.extend(inst(32, &[8, 9, 7]));
+    words.extend(inst(32, &[9, 9, 6]));
+    words.extend(inst(21, &[10, 32, 0]));
+    words.extend(inst(32, &[11, 3, 6]));
+    words.extend(inst(59, &[11, 2, 3]));
+    words.extend(inst(59, &[8, 12, 9]));
+    words.extend(inst(43, &[10, 13, 0]));
+    words.extend(inst(54, &[3, 1, 0, 4]));
+    words.extend(inst(248, &[14]));
+    words.extend(inst(65, &[9, 15, 12, 13]));
+    words.extend(inst(61, &[6, 16, 15]));
+    words.extend(inst(62, &[2, 16]));
+    words.extend(inst(253, &[]));
+    words.extend(inst(56, &[]));
+    words
+}
+
+pub fn spirv_early_late(ext: bool) -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(17, &[1]));
+    if ext {
+        words.extend(inst(17, &[5453]));
+        words.extend(inst(
+            10,
+            &pack_name("SPV_EXT_shader_early_and_late_fragment_tests"),
+        ));
+    } else {
+        words.extend(inst(
+            10,
+            &pack_name("SPV_AMD_shader_early_and_late_fragment_tests"),
+        ));
+    }
+    words.extend(inst(14, &[0, 1]));
+    let mut entry = vec![4u32, 1];
+    entry.extend(pack_name("main"));
+    entry.push(2);
+    words.extend(inst(15, &entry));
+    words.extend(inst(16, &[1, 7]));
+    words.extend(inst(16, &[1, if ext { 5452 } else { 5017 }]));
+    words.extend(inst(71, &[2, 30, 0]));
+    words.extend(inst(19, &[3]));
+    words.extend(inst(33, &[4, 3]));
+    words.extend(inst(22, &[5, 32]));
+    words.extend(inst(23, &[6, 5, 4]));
+    words.extend(inst(32, &[7, 3, 6]));
+    words.extend(inst(59, &[7, 2, 3]));
+    words.extend(inst(43, &[5, 8, 0x3e80_0000]));
+    words.extend(inst(43, &[5, 9, 0x3f00_0000]));
+    words.extend(inst(43, &[5, 10, 0x3f40_0000]));
+    words.extend(inst(43, &[5, 11, 0x3f80_0000]));
+    words.extend(inst(44, &[6, 12, 8, 9, 10, 11]));
+    words.extend(inst(54, &[3, 1, 0, 4]));
+    words.extend(inst(248, &[13]));
+    words.extend(inst(62, &[2, 12]));
+    words.extend(inst(253, &[]));
+    words.extend(inst(56, &[]));
+    words
+}
+
 pub fn spirv_types() -> Vec<u32> {
     let mut words = HEADER.to_vec();
     for capability in [

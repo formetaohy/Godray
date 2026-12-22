@@ -689,6 +689,12 @@ fn collect_features(module: &Module, edits: &PreservedEdits) -> Vec<String> {
             "SPV_NV_raw_access_chains" => {
                 features.insert("RawAccessChainsNV");
             }
+            "SPV_EXT_long_vector" => {
+                features.insert("LongVectorEXT");
+            }
+            "SPV_NV_push_constant_bank" => {
+                features.insert("PushConstantBanksNV");
+            }
             "SPV_ARM_cooperative_matrix_layouts" => {
                 features.insert("CooperativeMatrixLayoutsARM");
             }

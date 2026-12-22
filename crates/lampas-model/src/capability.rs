@@ -279,6 +279,8 @@ const ROBUSTNESS2_FEATURES: i32 = 1_000_286_000;
 const COOPERATIVE_VECTOR_NV_FEATURES: i32 = 1_000_491_000;
 const COOPERATIVE_VECTOR_EXT_FEATURES: i32 = 1_000_699_000;
 const UNTYPED_POINTERS_FEATURES: i32 = 1_000_387_000;
+const SHADER_LONG_VECTOR_FEATURES: i32 = 1_000_635_000;
+const PUSH_CONSTANT_BANK_FEATURES: i32 = 1_000_580_001;
 
 pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
     VulkanCapabilityRule {
@@ -528,6 +530,24 @@ pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
         message: "the replay device does not support VK_KHR_shader_untyped_pointers, so replay clears untyped pointer features that the captured shaders do not use",
         requires: &[],
         requirements: &[requirement("UntypedPointersKHR", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-long-vector",
+        extension: "VK_EXT_shader_long_vector",
+        feature_structure: SHADER_LONG_VECTOR_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_EXT_shader_long_vector, so replay clears long vector features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[requirement("LongVectorEXT", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "push-constant-bank",
+        extension: "VK_NV_push_constant_bank",
+        feature_structure: PUSH_CONSTANT_BANK_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_NV_push_constant_bank, so replay clears push constant bank features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[requirement("PushConstantBanksNV", &[0])],
     },
 ];
 

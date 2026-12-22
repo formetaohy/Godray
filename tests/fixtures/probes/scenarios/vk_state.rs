@@ -7,6 +7,61 @@ use ash::vk;
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;
 
+#[repr(C)]
+struct FeatureU32 {
+    s_type: i32,
+    p_next: *mut std::ffi::c_void,
+    value: u32,
+}
+
+#[derive(Clone, Copy)]
+enum EarlyLate {
+    Ext,
+    Amd,
+}
+
+#[repr(C)]
+struct PushConstantBankInfoRaw {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    bank: u32,
+}
+
+#[repr(C)]
+struct PushBankPropertiesRaw {
+    s_type: i32,
+    p_next: *mut std::ffi::c_void,
+    max_graphics_push_constant_banks: u32,
+    max_compute_push_constant_banks: u32,
+    max_graphics_push_data_banks: u32,
+    max_compute_push_data_banks: u32,
+}
+
+struct Found {
+    physical: vk::PhysicalDevice,
+    queue_family: u32,
+    early_late: Option<EarlyLate>,
+    push_bank: bool,
+}
+
+fn feature_value(instance: &ash::Instance, physical: vk::PhysicalDevice, s_type: i32) -> bool {
+    let mut raw = FeatureU32 {
+        s_type,
+        p_next: std::ptr::null_mut(),
+        value: 0,
+    };
+    let mut features = vk::PhysicalDeviceFeatures2 {
+        p_next: (&mut raw as *mut FeatureU32).cast(),
+        ..Default::default()
+    };
+    unsafe { instance.get_physical_device_features2(physical, &mut features) };
+    raw.value != 0
+}
+
+fn words_to_bytes(words: Vec<u32>) -> Vec<u8> {
+    words.into_iter().flat_map(u32::to_le_bytes).collect()
+}
+
 fn has_extension(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
@@ -20,15 +75,11 @@ fn has_extension(
     }))
 }
 
-struct Found {
-    physical: vk::PhysicalDevice,
-    queue_family: u32,
-}
-
 fn find_physical(
     instance: &ash::Instance,
     surface_instance: &ash::khr::surface::Instance,
     surface: vk::SurfaceKHR,
+    scenario: &str,
 ) -> Result<Found, String> {
     let physicals = unsafe { instance.enumerate_physical_devices() }
         .map_err(|error| format!("enumerate physical devices: {error}"))?;
@@ -38,6 +89,63 @@ fn find_physical(
         {
             continue;
         }
+        let mut push_bank = false;
+        let early_late = if scenario == "early-late" {
+            if has_extension(
+                instance,
+                physical,
+                c"VK_EXT_shader_early_and_late_fragment_tests",
+            )? && feature_value(instance, physical, 1_000_705_000)
+            {
+                Some(EarlyLate::Ext)
+            } else if has_extension(
+                instance,
+                physical,
+                c"VK_AMD_shader_early_and_late_fragment_tests",
+            )? && feature_value(instance, physical, 1_000_321_000)
+            {
+                Some(EarlyLate::Amd)
+            } else {
+                continue;
+            }
+        } else if scenario == "restart-index" {
+            if !has_extension(instance, physical, c"VK_EXT_primitive_restart_index")?
+                || !feature_value(instance, physical, 1_000_678_000)
+            {
+                continue;
+            }
+            None
+        } else if scenario == "push-bank" {
+            if !has_extension(instance, physical, c"VK_NV_push_constant_bank")?
+                || !has_extension(instance, physical, c"VK_KHR_maintenance6")?
+                || !feature_value(instance, physical, 1_000_580_001)
+                || !feature_value(instance, physical, 1_000_545_000)
+            {
+                continue;
+            }
+            let mut banks = PushBankPropertiesRaw {
+                s_type: 1_000_580_002,
+                p_next: std::ptr::null_mut(),
+                max_graphics_push_constant_banks: 0,
+                max_compute_push_constant_banks: 0,
+                max_graphics_push_data_banks: 0,
+                max_compute_push_data_banks: 0,
+            };
+            let mut properties = vk::PhysicalDeviceProperties2 {
+                p_next: (&mut banks as *mut PushBankPropertiesRaw).cast(),
+                ..Default::default()
+            };
+            unsafe {
+                instance.get_physical_device_properties2(physical, &mut properties);
+            }
+            if banks.max_graphics_push_constant_banks < 2 {
+                continue;
+            }
+            push_bank = true;
+            None
+        } else {
+            None
+        };
         let mut dynamic3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
         let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut dynamic3);
         unsafe { instance.get_physical_device_features2(physical, &mut features) };
@@ -69,14 +177,21 @@ fn find_physical(
                 return Ok(Found {
                     physical,
                     queue_family: index as u32,
+                    early_late,
+                    push_bank,
                 });
             }
         }
     }
-    Err(
-        "state probe unsupported: no physical device exposes VK_EXT_extended_dynamic_state3 blend and write mask dynamic state, fillModeNonSolid and presentation"
-            .to_owned(),
-    )
+    let scenario_suffix = match scenario {
+        "early-late" => " early-and-late fragment tests",
+        "restart-index" => " primitive restart index",
+        "push-bank" => " push constant bank",
+        _ => "",
+    };
+    Err(format!(
+        "state probe unsupported: no physical device exposes VK_EXT_extended_dynamic_state3 blend and write mask dynamic state, fillModeNonSolid and presentation{scenario_suffix}"
+    ))
 }
 
 fn find_memory_type(
@@ -96,15 +211,36 @@ fn find_memory_type(
         .ok_or_else(|| format!("no memory type for flags {:#x}", flags.as_raw()))
 }
 
+fn choose_depth_format(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+) -> Result<vk::Format, String> {
+    for format in [
+        vk::Format::D24_UNORM_S8_UINT,
+        vk::Format::D32_SFLOAT_S8_UINT,
+    ] {
+        let properties =
+            unsafe { instance.get_physical_device_format_properties(physical, format) };
+        if properties
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
+        {
+            return Ok(format);
+        }
+    }
+    Err("state probe unsupported: no depth-stencil attachment format".to_owned())
+}
+
 fn create_depth_image(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
     device: &ash::Device,
     extent: vk::Extent2D,
+    format: vk::Format,
 ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), String> {
     let create = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
-        .format(vk::Format::D24_UNORM_S8_UINT)
+        .format(format)
         .extent(vk::Extent3D {
             width: extent.width,
             height: extent.height,
@@ -141,7 +277,7 @@ fn create_depth_image(
     let view_create = vk::ImageViewCreateInfo::default()
         .image(image)
         .view_type(vk::ImageViewType::TYPE_2D)
-        .format(vk::Format::D24_UNORM_S8_UINT)
+        .format(format)
         .subresource_range(vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
             base_mip_level: 0,
@@ -162,6 +298,8 @@ fn build_command(
     framebuffer: vk::Framebuffer,
     pipeline: vk::Pipeline,
     extent: vk::Extent2D,
+    restart_index: Option<(unsafe extern "system" fn(vk::CommandBuffer, u32), u32)>,
+    push_bank: Option<(&ash::khr::maintenance6::Device, vk::PipelineLayout)>,
 ) -> Result<(), String> {
     let color_clear = vk::ClearValue {
         color: vk::ClearColorValue {
@@ -193,6 +331,28 @@ fn build_command(
     unsafe {
         device.cmd_begin_render_pass(command, &begin, vk::SubpassContents::INLINE);
         device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
+        if let Some((set_restart, index)) = restart_index {
+            set_restart(command, index);
+        }
+        if let Some((maintenance6, layout)) = push_bank {
+            let push_values: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
+            let push_bytes = std::slice::from_raw_parts(
+                push_values.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(&push_values),
+            );
+            let bank_info = PushConstantBankInfoRaw {
+                s_type: 1_000_580_000,
+                p_next: std::ptr::null(),
+                bank: 1,
+            };
+            let mut push_info = vk::PushConstantsInfoKHR::default()
+                .layout(layout)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .offset(0)
+                .values(push_bytes);
+            push_info.p_next = (&bank_info as *const PushConstantBankInfoRaw).cast();
+            maintenance6.cmd_push_constants2(command, &push_info);
+        }
         device.cmd_set_front_face(command, vk::FrontFace::CLOCKWISE);
         device.cmd_set_depth_test_enable(command, true);
         device.cmd_set_depth_write_enable(command, true);
@@ -807,7 +967,6 @@ fn run_msaa_mrt(
 fn run() -> Result<(), String> {
     let scenario = std::env::var("LAMPAS_PROBE_SCENARIO").unwrap_or_default();
     let vertex_code = shader::bytecode("vk_state_vert")?;
-    let fragment_code = shader::bytecode("vk_state_frag")?;
     let mrt_fragment_code = if scenario == "msaa-mrt" {
         Some(shader::bytecode("vk_state_mrt_frag")?)
     } else {
@@ -835,7 +994,13 @@ fn run() -> Result<(), String> {
         .hwnd(window.handle as _);
     let surface = unsafe { win32.create_win32_surface(&surface_create, None) }
         .map_err(|error| format!("vkCreateWin32SurfaceKHR: {error}"))?;
-    let found = find_physical(&instance, &surface_instance, surface)?;
+    let found = find_physical(&instance, &surface_instance, surface, &scenario)?;
+    let fragment_code = match found.early_late {
+        Some(EarlyLate::Ext) => words_to_bytes(crate::vk_raw::spirv_early_late(true)),
+        Some(EarlyLate::Amd) => words_to_bytes(crate::vk_raw::spirv_early_late(false)),
+        None if found.push_bank => words_to_bytes(crate::vk_raw::spirv_push_bank_fragment()),
+        None => shader::bytecode("vk_state_frag")?,
+    };
     let formats =
         unsafe { surface_instance.get_physical_device_surface_formats(found.physical, surface) }
             .map_err(|error| format!("surface formats: {error}"))?;
@@ -882,20 +1047,97 @@ fn run() -> Result<(), String> {
     let features = vk::PhysicalDeviceFeatures::default()
         .fill_mode_non_solid(true)
         .independent_blend(true);
-    let device_extensions = [
+    let mut device_extensions: Vec<*const std::ffi::c_char> = vec![
         ash::khr::swapchain::NAME.as_ptr(),
         ash::ext::extended_dynamic_state3::NAME.as_ptr(),
     ];
-    let device_create = vk::DeviceCreateInfo::default()
+    let mut raw_feature = FeatureU32 {
+        s_type: 0,
+        p_next: std::ptr::null_mut(),
+        value: 1,
+    };
+    let mut raw_feature_enabled = false;
+    let mut maintenance6_feature = FeatureU32 {
+        s_type: 1_000_545_000,
+        p_next: std::ptr::null_mut(),
+        value: 1,
+    };
+    let mut push_bank_feature = FeatureU32 {
+        s_type: 1_000_580_001,
+        p_next: std::ptr::null_mut(),
+        value: 1,
+    };
+    match found.early_late {
+        Some(EarlyLate::Ext) => {
+            device_extensions.push(c"VK_EXT_shader_early_and_late_fragment_tests".as_ptr());
+            raw_feature.s_type = 1_000_705_000;
+            raw_feature_enabled = true;
+        }
+        Some(EarlyLate::Amd) => {
+            device_extensions.push(c"VK_AMD_shader_early_and_late_fragment_tests".as_ptr());
+            raw_feature.s_type = 1_000_321_000;
+            raw_feature_enabled = true;
+        }
+        None => {}
+    }
+    if scenario == "restart-index" {
+        device_extensions.push(c"VK_EXT_primitive_restart_index".as_ptr());
+        raw_feature.s_type = 1_000_678_000;
+        raw_feature_enabled = true;
+    }
+    if found.push_bank {
+        device_extensions.push(c"VK_KHR_maintenance6".as_ptr());
+        device_extensions.push(c"VK_NV_push_constant_bank".as_ptr());
+    }
+    let mut device_create = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_create)
         .enabled_extension_names(&device_extensions)
-        .enabled_features(&features)
-        .push_next(&mut dynamic3);
+        .enabled_features(&features);
+    let dynamic3_pointer = std::ptr::from_mut(&mut dynamic3).cast::<std::ffi::c_void>();
+    let mut feature_head = dynamic3_pointer as *const std::ffi::c_void;
+    if found.push_bank {
+        maintenance6_feature.p_next = feature_head as *mut std::ffi::c_void;
+        feature_head = (&maintenance6_feature as *const FeatureU32).cast();
+        push_bank_feature.p_next = feature_head as *mut std::ffi::c_void;
+        feature_head = (&push_bank_feature as *const FeatureU32).cast();
+    }
+    if raw_feature_enabled {
+        raw_feature.p_next = feature_head as *mut std::ffi::c_void;
+        feature_head = (&raw_feature as *const FeatureU32).cast();
+    }
+    device_create.p_next = feature_head;
     let device = unsafe { instance.create_device(found.physical, &device_create, None) }
         .map_err(|error| format!("vkCreateDevice: {error}"))?;
     let queue = unsafe { device.get_device_queue(found.queue_family, 0) };
     let swapchain_device = ash::khr::swapchain::Device::new(&instance, &device);
     let dynamic3 = ash::ext::extended_dynamic_state3::Device::new(&instance, &device);
+    let push_bank = if found.push_bank {
+        Some(ash::khr::maintenance6::Device::new(&instance, &device))
+    } else {
+        None
+    };
+    let restart_index = if scenario == "restart-index" {
+        let pointer = unsafe {
+            instance.get_device_proc_addr(
+                device.handle(),
+                c"vkCmdSetPrimitiveRestartIndexEXT".as_ptr(),
+            )
+        }
+        .ok_or_else(|| {
+            "state probe unsupported: vkCmdSetPrimitiveRestartIndexEXT is unavailable".to_owned()
+        })?;
+        Some((
+            unsafe {
+                std::mem::transmute::<
+                    unsafe extern "system" fn(),
+                    unsafe extern "system" fn(vk::CommandBuffer, u32),
+                >(pointer)
+            },
+            0x1234_5678,
+        ))
+    } else {
+        None
+    };
 
     let swapchain_create = vk::SwapchainCreateInfoKHR::default()
         .surface(surface)
@@ -949,8 +1191,9 @@ fn run() -> Result<(), String> {
             mrt_fragment_code,
         );
     }
+    let depth_format = choose_depth_format(&instance, found.physical)?;
     let (depth_image, depth_memory, depth_view) =
-        create_depth_image(&instance, found.physical, &device, extent)?;
+        create_depth_image(&instance, found.physical, &device, extent, depth_format)?;
 
     let color_attachment = vk::AttachmentDescription::default()
         .format(format.format)
@@ -962,7 +1205,7 @@ fn run() -> Result<(), String> {
         .initial_layout(vk::ImageLayout::UNDEFINED)
         .final_layout(vk::ImageLayout::PRESENT_SRC_KHR);
     let depth_attachment = vk::AttachmentDescription::default()
-        .format(vk::Format::D24_UNORM_S8_UINT)
+        .format(depth_format)
         .samples(vk::SampleCountFlags::TYPE_1)
         .load_op(vk::AttachmentLoadOp::CLEAR)
         .store_op(vk::AttachmentStoreOp::STORE)
@@ -1106,9 +1349,21 @@ fn run() -> Result<(), String> {
         vk::DynamicState::COLOR_WRITE_MASK_EXT,
     ];
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-    let pipeline_layout =
-        unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None) }
-            .map_err(|error| format!("pipeline layout: {error}"))?;
+    let push_constant_ranges = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+        .offset(0)
+        .size(16)];
+    let pipeline_layout = unsafe {
+        device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(if found.push_bank {
+                &push_constant_ranges[..]
+            } else {
+                &[]
+            }),
+            None,
+        )
+    }
+    .map_err(|error| format!("pipeline layout: {error}"))?;
     let pipeline_create = vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
         .vertex_input_state(&vertex_input)
@@ -1187,6 +1442,8 @@ fn run() -> Result<(), String> {
                 framebuffers[image_index as usize],
                 pipeline,
                 extent,
+                restart_index,
+                push_bank.as_ref().map(|device| (device, pipeline_layout)),
             )?;
             device
                 .end_command_buffer(command)

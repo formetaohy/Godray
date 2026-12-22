@@ -99,4 +99,16 @@ fn shader_feature_scan_recognizes_shader_clock_and_early_late_extensions() {
         .unwrap()
         .is_none()
     );
+    let mut long_vector = instruction(17, &[5425]);
+    long_vector.extend(instruction(10, &string_words("SPV_EXT_long_vector")));
+    let features = scan_features(&module(&long_vector)).expect("long vector features");
+    assert!(features.iter().any(|feature| feature == "LongVectorEXT"));
+    let mut push_bank = instruction(17, &[5423]);
+    push_bank.extend(instruction(10, &string_words("SPV_NV_push_constant_bank")));
+    let features = scan_features(&module(&push_bank)).expect("push constant bank features");
+    assert!(
+        features
+            .iter()
+            .any(|feature| feature == "PushConstantBanksNV")
+    );
 }
