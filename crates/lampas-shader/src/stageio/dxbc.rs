@@ -1,4 +1,4 @@
-﻿use super::{StageColumn, StageIo, vector_format};
+use super::{StageColumn, StageIo, vector_format};
 use crate::error::Result;
 use crate::interface::ScalarKind;
 use crate::reflect::ShaderStage;
@@ -38,11 +38,7 @@ fn component_scalar(kind: crate::dxbc::signature::ComponentKind) -> (ScalarKind,
     }
 }
 
-pub(crate) fn columns(
-    code: &[u8],
-    fourcc: &[&[u8; 4]],
-    output: bool,
-) -> Result<Option<Vec<StageColumn>>> {
+pub(crate) fn columns(code: &[u8], fourcc: &[&[u8; 4]]) -> Result<Option<Vec<StageColumn>>> {
     let mut signature = None;
     for candidate in fourcc {
         if let Some(chunk) = crate::dxbc::signature::signature_chunk(code, candidate) {
@@ -55,14 +51,7 @@ pub(crate) fn columns(
     };
     let mut columns = Vec::new();
     for parameter in &signature.parameter {
-        let mask = if output
-            && parameter.written_mask != 0
-            && parameter.written_mask & !parameter.mask == 0
-        {
-            parameter.written_mask
-        } else {
-            parameter.mask
-        };
+        let mask = parameter.mask;
         if mask == 0 {
             continue;
         }
@@ -100,15 +89,15 @@ pub(crate) fn columns(
 }
 
 pub fn dxbc(code: &[u8]) -> Result<StageIo> {
-    let inputs = columns(code, &[b"ISG1", b"ISGN"], false)?.unwrap_or_default();
-    let outputs = columns(code, &[b"OSG5", b"OSG1", b"OSGN"], true)?.unwrap_or_default();
+    let inputs = columns(code, &[b"ISG1", b"ISGN"])?.unwrap_or_default();
+    let outputs = columns(code, &[b"OSG5", b"OSG1", b"OSGN"])?.unwrap_or_default();
     Ok(StageIo { inputs, outputs })
 }
 
 pub(super) fn fallback(code: &[u8], stage: ShaderStage) -> Result<StageIo> {
-    let mut inputs = columns(code, &[b"ISG1", b"ISGN"], false)?.unwrap_or_default();
-    let mut outputs = columns(code, &[b"OSG5", b"OSG1", b"OSGN"], true)?.unwrap_or_default();
-    let patch = columns(code, &[b"PSG1", b"PSGN"], true)?;
+    let mut inputs = columns(code, &[b"ISG1", b"ISGN"])?.unwrap_or_default();
+    let mut outputs = columns(code, &[b"OSG5", b"OSG1", b"OSGN"])?.unwrap_or_default();
+    let patch = columns(code, &[b"PSG1", b"PSGN"])?;
     if let Some(mut patch) = patch {
         for column in &mut patch {
             column.patch = true;

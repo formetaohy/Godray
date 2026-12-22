@@ -37,7 +37,7 @@ pub struct SignatureParameter {
     pub component: ComponentKind,
     pub register: u32,
     pub mask: u8,
-    pub written_mask: u8,
+    pub read_write_mask: u8,
     pub stream: u32,
 }
 
@@ -48,6 +48,10 @@ impl SignatureParameter {
 
     pub fn semantic_key(&self) -> (String, u32) {
         (self.semantic.to_uppercase(), self.index)
+    }
+
+    pub fn written_mask(&self) -> u8 {
+        self.mask & !self.read_write_mask
     }
 }
 
@@ -191,7 +195,7 @@ pub fn parse_signature(chunk: &[u8]) -> Result<Signature> {
         let register = read_u32(chunk, name_base + 16)?;
         let packed = read_u32(chunk, name_base + 20)?;
         let mask = (packed & 0xff) as u8;
-        let written_mask = ((packed >> 8) & 0xff) as u8;
+        let read_write_mask = ((packed >> 8) & 0xff) as u8;
         parameter.push(SignatureParameter {
             semantic: read_string(chunk, name_offset)?,
             index: index32,
@@ -199,7 +203,7 @@ pub fn parse_signature(chunk: &[u8]) -> Result<Signature> {
             component,
             register,
             mask,
-            written_mask,
+            read_write_mask,
             stream,
         });
     }
@@ -318,13 +322,7 @@ pub fn stream_output_layout(signature: &Signature) -> Result<StreamOutputLayout>
                 parameter.register
             )));
         }
-        let written_valid =
-            parameter.written_mask != 0 && parameter.written_mask & !parameter.mask == 0;
-        let mask = if written_valid {
-            parameter.written_mask
-        } else {
-            parameter.mask
-        };
+        let mask = parameter.written_mask();
         if mask == 0 {
             continue;
         }

@@ -115,6 +115,11 @@ pub fn signature_of(elements: &[SignatureElement]) -> Result<Signature> {
             }
             mask |= 1 << column;
         }
+        let written = if element.usage_mask == 0 {
+            mask
+        } else {
+            ((u32::from(element.usage_mask) << element.start_column) as u8) & mask
+        };
         for (row, index) in element.semantic_indices.iter().enumerate() {
             let register = u32::from(element.start_row) + row as u32;
             parameter.push(SignatureParameter {
@@ -124,7 +129,7 @@ pub fn signature_of(elements: &[SignatureElement]) -> Result<Signature> {
                 component: component_kind(element.component_type)?,
                 register,
                 mask,
-                written_mask: mask,
+                read_write_mask: !written & 0x0f,
                 stream: u32::from(element.output_stream),
             });
         }
