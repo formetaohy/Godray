@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use super::is_alloca_line;
 use crate::dxil::text::{
-    EntryPoint, IrType, ModuleText, TraceResource, parse_tagged_u32, reference_id, split_top_level,
-    tuple_operands,
+    EntryPoint, IrType, ModuleText, TraceResource, UavRanges, parse_tagged_u32, reference_id,
+    split_top_level, tuple_operands,
 };
 use crate::error::{Error, Result};
 use crate::interface::{ScalarKind, ScalarType};
@@ -292,7 +292,7 @@ fn component_width(ty: &IrType) -> u32 {
 pub fn instrument_output(
     ir: &str,
     mapping: OutputMapping,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<InstrumentedOutput> {
     instrument_output_export(ir, None, mapping, reserved_uav_slots)
 }
@@ -301,7 +301,7 @@ pub fn instrument_library_output(
     ir: &str,
     export: &str,
     mapping: OutputMapping,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<InstrumentedOutput> {
     instrument_output_export(ir, Some(export), mapping, reserved_uav_slots)
 }
@@ -310,7 +310,7 @@ fn instrument_output_export(
     ir: &str,
     export: Option<&str>,
     mapping: OutputMapping,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<InstrumentedOutput> {
     let mut module = open_module(ir)?;
     let library = module.is_library();
@@ -864,7 +864,7 @@ fn begin_output_mirror(
     module: &mut ModuleText,
     node: u32,
     stage: TraceStage,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
     capability: &str,
 ) -> Result<(TraceResource, Vec<String>, Vec<SignatureSlot>, u32)> {
     let mut slots = output_signature(module, node)?;
@@ -952,7 +952,7 @@ fn specialize_instance_id_for(
 pub fn instrument_control_output(
     ir: &str,
     output_control_points: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<InstrumentedOutput> {
     instrument_control_output_for(ir, None, output_control_points, reserved_uav_slots)
 }
@@ -961,7 +961,7 @@ pub fn instrument_library_control_output(
     ir: &str,
     export: &str,
     output_control_points: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<InstrumentedOutput> {
     instrument_control_output_for(ir, Some(export), output_control_points, reserved_uav_slots)
 }
@@ -970,7 +970,7 @@ fn instrument_control_output_for(
     ir: &str,
     export: Option<&str>,
     output_control_points: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<InstrumentedOutput> {
     if output_control_points == 0 {
         return Err(Error::DxilUnsupported(
@@ -1046,7 +1046,7 @@ fn instrument_control_output_for(
 pub fn instrument_geometry_output(
     ir: &str,
     addressing: GeometryAddressing,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<InstrumentedGeometry> {
     instrument_geometry_output_for(ir, None, addressing, reserved_uav_slots)
 }
@@ -1055,7 +1055,7 @@ pub fn instrument_library_geometry_output(
     ir: &str,
     export: &str,
     addressing: GeometryAddressing,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<InstrumentedGeometry> {
     instrument_geometry_output_for(ir, Some(export), addressing, reserved_uav_slots)
 }
@@ -1064,7 +1064,7 @@ fn instrument_geometry_output_for(
     ir: &str,
     export: Option<&str>,
     addressing: GeometryAddressing,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<InstrumentedGeometry> {
     let info = geometry_stage_info_for(ir, export)?;
     if info.max_vertex_count == 0 {
@@ -1268,7 +1268,7 @@ fn instrument_geometry_output_for(
 pub fn instrument_domain_output(
     ir: &str,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<InstrumentedDomain> {
     instrument_domain_output_for(ir, None, capacity, reserved_uav_slots)
 }
@@ -1277,7 +1277,7 @@ pub fn instrument_library_domain_output(
     ir: &str,
     export: &str,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<InstrumentedDomain> {
     instrument_domain_output_for(ir, Some(export), capacity, reserved_uav_slots)
 }
@@ -1286,7 +1286,7 @@ fn instrument_domain_output_for(
     ir: &str,
     export: Option<&str>,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<InstrumentedDomain> {
     if capacity == 0 {
         return Err(Error::DxilUnsupported(

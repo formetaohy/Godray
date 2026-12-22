@@ -19,6 +19,8 @@ pub mod reflect;
 pub mod signature;
 pub mod state;
 pub mod text;
+
+pub use text::UavRanges;
 pub mod trace;
 
 pub(crate) use access::access;

@@ -792,7 +792,7 @@ pub(super) struct StateObjectStageContext {
     pub root_blob: Vec<u8>,
     pub root_node_mask: u32,
     pub root_parameter: u32,
-    pub occupied_uav_slots: u32,
+    pub occupied_uav_slots: lampas_shader::dxil::UavRanges,
     root_patch: (ObjectId, RootSignaturePatch),
 }
 
@@ -1366,7 +1366,7 @@ fn prepare_state_object_data(
                 &context.candidate.original_name,
                 scope,
                 capacity,
-                context.occupied_uav_slots,
+                &context.occupied_uav_slots,
             )
             .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
             (
@@ -1391,7 +1391,7 @@ fn prepare_state_object_data(
                 &ir,
                 &candidate.original_name,
                 stage,
-                context.occupied_uav_slots,
+                &context.occupied_uav_slots,
             )
             .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
             (
@@ -1422,7 +1422,7 @@ fn prepare_state_object_data(
                 stage,
                 site_base,
                 capacity,
-                context.occupied_uav_slots,
+                &context.occupied_uav_slots,
             )
             .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?
             else {
@@ -1469,7 +1469,7 @@ fn prepare_state_object_data(
                 &context.candidate.original_name,
                 stage,
                 capacity,
-                context.occupied_uav_slots,
+                &context.occupied_uav_slots,
             )
             .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
             if instrumented.sites == 0 {
@@ -1517,7 +1517,7 @@ fn prepare_state_object_data(
                 stage,
                 width,
                 height,
-                context.occupied_uav_slots,
+                &context.occupied_uav_slots,
             )
             .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
             (
@@ -1754,7 +1754,7 @@ fn plan_instrumented(
         && !lampas_shader::dxil::is_dxil_container(&bytecode)
     {
         let instrumented =
-            lampas_shader::dxbc::access_trace::instrument_reserved(&bytecode, occupied)
+            lampas_shader::dxbc::access_trace::instrument_reserved(&bytecode, occupied.bitmask())
                 .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
         let traced = TracedShader {
             bytecode: instrumented.bytecode,
@@ -1771,7 +1771,7 @@ fn plan_instrumented(
         (traced, Some(instrumented.sites))
     } else {
         (
-            instrument_pipeline_shader(stage, &bytecode, occupied, mode, lines.as_ref())?,
+            instrument_pipeline_shader(stage, &bytecode, &occupied, mode, lines.as_ref())?,
             None,
         )
     };
@@ -1799,7 +1799,7 @@ fn plan_instrumented(
 fn instrument_pipeline_shader(
     stage: TraceStage,
     bytecode: &[u8],
-    occupied: u32,
+    occupied: &lampas_shader::dxil::UavRanges,
     mode: PlanMode,
     lines: Option<&lampas_shader::dxbc::spdb::LineTable>,
 ) -> Result<TracedShader, Error> {
@@ -1946,6 +1946,7 @@ fn instrument_pipeline_shader(
             }
         }
     } else {
+        let occupied = occupied.bitmask();
         match mode {
             PlanMode::Trace { scope, capacity } => {
                 let instrumented = dxbc_trace::instrument_reserved_scope_with_lines(
@@ -2947,7 +2948,7 @@ pub(super) fn plan_messages(
     let instrumented = instrument_pipeline_shader(
         stage,
         bytecode,
-        occupied,
+        &occupied,
         PlanMode::Messages {
             stage,
             site_base,
@@ -3155,21 +3156,9 @@ fn deserializer(blob: &[u8]) -> Result<ID3D12VersionedRootSignatureDeserializer,
     Ok(unsafe { ID3D12VersionedRootSignatureDeserializer::from_raw(raw) })
 }
 
-fn mark_uav_range(occupied: &mut u32, base: u32, count: u32) {
-    if base >= 8 {
-        return;
-    }
-    if count == u32::MAX {
-        *occupied |= 0xff & !((1u32 << base) - 1);
-        return;
-    }
-    let end = base.saturating_add(count).min(8);
-    for slot in base..end {
-        *occupied |= 1 << slot;
-    }
-}
-
-pub(super) fn inspect_root_signature(blob: &[u8]) -> Result<(u32, u32), Error> {
+pub(super) fn inspect_root_signature(
+    blob: &[u8],
+) -> Result<(u32, lampas_shader::dxil::UavRanges), Error> {
     let deserializer = deserializer(blob)?;
     let pointer = unsafe { deserializer.GetUnconvertedRootSignatureDesc() };
     if pointer.is_null() {
@@ -3178,7 +3167,7 @@ pub(super) fn inspect_root_signature(blob: &[u8]) -> Result<(u32, u32), Error> {
         ));
     }
     let desc = unsafe { &*pointer };
-    let mut occupied = 0u32;
+    let mut occupied = lampas_shader::dxil::UavRanges::default();
     let count = if desc.Version == D3D_ROOT_SIGNATURE_VERSION_1_0 {
         let desc = unsafe { &desc.Anonymous.Desc_1_0 };
         let params = if desc.NumParameters == 0 {
@@ -3212,18 +3201,14 @@ pub(super) fn inspect_root_signature(blob: &[u8]) -> Result<(u32, u32), Error> {
                         if range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV
                             && range.RegisterSpace == 0
                         {
-                            mark_uav_range(
-                                &mut occupied,
-                                range.BaseShaderRegister,
-                                range.NumDescriptors,
-                            );
+                            occupied.reserve(range.BaseShaderRegister, range.NumDescriptors);
                         }
                     }
                 },
                 D3D12_ROOT_PARAMETER_TYPE_UAV => unsafe {
                     let descriptor = &parameter.Anonymous.Descriptor;
                     if descriptor.RegisterSpace == 0 {
-                        mark_uav_range(&mut occupied, descriptor.ShaderRegister, 1);
+                        occupied.reserve(descriptor.ShaderRegister, 1);
                     }
                 },
                 _ => {}
@@ -3278,18 +3263,14 @@ pub(super) fn inspect_root_signature(blob: &[u8]) -> Result<(u32, u32), Error> {
                         if range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV
                             && range.RegisterSpace == 0
                         {
-                            mark_uav_range(
-                                &mut occupied,
-                                range.BaseShaderRegister,
-                                range.NumDescriptors,
-                            );
+                            occupied.reserve(range.BaseShaderRegister, range.NumDescriptors);
                         }
                     }
                 },
                 D3D12_ROOT_PARAMETER_TYPE_UAV => unsafe {
                     let descriptor = &parameter.Anonymous.Descriptor;
                     if descriptor.RegisterSpace == 0 {
-                        mark_uav_range(&mut occupied, descriptor.ShaderRegister, 1);
+                        occupied.reserve(descriptor.ShaderRegister, 1);
                     }
                 },
                 _ => {}

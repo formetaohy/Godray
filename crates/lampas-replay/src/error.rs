@@ -167,6 +167,15 @@ pub enum Error {
         "memory {memory} content at offset {offset} cannot be uploaded because no dense transfer buffer can alias that range"
     )]
     UnaliasableMemoryRange { memory: u32, offset: u64 },
+    #[error(
+        "memory {memory} range at offset {offset} of {size} bytes exceeds the {limit} bytes held by the buffer it is dedicated to"
+    )]
+    DedicatedBufferRange {
+        memory: u32,
+        offset: u64,
+        size: u64,
+        limit: u64,
+    },
     #[error("pipeline {0} has no shader stages")]
     MissingShaderStages(ObjectId),
     #[error("shader {0} has no SPIR-V code")]

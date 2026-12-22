@@ -3,7 +3,7 @@ use crate::counts::Plan;
 use crate::error::{Error, Result};
 use crate::trace::TraceStage;
 
-use super::text::{EntryPoint, ModuleText, function_definition_symbol};
+use super::text::{EntryPoint, ModuleText, UavRanges, function_definition_symbol};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instrumented {
@@ -13,7 +13,7 @@ pub struct Instrumented {
     pub buffer_bytes: u64,
 }
 
-pub fn instrument(ir: &str, reserved_uav_slots: u32) -> Result<Instrumented> {
+pub fn instrument(ir: &str, reserved_uav_slots: &UavRanges) -> Result<Instrumented> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;
     let module = ModuleText::parse(&lines[start..])?;
@@ -35,7 +35,7 @@ pub fn instrument_library(
     ir: &str,
     export: &str,
     stage: TraceStage,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<Instrumented> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;
@@ -72,7 +72,7 @@ fn instrument_module(
     mut module: ModuleText,
     entry: EntryPoint,
     stage: TraceStage,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<Instrumented> {
     let (major, minor) = module.shader_model();
     let library = module.is_library();

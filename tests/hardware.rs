@@ -463,6 +463,18 @@ fn direct3d12_persistent_mapped_buffer_changes_between_frames_replay_identically
             .expect("mapped capture loads");
     let frames: Vec<u32> = capture.frame_indices().into_iter().collect();
     assert!(frames.len() >= 2, "mapped capture holds two frames");
+    let reuse: Vec<u64> = capture
+        .resources
+        .iter()
+        .filter(|(_, resource)| resource.name == "reuse-buffer")
+        .filter_map(|(id, _)| capture.buffer_addresses.get(id).copied())
+        .collect();
+    assert!(reuse.len() >= 2, "mapped capture holds recreated buffers");
+    let mut seen = std::collections::BTreeSet::new();
+    assert!(
+        reuse.iter().any(|address| !seen.insert(*address)),
+        "recreated upload buffers must reuse a GPU address between frames"
+    );
     let upload = capture
         .resources
         .values()

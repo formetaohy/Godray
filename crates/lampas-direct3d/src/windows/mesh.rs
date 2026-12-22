@@ -574,7 +574,7 @@ struct OutputInstrumentation {
 fn instrument_output_stage(
     shader: &StageShader,
     mapping: lampas_shader::dxil::meshout::OutputMapping,
-    occupied: u32,
+    occupied: &lampas_shader::dxil::UavRanges,
     capability: &str,
 ) -> Result<OutputInstrumentation, Error> {
     if shader.is_dxil() {
@@ -597,7 +597,7 @@ fn instrument_output_stage(
         let instrumented = lampas_shader::dxbc::meshout::instrument_vertex_output(
             &shader.bytes,
             mapping,
-            occupied,
+            occupied.bitmask(),
         )
         .map_err(|error| windows_error(format!("{capability}: {error}")))?;
         return Ok(OutputInstrumentation {
@@ -614,7 +614,7 @@ fn instrument_output_stage(
 fn instrument_hull_stage(
     shader: &StageShader,
     output_control_points: u32,
-    occupied: u32,
+    occupied: &lampas_shader::dxil::UavRanges,
     capability: &str,
 ) -> Result<OutputInstrumentation, Error> {
     if shader.is_dxil() {
@@ -644,7 +644,7 @@ fn instrument_hull_stage(
         let instrumented = lampas_shader::dxbc::meshstage::instrument_control_output(
             &shader.bytes,
             output_control_points,
-            occupied,
+            occupied.bitmask(),
         )
         .map_err(|error| windows_error(format!("{capability}: {error}")))?;
         return Ok(OutputInstrumentation {
@@ -671,7 +671,7 @@ struct GeometryInstrumentation {
 fn instrument_geometry_stage(
     shader: &StageShader,
     addressing: lampas_shader::output_mirror::GeometryAddressing,
-    occupied: u32,
+    occupied: &lampas_shader::dxil::UavRanges,
     capability: &str,
 ) -> Result<GeometryInstrumentation, Error> {
     if shader.is_dxil() {
@@ -701,7 +701,7 @@ fn instrument_geometry_stage(
         let instrumented = lampas_shader::dxbc::meshstage::instrument_geometry_output(
             &shader.bytes,
             addressing,
-            occupied,
+            occupied.bitmask(),
         )
         .map_err(|error| windows_error(format!("{capability}: {error}")))?;
         return Ok(GeometryInstrumentation {
@@ -732,7 +732,7 @@ struct DomainInstrumentation {
 fn instrument_domain_stage(
     shader: &StageShader,
     capacity: u32,
-    occupied: u32,
+    occupied: &lampas_shader::dxil::UavRanges,
     capability: &str,
 ) -> Result<DomainInstrumentation, Error> {
     if shader.is_dxil() {
@@ -759,7 +759,7 @@ fn instrument_domain_stage(
         let instrumented = lampas_shader::dxbc::meshstage::instrument_domain_output(
             &shader.bytes,
             capacity,
-            occupied,
+            occupied.bitmask(),
         )
         .map_err(|error| windows_error(format!("{capability}: {error}")))?;
         return Ok(DomainInstrumentation {
@@ -1279,7 +1279,7 @@ pub fn plan_mesh_capture(
             let OutputInstrumentation { output, bytecode } = instrument_hull_stage(
                 hs,
                 output_control_points,
-                occupied,
+                &occupied,
                 "Direct3D 12 tessellation control instrumentation",
             )?;
             let stride = u64::from(output.stride);
@@ -1369,7 +1369,7 @@ pub fn plan_mesh_capture(
             } = instrument_geometry_stage(
                 gs,
                 addressing,
-                occupied,
+                &occupied,
                 "Direct3D 12 geometry shader instrumentation",
             )?;
             let per_pass = u64::from(slot_count)
@@ -1469,7 +1469,7 @@ pub fn plan_mesh_capture(
             } = instrument_domain_stage(
                 ds,
                 capacity,
-                occupied,
+                &occupied,
                 "Direct3D 12 domain shader instrumentation",
             )?;
             let pass_bytes = align_up(buffer_bytes, PASS_ALIGNMENT)?;
@@ -1503,7 +1503,7 @@ pub fn plan_mesh_capture(
             let OutputInstrumentation { output, bytecode } = instrument_output_stage(
                 &shaders.vs,
                 mapping,
-                occupied,
+                &occupied,
                 "Direct3D 12 mesh capture instrumentation",
             )?;
             let stride = u64::from(output.stride.max(16));
@@ -2014,13 +2014,14 @@ pub fn plan_mesh_shader_capture(
                 let (_, occupied) = d3d_trace::inspect_root_signature(&blob)?;
                 (mesh_code.as_slice(), occupied)
             }
-            ProgramSource::GenericProgram(source) => {
-                (source.mesh.1.as_slice(), source.mesh.0.occupied_uav_slots)
-            }
+            ProgramSource::GenericProgram(source) => (
+                source.mesh.1.as_slice(),
+                source.mesh.0.occupied_uav_slots.clone(),
+            ),
         };
     let mesh_ir = super::dxc::disassemble_ir(mesh_code).map_err(windows_error)?;
     let mesh_instrumented =
-        lampas_shader::dxil::msout::instrument_mesh(&mesh_ir, addressing, mesh_occupied).map_err(
+        lampas_shader::dxil::msout::instrument_mesh(&mesh_ir, addressing, &mesh_occupied).map_err(
             |error| {
                 windows_error(format!(
                     "Direct3D 12 mesh shader capture instrumentation: {error}"
@@ -2051,18 +2052,20 @@ pub fn plan_mesh_shader_capture(
             ProgramSource::GenericProgram(source) => source
                 .task
                 .as_ref()
-                .map_or(0, |(context, _)| context.occupied_uav_slots),
+                .map_or_else(lampas_shader::dxil::UavRanges::default, |(context, _)| {
+                    context.occupied_uav_slots.clone()
+                }),
         };
     let (task_instrumented, task_bytecode) = match task_code {
         Some(code) => {
             let task_ir = super::dxc::disassemble_ir(code).map_err(windows_error)?;
             let instrumented =
-                lampas_shader::dxil::msout::instrument_task(&task_ir, addressing, task_occupied)
+                lampas_shader::dxil::msout::instrument_task(&task_ir, addressing, &task_occupied)
                     .map_err(|error| {
-                        windows_error(format!(
-                            "Direct3D 12 amplification shader capture instrumentation: {error}"
-                        ))
-                    })?;
+                    windows_error(format!(
+                        "Direct3D 12 amplification shader capture instrumentation: {error}"
+                    ))
+                })?;
             let bytecode =
                 super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
             (Some(instrumented), Some(bytecode))

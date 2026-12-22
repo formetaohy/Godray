@@ -2226,7 +2226,7 @@ impl ReplayState {
         for (reference, descriptor) in capture.descriptors_for_frame(frame) {
             create_descriptor(&state, reference, descriptor)?;
         }
-        state.relocation = build_relocation(capture, &state)?;
+        state.relocation = build_relocation(capture, &state, frame)?;
         Ok(state)
     }
 
@@ -2422,10 +2422,82 @@ fn replay_identifier(
     }
 }
 
-fn build_relocation(capture: &Capture, state: &ReplayState) -> Result<Relocation, Error> {
+fn descriptor_resources(descriptor: &md::Descriptor, resources: &mut BTreeSet<ObjectId>) {
+    let mut insert = |resource: Option<ObjectId>| {
+        if let Some(resource) = resource
+            && !resource.is_none()
+        {
+            resources.insert(resource);
+        }
+    };
+    match descriptor {
+        md::Descriptor::ConstantBufferView { buffer, .. } => insert(*buffer),
+        md::Descriptor::ShaderResourceView { resource, .. }
+        | md::Descriptor::RenderTargetView { resource, .. }
+        | md::Descriptor::DepthStencilView { resource, .. } => insert(*resource),
+        md::Descriptor::UnorderedAccessView {
+            resource,
+            counter_resource,
+            ..
+        } => {
+            insert(*resource);
+            insert(*counter_resource);
+        }
+        md::Descriptor::SamplerFeedbackUnorderedAccessView { resource, feedback } => {
+            insert(*resource);
+            insert(*feedback);
+        }
+        md::Descriptor::Sampler(_) => {}
+    }
+}
+
+fn frame_resource_ids(capture: &Capture, frame: u32) -> BTreeSet<ObjectId> {
+    let Some(entry) = capture.frames.get(&frame) else {
+        return BTreeSet::new();
+    };
+    let mut resources: BTreeSet<ObjectId> = entry
+        .resource_states
+        .keys()
+        .chain(entry.resource_layouts.keys())
+        .copied()
+        .collect();
+    if let Some(present) = &entry.present {
+        resources.insert(present.image);
+    }
+    let descriptors = capture.descriptors_for_frame(frame);
+    for command in entry.commands() {
+        let mut references = md::CommandReferences::default();
+        md::collect_command_references(command, &mut references);
+        for reference in references.into_references() {
+            match reference {
+                md::CommandReference::Resource(resource) => {
+                    if !resource.is_none() {
+                        resources.insert(resource);
+                    }
+                }
+                md::CommandReference::Descriptor(reference) => {
+                    if let Some(descriptor) = descriptors.get(&reference) {
+                        descriptor_resources(descriptor, &mut resources);
+                    }
+                }
+            }
+        }
+    }
+    resources
+}
+
+fn build_relocation(
+    capture: &Capture,
+    state: &ReplayState,
+    frame: u32,
+) -> Result<Relocation, Error> {
     let mut relocation = Relocation::default();
     let mut captured_owners: BTreeMap<u64, ObjectId> = BTreeMap::new();
+    let frame_resources = frame_resource_ids(capture, frame);
     for (&resource, &captured_base) in &capture.buffer_addresses {
+        if !frame_resources.contains(&resource) {
+            continue;
+        }
         let Some(entry) = state.resources.get(&resource) else {
             continue;
         };

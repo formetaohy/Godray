@@ -761,6 +761,7 @@ enum CopyKind {
         memory: ObjectId,
         handle: vk::DeviceMemory,
         allocation: u64,
+        buffer: Option<vk::Buffer>,
         offset: u64,
         external_handle_types: u32,
     },
@@ -846,6 +847,7 @@ enum PieceSource {
         memory: ObjectId,
         handle: vk::DeviceMemory,
         allocation: u64,
+        buffer: Option<vk::Buffer>,
         offset: u64,
         external_handle_types: u32,
     },
@@ -930,11 +932,32 @@ impl<'s, 'a> Planner<'s, 'a> {
                 let handle = self.scene.memory(id)?;
                 let allocation = self.scene.memory_size(id)?;
                 let external_handle_types = self.scene.memory_external_handle_types(id)?;
+                let dedicated = self.scene.dedicated_buffer(id)?;
+                if let Some((_, capacity)) = dedicated {
+                    let end = offset
+                        .checked_add(size)
+                        .ok_or(Error::DedicatedBufferRange {
+                            memory: id.raw(),
+                            offset,
+                            size,
+                            limit: capacity,
+                        })?;
+                    if end > capacity {
+                        return Err(Error::DedicatedBufferRange {
+                            memory: id.raw(),
+                            offset,
+                            size,
+                            limit: capacity,
+                        });
+                    }
+                }
+                let buffer = dedicated.map(|(buffer, _)| buffer);
                 Some((
                     CopyKind::Memory {
                         memory: id,
                         handle,
                         allocation,
+                        buffer,
                         offset,
                         external_handle_types,
                     },
@@ -1147,9 +1170,23 @@ fn record_piece(
             }
         }
         PieceSource::Memory {
+            buffer: Some(buffer),
+            offset,
+            ..
+        } => {
+            let region = vk::BufferCopy::default()
+                .src_offset(*offset)
+                .dst_offset(destination)
+                .size(piece.size);
+            unsafe {
+                device.cmd_copy_buffer(lease.command(), *buffer, lease.buffer(), &[region]);
+            }
+        }
+        PieceSource::Memory {
             memory,
             handle,
             allocation,
+            buffer: None,
             offset,
             external_handle_types,
         } => {
@@ -1606,12 +1643,14 @@ fn execute_readbacks(
                         memory,
                         handle,
                         allocation,
+                        buffer,
                         offset,
                         external_handle_types,
                     } => PieceSource::Memory {
                         memory: *memory,
                         handle: *handle,
                         allocation: *allocation,
+                        buffer: *buffer,
                         offset: offset + consumed,
                         external_handle_types: *external_handle_types,
                     },

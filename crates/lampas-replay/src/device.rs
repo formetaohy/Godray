@@ -469,6 +469,7 @@ const ASTC_DECODE_FEATURES: u32 = 1_000_067_001;
 const ACCELERATION_STRUCTURE_FEATURES: u32 = 1_000_150_013;
 const PERFORMANCE_QUERY_FEATURES: u32 = 1_000_116_000;
 const PERFORMANCE_QUERY_EXTENSION: &str = "VK_KHR_performance_query";
+const VULKAN12_FEATURES: u32 = 51;
 const VULKAN13_FEATURES: u32 = 53;
 const VULKAN14_FEATURES: u32 = 55;
 const API_VERSION_1_4: u32 = (1 << 22) | (4 << 12);
@@ -647,15 +648,96 @@ impl Profile {
     }
 
     fn normalize(&mut self) {
+        self.promote_vulkan11();
         self.promote_vulkan12();
         self.promote_vulkan13();
         self.promote_vulkan14();
+        self.adopt_feature_bits(
+            vk::API_VERSION_1_2,
+            VULKAN12_FEATURES,
+            "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES",
+            &[
+                ("VK_KHR_sampler_mirror_clamp_to_edge", &[0]),
+                ("VK_KHR_draw_indirect_count", &[1]),
+                ("VK_EXT_descriptor_indexing", &[9]),
+                ("VK_EXT_sampler_filter_minmax", &[30]),
+                ("VK_EXT_shader_viewport_index_layer", &[44, 45]),
+            ],
+        );
+        self.adopt_feature_bits(
+            API_VERSION_1_4,
+            VULKAN14_FEATURES,
+            "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES",
+            &[("VK_KHR_push_descriptor", &[20])],
+        );
         self.promote_extensions();
     }
 
+    fn adopt_feature_bits(
+        &mut self,
+        min_api_version: u32,
+        target_type: u32,
+        target_name: &'static str,
+        extensions: &[(&str, &[usize])],
+    ) {
+        if self.device_api_version < min_api_version {
+            return;
+        }
+        let mut bits: Vec<usize> = Vec::new();
+        for (extension, indices) in extensions {
+            if self.enabled_extensions.iter().any(|name| name == extension) {
+                for index in *indices {
+                    if !bits.contains(index) {
+                        bits.push(*index);
+                    }
+                }
+            }
+        }
+        if bits.is_empty() {
+            return;
+        }
+        let index = match self
+            .blocks
+            .iter()
+            .position(|block| block.structure_type == target_type)
+        {
+            Some(index) => index,
+            None => {
+                self.blocks
+                    .push(FeatureBlock::of(target_type, target_name, Vec::new()));
+                self.blocks.len() - 1
+            }
+        };
+        let block = &mut self.blocks[index];
+        let length = block
+            .values
+            .len()
+            .max(bits.iter().map(|bit| bit + 1).max().unwrap_or(0));
+        block.values.resize(length, 0);
+        for bit in bits {
+            block.values[bit] = 1;
+        }
+    }
+
+    fn promote_vulkan11(&mut self) {
+        const VULKAN11_FEATURES: u32 = 49;
+        const SPANS: [(u32, usize, usize); 5] = [
+            (1_000_083_000, 0, 4),
+            (1_000_053_001, 4, 3),
+            (1_000_120_000, 7, 2),
+            (1_000_156_004, 10, 1),
+            (1_000_063_000, 11, 1),
+        ];
+        self.promote_feature_blocks(
+            VULKAN11_FEATURES,
+            "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES",
+            vk::API_VERSION_1_1,
+            &SPANS,
+        );
+    }
+
     fn promote_vulkan12(&mut self) {
-        const VULKAN12: u32 =
-            vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES.as_raw() as u32;
+        const VULKAN12: u32 = VULKAN12_FEATURES;
         macro_rules! word {
             ($member:ident) => {
                 (std::mem::offset_of!(vk::PhysicalDeviceVulkan12Features<'static>, $member)
@@ -663,7 +745,7 @@ impl Profile {
                     / 4
             };
         }
-        let spans: [(u32, usize, usize); 13] = [
+        let spans: [(u32, usize, usize); 14] = [
             (
                 vk::StructureType::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT.as_raw()
                     as u32,
@@ -683,7 +765,7 @@ impl Profile {
             (
                 vk::StructureType::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES.as_raw() as u32,
                 word!(shader_float16),
-                word!(shader_input_attachment_array_dynamic_indexing),
+                word!(descriptor_indexing),
             ),
             (
                 vk::StructureType::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES.as_raw() as u32,
@@ -705,6 +787,12 @@ impl Profile {
                     as u32,
                 word!(uniform_buffer_standard_layout),
                 word!(shader_subgroup_extended_types),
+            ),
+            (
+                vk::StructureType::PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES.as_raw()
+                    as u32,
+                word!(shader_subgroup_extended_types),
+                word!(separate_depth_stencil_layouts),
             ),
             (
                 vk::StructureType::PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES.as_raw()
@@ -790,19 +878,19 @@ impl Profile {
 
     fn promote_vulkan13(&mut self) {
         const SPANS: [(u32, usize, usize); 13] = [
-            (1_000_004_003, 12, 1),
-            (1_000_006_600, 10, 1),
-            (1_000_013_800, 1, 2),
-            (1_000_021_500, 6, 1),
-            (1_000_022_502, 7, 2),
-            (1_000_027_600, 5, 1),
-            (1_000_028_000, 13, 1),
-            (1_000_029_500, 4, 1),
-            (1_000_029_700, 3, 1),
-            (1_000_031_407, 9, 1),
-            (1_000_032_500, 11, 1),
-            (1_000_033_500, 0, 1),
-            (1_000_041_300, 14, 1),
+            (1_000_335_000, 0, 1),
+            (1_000_138_000, 1, 2),
+            (1_000_297_000, 3, 1),
+            (1_000_295_000, 4, 1),
+            (1_000_276_000, 5, 1),
+            (1_000_215_000, 6, 1),
+            (1_000_225_002, 7, 2),
+            (1_000_314_007, 9, 1),
+            (1_000_066_000, 10, 1),
+            (1_000_325_000, 11, 1),
+            (1_000_044_003, 12, 1),
+            (1_000_280_000, 13, 1),
+            (1_000_413_000, 14, 1),
         ];
         self.promote_feature_blocks(
             VULKAN13_FEATURES,
@@ -814,19 +902,19 @@ impl Profile {
 
     fn promote_vulkan14(&mut self) {
         const SPANS: [(u32, usize, usize); 13] = [
-            (1_000_006_801, 18, 1),
-            (1_000_038_800, 0, 1),
-            (1_000_023_200, 14, 1),
-            (1_000_027_000, 19, 1),
-            (1_000_041_600, 1, 2),
-            (1_000_046_600, 17, 1),
-            (1_000_047_000, 15, 1),
-            (1_000_019_002, 11, 2),
-            (1_000_052_800, 3, 1),
-            (1_000_026_500, 13, 1),
-            (1_000_025_900, 5, 6),
-            (1_000_054_400, 4, 1),
-            (1_000_054_500, 16, 1),
+            (1_000_388_000, 0, 1),
+            (1_000_416_000, 1, 2),
+            (1_000_528_000, 3, 1),
+            (1_000_544_000, 4, 1),
+            (1_000_259_000, 5, 6),
+            (1_000_190_002, 11, 2),
+            (1_000_265_000, 13, 1),
+            (1_000_232_000, 14, 1),
+            (1_000_470_000, 15, 1),
+            (1_000_545_000, 16, 1),
+            (1_000_466_000, 17, 1),
+            (1_000_068_001, 18, 1),
+            (1_000_270_000, 19, 1),
         ];
         self.promote_feature_blocks(
             VULKAN14_FEATURES,
@@ -1856,5 +1944,102 @@ impl FeatureChain {
                 .cast::<u32>()
         };
         unsafe { std::slice::from_raw_parts(base, self.counts[index]) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(
+        device_api_version: u32,
+        enabled_extensions: &[&str],
+        blocks: Vec<FeatureBlock>,
+    ) -> Profile {
+        Profile {
+            instance_api_version: device_api_version,
+            device_api_version,
+            device_flags: 0,
+            enabled_extensions: enabled_extensions
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+            instance_extensions: Vec::new(),
+            core: Vec::new(),
+            blocks,
+            queues: Vec::new(),
+            reserved_external_compute_queues: None,
+            shader_features: Vec::new(),
+        }
+    }
+
+    fn values(profile: &Profile, structure_type: u32) -> &[u32] {
+        &profile
+            .blocks
+            .iter()
+            .find(|block| block.structure_type == structure_type)
+            .expect("promoted feature block exists")
+            .values
+    }
+
+    #[test]
+    fn normalizes_promoted_vulkan_extensions_into_core_feature_blocks() {
+        let mut profile = profile(
+            API_VERSION_1_4,
+            &[
+                "VK_KHR_push_descriptor",
+                "VK_KHR_dynamic_rendering",
+                "VK_KHR_maintenance5",
+                "VK_KHR_swapchain",
+                "VK_EXT_sampler_filter_minmax",
+                "VK_EXT_descriptor_indexing",
+            ],
+            vec![
+                FeatureBlock::of(1_000_044_003, "dynamic rendering", vec![1]),
+                FeatureBlock::of(1_000_470_000, "maintenance5", vec![1]),
+                FeatureBlock::of(1_000_161_001, "descriptor indexing", vec![0; 20]),
+            ],
+        );
+        profile.blocks[2].values[0] = 1;
+        profile.blocks[2].values[19] = 1;
+        profile.normalize();
+
+        assert_eq!(values(&profile, VULKAN13_FEATURES)[12], 1);
+        let vulkan14 = values(&profile, VULKAN14_FEATURES);
+        assert_eq!(vulkan14[15], 1);
+        assert_eq!(vulkan14[20], 1);
+        let vulkan12 = values(&profile, VULKAN12_FEATURES);
+        assert_eq!(vulkan12[9], 1);
+        assert_eq!(vulkan12[10], 1);
+        assert_eq!(vulkan12[29], 1);
+        assert_eq!(vulkan12[30], 1);
+        assert!(
+            !profile
+                .blocks
+                .iter()
+                .any(|block| block.structure_type == 1_000_044_003
+                    || block.structure_type == 1_000_470_000
+                    || block.structure_type == 1_000_161_001)
+        );
+        assert!(
+            profile
+                .enabled_extensions
+                .iter()
+                .any(|name| name == "VK_KHR_swapchain")
+        );
+        for extension in [
+            "VK_KHR_push_descriptor",
+            "VK_KHR_dynamic_rendering",
+            "VK_KHR_maintenance5",
+            "VK_EXT_sampler_filter_minmax",
+            "VK_EXT_descriptor_indexing",
+        ] {
+            assert!(
+                !profile
+                    .enabled_extensions
+                    .iter()
+                    .any(|name| name == extension)
+            );
+        }
     }
 }

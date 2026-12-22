@@ -10,7 +10,7 @@ use crate::message::{
 use crate::printf::{self, ParsedSpecifier};
 use crate::trace::{ScalarKind, TraceStage};
 
-use super::text::{EntryPoint, ModuleText, function_definition_symbol, split_top_level};
+use super::text::{EntryPoint, ModuleText, UavRanges, function_definition_symbol, split_top_level};
 
 const MAGIC: u32 = 0x4C4D5347;
 const FORMAT_WORDS: usize = 15;
@@ -595,7 +595,7 @@ fn instrument_module(
     stage: TraceStage,
     site_base: u32,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<Option<Instrumented>> {
     if capacity == 0 || capacity > MAX_CAPACITY {
         return Err(Error::MessageCapacity {
@@ -746,7 +746,7 @@ pub fn instrument(
     stage: TraceStage,
     site_base: u32,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<Option<Instrumented>> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;
@@ -776,7 +776,7 @@ pub fn instrument_library(
     stage: TraceStage,
     site_base: u32,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<Option<Instrumented>> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;

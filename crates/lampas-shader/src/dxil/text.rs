@@ -3,6 +3,60 @@ use std::collections::{BTreeMap, HashMap};
 use crate::error::{Error, Result};
 use crate::trace::TraceStage;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UavRanges {
+    ranges: Vec<(u64, u64)>,
+}
+
+impl UavRanges {
+    pub fn reserve(&mut self, lower: u32, count: u32) {
+        let start = u64::from(lower);
+        let end = if count == u32::MAX {
+            1u64 << 32
+        } else {
+            start.saturating_add(u64::from(count)).min(1u64 << 32)
+        };
+        if end > start {
+            self.ranges.push((start, end));
+        }
+    }
+
+    pub fn bitmask(&self) -> u32 {
+        (0..8).fold(0u32, |mask, slot| {
+            if self.contains(slot) {
+                mask | (1 << slot)
+            } else {
+                mask
+            }
+        })
+    }
+
+    fn contains(&self, slot: u32) -> bool {
+        let slot = u64::from(slot);
+        self.ranges
+            .iter()
+            .any(|&(start, end)| slot >= start && slot < end)
+    }
+
+    fn next_free(&self) -> Option<u32> {
+        let limit = 1u64 << 32;
+        let mut slot = 0u64;
+        while slot < limit {
+            let mut advanced = false;
+            for &(start, end) in &self.ranges {
+                if slot >= start && slot < end {
+                    slot = end;
+                    advanced = true;
+                }
+            }
+            if !advanced {
+                return u32::try_from(slot).ok();
+            }
+        }
+        None
+    }
+}
+
 pub(crate) struct DxilDebug {
     locations: HashMap<u32, crate::debug::SourceLocation>,
 }
@@ -557,7 +611,7 @@ impl ModuleText {
     pub(crate) fn add_trace_uav(
         &mut self,
         entry_node: u32,
-        reserved_uav_slots: u32,
+        reserved_uav_slots: &UavRanges,
         library: bool,
     ) -> Result<TraceResource> {
         let (major, minor) = self.shader_model();
@@ -607,7 +661,7 @@ impl ModuleText {
                 .collect::<Vec<_>>(),
             None => Vec::new(),
         };
-        let mut used = [false; MAX_UAV_SLOTS as usize];
+        let mut reserved = reserved_uav_slots.clone();
         for record in &records {
             let record_fields = tuple_operands(self.node(*record)?)?;
             let space = record_fields
@@ -620,23 +674,18 @@ impl ModuleText {
                 .unwrap_or(0);
             let count = record_fields
                 .get(5)
-                .and_then(|token| parse_tagged_u32(token))
+                .and_then(|token| parse_register_count(token))
                 .unwrap_or(1)
                 .max(1);
             if space == 0 {
-                for register in lower..lower.saturating_add(count) {
-                    if register < MAX_UAV_SLOTS {
-                        used[register as usize] = true;
-                    }
-                }
+                reserved.reserve(lower, count);
             }
         }
-        let slot = (0..MAX_UAV_SLOTS)
-            .rev()
-            .find(|slot| !used[*slot as usize] && reserved_uav_slots & (1 << slot) == 0)
-            .ok_or_else(|| {
-                Error::DxilUnsupported("shader uses every UAV register slot".to_owned())
-            })?;
+        let slot = reserved.next_free().ok_or_else(|| {
+            Error::DxilUnsupported(
+                "shader and root signature occupy every UAV register slot".to_owned(),
+            )
+        })?;
         let range_id = records.len() as u32;
         let library_symbol = library.then(|| {
             let symbol = "@lampas.trace".to_owned();
@@ -933,8 +982,6 @@ impl ModuleText {
     }
 }
 
-pub(crate) const MAX_UAV_SLOTS: u32 = 8;
-
 pub struct SignatureElement {
     pub sig_id: u32,
     pub name: String,
@@ -949,6 +996,15 @@ pub(crate) fn metadata_string(token: &str) -> Option<&str> {
 
 pub(crate) fn parse_tagged_u32(token: &str) -> Option<u32> {
     token.split_whitespace().nth(1)?.parse().ok()
+}
+
+fn parse_register_count(token: &str) -> Option<u32> {
+    let value = token.split_whitespace().nth(1)?;
+    match value.parse::<i64>() {
+        Ok(count) if count < 0 => Some(u32::MAX),
+        Ok(count) => u32::try_from(count).ok(),
+        Err(_) => value.parse().ok(),
+    }
 }
 
 pub(crate) fn entry_export_name(raw: &str) -> String {

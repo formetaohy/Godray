@@ -39,6 +39,16 @@ fn create_buffer(
     resource.ok_or_else(|| "buffer creation returned no resource".to_owned())
 }
 
+fn create_reuse(device: &ID3D12Device) -> Result<ID3D12Resource, String> {
+    let buffer = create_buffer(
+        device,
+        D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    )?;
+    set_name(&buffer, "reuse-buffer");
+    Ok(buffer)
+}
+
 fn fill(data: &mut [u8], frame: u32) {
     for (index, byte) in data.iter_mut().enumerate() {
         *byte = ((index * 31 + frame as usize * 7) % 251) as u8;
@@ -98,6 +108,7 @@ fn run() -> Result<(), String> {
     let mut fence_value = 0u64;
     let limit = crate::support::frame_limit();
     let mut frames = 0u32;
+    let mut reuse = Some(create_reuse(&device)?);
     let result = (|| -> Result<(), String> {
         while running() {
             pump_messages();
@@ -163,6 +174,8 @@ fn run() -> Result<(), String> {
                     return Err(format!("present: {present:?}"));
                 }
             }
+            drop(reuse.take());
+            reuse = Some(create_reuse(&device)?);
             frames += 1;
             if limit.is_some_and(|limit| frames >= limit) {
                 break;

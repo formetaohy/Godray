@@ -931,26 +931,23 @@ fn record_chunk(
                 size,
                 ..
             } => {
-                let handle = scene.memory(*memory)?;
-                let allocation = scene.memory_size(*memory)?;
-                let external_handle_types = scene.memory_external_handle_types(*memory)?;
-                let (alias, pad) = bind_alias(
+                let target = memory_copy_target(
+                    scene,
                     device,
                     *memory,
-                    handle,
                     *memory_offset,
                     *size,
-                    allocation,
                     vk::BufferUsageFlags::TRANSFER_DST,
-                    external_handle_types,
                 )?;
-                lease.defer(crate::transfer::Garbage::Buffer(alias));
+                if let Some(alias) = target.alias {
+                    lease.defer(crate::transfer::Garbage::Buffer(alias));
+                }
                 let region = vk::BufferCopy::default()
                     .src_offset(*offset)
-                    .dst_offset(pad)
+                    .dst_offset(target.pad)
                     .size(*size);
                 unsafe {
-                    device.cmd_copy_buffer(command_buffer, staging, alias, &[region]);
+                    device.cmd_copy_buffer(command_buffer, staging, target.buffer, &[region]);
                 }
             }
             Job::Image {
@@ -1034,6 +1031,63 @@ fn record_chunk(
         }
     }
     Ok(())
+}
+
+pub(crate) struct MemoryCopyTarget {
+    pub buffer: vk::Buffer,
+    pub pad: u64,
+    pub alias: Option<vk::Buffer>,
+}
+
+pub(crate) fn memory_copy_target(
+    scene: &Scene,
+    device: &ash::Device,
+    memory: ObjectId,
+    memory_offset: u64,
+    size: u64,
+    usage: vk::BufferUsageFlags,
+) -> Result<MemoryCopyTarget, Error> {
+    if let Some((buffer, capacity)) = scene.dedicated_buffer(memory)? {
+        let end = memory_offset
+            .checked_add(size)
+            .ok_or(Error::DedicatedBufferRange {
+                memory: memory.raw(),
+                offset: memory_offset,
+                size,
+                limit: capacity,
+            })?;
+        if end > capacity {
+            return Err(Error::DedicatedBufferRange {
+                memory: memory.raw(),
+                offset: memory_offset,
+                size,
+                limit: capacity,
+            });
+        }
+        return Ok(MemoryCopyTarget {
+            buffer,
+            pad: memory_offset,
+            alias: None,
+        });
+    }
+    let handle = scene.memory(memory)?;
+    let allocation = scene.memory_size(memory)?;
+    let external_handle_types = scene.memory_external_handle_types(memory)?;
+    let (alias, pad) = bind_alias(
+        device,
+        memory,
+        handle,
+        memory_offset,
+        size,
+        allocation,
+        usage,
+        external_handle_types,
+    )?;
+    Ok(MemoryCopyTarget {
+        buffer: alias,
+        pad,
+        alias: Some(alias),
+    })
 }
 
 pub(crate) fn bind_alias(

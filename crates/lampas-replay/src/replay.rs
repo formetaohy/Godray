@@ -2320,21 +2320,18 @@ fn record_host_write_copies(
         if cover_end <= cover_start {
             continue;
         }
-        let handle = scene.memory(memory)?;
-        let allocation = scene.memory_size(memory)?;
-        let external_handle_types = scene.memory_external_handle_types(memory)?;
-        let (alias, pad) = crate::content::bind_alias(
+        let target = crate::content::memory_copy_target(
+            scene,
             device,
             memory,
-            handle,
             cover_start,
             cover_end - cover_start,
-            allocation,
             vk::BufferUsageFlags::TRANSFER_DST,
-            external_handle_types,
         )?;
-        aliases.push((realm, alias));
-        let base = cover_start - pad;
+        if let Some(alias) = target.alias {
+            aliases.push((realm, alias));
+        }
+        let base = cover_start - target.pad;
         let regions: Vec<vk::BufferCopy> = placements
             .iter()
             .map(|placement| {
@@ -2345,7 +2342,7 @@ fn record_host_write_copies(
             })
             .collect();
         unsafe {
-            device.cmd_copy_buffer(command_buffer, staging.buffer, alias, &regions);
+            device.cmd_copy_buffer(command_buffer, staging.buffer, target.buffer, &regions);
         }
     }
     let barrier = vk::MemoryBarrier::default()

@@ -2,7 +2,7 @@ use super::module_start;
 use crate::error::{Error, Result};
 use crate::trace::TraceStage;
 
-use super::text::{EntryPoint, ModuleText, function_definition_symbol};
+use super::text::{EntryPoint, ModuleText, UavRanges, function_definition_symbol};
 
 pub struct Instrumented {
     pub ir: String,
@@ -14,7 +14,7 @@ pub fn instrument(
     ir: &str,
     width: u32,
     height: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<Instrumented> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;
@@ -44,7 +44,7 @@ pub fn instrument_library(
     stage: TraceStage,
     width: u32,
     height: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<Instrumented> {
     if stage != TraceStage::Fragment {
         return Err(Error::DxilUnsupported(
@@ -61,7 +61,7 @@ pub fn instrument_library(
 fn instrument_module(
     mut module: ModuleText,
     entry: EntryPoint,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
     width: u32,
     height: u32,
 ) -> Result<Instrumented> {

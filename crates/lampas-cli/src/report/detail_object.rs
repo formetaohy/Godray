@@ -738,6 +738,14 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
                 bytes(memory.allocation_size),
                 memory.memory_type_index
             );
+            if let Some(dedicated) = memory.dedicated {
+                let (kind, id) = match dedicated {
+                    lampas_model::vulkan::DedicatedMemory::Buffer(id) => ("buffer", id),
+                    lampas_model::vulkan::DedicatedMemory::Image(id) => ("image", id),
+                    lampas_model::vulkan::DedicatedMemory::Tensor(id) => ("tensor", id),
+                };
+                text.push_str(&format!(" dedicated={kind}#{}", id.raw()));
+            }
             if let Some(external) = &memory.external {
                 let mut flags = Vec::new();
                 if external.import.is_some() {

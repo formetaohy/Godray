@@ -1,6 +1,7 @@
 use super::module_start;
 use crate::dxil::text::{
-    EntryPoint, IrType, ModuleText, function_definition_symbol, parse_type, split_top_level,
+    EntryPoint, IrType, ModuleText, UavRanges, function_definition_symbol, parse_type,
+    split_top_level,
 };
 use crate::error::{Error, Result};
 use crate::trace::{
@@ -53,7 +54,7 @@ pub fn instrument(
     ir: &str,
     invocation: Invocation,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<Instrumented> {
     instrument_scope(
         ir,
@@ -67,7 +68,7 @@ pub fn instrument_scope(
     ir: &str,
     scope: TraceScope,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<Instrumented> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;
@@ -88,7 +89,7 @@ pub fn instrument_library(
     export: &str,
     invocation: Invocation,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<Instrumented> {
     instrument_library_scope(
         ir,
@@ -104,7 +105,7 @@ pub fn instrument_library_scope(
     export: &str,
     scope: TraceScope,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<Instrumented> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;
@@ -118,7 +119,7 @@ fn instrument_module(
     entry: EntryPoint,
     scope: TraceScope,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<Instrumented> {
     if capacity == 0 || capacity > MAX_CAPACITY {
         return Err(Error::TraceCapacity {

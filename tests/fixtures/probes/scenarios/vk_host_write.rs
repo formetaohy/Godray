@@ -99,12 +99,14 @@ fn run() -> Result<(), String> {
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
     )
     .map_err(|error| format!("host write unsupported: {error}"))?;
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(input);
     let input_memory = unsafe {
         device
             .allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(input_requirements.size)
-                    .memory_type_index(input_memory_type),
+                    .memory_type_index(input_memory_type)
+                    .push_next(&mut dedicated),
                 None,
             )
             .map_err(|error| format!("input memory: {error}"))?

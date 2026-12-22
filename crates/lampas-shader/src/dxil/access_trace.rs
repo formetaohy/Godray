@@ -14,7 +14,7 @@ use super::access::{
     class_of, global_range, intrinsic_access, mentions_op, operand_value, parse_resource_globals,
     parse_resources,
 };
-use super::text::{EntryPoint, ModuleText, function_definition_symbol, split_top_level};
+use super::text::{EntryPoint, ModuleText, UavRanges, function_definition_symbol, split_top_level};
 
 const PREFIX: &str = "%lampas.at";
 
@@ -591,7 +591,7 @@ fn instrument_entry(
     entry: EntryPoint,
     stage: TraceStage,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
     ir: &str,
 ) -> Result<Instrumented> {
     if capacity == 0 || capacity > MAX_CAPACITY {
@@ -714,7 +714,7 @@ pub fn instrument(
     ir: &str,
     stage: TraceStage,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<Instrumented> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;
@@ -735,7 +735,7 @@ pub fn instrument_library(
     export: &str,
     stage: TraceStage,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<Instrumented> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;

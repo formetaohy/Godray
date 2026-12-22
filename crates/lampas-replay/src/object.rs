@@ -619,6 +619,7 @@ pub struct Scene {
     requirements: HashMap<ObjectId, ResourceRequirement>,
     memory_resources: HashMap<ObjectId, Vec<ObjectId>>,
     dedicated_resources: HashMap<ObjectId, ObjectId>,
+    dedicated_memory_resources: HashMap<ObjectId, ObjectId>,
     owned: HashMap<ObjectId, vk::DeviceMemory>,
     reallocated_captured_memory: bool,
 }
@@ -873,6 +874,7 @@ impl Scene {
             requirements: HashMap::new(),
             memory_resources: HashMap::new(),
             dedicated_resources: HashMap::new(),
+            dedicated_memory_resources: HashMap::new(),
             owned: HashMap::new(),
             reallocated_captured_memory: false,
         };
@@ -3642,8 +3644,27 @@ impl Scene {
             && !emulated_dedicated_image
         {
             self.dedicated_resources.insert(dedicated.resource(), id);
+            self.dedicated_memory_resources
+                .insert(id, dedicated.resource());
         }
         Ok(())
+    }
+
+    pub fn dedicated_buffer(&self, memory: ObjectId) -> Result<Option<(vk::Buffer, u64)>, Error> {
+        let Some(resource) = self.dedicated_memory_resources.get(&memory).copied() else {
+            return Ok(None);
+        };
+        let Some(buffer) = self.buffers.get(&resource).copied() else {
+            return Err(Error::UnsupportedCapture(format!(
+                "memory #{} is dedicated to resource #{}, which is not a buffer, so replay cannot bind a temporary alias buffer to copy content within the allocation",
+                memory.raw(),
+                resource.raw()
+            )));
+        };
+        Ok(Some((
+            buffer,
+            self.buffer_sizes.get(&resource).copied().unwrap_or(0),
+        )))
     }
 
     fn memory_allocation(

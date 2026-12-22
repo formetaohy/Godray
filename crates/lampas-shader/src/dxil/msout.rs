@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::dxil::meshout::SignatureSlot;
 use crate::dxil::text::{
-    IrType, ModuleText, parse_tagged_u32, reference_id, split_top_level, tuple_operands,
+    IrType, ModuleText, UavRanges, parse_tagged_u32, reference_id, split_top_level, tuple_operands,
 };
 use crate::error::{Error, Result};
 
@@ -452,7 +452,7 @@ fn mesh_base_lines(
 pub fn instrument_mesh(
     ir: &str,
     addressing: MeshAddressing,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<InstrumentedMesh> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = lines
@@ -783,7 +783,7 @@ pub fn instrument_mesh(
 pub fn instrument_task(
     ir: &str,
     addressing: MeshAddressing,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: &UavRanges,
 ) -> Result<InstrumentedTask> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = lines
