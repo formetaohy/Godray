@@ -164,6 +164,7 @@ pub(super) fn pipeline_access(pipeline: &md::PipelineDesc) -> Option<AccessSet> 
         write_ranges,
         heap_reads,
         heap_writes,
+        elements: std::collections::BTreeMap::new(),
         complete: true,
     })
 }

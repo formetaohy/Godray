@@ -97,7 +97,7 @@ fn create_shaders(device: &ID3D11Device, mode: &str) -> Result<Shaders, String> 
     let mut auto_ps = None;
     let mut auto_gs_so = None;
     let mut auto_layout = None;
-    if mode == "draw_auto" {
+    if mode == "draw_auto" || mode == "indirect_missing" {
         let vs_bytes = shader::bytecode("d3d11_geometry_auto_vs")?;
         let draw_vs_bytes = shader::bytecode("d3d11_geometry_auto_draw_vs")?;
         let ps_bytes = shader::bytecode("d3d11_geometry_auto_ps")?;
@@ -256,7 +256,7 @@ fn run(mode: &str) -> Result<(), String> {
         .map_err(|error| format!("render target view: {error}"))?;
     let rtv = rtv.ok_or_else(|| "render target view creation returned no view".to_owned())?;
     let shaders = create_shaders(&device, mode)?;
-    let index_buffer = if mode == "strip" || mode == "indirect" {
+    let index_buffer = if mode == "strip" || mode == "indirect" || mode == "indirect_missing" {
         let indices: Vec<u16> = match mode {
             "strip" => vec![0, 1, 2, 3, 0xffff, 2, 3, 4, 5, 6, 0xffff, 1, 3, 5, 2, 4],
             _ => vec![0, 1, 2, 2, 3, 4, 1, 2, 3, 3, 4, 5, 0, 2, 4, 1, 3, 5],
@@ -274,7 +274,7 @@ fn run(mode: &str) -> Result<(), String> {
     } else {
         None
     };
-    let indirect_arguments = if mode == "indirect" {
+    let indirect_arguments = if mode == "indirect" || mode == "indirect_missing" {
         let words: [u32; 5] = [9, instances, 3, 1, 1];
         let bytes: Vec<u8> = words.iter().flat_map(|value| value.to_le_bytes()).collect();
         Some(create_buffer(
@@ -359,6 +359,18 @@ fn run(mode: &str) -> Result<(), String> {
             } else if let Some(cs) = &shaders.cs {
                 context.CSSetShader(cs, None);
                 context.Dispatch(2, 1, 1);
+            } else if mode == "indirect_missing" {
+                let draw_vs = shaders.auto_draw_vs.as_ref().unwrap();
+                let auto_ps = shaders.auto_ps.as_ref().unwrap();
+                context.VSSetShader(draw_vs, None);
+                context.PSSetShader(auto_ps, None);
+                context.GSSetShader(None, None);
+                context.HSSetShader(None, None);
+                context.DSSetShader(None, None);
+                context.IASetInputLayout(shaders.auto_layout.as_ref().unwrap());
+                context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                context.IASetIndexBuffer(index_buffer.as_ref(), DXGI_FORMAT_R16_UINT, 0);
+                context.DrawIndexedInstancedIndirect(indirect_arguments.as_ref().unwrap(), 0);
             } else if mode == "draw_auto" {
                 let auto_vs = shaders.auto_vs.as_ref().unwrap();
                 let auto_draw_vs = shaders.auto_draw_vs.as_ref().unwrap();

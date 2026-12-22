@@ -10,6 +10,7 @@ mod d3d12_access;
 mod d3d12_async;
 mod d3d12_byte_offset;
 mod d3d12_cbuffer;
+mod d3d12_compat;
 mod d3d12_debug_break;
 mod d3d12_depth_uav;
 mod d3d12_geometry;
@@ -27,6 +28,7 @@ mod d3d12_write;
 mod d3d_mesh;
 mod mesh;
 mod vk_access;
+mod vk_audit;
 mod vk_dense_geometry;
 mod vk_descriptor_heap;
 mod vk_device_group;
@@ -62,6 +64,7 @@ const PROBES: &[Probe] = &[
     ("d3d12_async", d3d12_async::main),
     ("d3d12_byte_offset", d3d12_byte_offset::main),
     ("d3d12_cbuffer", d3d12_cbuffer::main),
+    ("d3d12_compat", d3d12_compat::main),
     ("d3d12_debug_break", d3d12_debug_break::main),
     ("d3d12_depth_uav", d3d12_depth_uav::main),
     ("d3d12_geometry", d3d12_geometry::main),
@@ -79,6 +82,7 @@ const PROBES: &[Probe] = &[
     ("d3d_mesh", d3d_mesh::main),
     ("mesh", mesh::main),
     ("vk_access", vk_access::main),
+    ("vk_audit", vk_audit::main),
     ("vk_dense_geometry", vk_dense_geometry::main),
     ("vk_descriptor_heap", vk_descriptor_heap::main),
     ("vk_device_group", vk_device_group::main),

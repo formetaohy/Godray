@@ -38,7 +38,12 @@ fn vertex_layout(capture: &Capture, state: &D3d12State) -> Option<Vec<md::InputE
         .map(|program| program.input_layout)
 }
 
-fn vertex_issues(capture: &Capture, frame: u32, event: u32) -> Vec<PipelineIssue> {
+fn vertex_issues(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    command: Option<&md::Command>,
+) -> Vec<PipelineIssue> {
     let Some(stage) = super::interface_stages(capture, frame, event)
         .into_iter()
         .find(|stage| stage.stage == "vertex")
@@ -78,19 +83,51 @@ fn vertex_issues(capture: &Capture, frame: u32, event: u32) -> Vec<PipelineIssue
             )
         })
         .collect();
-    let buffers: Vec<VertexBuffer> = state
+    let base: BTreeMap<u32, u64> = state
         .vertex_buffers
         .iter()
         .filter(|(_, view)| !view.resource.is_none())
-        .map(|(slot, view)| VertexBuffer::new(*slot, u64::from(view.stride)))
+        .map(|(slot, view)| (*slot, u64::from(view.stride)))
         .collect();
-    vertex_input_issues(event, &inputs, &attributes, &buffers)
+    let binding_sets = match command {
+        Some(command @ md::Command::ExecuteIndirect { .. }) => {
+            super::report::d3d12_indirect_draw_buffers(capture, frame, command, &state)
+                .filter(|draws| !draws.is_empty())
+                .unwrap_or_else(|| vec![base])
+        }
+        _ => vec![base],
+    };
+    let mut issues = Vec::new();
+    for bindings in binding_sets {
+        let buffers: Vec<VertexBuffer> = bindings
+            .iter()
+            .map(|(slot, stride)| VertexBuffer::new(*slot, *stride))
+            .collect();
+        issues.extend(vertex_input_issues(event, &inputs, &attributes, &buffers));
+    }
+    issues
 }
 
 pub fn pipeline_issues(capture: &Capture, frame: u32) -> Vec<PipelineIssue> {
+    let commands: Vec<&md::Command> = capture
+        .frames
+        .get(&frame)
+        .map(|entry| entry.commands().collect())
+        .unwrap_or_default();
     let mut issues = Vec::new();
-    for event in &super::query_frame(capture, frame).events {
-        let rasterized = matches!(event.kind, EventKind::Draw | EventKind::DispatchMesh);
+    for (index, event) in super::query_frame(capture, frame).events.iter().enumerate() {
+        let command = commands.get(index).copied();
+        let indirect_draw = command.is_some_and(|command| {
+            matches!(
+                command,
+                md::Command::ExecuteIndirect {
+                    command_signature,
+                    ..
+                } if super::report::signature_issues_graphics_draw(capture, *command_signature)
+            )
+        });
+        let rasterized =
+            matches!(event.kind, EventKind::Draw | EventKind::DispatchMesh) || indirect_draw;
         let bound = rasterized
             || matches!(
                 event.kind,
@@ -104,7 +141,7 @@ pub fn pipeline_issues(capture: &Capture, frame: u32) -> Vec<PipelineIssue> {
         };
         if rasterized {
             issues.extend(draw_state_issues(event.id, &report));
-            issues.extend(vertex_issues(capture, frame, event.id));
+            issues.extend(vertex_issues(capture, frame, event.id, command));
         }
         issues.extend(unbound_binding_issues(event.id, &report));
     }

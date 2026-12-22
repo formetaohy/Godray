@@ -83,6 +83,17 @@ struct Shaders {
 }
 
 fn load_shaders(mode: &str) -> Result<Shaders, String> {
+    if mode == "indirect_missing" {
+        return Ok(Shaders {
+            vs: shader::bytecode("d3d12_audit_vs")?,
+            ps: shader::bytecode("d3d12_audit_ps")?,
+            gs: Vec::new(),
+            hs: Vec::new(),
+            ds: Vec::new(),
+            cs: Vec::new(),
+            libraries: Vec::new(),
+        });
+    }
     let optional = |name: &str, required: bool| -> Result<Vec<u8>, String> {
         if !required {
             return Ok(Vec::new());
@@ -179,6 +190,28 @@ fn create_pipeline(
     let tessellation = mode == "tess" || mode == "tess_geometry";
     let mut rtv = [DXGI_FORMAT_UNKNOWN; 8];
     rtv[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let position_semantic = std::ffi::CString::new("POSITION").unwrap();
+    let uv_semantic = std::ffi::CString::new("TEXCOORD").unwrap();
+    let input_elements = [
+        D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: windows::core::PCSTR(position_semantic.as_ptr().cast()),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32B32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: 0,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        },
+        D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: windows::core::PCSTR(uv_semantic.as_ptr().cast()),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: 12,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        },
+    ];
     let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
         pRootSignature: ManuallyDrop::new(Some(root.clone())),
         VS: bytecode(&shaders.vs),
@@ -212,9 +245,16 @@ fn create_pipeline(
             FrontFace: D3D12_DEPTH_STENCILOP_DESC::default(),
             BackFace: D3D12_DEPTH_STENCILOP_DESC::default(),
         },
-        InputLayout: D3D12_INPUT_LAYOUT_DESC {
-            pInputElementDescs: std::ptr::null(),
-            NumElements: 0,
+        InputLayout: if mode == "indirect_missing" {
+            D3D12_INPUT_LAYOUT_DESC {
+                pInputElementDescs: input_elements.as_ptr(),
+                NumElements: input_elements.len() as u32,
+            }
+        } else {
+            D3D12_INPUT_LAYOUT_DESC {
+                pInputElementDescs: std::ptr::null(),
+                NumElements: 0,
+            }
         },
         IBStripCutValue: if mode == "strip" {
             D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF
@@ -535,7 +575,11 @@ fn run(mode: &str) -> Result<(), String> {
         pParameters: std::ptr::null(),
         NumStaticSamplers: 0,
         pStaticSamplers: std::ptr::null(),
-        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        Flags: if mode == "indirect_missing" {
+            D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+        } else {
+            D3D12_ROOT_SIGNATURE_FLAG_NONE
+        },
     };
     let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
     let mut error_blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
@@ -580,7 +624,7 @@ fn run(mode: &str) -> Result<(), String> {
     } else {
         None
     };
-    let index_buffer = if mode == "strip" || mode == "indirect" {
+    let index_buffer = if mode == "strip" || mode == "indirect" || mode == "indirect_missing" {
         let indices: Vec<u16> = match mode {
             "strip" => vec![0, 1, 2, 3, 0xffff, 2, 3, 4, 5, 6, 0xffff, 1, 3, 5, 2, 4],
             _ => vec![0, 1, 2, 2, 3, 4, 1, 2, 3, 3, 4, 5, 0, 2, 4, 1, 3, 5],
@@ -593,7 +637,7 @@ fn run(mode: &str) -> Result<(), String> {
     } else {
         None
     };
-    let indirect = if mode == "indirect" {
+    let indirect = if mode == "indirect" || mode == "indirect_missing" {
         let words: [u32; 5] = [9, instances, 3, 1, 1];
         let bytes: Vec<u8> = words.iter().flat_map(|value| value.to_le_bytes()).collect();
         let arguments = upload_buffer(&device, &bytes)?;
@@ -766,7 +810,7 @@ fn run(mode: &str) -> Result<(), String> {
                         list.IASetIndexBuffer(Some(&view));
                         list.DrawIndexedInstanced(15, instances, 1, 1, 0);
                     }
-                    "indirect" => {
+                    "indirect" | "indirect_missing" => {
                         list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                         let buffer = index_buffer.as_ref().expect("index buffer");
                         let view = D3D12_INDEX_BUFFER_VIEW {

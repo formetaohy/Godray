@@ -91,7 +91,6 @@ pub fn unbound_binding_issues(event: u32, report: &DrawReport) -> Vec<PipelineIs
         if binding.resource.is_some()
             || binding.stage.is_empty()
             || binding.kind == "class-instance"
-            || binding.kind == "sampler"
         {
             continue;
         }
@@ -104,7 +103,7 @@ pub fn unbound_binding_issues(event: u32, report: &DrawReport) -> Vec<PipelineIs
         let Some(detail) = binding.detail.as_deref() else {
             continue;
         };
-        if detail.contains("array=") || !missing_detail(detail) {
+        if !missing_detail(detail) {
             continue;
         }
         let key = (
@@ -382,7 +381,7 @@ mod tests {
     }
 
     #[test]
-    fn unbound_binding_issues_skip_unused_and_sampler_entries() {
+    fn unbound_binding_issues_report_samplers_and_arrays() {
         let mut report = DrawReport::new(0, 9, "draw".to_owned());
         let binding = |stage, kind: &'static str, detail: Option<&str>, access| BindingReport {
             stage,
@@ -415,17 +414,44 @@ mod tests {
                 Some("unbound"),
                 Some(BindingAccess::Read),
             ),
+            binding(
+                "fragment",
+                "sampler",
+                Some("default sampler"),
+                Some(BindingAccess::Read),
+            ),
+            BindingReport {
+                binding: 2,
+                ..binding(
+                    "fragment",
+                    "srv",
+                    Some("array=unbounded unbound"),
+                    Some(BindingAccess::Read),
+                )
+            },
             binding("fragment", "cbuffer", Some("root=0 constants=0000"), None),
             binding("vertex", "srv", Some("view=view:1 missing"), None),
         ];
         let issues = unbound_binding_issues(9, &report);
-        assert_eq!(issues.len(), 2);
+        assert_eq!(issues.len(), 4);
         assert!(
             issues
                 .iter()
                 .all(|issue| issue.code == "unbound-shader-binding")
         );
         assert!(issues[0].message.contains("fragment stage srv \"albedo\""));
-        assert!(issues[1].message.contains("vertex stage srv \"albedo\""));
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.message.contains("fragment stage sampler \"albedo\""))
+        );
+        assert!(
+            issues
+                .iter()
+                .filter(|issue| issue.message.contains("fragment stage srv"))
+                .count()
+                == 2
+        );
+        assert!(issues[3].message.contains("vertex stage srv \"albedo\""));
     }
 }

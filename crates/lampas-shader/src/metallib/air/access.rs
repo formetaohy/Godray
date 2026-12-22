@@ -187,6 +187,7 @@ pub(crate) fn access(module: &Module, function: &str) -> Option<AccessSet> {
         write_ranges: BTreeSet::new(),
         heap_reads: BTreeSet::new(),
         heap_writes: BTreeSet::new(),
+        elements: std::collections::BTreeMap::new(),
         complete: !incomplete,
     })
 }

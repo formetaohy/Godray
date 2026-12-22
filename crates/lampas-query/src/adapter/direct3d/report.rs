@@ -1500,7 +1500,7 @@ fn indirect_argument_accesses(
     }
 }
 
-fn signature_issues_graphics_draw(capture: &Capture, signature: ObjectId) -> bool {
+pub(crate) fn signature_issues_graphics_draw(capture: &Capture, signature: ObjectId) -> bool {
     let Some(signature) = capture.command_signatures.get(&signature) else {
         return false;
     };
@@ -1512,6 +1512,79 @@ fn signature_issues_graphics_draw(capture: &Capture, signature: ObjectId) -> boo
                 | md::IndirectArgument::DispatchMesh
         )
     })
+}
+
+pub(crate) fn d3d12_indirect_draw_buffers(
+    capture: &Capture,
+    frame: u32,
+    command: &md::Command,
+    state: &D3d12State,
+) -> Option<Vec<BTreeMap<u32, u64>>> {
+    let md::Command::ExecuteIndirect {
+        command_signature,
+        max_command_count,
+        argument_buffer,
+        argument_buffer_offset,
+        count_buffer,
+        count_buffer_offset,
+    } = command
+    else {
+        return None;
+    };
+    let signature = capture.command_signatures.get(command_signature)?;
+    let fields = indirect_fields(signature).ok()?;
+    let stride = usize::try_from(signature.byte_stride).ok()?;
+    if stride == 0 {
+        return None;
+    }
+    let count = match count_buffer {
+        Some(buffer) => {
+            let data = capture
+                .content(frame, *buffer, ContentStage::End)
+                .or_else(|| capture.content(frame, *buffer, ContentStage::Start))?;
+            let start = usize::try_from(*count_buffer_offset).ok()?;
+            let bytes = data.get(start..start.checked_add(4)?)?;
+            u32::from_le_bytes(bytes.try_into().expect("four bytes")).min(*max_command_count)
+        }
+        None => *max_command_count,
+    };
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let data = capture
+        .content(frame, *argument_buffer, ContentStage::End)
+        .or_else(|| capture.content(frame, *argument_buffer, ContentStage::Start))?;
+    let base = *argument_buffer_offset;
+    let mut current: BTreeMap<u32, u64> = state
+        .vertex_buffers
+        .iter()
+        .filter(|(_, view)| !view.resource.is_none())
+        .map(|(slot, view)| (*slot, u64::from(view.stride)))
+        .collect();
+    let mut draws = Vec::new();
+    for sub in 0..count {
+        let record =
+            base.checked_add(u64::from(sub).checked_mul(u64::from(signature.byte_stride))?)?;
+        for layout in &fields {
+            let bytes = indirect_field_bytes(data, record, layout, *argument_buffer, sub).ok()?;
+            match layout.field {
+                IndirectField::Draw | IndirectField::DrawIndexed => {
+                    draws.push(current.clone());
+                }
+                IndirectField::VertexBuffer { slot } => {
+                    let location = le_qword(bytes, 0);
+                    if location == 0 {
+                        current.remove(&slot);
+                    } else {
+                        let stride = le_word(bytes, 3);
+                        current.insert(slot, u64::from(stride));
+                    }
+                }
+                IndirectField::IndexBuffer | IndirectField::Skip => {}
+            }
+        }
+    }
+    Some(draws)
 }
 
 fn push_bound_target_writes(state: &D3d12State, out: &mut Vec<(ObjectId, Access)>) {

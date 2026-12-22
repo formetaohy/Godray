@@ -454,6 +454,7 @@ pub struct ResolvedBinding {
     pub view: Option<ObjectId>,
     pub kind: lampas_model::vulkan::DescriptorKind,
     pub label: String,
+    pub bound: bool,
 }
 
 impl DrawState {
@@ -568,6 +569,21 @@ impl DrawState {
         for slot in slots {
             for entry in slot.entries(capture, sequence) {
                 let dynamic = self.dynamic_offset(slot, capture, entry)?;
+                let bound = match &entry.content {
+                    DescriptorContent::Unused => false,
+                    DescriptorContent::Buffer { buffer, .. }
+                    | DescriptorContent::TexelBufferRange { buffer, .. }
+                    | DescriptorContent::DeviceAddress { buffer, .. } => !buffer.is_none(),
+                    DescriptorContent::Image { view, sampler, .. } => {
+                        !view.is_none() || sampler.is_some()
+                    }
+                    DescriptorContent::TexelBuffer { view }
+                    | DescriptorContent::Tensor { view } => !view.is_none(),
+                    DescriptorContent::AccelerationStructure {
+                        acceleration_structure,
+                    } => !acceleration_structure.is_none(),
+                    DescriptorContent::InlineUniform { .. } => true,
+                };
                 let (resource, secondary, offset, size, view) = match &entry.content {
                     DescriptorContent::Unused => (None, None, 0, None, None),
                     DescriptorContent::Buffer {
@@ -652,6 +668,7 @@ impl DrawState {
                     view,
                     kind: entry.descriptor_type,
                     label: capture.descriptor_content_label(&entry.content, dynamic),
+                    bound,
                 });
             }
         }

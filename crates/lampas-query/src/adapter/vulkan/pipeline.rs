@@ -1,5 +1,6 @@
 use lampas_frame::{Capture, Event, EventKind, Frame};
 use lampas_model::vulkan::Object;
+use lampas_shader::ArrayShape;
 
 use crate::adapter::shader_access::binding_class;
 use crate::pipeline::{
@@ -8,21 +9,57 @@ use crate::pipeline::{
 };
 use crate::view::GeometryStageColumnView;
 
-fn descriptor_bound(bindings: &[crate::BindingReport], set: u32, binding: u32) -> bool {
-    bindings.iter().any(|entry| {
-        entry.set == set
-            && entry.binding == binding
-            && (entry.resource.is_some() || entry.kind == "inline-uniform-block")
-    })
+fn binding_label(binding: &lampas_shader::Binding, element: Option<u32>) -> String {
+    let name = if binding.name.is_empty() {
+        String::new()
+    } else {
+        format!(" \"{}\"", binding.name)
+    };
+    match element {
+        Some(element) => format!("{}{name}[{element}]", binding.kind.name()),
+        None => format!("{}{name}", binding.kind.name()),
+    }
 }
 
 fn binding_issues(
     capture: &Capture,
     event: &Event,
     event_id: u32,
-    report: &crate::DrawReport,
+    _report: &crate::DrawReport,
 ) -> Vec<PipelineIssue> {
     let mut issues = Vec::new();
+    let descriptors = event.descriptors(capture);
+    let bound = |set: u32, binding: u32, element: u32| {
+        descriptors.iter().any(|descriptor| {
+            descriptor.slot == set
+                && descriptor.binding == binding
+                && descriptor.array_index == element
+                && descriptor.bound
+        })
+    };
+    let bound_any = |set: u32, binding: u32| {
+        descriptors.iter().any(|descriptor| {
+            descriptor.slot == set && descriptor.binding == binding && descriptor.bound
+        })
+    };
+    let report = |binding: &lampas_shader::Binding,
+                  element: Option<u32>,
+                  stage: &str,
+                  issues: &mut Vec<PipelineIssue>| {
+        let index = element
+            .map(|element| format!("[{element}]"))
+            .unwrap_or_default();
+        issues.push(PipelineIssue::new(
+            event_id,
+            "unbound-shader-binding",
+            format!(
+                "{stage} stage {} at set {} binding {}{index} is not bound",
+                binding_label(binding, element),
+                binding.group,
+                binding.binding
+            ),
+        ));
+    };
     for stage in super::constants::active_stages(capture, event) {
         let Some(reflection) = super::reflection::module_reflection(capture, stage.module) else {
             continue;
@@ -36,29 +73,50 @@ fn binding_issues(
             let Some(class) = binding_class(binding.kind) else {
                 continue;
             };
-            let Some(role) = access.access(class, binding.group, binding.binding) else {
+            let Some(elements) = access.element_accesses(class, binding.group, binding.binding)
+            else {
                 continue;
             };
-            if !role.used() || descriptor_bound(&report.bindings, binding.group, binding.binding) {
+            if !elements.used() {
                 continue;
             }
-            let name = if binding.name.is_empty() {
-                String::new()
-            } else {
-                format!(" \"{}\"", binding.name)
-            };
-            issues.push(PipelineIssue::new(
-                event_id,
-                "unbound-shader-binding",
-                format!(
-                    "{} stage {}{} at set {} binding {} is not bound",
-                    stage.stage.name(),
-                    binding.kind.name(),
-                    name,
-                    binding.group,
-                    binding.binding
-                ),
-            ));
+            match binding.array {
+                ArrayShape::Scalar => {
+                    if elements.access(0).used() && !bound(binding.group, binding.binding, 0) {
+                        report(binding, None, stage.stage.name(), &mut issues);
+                    }
+                }
+                ArrayShape::Fixed(length) => {
+                    for element in 0..length {
+                        if elements.access(element).used()
+                            && !bound(binding.group, binding.binding, element)
+                        {
+                            report(binding, Some(element), stage.stage.name(), &mut issues);
+                        }
+                    }
+                }
+                ArrayShape::Runtime => {
+                    if elements.reads_all || elements.writes_all {
+                        if !bound_any(binding.group, binding.binding) {
+                            report(binding, None, stage.stage.name(), &mut issues);
+                        }
+                    } else {
+                        let indices: std::collections::BTreeSet<u32> = elements
+                            .reads
+                            .iter()
+                            .chain(elements.writes.iter())
+                            .copied()
+                            .collect();
+                        for element in indices {
+                            if elements.access(element).used()
+                                && !bound(binding.group, binding.binding, element)
+                            {
+                                report(binding, Some(element), stage.stage.name(), &mut issues);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     issues

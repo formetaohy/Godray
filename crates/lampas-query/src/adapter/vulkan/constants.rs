@@ -19,48 +19,6 @@ pub(super) struct ActiveStage {
     pub(super) module: ObjectId,
 }
 
-fn collect_graphics_stages(
-    capture: &Capture,
-    pipeline: &lampas_model::vulkan::GraphicsPipeline,
-    out: &mut Vec<ActiveStage>,
-    visiting: &mut BTreeSet<ObjectId>,
-) {
-    for stage in &pipeline.stages {
-        push_stage(stage, out);
-    }
-    for library in &pipeline.libraries {
-        if !visiting.insert(*library) {
-            continue;
-        }
-        if let Some(entry) = capture.objects.get(*library)
-            && let Object::GraphicsPipeline(library_pipeline) = &entry.object
-        {
-            collect_graphics_stages(capture, library_pipeline, out, visiting);
-        }
-    }
-}
-
-fn collect_ray_stages(
-    capture: &Capture,
-    pipeline: &lampas_model::vulkan::RayTracingPipeline,
-    out: &mut Vec<ActiveStage>,
-    visiting: &mut BTreeSet<ObjectId>,
-) {
-    for stage in &pipeline.stages {
-        push_stage(stage, out);
-    }
-    for library in &pipeline.libraries {
-        if !visiting.insert(*library) {
-            continue;
-        }
-        if let Some(entry) = capture.objects.get(*library)
-            && let Object::RayTracingPipeline(library_pipeline) = &entry.object
-        {
-            collect_ray_stages(capture, library_pipeline, out, visiting);
-        }
-    }
-}
-
 fn push_stage(stage: &PipelineStage, out: &mut Vec<ActiveStage>) {
     let Some(shader_stage) = ShaderStage::from_vulkan_flag(stage.stage) else {
         return;
@@ -73,6 +31,72 @@ fn push_stage(stage: &PipelineStage, out: &mut Vec<ActiveStage>) {
     });
 }
 
+fn push_graph_stage(stage: &PipelineStage, out: &mut Vec<ActiveStage>) {
+    let shader_stage = ShaderStage::from_vulkan_flag(stage.stage).unwrap_or(ShaderStage::Compute);
+    out.push(ActiveStage {
+        flags: stage.stage,
+        stage: shader_stage,
+        entry_point: stage.entry_point.clone(),
+        module: stage.module,
+    });
+}
+
+fn collect_object_stages(
+    capture: &Capture,
+    id: ObjectId,
+    out: &mut Vec<ActiveStage>,
+    visiting: &mut BTreeSet<ObjectId>,
+) {
+    if !visiting.insert(id) {
+        return;
+    }
+    let Some(entry) = capture.objects.get(id) else {
+        return;
+    };
+    match &entry.object {
+        Object::GraphicsPipeline(pipeline) => {
+            for stage in &pipeline.stages {
+                push_stage(stage, out);
+            }
+            for library in &pipeline.libraries {
+                collect_object_stages(capture, *library, out, visiting);
+            }
+        }
+        Object::ComputePipeline(pipeline) => push_stage(&pipeline.stage, out),
+        Object::RayTracingPipeline(pipeline) => {
+            for stage in &pipeline.stages {
+                push_stage(stage, out);
+            }
+            for library in &pipeline.libraries {
+                collect_object_stages(capture, *library, out, visiting);
+            }
+        }
+        Object::ExecutionGraphPipeline(pipeline) => {
+            for stage in &pipeline.stages {
+                push_graph_stage(stage, out);
+            }
+            for library in &pipeline.libraries {
+                collect_object_stages(capture, *library, out, visiting);
+            }
+            if let Some(base) = pipeline.base_pipeline {
+                collect_object_stages(capture, base, out, visiting);
+            }
+        }
+        Object::DataGraphPipeline(pipeline) => {
+            if let lampas_model::vulkan::DataGraphPipelineSource::Shader(shader) = &pipeline.source
+            {
+                out.push(ActiveStage {
+                    flags: 0,
+                    stage: ShaderStage::Compute,
+                    entry_point: shader.entry_point.clone(),
+                    module: shader.module,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn active_stages(capture: &Capture, event: &Event) -> Vec<ActiveStage> {
     let mut stages = Vec::new();
     let Some(state) = event.state.as_ref() else {
@@ -81,19 +105,8 @@ pub(super) fn active_stages(capture: &Capture, event: &Event) -> Vec<ActiveStage
     let pipeline = event
         .pipeline
         .or_else(|| state.pipeline_at(event.bind_point));
-    if let Some(pipeline) = pipeline
-        && let Some(entry) = capture.objects.get(pipeline)
-    {
-        match &entry.object {
-            Object::GraphicsPipeline(pipeline) => {
-                collect_graphics_stages(capture, pipeline, &mut stages, &mut BTreeSet::new());
-            }
-            Object::ComputePipeline(pipeline) => push_stage(&pipeline.stage, &mut stages),
-            Object::RayTracingPipeline(pipeline) => {
-                collect_ray_stages(capture, pipeline, &mut stages, &mut BTreeSet::new());
-            }
-            _ => {}
-        }
+    if let Some(pipeline) = pipeline {
+        collect_object_stages(capture, pipeline, &mut stages, &mut BTreeSet::new());
     }
     for (flags, id) in &state.shader_objects {
         if let Some(entry) = capture.objects.get(*id)

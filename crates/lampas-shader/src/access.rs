@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use rspirv::dr::Instruction;
+use rspirv::dr::{Instruction, Operand};
 use rspirv::spirv::{Decoration, Op, StorageClass};
 
 use crate::cooperative;
@@ -82,6 +82,27 @@ impl HeapIndex {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ElementAccess {
+    pub reads: BTreeSet<u32>,
+    pub writes: BTreeSet<u32>,
+    pub reads_all: bool,
+    pub writes_all: bool,
+}
+
+impl ElementAccess {
+    pub fn used(&self) -> bool {
+        self.reads_all || self.writes_all || !self.reads.is_empty() || !self.writes.is_empty()
+    }
+
+    pub fn access(&self, element: u32) -> BindingAccess {
+        BindingAccess::from_bools(
+            self.reads_all || self.reads.contains(&element),
+            self.writes_all || self.writes.contains(&element),
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AccessSet {
     pub reads: BTreeSet<Binding>,
     pub writes: BTreeSet<Binding>,
@@ -89,6 +110,7 @@ pub struct AccessSet {
     pub write_ranges: BTreeSet<BindingSpan>,
     pub heap_reads: BTreeSet<HeapIndex>,
     pub heap_writes: BTreeSet<HeapIndex>,
+    pub elements: std::collections::BTreeMap<Binding, ElementAccess>,
     pub complete: bool,
 }
 
@@ -117,6 +139,7 @@ impl AccessSet {
             write_ranges: BTreeSet::new(),
             heap_reads: BTreeSet::new(),
             heap_writes: BTreeSet::new(),
+            elements: std::collections::BTreeMap::new(),
             complete: true,
         }
     }
@@ -156,6 +179,40 @@ impl AccessSet {
             self.reads_binding(class, space, binding)?,
             self.writes_binding(class, space, binding)?,
         ))
+    }
+
+    pub fn element_accesses(
+        &self,
+        class: BindingClass,
+        space: u32,
+        binding: u32,
+    ) -> Option<ElementAccess> {
+        if !self.complete {
+            return None;
+        }
+        let key = Binding::new(class, space, binding);
+        if let Some(elements) = self.elements.get(&key) {
+            return Some(elements.clone());
+        }
+        let role = self.access(class, space, binding)?;
+        Some(ElementAccess {
+            reads_all: role.read,
+            writes_all: role.write,
+            ..ElementAccess::default()
+        })
+    }
+
+    pub fn element_access(
+        &self,
+        class: BindingClass,
+        space: u32,
+        binding: u32,
+        element: u32,
+    ) -> Option<BindingAccess> {
+        Some(
+            self.element_accesses(class, space, binding)?
+                .access(element),
+        )
     }
 
     pub fn any_access(&self, space: u32, binding: u32) -> Option<BindingAccess> {
@@ -205,6 +262,7 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
     let types = TypeIndex::collect_preserved(&module, Some(&edits));
     let decorations = DecorationIndex::collect(&module);
     let mut variables: HashMap<u32, Binding> = HashMap::new();
+    let mut array_variables: HashMap<u32, bool> = HashMap::new();
     for variable in types
         .variables
         .keys()
@@ -221,19 +279,44 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
         let pointee = types.variable_pointee(variable);
         let class = classify_variable(&types, &decorations, storage, pointee)?;
         variables.insert(variable, Binding::new(class, space, binding));
+        let array = pointee.is_some_and(|pointee| {
+            types.node(pointee).is_some_and(|node| {
+                matches!(node, TypeNode::Array { .. } | TypeNode::RuntimeArray { .. })
+            })
+        });
+        array_variables.insert(variable, array);
     }
+    let constants: HashMap<u32, u32> = module
+        .types_global_values
+        .iter()
+        .filter_map(|instruction| {
+            if instruction.class.opcode != Op::Constant
+                && instruction.class.opcode != Op::SpecConstant
+            {
+                return None;
+            }
+            let result = instruction.result_id?;
+            let value = match instruction.operands.as_slice() {
+                [Operand::LiteralBit32(value)] => *value,
+                [Operand::LiteralBit64(value)] => u32::try_from(*value).ok()?,
+                _ => return None,
+            };
+            Some((result, value))
+        })
+        .collect();
     if variables.is_empty() {
         return Some(AccessSet::complete(BTreeSet::new(), BTreeSet::new()));
     }
     if module.functions.is_empty() {
         return Some(AccessSet::unknown());
     }
-    let mut origins: HashMap<u32, BTreeSet<(u32, bool)>> = HashMap::new();
+    let mut origins: HashMap<u32, BTreeSet<Origin>> = HashMap::new();
     for variable in variables.keys() {
-        origins
-            .entry(*variable)
-            .or_default()
-            .insert((*variable, true));
+        origins.entry(*variable).or_default().insert(Origin {
+            variable: *variable,
+            pointer: true,
+            element: Element::Unindexed,
+        });
     }
     let mut function_params: HashMap<u32, Vec<u32>> = HashMap::new();
     for function in &module.functions {
@@ -250,7 +333,7 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
             .collect();
         function_params.insert(function_id, params);
     }
-    let mut returns: HashMap<u32, BTreeSet<(u32, bool)>> = HashMap::new();
+    let mut returns: HashMap<u32, BTreeSet<Origin>> = HashMap::new();
     let mut incomplete = false;
     for _ in 0..128 {
         let mut changed = false;
@@ -260,6 +343,8 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
                 None,
                 &edits,
                 &function_params,
+                &array_variables,
+                &constants,
                 &mut origins,
                 &mut returns,
             );
@@ -277,6 +362,8 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
                         Some(function_id),
                         &edits,
                         &function_params,
+                        &array_variables,
+                        &constants,
                         &mut origins,
                         &mut returns,
                     );
@@ -303,6 +390,8 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
     }
     let mut reads = BTreeSet::new();
     let mut writes = BTreeSet::new();
+    let mut elements: std::collections::BTreeMap<Binding, ElementAccess> =
+        std::collections::BTreeMap::new();
     let mut instructions: Vec<&Instruction> = Vec::new();
     instructions.extend(module.types_global_values.iter());
     for function in &module.functions {
@@ -310,17 +399,37 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
             instructions.extend(block.instructions.iter());
         }
     }
-    let record = |origins: &HashMap<u32, BTreeSet<(u32, bool)>>,
-                  id: u32,
-                  pointer_only: bool,
-                  target: &mut BTreeSet<Binding>| {
+    let mut record = |id: u32, pointer_only: bool, write: bool| {
         if let Some(entries) = origins.get(&id) {
-            for (variable, pointer) in entries {
-                if pointer_only && !*pointer {
+            for origin in entries {
+                if pointer_only && !origin.pointer {
                     continue;
                 }
-                if let Some(binding) = variables.get(variable) {
-                    target.insert(*binding);
+                let Some(binding) = variables.get(&origin.variable) else {
+                    continue;
+                };
+                if write {
+                    writes.insert(*binding);
+                } else {
+                    reads.insert(*binding);
+                }
+                let entry = elements.entry(*binding).or_default();
+                let side = if write {
+                    &mut entry.writes
+                } else {
+                    &mut entry.reads
+                };
+                match origin.element {
+                    Element::Known(index) => {
+                        side.insert(index);
+                    }
+                    Element::Unindexed | Element::Unknown => {
+                        if write {
+                            entry.writes_all = true;
+                        } else {
+                            entry.reads_all = true;
+                        }
+                    }
                 }
             }
         }
@@ -340,8 +449,7 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
             if pointer_index != usize::MAX
                 && let Some(pointer) = raw.words.get(pointer_index).copied()
             {
-                let target = if write { &mut writes } else { &mut reads };
-                record(&origins, pointer, true, target);
+                record(pointer, true, write);
                 if origins.get(&pointer).is_none_or(BTreeSet::is_empty)
                     && pointer_storage.get(&pointer).is_some_and(|storage| {
                         matches!(
@@ -359,7 +467,7 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
         match opcode {
             Op::Store => {
                 if let Some(pointer) = instruction.operands.first().and_then(id_ref) {
-                    record(&origins, pointer, true, &mut writes);
+                    record(pointer, true, true);
                     if origins.get(&pointer).is_none_or(BTreeSet::is_empty)
                         && pointer_storage.get(&pointer).is_some_and(|storage| {
                             matches!(
@@ -378,9 +486,9 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
                 if let Some(pointer) = instruction.operands.first().and_then(id_ref) {
                     let has_pointer = origins
                         .get(&pointer)
-                        .is_some_and(|entries| entries.iter().any(|(_, pointer)| *pointer));
+                        .is_some_and(|entries| entries.iter().any(|origin| origin.pointer));
                     if has_pointer {
-                        record(&origins, pointer, true, &mut reads);
+                        record(pointer, true, false);
                     } else if pointer_storage.get(&pointer).is_some_and(|storage| {
                         matches!(storage, StorageClass::StorageBuffer | StorageClass::Uniform)
                     }) {
@@ -390,7 +498,7 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
             }
             Op::ImageWrite => {
                 if let Some(image) = instruction.operands.first().and_then(id_ref) {
-                    record(&origins, image, false, &mut writes);
+                    record(image, false, true);
                     if origins.get(&image).is_none_or(BTreeSet::is_empty) {
                         incomplete = true;
                     }
@@ -422,13 +530,13 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
             | Op::ImageQueryLevels
             | Op::ImageQuerySamples => {
                 if let Some(image) = instruction.operands.first().and_then(id_ref) {
-                    record(&origins, image, false, &mut reads);
+                    record(image, false, false);
                 }
             }
             opcode if ray_tracing_acceleration_operand(opcode).is_some() => {
                 let index = ray_tracing_acceleration_operand(opcode).unwrap_or(0);
                 if let Some(acceleration) = instruction.operands.get(index).and_then(id_ref) {
-                    record(&origins, acceleration, false, &mut reads);
+                    record(acceleration, false, false);
                     if origins.get(&acceleration).is_none_or(BTreeSet::is_empty) {
                         incomplete = true;
                     }
@@ -436,20 +544,20 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
             }
             Op::CopyMemory | Op::CopyMemorySized => {
                 if let Some(target) = instruction.operands.first().and_then(id_ref) {
-                    record(&origins, target, true, &mut writes);
+                    record(target, true, true);
                 }
                 if let Some(source) = instruction.operands.get(1).and_then(id_ref) {
-                    record(&origins, source, true, &mut reads);
+                    record(source, true, false);
                 }
             }
             Op::ArrayLength | Op::UntypedPrefetchKHR => {
                 if let Some(pointer) = instruction.operands.first().and_then(id_ref) {
-                    record(&origins, pointer, true, &mut reads);
+                    record(pointer, true, false);
                 }
             }
             Op::UntypedArrayLengthKHR => {
                 if let Some(pointer) = instruction.operands.get(1).and_then(id_ref) {
-                    record(&origins, pointer, true, &mut reads);
+                    record(pointer, true, false);
                 }
             }
             opcode if cooperative::is_memory_opcode(opcode) => {
@@ -460,13 +568,13 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
                     };
                     let has_pointer = origins
                         .get(&pointer)
-                        .is_some_and(|entries| entries.iter().any(|(_, pointer)| *pointer));
+                        .is_some_and(|entries| entries.iter().any(|origin| origin.pointer));
                     if has_pointer {
                         if operand.read {
-                            record(&origins, pointer, true, &mut reads);
+                            record(pointer, true, false);
                         }
                         if operand.write {
-                            record(&origins, pointer, true, &mut writes);
+                            record(pointer, true, true);
                         }
                     } else if pointer_storage.get(&pointer).is_some_and(|storage| {
                         matches!(
@@ -482,11 +590,7 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
             }
             opcode if is_atomic_opcode(opcode) => {
                 if let Some(pointer) = instruction.operands.first().and_then(id_ref) {
-                    if opcode == Op::AtomicLoad {
-                        record(&origins, pointer, true, &mut reads);
-                    } else {
-                        record(&origins, pointer, true, &mut writes);
-                    }
+                    record(pointer, true, opcode != Op::AtomicLoad);
                     if origins.get(&pointer).is_none_or(BTreeSet::is_empty)
                         && pointer_storage.get(&pointer).is_some_and(|storage| {
                             matches!(
@@ -540,7 +644,7 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
                 for id in instruction.operands.iter().filter_map(id_ref) {
                     if origins
                         .get(&id)
-                        .is_some_and(|entries| entries.iter().any(|(_, pointer)| *pointer))
+                        .is_some_and(|entries| entries.iter().any(|origin| origin.pointer))
                     {
                         incomplete = true;
                     }
@@ -569,6 +673,7 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
         write_ranges: BTreeSet::new(),
         heap_reads: BTreeSet::new(),
         heap_writes: BTreeSet::new(),
+        elements,
         complete: !incomplete,
     })
 }
@@ -618,10 +723,24 @@ pub(crate) fn peel_array(types: &TypeIndex, mut ty: u32) -> Option<u32> {
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Element {
+    Unindexed,
+    Known(u32),
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Origin {
+    variable: u32,
+    pointer: bool,
+    element: Element,
+}
+
 fn add_origins(
-    map: &mut HashMap<u32, BTreeSet<(u32, bool)>>,
+    map: &mut HashMap<u32, BTreeSet<Origin>>,
     id: u32,
-    incoming: impl IntoIterator<Item = (u32, bool)>,
+    incoming: impl IntoIterator<Item = Origin>,
 ) -> bool {
     let entry = map.entry(id).or_default();
     let before = entry.len();
@@ -629,11 +748,38 @@ fn add_origins(
     entry.len() != before
 }
 
-fn origins_of(origins: &HashMap<u32, BTreeSet<(u32, bool)>>, id: u32) -> Vec<(u32, bool)> {
+fn origins_of(origins: &HashMap<u32, BTreeSet<Origin>>, id: u32) -> Vec<Origin> {
     origins
         .get(&id)
         .map(|entries| entries.iter().copied().collect())
         .unwrap_or_default()
+}
+
+fn index_origin(
+    origin: Origin,
+    array_variables: &HashMap<u32, bool>,
+    constants: &HashMap<u32, u32>,
+    index_operand: Option<&Operand>,
+    dynamic: bool,
+) -> Origin {
+    if !origin.pointer
+        || origin.element != Element::Unindexed
+        || !array_variables
+            .get(&origin.variable)
+            .copied()
+            .unwrap_or(false)
+    {
+        return origin;
+    }
+    let element = if dynamic {
+        Element::Unknown
+    } else {
+        index_operand
+            .and_then(id_ref)
+            .and_then(|id| constants.get(&id).copied())
+            .map_or(Element::Unknown, Element::Known)
+    };
+    Origin { element, ..origin }
 }
 
 fn propagate(
@@ -641,8 +787,10 @@ fn propagate(
     current_function: Option<u32>,
     edits: &PreservedEdits,
     function_params: &HashMap<u32, Vec<u32>>,
-    origins: &mut HashMap<u32, BTreeSet<(u32, bool)>>,
-    returns: &mut HashMap<u32, BTreeSet<(u32, bool)>>,
+    array_variables: &HashMap<u32, bool>,
+    constants: &HashMap<u32, u32>,
+    origins: &mut HashMap<u32, BTreeSet<Origin>>,
+    returns: &mut HashMap<u32, BTreeSet<Origin>>,
 ) -> bool {
     let opcode = instruction.class.opcode;
     let Some(result_id) = instruction.result_id else {
@@ -658,34 +806,74 @@ fn propagate(
     if opcode == Op::Undef
         && let Some(raw) = edits.raw().instruction(result_id)
     {
-        let incoming: Vec<(u32, bool)> = raw
+        let incoming: Vec<Origin> = raw
             .words
             .iter()
             .skip(3)
             .flat_map(|id| origins_of(origins, *id))
-            .map(|(variable, _)| (variable, false))
+            .map(|origin| Origin {
+                variable: origin.variable,
+                pointer: false,
+                element: Element::Unknown,
+            })
             .collect();
         return add_origins(origins, result_id, incoming);
     }
     match opcode {
-        Op::AccessChain
-        | Op::InBoundsAccessChain
-        | Op::PtrAccessChain
-        | Op::InBoundsPtrAccessChain => {
+        Op::AccessChain | Op::InBoundsAccessChain => {
             let Some(base) = instruction.operands.first().and_then(id_ref) else {
                 return false;
             };
-            let incoming = origins_of(origins, base);
+            let incoming: Vec<Origin> = origins_of(origins, base)
+                .into_iter()
+                .map(|origin| {
+                    index_origin(
+                        origin,
+                        array_variables,
+                        constants,
+                        instruction.operands.get(1),
+                        false,
+                    )
+                })
+                .collect();
             add_origins(origins, result_id, incoming)
         }
-        Op::UntypedAccessChainKHR
-        | Op::UntypedInBoundsAccessChainKHR
-        | Op::UntypedPtrAccessChainKHR
-        | Op::UntypedInBoundsPtrAccessChainKHR => {
+        Op::PtrAccessChain | Op::InBoundsPtrAccessChain => {
+            let Some(base) = instruction.operands.first().and_then(id_ref) else {
+                return false;
+            };
+            let incoming: Vec<Origin> = origins_of(origins, base)
+                .into_iter()
+                .map(|origin| index_origin(origin, array_variables, constants, None, true))
+                .collect();
+            add_origins(origins, result_id, incoming)
+        }
+        Op::UntypedAccessChainKHR | Op::UntypedInBoundsAccessChainKHR => {
             let Some(base) = instruction.operands.get(1).and_then(id_ref) else {
                 return false;
             };
-            let incoming = origins_of(origins, base);
+            let incoming: Vec<Origin> = origins_of(origins, base)
+                .into_iter()
+                .map(|origin| {
+                    index_origin(
+                        origin,
+                        array_variables,
+                        constants,
+                        instruction.operands.get(2),
+                        false,
+                    )
+                })
+                .collect();
+            add_origins(origins, result_id, incoming)
+        }
+        Op::UntypedPtrAccessChainKHR | Op::UntypedInBoundsPtrAccessChainKHR => {
+            let Some(base) = instruction.operands.get(1).and_then(id_ref) else {
+                return false;
+            };
+            let incoming: Vec<Origin> = origins_of(origins, base)
+                .into_iter()
+                .map(|origin| index_origin(origin, array_variables, constants, None, true))
+                .collect();
             add_origins(origins, result_id, incoming)
         }
         Op::CopyObject
@@ -700,7 +888,7 @@ fn propagate(
             add_origins(origins, result_id, incoming)
         }
         Op::Phi => {
-            let incoming: Vec<(u32, bool)> = instruction
+            let incoming: Vec<Origin> = instruction
                 .operands
                 .iter()
                 .step_by(2)
@@ -710,7 +898,7 @@ fn propagate(
             add_origins(origins, result_id, incoming)
         }
         Op::Select => {
-            let incoming: Vec<(u32, bool)> = instruction
+            let incoming: Vec<Origin> = instruction
                 .operands
                 .iter()
                 .skip(1)
@@ -724,9 +912,12 @@ fn propagate(
             let Some(pointer) = instruction.operands.first().and_then(id_ref) else {
                 return false;
             };
-            let incoming: Vec<(u32, bool)> = origins_of(origins, pointer)
+            let incoming: Vec<Origin> = origins_of(origins, pointer)
                 .into_iter()
-                .map(|(variable, _)| (variable, false))
+                .map(|origin| Origin {
+                    pointer: false,
+                    ..origin
+                })
                 .collect();
             add_origins(origins, result_id, incoming)
         }
@@ -734,9 +925,12 @@ fn propagate(
             let Some(pointer) = instruction.operands.first().and_then(id_ref) else {
                 return false;
             };
-            let incoming: Vec<(u32, bool)> = origins_of(origins, pointer)
+            let incoming: Vec<Origin> = origins_of(origins, pointer)
                 .into_iter()
-                .map(|(variable, _)| (variable, false))
+                .map(|origin| Origin {
+                    pointer: false,
+                    ..origin
+                })
                 .collect();
             add_origins(origins, result_id, incoming)
         }
@@ -752,9 +946,12 @@ fn propagate(
             let Some(image) = instruction.operands.get(image_index).and_then(id_ref) else {
                 return false;
             };
-            let incoming: Vec<(u32, bool)> = origins_of(origins, image)
+            let incoming: Vec<Origin> = origins_of(origins, image)
                 .into_iter()
-                .map(|(variable, _)| (variable, true))
+                .map(|origin| Origin {
+                    pointer: true,
+                    ..origin
+                })
                 .collect();
             add_origins(origins, result_id, incoming)
         }
@@ -764,7 +961,7 @@ fn propagate(
             };
             let mut changed = false;
             if let Some(returned) = returns.get(&function) {
-                let incoming: Vec<(u32, bool)> = returned.iter().copied().collect();
+                let incoming: Vec<Origin> = returned.iter().copied().collect();
                 changed |= add_origins(origins, result_id, incoming);
             }
             if let Some(params) = function_params.get(&function) {

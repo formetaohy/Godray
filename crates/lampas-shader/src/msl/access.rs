@@ -241,6 +241,7 @@ pub(crate) fn binding_access(
         write_ranges: BTreeSet::new(),
         heap_reads: BTreeSet::new(),
         heap_writes: BTreeSet::new(),
+        elements: std::collections::BTreeMap::new(),
         complete,
     })
 }

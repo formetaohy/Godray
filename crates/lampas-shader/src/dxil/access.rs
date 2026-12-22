@@ -594,6 +594,7 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
         write_ranges,
         heap_reads,
         heap_writes,
+        elements: std::collections::BTreeMap::new(),
         complete,
     })
 }
