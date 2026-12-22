@@ -13,9 +13,18 @@ use std::fs;
 fn event_id<'a>(events: &'a str, kind: &str) -> Option<&'a str> {
     events.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
-        let id = fields.next()?;
-        fields.next()?;
-        (fields.next()? == kind).then_some(id)
+        let first = fields.next()?;
+        if first == "event" {
+            let id = fields.next()?;
+            let label = fields.next()?;
+            label
+                .to_ascii_lowercase()
+                .starts_with(&kind.to_ascii_lowercase())
+                .then_some(id)
+        } else {
+            fields.next()?;
+            (fields.next()? == kind).then_some(first)
+        }
     })
 }
 
@@ -248,6 +257,132 @@ fn direct3d12_state_object_probe_captures_replays_hardware() {
     assert!(
         !audit.contains("category=pipeline"),
         "state capture raised pipeline findings:\n{audit}"
+    );
+}
+
+#[test]
+fn direct3d12_work_graph_probe_captures_replays_and_audits_hardware() {
+    let directory = support::TempDir::new("d3d12-work-graph-hardware");
+    let registry = directory.path().join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "direct3d",
+        "workgraph-probe",
+        "d3d12_work_graph",
+        &[],
+        &[],
+    ) else {
+        return;
+    };
+    let capture_path = directory.path().join("workgraph.lcap");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if !target.capture_or_skip(&capture_path, 2, 30) {
+        return;
+    }
+    drop(target);
+    support::run_ok(
+        &registry,
+        &["validate", &capture_arg],
+        "work graph capture validation",
+    );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &capture_arg, "--validate"],
+        "work graph replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validation errors 0"),
+        "work graph replay is not clean:\n{replay}"
+    );
+    let audit = support::run_ok(&registry, &["audit", &capture_arg], "work graph audit");
+    assert!(
+        !audit.contains("category=sync") && !audit.contains("category=pipeline"),
+        "work graph capture raised findings:\n{audit}"
+    );
+    let events = support::run_ok(&registry, &["events", &capture_arg], "work graph events");
+    let event = event_id(&events, "dispatch-graph")
+        .map(str::to_owned)
+        .unwrap_or_else(|| panic!("work graph capture omits dispatch-graph:\n{events}"));
+    let draw = support::run_ok(
+        &registry,
+        &["draw", &capture_arg, &event],
+        "work graph draw",
+    );
+    assert!(
+        draw.contains("state-object-workgraph program=ProbeWorkGraph nodes=3"),
+        "work graph draw omits its state object or nodes:\n{draw}"
+    );
+    assert!(
+        draw.contains("local-root-parameter node=LeafNode")
+            && draw.contains("constants=0500000003000000")
+            && draw.contains("binding stage=node kind=srv set=1 binding=0")
+            && draw.contains("node=AuditNode"),
+        "work graph draw omits local root parameters or node bindings:\n{draw}"
+    );
+    let constants = support::run_ok(
+        &registry,
+        &["constants", &capture_arg, &event, "--stage", "compute"],
+        "work graph constants",
+    );
+    assert!(
+        constants.contains("constants 2")
+            && constants.contains("path=localBase")
+            && constants.contains("value=5")
+            && constants.contains("path=localScale")
+            && constants.contains("value=3"),
+        "work graph constants omit the local root constants:\n{constants}"
+    );
+    let sync = support::run_ok(&registry, &["sync", &capture_arg], "work graph sync");
+    assert!(
+        sync.contains("name=work-graph-backing")
+            && sync.contains("name=work-graph-output")
+            && sync.contains("name=work-graph-local-output")
+            && sync.contains("diagnostics=0"),
+        "work graph sync omits backing or output transitions:\n{sync}"
+    );
+
+    let unbound_path = directory.path().join("workgraph-unbound.lcap");
+    let unbound_arg = unbound_path.to_string_lossy().into_owned();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "direct3d",
+        "workgraph-unbound-probe",
+        "d3d12_work_graph",
+        &[],
+        &[("LAMPAS_PROBE_MODE", "unbound")],
+    ) else {
+        return;
+    };
+    if !target.capture_or_skip(&unbound_path, 1, 30) {
+        return;
+    }
+    drop(target);
+    support::run_ok(
+        &registry,
+        &["validate", &unbound_arg],
+        "work graph unbound validation",
+    );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &unbound_arg, "--validate"],
+        "work graph unbound replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validation errors 0"),
+        "work graph unbound replay is not clean:\n{replay}"
+    );
+    let audit = support::run_ok(
+        &registry,
+        &["audit", &unbound_arg],
+        "work graph unbound audit",
+    );
+    assert!(
+        audit.contains("category=pipeline")
+            && audit.contains("code=unbound-shader-binding")
+            && audit.contains("auditInput")
+            && audit.contains("set 1 binding 0"),
+        "work graph unbound audit omits the missing node binding:\n{audit}"
     );
 }
 
@@ -545,6 +680,74 @@ fn direct3d_indirect_draws_report_missing_vertex_buffers_hardware() {
     assert_indirect_audit("direct3d", "d3d12_geometry");
 }
 
+#[test]
+fn direct3d12_generic_program_vertex_input_audit_hardware() {
+    let directory = support::TempDir::new("d3d12-generic-vertex-audit");
+    let registry = directory.path().join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    for (mode, expected, detail) in [
+        (
+            "generic_audit",
+            "code=unbound-vertex-buffer",
+            "POSITION0 (POSITION) has no bound vertex buffer",
+        ),
+        (
+            "generic_audit_stride",
+            "code=vertex-stride-too-small",
+            "has stride 8 but POSITION0 (POSITION) reads 12 bytes",
+        ),
+    ] {
+        let name = format!("geometry-{mode}");
+        let Some(target) = support::launch_or_skip(
+            &registry,
+            "direct3d",
+            &name,
+            "d3d12_geometry",
+            &[],
+            &[("LAMPAS_PROBE_MODE", mode)],
+        ) else {
+            continue;
+        };
+        let capture_path = directory.path().join(format!("{mode}.lcap"));
+        let capture_arg = capture_path.to_string_lossy().into_owned();
+        if !target.capture_or_skip(&capture_path, 1, 30) {
+            continue;
+        }
+        drop(target);
+        support::run_ok(
+            &registry,
+            &["validate", &capture_arg],
+            &format!("{mode} validation"),
+        );
+        let replay = support::run_ok(
+            &registry,
+            &["replay", &capture_arg, "--validate"],
+            &format!("{mode} replay"),
+        );
+        assert!(
+            replay.contains("compare identical") && replay.contains("validation errors 0"),
+            "{mode} replay is not clean:\n{replay}"
+        );
+        let audit = support::run_ok(
+            &registry,
+            &["audit", &capture_arg],
+            &format!("{mode} audit"),
+        );
+        assert!(
+            audit.contains("category=pipeline")
+                && audit.contains(expected)
+                && audit.contains(detail),
+            "{mode} audit omits the vertex input finding:\n{audit}"
+        );
+        if mode == "generic_audit_stride" {
+            assert!(
+                audit.contains("TEXCOORD0 (TEXCOORD) reads 8 bytes at offset 12"),
+                "stride audit omits the second attribute:\n{audit}"
+            );
+        }
+    }
+}
+
 fn assert_probe_overdraw(api: &str, probe: &str, expect_reflection_io: bool) {
     let directory = support::TempDir::new(&format!("overdraw-{probe}"));
     let registry = directory.path().join("registry");
@@ -736,6 +939,181 @@ fn vulkan_pipeline_audit_reports_missing_sampler_array_element_and_vertex_buffer
     assert!(
         audit.contains("unbound-vertex-buffer"),
         "audit omits the missing vertex buffer on the indirect draw:\n{audit}"
+    );
+}
+
+#[test]
+fn vulkan_execution_graph_probe_captures_replays_and_audits_hardware() {
+    let directory = support::TempDir::new("vulkan-execution-graph-hardware");
+    let registry = directory.path().join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "vulkan",
+        "execution-graph-probe",
+        "vk_execution_graph",
+        &[],
+        &[],
+    ) else {
+        return;
+    };
+    let capture_path = directory.path().join("execution-graph.lcap");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if !target.capture_or_skip(&capture_path, 2, 30) {
+        return;
+    }
+    drop(target);
+    support::run_ok(
+        &registry,
+        &["validate", &capture_arg],
+        "execution graph validation",
+    );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &capture_arg, "--validate"],
+        "execution graph replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validate active messages=0"),
+        "execution graph replay is not clean:\n{replay}"
+    );
+    let audit = support::run_ok(&registry, &["audit", &capture_arg], "execution graph audit");
+    assert!(
+        !audit.contains("category=sync") && !audit.contains("category=pipeline"),
+        "execution graph capture raised findings:\n{audit}"
+    );
+    let pipelines = support::run_ok(
+        &registry,
+        &["pipelines", &capture_arg],
+        "execution graph pipelines",
+    );
+    assert!(
+        pipelines.contains("executionGraph")
+            && pipelines.contains("EntryNode")
+            && pipelines.contains("nodes=1"),
+        "execution graph pipeline row omits stages or nodes:\n{pipelines}"
+    );
+    let events = support::run_ok(
+        &registry,
+        &["events", &capture_arg],
+        "execution graph events",
+    );
+    let event = event_id(&events, "dispatch")
+        .map(str::to_owned)
+        .unwrap_or_else(|| panic!("execution graph capture omits dispatch:\n{events}"));
+    let draw = support::run_ok(
+        &registry,
+        &["draw", &capture_arg, &event],
+        "execution graph draw",
+    );
+    assert!(
+        draw.contains("pipeline-execution-graph"),
+        "execution graph dispatch omits its pipeline kind:\n{draw}"
+    );
+    let sync = support::run_ok(&registry, &["sync", &capture_arg], "execution graph sync");
+    assert!(
+        sync.contains("kind=barrier") && sync.contains("diagnostics=0"),
+        "execution graph sync omits scratch or output barriers:\n{sync}"
+    );
+
+    let unbound_path = directory.path().join("execution-graph-unbound.lcap");
+    let unbound_arg = unbound_path.to_string_lossy().into_owned();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "vulkan",
+        "execution-graph-unbound-probe",
+        "vk_execution_graph",
+        &[],
+        &[("LAMPAS_PROBE_MODE", "unbound")],
+    ) else {
+        return;
+    };
+    if !target.capture_or_skip(&unbound_path, 1, 30) {
+        return;
+    }
+    drop(target);
+    support::run_ok(
+        &registry,
+        &["validate", &unbound_arg],
+        "execution graph unbound validation",
+    );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &unbound_arg, "--validate"],
+        "execution graph unbound replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validate active messages=0"),
+        "execution graph unbound replay is not clean:\n{replay}"
+    );
+    let audit = support::run_ok(
+        &registry,
+        &["audit", &unbound_arg],
+        "execution graph unbound audit",
+    );
+    assert!(
+        audit.contains("category=pipeline")
+            && audit.contains("code=unbound-shader-binding")
+            && audit.contains("set 0 binding 0"),
+        "execution graph unbound audit omits the missing binding:\n{audit}"
+    );
+}
+
+#[test]
+fn vulkan_data_graph_probe_captures_replays_hardware() {
+    let directory = support::TempDir::new("vulkan-data-graph-hardware");
+    let registry = directory.path().join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "vulkan",
+        "data-graph-probe",
+        "vk_data_graph",
+        &[],
+        &[],
+    ) else {
+        return;
+    };
+    let capture_path = directory.path().join("data-graph.lcap");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if !target.capture_or_skip(&capture_path, 1, 30) {
+        return;
+    }
+    drop(target);
+    support::run_ok(
+        &registry,
+        &["validate", &capture_arg],
+        "data graph validation",
+    );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &capture_arg, "--validate"],
+        "data graph replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validate active messages=0"),
+        "data graph replay is not clean:\n{replay}"
+    );
+    let audit = support::run_ok(&registry, &["audit", &capture_arg], "data graph audit");
+    assert!(
+        !audit.contains("category=sync") && !audit.contains("category=pipeline"),
+        "data graph capture raised findings:\n{audit}"
+    );
+    let pipelines = support::run_ok(
+        &registry,
+        &["pipelines", &capture_arg],
+        "data graph pipelines",
+    );
+    assert!(
+        pipelines.contains("dataGraph")
+            && pipelines.contains("main:graph@")
+            && pipelines.contains("resources=2"),
+        "data graph pipeline row omits its source or resources:\n{pipelines}"
+    );
+    let sync = support::run_ok(&registry, &["sync", &capture_arg], "data graph sync");
+    assert!(
+        sync.contains("resource_kind=tensor") && sync.contains("diagnostics=0"),
+        "data graph sync omits its tensor barrier:\n{sync}"
     );
 }
 

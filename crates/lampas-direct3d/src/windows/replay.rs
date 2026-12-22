@@ -11238,9 +11238,25 @@ pub fn replay(
         };
         if options.compare {
             let timestamp_ranges = timestamp_query_ranges(frame_ref);
+            let work_graph_scratch: BTreeSet<ObjectId> = frame_ref
+                .commands()
+                .filter_map(|command| match command {
+                    md::Command::SetProgram {
+                        program:
+                            md::SetProgram::WorkGraph {
+                                backing_memory: Some(range),
+                                ..
+                            },
+                    } => Some(range.address.resource),
+                    _ => None,
+                })
+                .collect();
             let mut excluded_bytes = 0u64;
             let mut excluded_spans = 0usize;
             for id in ids {
+                if work_graph_scratch.contains(&id) {
+                    continue;
+                }
                 let Some(captured) = capture.content(frame, id, ContentStage::End) else {
                     continue;
                 };

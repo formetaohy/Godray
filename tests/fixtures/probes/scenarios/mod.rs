@@ -24,15 +24,18 @@ mod d3d12_state;
 mod d3d12_swizzle;
 mod d3d12_trace;
 mod d3d12_video_decode;
+mod d3d12_work_graph;
 mod d3d12_write;
 mod d3d_mesh;
 mod mesh;
 mod vk_access;
 mod vk_audit;
+mod vk_data_graph;
 mod vk_dense_geometry;
 mod vk_descriptor_heap;
 mod vk_device_group;
 mod vk_dgc;
+mod vk_execution_graph;
 mod vk_external_compute_queue;
 mod vk_host_write;
 mod vk_maintenance;
@@ -79,14 +82,17 @@ const PROBES: &[Probe] = &[
     ("d3d12_trace", d3d12_trace::main),
     ("d3d12_video_decode", d3d12_video_decode::main),
     ("d3d12_write", d3d12_write::main),
+    ("d3d12_work_graph", d3d12_work_graph::main),
     ("d3d_mesh", d3d_mesh::main),
     ("mesh", mesh::main),
     ("vk_access", vk_access::main),
     ("vk_audit", vk_audit::main),
+    ("vk_data_graph", vk_data_graph::main),
     ("vk_dense_geometry", vk_dense_geometry::main),
     ("vk_descriptor_heap", vk_descriptor_heap::main),
     ("vk_device_group", vk_device_group::main),
     ("vk_dgc", vk_dgc::main),
+    ("vk_execution_graph", vk_execution_graph::main),
     ("vk_external_compute_queue", vk_external_compute_queue::main),
     ("vk_host_write", vk_host_write::main),
     ("vk_maintenance5", vk_maintenance5::main),

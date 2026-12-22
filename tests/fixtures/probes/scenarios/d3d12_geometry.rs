@@ -63,6 +63,7 @@ fn load_shaders(mode: &str) -> Result<Shaders, String> {
     if mode.starts_with("generic_") {
         let names: &[&str] = match mode {
             "generic_vertex" => &["d3d12_geometry_vs_68", "d3d12_geometry_ps_68"],
+            "generic_audit" | "generic_audit_stride" => &["d3d12_audit_vs", "d3d12_audit_ps"],
             "generic_geometry" => &[
                 "d3d12_geometry_vs_68",
                 "d3d12_geometry_gs_68",
@@ -247,7 +248,9 @@ fn create_generic_program(
         "generic_tess" | "generic_cage" | "generic_tess_geometry"
     );
     let export_names: Vec<&str> = match mode {
-        "generic_vertex" => vec!["vs_main", "ps_main"],
+        "generic_vertex" | "generic_audit" | "generic_audit_stride" => {
+            vec!["vs_main", "ps_main"]
+        }
         "generic_geometry" => vec!["vs_main", "gs_main", "ps_main"],
         "generic_tess" | "generic_cage" => vec!["vs_main", "hs_main", "ds_main", "ps_main"],
         "generic_tess_geometry" => vec!["vs_main", "hs_main", "ds_main", "gs_main", "ps_main"],
@@ -357,6 +360,38 @@ fn create_generic_program(
         Type: D3D12_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
         pDesc: std::ptr::from_ref(&sample_desc).cast(),
     });
+    let position_semantic = std::ffi::CString::new("POSITION").unwrap();
+    let uv_semantic = std::ffi::CString::new("TEXCOORD").unwrap();
+    let input_elements = [
+        D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: windows::core::PCSTR(position_semantic.as_ptr().cast()),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32B32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: 0,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        },
+        D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: windows::core::PCSTR(uv_semantic.as_ptr().cast()),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: 12,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        },
+    ];
+    if mode.starts_with("generic_audit") {
+        let input_layout = D3D12_INPUT_LAYOUT_DESC {
+            pInputElementDescs: input_elements.as_ptr(),
+            NumElements: 2,
+        };
+        subobjects.push(D3D12_STATE_SUBOBJECT {
+            Type: D3D12_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,
+            pDesc: std::ptr::from_ref(&input_layout).cast(),
+        });
+    }
     let mut program_subobject_ptrs: Vec<*const D3D12_STATE_SUBOBJECT> =
         Vec::with_capacity(graphics_start - render_targets_index);
     program_subobject_ptrs.push(unsafe { subobjects.as_ptr().add(render_targets_index) });
@@ -429,7 +464,7 @@ fn run(mode: &str) -> Result<(), String> {
         pParameters: std::ptr::null(),
         NumStaticSamplers: 0,
         pStaticSamplers: std::ptr::null(),
-        Flags: if mode == "indirect_missing" {
+        Flags: if mode == "indirect_missing" || mode.starts_with("generic_audit") {
             D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
         } else {
             D3D12_ROOT_SIGNATURE_FLAG_NONE
@@ -501,6 +536,11 @@ fn run(mode: &str) -> Result<(), String> {
         .map_err(|error| format!("command signature: {error}"))?;
         let signature = signature_out.ok_or_else(|| "command signature missing".to_owned())?;
         Some((arguments, signature))
+    } else {
+        None
+    };
+    let vertex_buffer = if mode == "generic_audit_stride" {
+        Some(upload_buffer_unnamed(&device, &[0u8; 64])?)
     } else {
         None
     };
@@ -608,6 +648,25 @@ fn run(mode: &str) -> Result<(), String> {
                     "generic_vertex" => {
                         list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                         list.DrawInstanced(6, instances, 2, 1);
+                    }
+                    "generic_audit" => {
+                        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        list.DrawInstanced(3, 1, 0, 0);
+                    }
+                    "generic_audit_stride" => {
+                        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        let buffer = vertex_buffer.as_ref().expect("audit vertex buffer");
+                        let view = D3D12_VERTEX_BUFFER_VIEW {
+                            BufferLocation: buffer.GetGPUVirtualAddress(),
+                            SizeInBytes: 64,
+                            StrideInBytes: if mode == "generic_audit_stride" {
+                                8
+                            } else {
+                                20
+                            },
+                        };
+                        list.IASetVertexBuffers(0, Some(std::slice::from_ref(&view)));
+                        list.DrawInstanced(3, 1, 0, 0);
                     }
                     "generic_geometry" => {
                         list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
