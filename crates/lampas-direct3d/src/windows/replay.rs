@@ -411,6 +411,7 @@ struct GraphicsState {
     viewports: Vec<md::Viewport>,
     scissors: Vec<md::Rect>,
     topology: Option<u32>,
+    recorded_topology: Option<u32>,
     render_targets: Vec<md::DescriptorRef>,
     depth_stencil: Option<md::DescriptorRef>,
     stencil_ref: StencilRef,
@@ -657,6 +658,7 @@ struct ReplayState {
     resources: BTreeMap<ObjectId, ReplayResource>,
     roots: BTreeMap<ObjectId, ID3D12RootSignature>,
     pipelines: BTreeMap<ObjectId, ID3D12PipelineState>,
+    patch_pipelines: BTreeSet<ObjectId>,
     state_objects: BTreeMap<ObjectId, ID3D12StateObject>,
     state_object_types: BTreeMap<ObjectId, u32>,
     bound_state_object: Option<ObjectId>,
@@ -689,6 +691,70 @@ struct ReplayState {
 
 fn windows_error(operation: &'static str) -> impl Fn(windows::core::Error) -> Error {
     move |error| Error::Windows(format!("{operation} failed: {error}"))
+}
+
+fn format_supports_logic_op(device: &ID3D12Device, format: u32) -> bool {
+    if format == 0 {
+        return false;
+    }
+    let mut support: D3D12_FEATURE_DATA_FORMAT_SUPPORT = unsafe { std::mem::zeroed() };
+    support.Format = DXGI_FORMAT(format as i32);
+    let ok = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&mut support as *mut D3D12_FEATURE_DATA_FORMAT_SUPPORT).cast(),
+            std::mem::size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+        )
+    }
+    .is_ok();
+    ok && (support.Support2.0 & D3D12_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP.0) != 0
+}
+
+fn render_targets_support_logic_op(
+    device: &ID3D12Device,
+    num_render_targets: u32,
+    formats: &[u32; 8],
+) -> bool {
+    let count = usize::try_from(num_render_targets.min(8)).unwrap_or(0);
+    count > 0
+        && formats[..count]
+            .iter()
+            .all(|format| format_supports_logic_op(device, *format))
+}
+
+fn pipeline_supports_logic_op(device: &ID3D12Device, desc: &md::PipelineDesc) -> bool {
+    match desc {
+        md::PipelineDesc::Graphics(graphics) => render_targets_support_logic_op(
+            device,
+            graphics.num_render_targets,
+            &graphics.rtv_formats,
+        ),
+        md::PipelineDesc::Compute(_) => false,
+        md::PipelineDesc::Stream(stream) => stream.subobjects.iter().any(|subobject| {
+            matches!(
+                subobject,
+                md::PipelineSubobject::RenderTargetFormats {
+                    num_render_targets,
+                    formats
+                } if render_targets_support_logic_op(device, *num_render_targets, formats)
+            )
+        }),
+    }
+}
+
+fn state_object_supports_logic_op(device: &ID3D12Device, desc: &md::StateObjectDesc) -> bool {
+    desc.subobjects.iter().any(|subobject| {
+        let md::StateSubobject::Graphics(graphics) = subobject else {
+            return false;
+        };
+        matches!(
+            graphics.as_ref(),
+            md::PipelineSubobject::RenderTargetFormats {
+                num_render_targets,
+                formats
+            } if render_targets_support_logic_op(device, *num_render_targets, formats)
+        )
+    })
 }
 
 fn standard_swizzle_supported(device: &ID3D12Device) -> bool {
@@ -1544,6 +1610,23 @@ fn apply_application_identity(
 }
 
 impl ReplayState {
+    fn topology_locked(&self) -> bool {
+        self.graphics
+            .pipeline
+            .or(self.graphics.state_object)
+            .is_some_and(|id| self.patch_pipelines.contains(&id))
+    }
+
+    fn effective_topology(&self, captured: u32) -> u32 {
+        if self.topology_locked() {
+            self.graphics.recorded_topology.unwrap_or(captured)
+        } else {
+            self.state_override
+                .topology
+                .map_or(captured, |topology| topology.direct3d())
+        }
+    }
+
     fn write_profile_timestamp(&self, list: &ID3D12GraphicsCommandList, query: u32) {
         if let Some(profile) = &self.profile {
             unsafe { list.EndQuery(&profile.heap, D3D12_QUERY_TYPE_TIMESTAMP, query) };
@@ -1598,6 +1681,22 @@ impl ReplayState {
             .as_ref()
             .map_or(0xc000, |info| info.feature_level);
         let device = create_replay_device(factory.as_ref(), capture, feature)?;
+        let mut feature_options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        let feature_ok = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&mut feature_options as *mut D3D12_FEATURE_DATA_D3D12_OPTIONS).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
+            )
+        }
+        .is_ok();
+        if state_override.logic_op.is_some()
+            && (!feature_ok || !feature_options.OutputMergerLogicOp.as_bool())
+        {
+            return Err(Error::Windows(
+                "Direct3D 12 device does not support output merger logic operations".to_owned(),
+            ));
+        }
         let initial_capabilities = negotiate_replay_capabilities(capture, &device)?;
         apply_annotation_mode(&device, capture.annotation_mode)?;
         apply_dump_file(&device, capture.dump_file.as_ref())?;
@@ -1626,6 +1725,7 @@ impl ReplayState {
             resources: BTreeMap::new(),
             roots: BTreeMap::new(),
             pipelines: BTreeMap::new(),
+            patch_pipelines: BTreeSet::new(),
             state_objects: BTreeMap::new(),
             state_object_types: BTreeMap::new(),
             bound_state_object: None,
@@ -1803,13 +1903,25 @@ impl ReplayState {
             let signature = create_root_signature(&state.device, root)?;
             state.roots.insert(id, signature);
         }
+        let mut logic_op_applied = state_override.logic_op.is_none();
         for (&id, model) in &capture.state_objects {
             apply_default_psdb(
                 &mut state,
                 capture.psdb_bindings.get(&id).copied().flatten(),
             )?;
+            if model.desc.requires_patch_topology() {
+                state.patch_pipelines.insert(id);
+            }
             let mut desc = model.desc.clone();
-            desc.apply_state_override(state_override);
+            let mut effective = state_override.clone();
+            if effective.logic_op.is_some() {
+                if state_object_supports_logic_op(&state.device, &model.desc) {
+                    logic_op_applied = true;
+                } else {
+                    effective.logic_op = None;
+                }
+            }
+            desc.apply_state_override(&effective);
             let built = {
                 let mut resolve_root = |root: ObjectId| -> *mut c_void {
                     state
@@ -1943,8 +2055,20 @@ impl ReplayState {
                 .insert(id, unsafe { ID3D12MetaCommand::from_raw(raw) });
         }
         for (&id, desc) in &capture.pipelines {
+            let requires_patch = desc.requires_patch_topology();
             let mut desc = desc.clone();
-            desc.apply_state_override(state_override);
+            let mut effective = state_override.clone();
+            if effective.logic_op.is_some() {
+                if pipeline_supports_logic_op(&state.device, &desc) {
+                    logic_op_applied = true;
+                } else {
+                    effective.logic_op = None;
+                }
+            }
+            desc.apply_state_override(&effective);
+            if requires_patch {
+                state.patch_pipelines.insert(id);
+            }
             apply_default_psdb(
                 &mut state,
                 capture.psdb_bindings.get(&id).copied().flatten(),
@@ -1959,20 +2083,48 @@ impl ReplayState {
                 md::PipelineDesc::Graphics(_) => {
                     let built = pipeline::BuiltGraphicsPipeline::build(&desc, root_raw)
                         .map_err(Error::Windows)?;
-                    unsafe { state.device.CreateGraphicsPipelineState(&built.desc) }
-                        .map_err(windows_error("CreateGraphicsPipelineState"))?
+                    unsafe { state.device.CreateGraphicsPipelineState(&built.desc) }.map_err(
+                        |error| {
+                            let formats = match &desc {
+                                md::PipelineDesc::Graphics(graphics) => format!(
+                                    " rtvs={} rtvFormats={:?}",
+                                    graphics.num_render_targets,
+                                    &graphics.rtv_formats[..usize::from(
+                                        graphics.num_render_targets.min(8) as u8
+                                    )]
+                                ),
+                                _ => String::new(),
+                            };
+                            Error::Windows(format!(
+                                "CreateGraphicsPipelineState for pipeline {} failed:{formats} {error}",
+                                id.raw()
+                            ))
+                        },
+                    )?
                 }
                 md::PipelineDesc::Compute(_) => {
                     let built = pipeline::BuiltComputePipeline::build(&desc, root_raw)
                         .map_err(Error::Windows)?;
-                    unsafe { state.device.CreateComputePipelineState(&built.desc) }
-                        .map_err(windows_error("CreateComputePipelineState"))?
+                    unsafe { state.device.CreateComputePipelineState(&built.desc) }.map_err(
+                        |error| {
+                            Error::Windows(format!(
+                                "CreateComputePipelineState for pipeline {} failed: {error}",
+                                id.raw()
+                            ))
+                        },
+                    )?
                 }
                 md::PipelineDesc::Stream(_) => {
                     create_stream_pipeline_from_description(&state, &desc)?
                 }
             };
             state.pipelines.insert(id, pipeline);
+        }
+        if !logic_op_applied {
+            return Err(Error::Windows(
+                "no Direct3D 12 pipeline render target format supports output merger logic operations"
+                    .to_owned(),
+            ));
         }
         for (&id, heap) in &capture.query_heaps {
             let desc = D3D12_QUERY_HEAP_DESC {
@@ -4373,8 +4525,14 @@ fn apply_initial_state_override(
         })?;
         unsafe { list9.RSSetDepthBias(bias.constant, bias.clamp, bias.slope) };
     }
-    if let Some(topology) = state.state_override.topology {
-        unsafe { list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(topology.direct3d() as i32)) };
+    if state.state_override.topology.is_some() {
+        let captured = state
+            .graphics
+            .recorded_topology
+            .or(state.graphics.topology)
+            .unwrap_or(0);
+        let topology = state.effective_topology(captured);
+        unsafe { list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(topology as i32)) };
     }
     if let Some(bounds) = state.state_override.depth_bounds {
         let list1: ID3D12GraphicsCommandList1 = list.cast().map_err(|error| {
@@ -4495,12 +4653,12 @@ fn restore_graphics_state(
         };
         unsafe { list.RSSetScissorRects(&converted) };
     }
-    let topology = state
-        .state_override
-        .topology
-        .map_or(graphics.topology.unwrap_or(0), |topology| {
-            topology.direct3d()
-        });
+    let captured_topology = graphics
+        .recorded_topology
+        .or(graphics.topology)
+        .unwrap_or(0);
+    let topology = state.effective_topology(captured_topology);
+    state.graphics.topology = Some(topology);
     unsafe { list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(topology as i32)) };
     let mut handles = Vec::with_capacity(graphics.render_targets.len());
     for target in &graphics.render_targets {
@@ -7044,6 +7202,16 @@ fn record_command(
                 }
                 None => unsafe { list.SetPipelineState(None::<&ID3D12PipelineState>) },
             }
+            if state.state_override.topology.is_some() {
+                let captured = state
+                    .graphics
+                    .recorded_topology
+                    .or(state.graphics.topology)
+                    .unwrap_or(0);
+                let topology = state.effective_topology(captured);
+                state.graphics.topology = Some(topology);
+                unsafe { list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(topology as i32)) };
+            }
         }
         md::Command::ClearState { pipeline } => {
             state.bound_state_object = None;
@@ -7250,10 +7418,8 @@ fn record_command(
             }
         }
         md::Command::IASetPrimitiveTopology { topology } => {
-            let topology = state
-                .state_override
-                .topology
-                .map_or(*topology, |topology| topology.direct3d());
+            state.graphics.recorded_topology = Some(*topology);
+            let topology = state.effective_topology(*topology);
             state.graphics.topology = Some(topology);
             unsafe { list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(topology as i32)) }
         }
@@ -11552,30 +11718,58 @@ pub fn dynamic_access(
                         )));
                     }
                 }
-                let decoded = lampas_shader::access_trace::decode_records(&bytes, capacity)
-                    .map_err(|error| {
-                        Error::Windows(format!(
-                            "Direct3D 12 dynamic access trace decoding: {error}"
-                        ))
-                    })?;
                 let shader_stage = stage.shader_stage();
-                let mut stage_access = decoded
-                    .stages
-                    .into_iter()
-                    .find(|entry| entry.stage == shader_stage)
-                    .unwrap_or(lampas_shader::access_trace::StageAccess {
-                        stage: shader_stage,
-                        bindings: Vec::new(),
-                        heaps: Vec::new(),
-                        addresses: Vec::new(),
-                        unresolved: false,
-                        truncated: false,
-                    });
-                stage_access.unresolved |= unresolved || decoded.truncated;
-                stage_access.truncated |= decoded.truncated;
+                let (mut stage_access, total, truncated) =
+                    if let Some(sites) = trace.dxbc_access.as_deref() {
+                        let decoded = lampas_shader::dxbc::access_trace::decode(&bytes, sites)
+                            .map_err(|error| {
+                                Error::Windows(format!(
+                                    "Direct3D 12 dynamic access trace decoding: {error}"
+                                ))
+                            })?;
+                        let stage_access = lampas_shader::access_trace::StageAccess {
+                            stage: shader_stage,
+                            bindings: decoded
+                                .accesses
+                                .iter()
+                                .map(|site| lampas_shader::access_trace::BindingElementAccess {
+                                    binding: site.binding,
+                                    element: 0,
+                                    access: site.access,
+                                })
+                                .collect(),
+                            heaps: Vec::new(),
+                            addresses: Vec::new(),
+                            unresolved: false,
+                            truncated: false,
+                        };
+                        (stage_access, decoded.total, false)
+                    } else {
+                        let decoded = lampas_shader::access_trace::decode_records(&bytes, capacity)
+                            .map_err(|error| {
+                                Error::Windows(format!(
+                                    "Direct3D 12 dynamic access trace decoding: {error}"
+                                ))
+                            })?;
+                        let stage_access = decoded
+                            .stages
+                            .into_iter()
+                            .find(|entry| entry.stage == shader_stage)
+                            .unwrap_or(lampas_shader::access_trace::StageAccess {
+                                stage: shader_stage,
+                                bindings: Vec::new(),
+                                heaps: Vec::new(),
+                                addresses: Vec::new(),
+                                unresolved: false,
+                                truncated: false,
+                            });
+                        (stage_access, decoded.total, decoded.truncated)
+                    };
+                stage_access.unresolved |= unresolved || truncated;
+                stage_access.truncated |= truncated;
                 validate_access_stage(&mut stage_access, static_access.as_ref());
-                result.total = result.total.saturating_add(decoded.total);
-                result.truncated |= decoded.truncated;
+                result.total = result.total.saturating_add(total);
+                result.truncated |= truncated;
                 stage_access
             }
         };

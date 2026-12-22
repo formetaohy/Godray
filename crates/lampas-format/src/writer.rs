@@ -152,13 +152,22 @@ pub fn write_owned(
     write_owned_limited(destination, api, sections, None)
 }
 
+pub fn write_limited(
+    destination: &Path,
+    api: GraphicsApi,
+    sections: &[Section<'_>],
+    budget_bytes: Option<u64>,
+) -> Result<Written, Error> {
+    let limits = Limits::with_budget(budget_bytes)?;
+    write_with_limits(destination, api, sections, limits)
+}
+
 pub fn write_owned_limited(
     destination: &Path,
     api: GraphicsApi,
     sections: Vec<OwnedSection>,
     budget_bytes: Option<u64>,
 ) -> Result<Written, Error> {
-    let limits = Limits::with_budget(budget_bytes)?;
     let borrowed: Vec<Section<'_>> = sections
         .iter()
         .map(|section| Section {
@@ -166,7 +175,7 @@ pub fn write_owned_limited(
             spool: &section.spool,
         })
         .collect();
-    write_with_limits(destination, api, &borrowed, limits)
+    write_limited(destination, api, &borrowed, budget_bytes)
 }
 
 fn write_with_limits(

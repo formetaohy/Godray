@@ -33,5 +33,6 @@ pub use stream::{
 pub use tail::{TailCursor, TailStatus};
 pub use validate::CaptureStats;
 pub use writer::{
-    CAPTURE_MAX_BYTES_ENV, OwnedSection, Section, Written, write, write_owned, write_owned_limited,
+    CAPTURE_MAX_BYTES_ENV, OwnedSection, Section, Written, write, write_limited, write_owned,
+    write_owned_limited,
 };

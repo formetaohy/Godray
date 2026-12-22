@@ -8,6 +8,31 @@ use super::pipeline::{
 };
 use super::state_object::{StateObjectDesc, StateSubobject};
 
+fn stream_requires_patch(subobjects: &[PipelineSubobject]) -> bool {
+    subobjects.iter().any(|subobject| match subobject {
+        PipelineSubobject::HullShader(bytes) | PipelineSubobject::DomainShader(bytes) => {
+            !bytes.is_empty()
+        }
+        PipelineSubobject::PrimitiveTopology(topology) => *topology == 4,
+        _ => false,
+    })
+}
+
+fn graphics_requires_patch(graphics: &GraphicsPipeline) -> bool {
+    !graphics.hs.is_empty() || !graphics.ds.is_empty() || graphics.primitive_topology_type == 4
+}
+
+fn stream_effective_state(
+    subobjects: &[PipelineSubobject],
+    state: &StateOverride,
+) -> StateOverride {
+    let mut effective = state.clone();
+    if effective.topology.is_some() && stream_requires_patch(subobjects) {
+        effective.topology = None;
+    }
+    effective
+}
+
 fn slot_specific(state: &StateOverride) -> bool {
     state.blend.has_slot_specific()
         || state.write_mask.has_slot_specific()
@@ -405,13 +430,17 @@ impl GraphicsPipeline {
         if state.is_empty() {
             return;
         }
-        apply_blend(&mut self.blend_state, state);
-        apply_rasterizer(&mut self.rasterizer_state, state);
-        apply_depth_stencil(&mut self.depth_stencil_state, state);
-        if let Some(topology) = state.topology {
+        let mut effective = state.clone();
+        if effective.topology.is_some() && graphics_requires_patch(self) {
+            effective.topology = None;
+        }
+        apply_blend(&mut self.blend_state, &effective);
+        apply_rasterizer(&mut self.rasterizer_state, &effective);
+        apply_depth_stencil(&mut self.depth_stencil_state, &effective);
+        if let Some(topology) = effective.topology {
             self.primitive_topology_type = topology.direct3d_type();
         }
-        if let Some(mask) = state.sample_mask {
+        if let Some(mask) = effective.sample_mask {
             self.sample_mask = mask;
         }
         self.cached_pso.clear();
@@ -419,6 +448,14 @@ impl GraphicsPipeline {
 }
 
 impl PipelineDesc {
+    pub fn requires_patch_topology(&self) -> bool {
+        match self {
+            Self::Graphics(graphics) => graphics_requires_patch(graphics),
+            Self::Compute(_) => false,
+            Self::Stream(stream) => stream_requires_patch(&stream.subobjects),
+        }
+    }
+
     pub fn apply_state_override(&mut self, state: &StateOverride) {
         if state.is_empty() {
             return;
@@ -455,6 +492,7 @@ impl PipelineDesc {
                 if compute_only {
                     return;
                 }
+                let effective = stream_effective_state(&stream.subobjects, state);
                 stream
                     .subobjects
                     .retain(|subobject| !matches!(subobject, PipelineSubobject::CachedPso(_)));
@@ -465,12 +503,12 @@ impl PipelineDesc {
                 }
                 let mut found = [false; 4];
                 for subobject in &mut stream.subobjects {
-                    apply_subobject(subobject, state, &mut found);
+                    apply_subobject(subobject, &effective, &mut found);
                 }
-                let wanted = wanted_subobjects(state);
+                let wanted = wanted_subobjects(&effective);
                 for kind in 0..4 {
                     if wanted[kind] && !found[kind] {
-                        stream.subobjects.push(default_subobject(kind, state));
+                        stream.subobjects.push(default_subobject(kind, &effective));
                     }
                 }
             }
@@ -479,10 +517,30 @@ impl PipelineDesc {
 }
 
 impl StateObjectDesc {
+    pub fn requires_patch_topology(&self) -> bool {
+        self.subobjects.iter().any(|subobject| {
+            let StateSubobject::Graphics(graphics) = subobject else {
+                return false;
+            };
+            match graphics.as_ref() {
+                PipelineSubobject::HullShader(bytes) | PipelineSubobject::DomainShader(bytes) => {
+                    !bytes.is_empty()
+                }
+                PipelineSubobject::PrimitiveTopology(topology) => *topology == 4,
+                _ => false,
+            }
+        })
+    }
+
     pub fn apply_state_override(&mut self, state: &StateOverride) {
         if state.is_empty() {
             return;
         }
+        let mut effective = state.clone();
+        if effective.topology.is_some() && self.requires_patch_topology() {
+            effective.topology = None;
+        }
+        let state = &effective;
         if state.depth_bounds.is_some() {
             for subobject in &mut self.subobjects {
                 if let StateSubobject::Graphics(graphics) = subobject {

@@ -753,53 +753,67 @@ unsafe fn perform_present(
         super::note_presenting_device(&mut guard, device_inner);
         super::poll_live_trigger(&mut guard);
         let frame = guard.frames + 1;
-        if frame >= guard.settings.first && frame <= guard.settings.last {
+        let mut failed = false;
+        if guard.settings.path.is_some()
+            && frame >= guard.settings.first
+            && frame <= guard.settings.last
+        {
             if guard.active.is_none()
                 && let Err(message) = begin_frame(&mut guard, frame)
             {
-                drop(guard);
-                abort_capture(&message);
+                super::fail_capture_session(&mut guard, &message);
+                failed = true;
             }
-            let index = guard
-                .dxgi
-                .swapchains
-                .get(&wrapper.object_id)
-                .map_or(0, |swapchain| swapchain.next_index);
-            let existing = guard
-                .dxgi
-                .swapchains
-                .get(&wrapper.object_id)
-                .and_then(|swapchain| swapchain.buffers.get(&index).copied());
-            let image = match existing {
-                Some(id) => id,
-                None => match unsafe { ensure_swapchain_buffer(&mut guard, wrapper, index) } {
-                    Ok((id, wrapped)) => {
-                        released_buffer = Some(wrapped);
-                        id
+            let mut present = None;
+            if !failed {
+                let index = guard
+                    .dxgi
+                    .swapchains
+                    .get(&wrapper.object_id)
+                    .map_or(0, |swapchain| swapchain.next_index);
+                let existing = guard
+                    .dxgi
+                    .swapchains
+                    .get(&wrapper.object_id)
+                    .and_then(|swapchain| swapchain.buffers.get(&index).copied());
+                let image = match existing {
+                    Some(id) => Some(id),
+                    None => match unsafe { ensure_swapchain_buffer(&mut guard, wrapper, index) } {
+                        Ok((id, wrapped)) => {
+                            released_buffer = Some(wrapped);
+                            Some(id)
+                        }
+                        Err(message) => {
+                            super::fail_capture_session(&mut guard, &message);
+                            failed = true;
+                            None
+                        }
+                    },
+                };
+                if let Some(image) = image {
+                    present = Some(md::Present {
+                        swapchain: ObjectId::from_raw(wrapper.object_id),
+                        image_index: index,
+                        image: ObjectId::from_raw(image),
+                        sync_interval,
+                        flags,
+                    });
+                }
+            }
+            if let Some(present) = present {
+                match finish_frame(&mut guard, Some(present)) {
+                    Ok(value) => {
+                        pending = value;
+                        captured_frame = Some(frame);
                     }
                     Err(message) => {
-                        drop(guard);
-                        abort_capture(&message);
+                        super::fail_capture_session(&mut guard, &message);
+                        failed = true;
                     }
-                },
-            };
-            let present = md::Present {
-                swapchain: ObjectId::from_raw(wrapper.object_id),
-                image_index: index,
-                image: ObjectId::from_raw(image),
-                sync_interval,
-                flags,
-            };
-            pending = match finish_frame(&mut guard, Some(present)) {
-                Ok(pending) => pending,
-                Err(message) => {
-                    drop(guard);
-                    abort_capture(&message);
                 }
-            };
-            guard.frames = frame;
-            captured_frame = Some(frame);
-        } else {
+            }
+        }
+        if !failed {
             guard.frames = frame;
         }
         guard.frame_submissions = 0;

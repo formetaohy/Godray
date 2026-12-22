@@ -4277,6 +4277,14 @@ impl Capture {
 }
 
 pub fn write(path: &Path, records: &[md::Record]) -> Result<lampas_format::Written, Error> {
+    write_limited(path, records, None)
+}
+
+pub fn write_limited(
+    path: &Path,
+    records: &[md::Record],
+    max_bytes: Option<u64>,
+) -> Result<lampas_format::Written, Error> {
     if !records
         .iter()
         .any(|record| matches!(record, md::Record::CaptureEnvironment(_)))
@@ -4369,7 +4377,7 @@ pub fn write(path: &Path, records: &[md::Record]) -> Result<lampas_format::Writt
             }
         }
     }
-    lampas_format::write(
+    lampas_format::write_limited(
         path,
         GraphicsApi::Metal,
         &[
@@ -4390,6 +4398,7 @@ pub fn write(path: &Path, records: &[md::Record]) -> Result<lampas_format::Writt
                 spool: &frames,
             },
         ],
+        max_bytes,
     )
     .map_err(Error::from)
 }

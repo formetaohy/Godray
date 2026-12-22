@@ -124,18 +124,8 @@ pub fn instrument_reserved_with_lines(
     if tokens.len() < 2 {
         return Err(Error::DxbcMalformed("empty shader program"));
     }
-    let major = (tokens[0] >> 4) & 0xf;
-    if major < 5 {
-        return Err(Error::DxbcUnsupported(format!(
-            "shader model {major}.{} cannot run bytecode instrumentation",
-            tokens[0] & 0xf
-        )));
-    }
-    let model = if major == 5 && (tokens[0] & 0xf) >= 1 {
-        ResourceModel::FiveOne
-    } else {
-        ResourceModel::Legacy
-    };
+    let model = super::trace::upgrade_to_shader_model_5(&mut tokens)?;
+    container.chunks[chunk_index].0 = *b"SHEX";
     let instructions = parse_instructions(&tokens)?;
 
     let mut blocks: Vec<Vec<usize>> = Vec::new();

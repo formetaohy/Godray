@@ -263,6 +263,9 @@ fn from_dxbc_reflection(reflection: &DxbcReflection, entry_point: Option<String>
                 .as_ref()
                 .map(lampas_shader::LayoutType::size)
                 .or_else(|| {
+                    if binding.kind != BindingKind::UniformBuffer {
+                        return None;
+                    }
                     reflection
                         .constant_buffers
                         .iter()

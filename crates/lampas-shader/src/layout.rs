@@ -641,12 +641,10 @@ fn format_float(value: f64) -> String {
             "0".to_owned()
         };
     }
-    let text = format!("{value}");
-    if text.contains(['.', 'e', 'E']) {
-        text
-    } else {
-        format!("{text}.0")
+    if f64::from(value as f32) == value {
+        return format!("{:?}", value as f32);
     }
+    format!("{value:?}")
 }
 
 impl LayoutValue {

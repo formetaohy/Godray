@@ -41,6 +41,7 @@ pub(super) struct TracePlan {
     pub capacity: u32,
     pub instrumented: TracedShader,
     pub static_access: Option<lampas_shader::access::AccessSet>,
+    pub dxbc_access: Option<Vec<lampas_shader::dxbc::access_trace::SiteAccess>>,
     pub target: TraceTarget,
 }
 
@@ -1332,6 +1333,7 @@ fn plan_work_graph_trace(
         capacity,
         instrumented: data.instrumented,
         static_access: data.static_access,
+        dxbc_access: None,
         target: TraceTarget::WorkGraph {
             state_object,
             program_name,
@@ -1596,6 +1598,7 @@ fn plan_generic_program_trace(
         capacity,
         instrumented: data.instrumented,
         static_access: data.static_access,
+        dxbc_access: None,
         target: TraceTarget::GenericProgram {
             state_object,
             program_name: program_name.to_owned(),
@@ -1747,8 +1750,31 @@ fn plan_instrumented(
     let root_blob = root_signature::resolve_root_signature_blob(root).map_err(windows_error)?;
     let (root_parameter, occupied) = inspect_root_signature(&root_blob)?;
     let lines = crate::debug::shader_lines(&capture.path, &capture.debug_files, &bytecode);
-    let instrumented =
-        instrument_pipeline_shader(stage, &bytecode, occupied, mode, lines.as_ref())?;
+    let (instrumented, dxbc_access) = if matches!(mode, PlanMode::Access { .. })
+        && !lampas_shader::dxil::is_dxil_container(&bytecode)
+    {
+        let instrumented =
+            lampas_shader::dxbc::access_trace::instrument_reserved(&bytecode, occupied)
+                .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
+        let traced = TracedShader {
+            bytecode: instrumented.bytecode,
+            points: Vec::new(),
+            message_sites: Vec::new(),
+            uav_slot: instrumented.uav_slot,
+            buffer_bytes: u64::from(instrumented.buffer_bytes),
+            counter_offset: None,
+            counts: None,
+            access_sites: instrumented.sites.len(),
+            access_unresolved: instrumented.unresolved,
+            zero_initialized: true,
+        };
+        (traced, Some(instrumented.sites))
+    } else {
+        (
+            instrument_pipeline_shader(stage, &bytecode, occupied, mode, lines.as_ref())?,
+            None,
+        )
+    };
     let static_access = matches!(mode, PlanMode::Access { .. })
         .then(|| super::shader_access(&bytecode))
         .flatten();
@@ -1761,6 +1787,7 @@ fn plan_instrumented(
         capacity,
         instrumented,
         static_access,
+        dxbc_access,
         target: TraceTarget::Pipeline {
             pipeline,
             root_signature,
@@ -2448,7 +2475,7 @@ pub(super) fn access_targets(
                     }
                     _ => continue,
                 };
-                if !bytecode.is_empty() && lampas_shader::dxil::is_dxil_container(bytecode) {
+                if !bytecode.is_empty() {
                     targets.push(AccessTarget {
                         stage,
                         export: None,
@@ -2941,6 +2968,7 @@ pub(super) fn plan_messages(
             capacity,
             instrumented,
             static_access: None,
+            dxbc_access: None,
             target: TraceTarget::Pipeline {
                 pipeline,
                 root_signature,
@@ -3057,6 +3085,7 @@ fn plan_raytracing_trace(
         capacity,
         instrumented: shader,
         static_access,
+        dxbc_access: None,
         target: TraceTarget::Raytracing {
             state_object,
             patches,

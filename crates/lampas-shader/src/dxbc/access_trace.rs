@@ -83,16 +83,8 @@ pub fn instrument_reserved(code: &[u8], reserved_uav_slots: u32) -> Result<Instr
     if tokens.len() < 2 {
         return Err(Error::DxbcMalformed("empty shader program"));
     }
-    let major = (tokens[0] >> 4) & 0xf;
-    let minor = tokens[0] & 0xf;
-    if major < 5 {
-        return Ok(unresolved(code));
-    }
-    let model = if major > 5 || (major == 5 && minor >= 1) {
-        ResourceModel::FiveOne
-    } else {
-        ResourceModel::Legacy
-    };
+    let model = super::trace::upgrade_to_shader_model_5(&mut tokens)?;
+    container.chunks[chunk_index].0 = *b"SHEX";
     let Some(analysis) = analyze(code) else {
         return Err(Error::DxbcMalformed(
             "shader resource access analysis failed",

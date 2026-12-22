@@ -341,6 +341,22 @@ impl Controller {
         }
     }
 
+    pub fn reject(&self, id: u64, message: String) {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.active = None;
+        }
+        if let Err(error) = write_status(&self.directory, &TargetState::Armed) {
+            eprintln!("w lampas control state: {error}");
+        }
+        if let Err(error) = write_result(&self.directory, id, &Err(message)) {
+            eprintln!("w lampas control result: {error}");
+        }
+    }
+
     pub fn fail(&self, message: impl Into<String>) {
         let message = message.into();
         let active = {

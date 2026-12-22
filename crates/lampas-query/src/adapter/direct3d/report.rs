@@ -109,29 +109,8 @@ pub fn query_frame_with_access(
     let mut state = D3d12State::new(capture, frame);
     for (index, command) in entry.commands().enumerate() {
         let event_id = index as u32 + 1;
-        let mut raw_accesses = command_accesses(capture, frame, command, &state);
-        let mut dynamic = Vec::new();
-        if matches!(
-            command,
-            md::Command::DrawInstanced { .. }
-                | md::Command::DrawIndexedInstanced { .. }
-                | md::Command::DispatchMesh { .. }
-                | md::Command::Dispatch { .. }
-                | md::Command::DispatchRays { .. }
-                | md::Command::DispatchGraph { .. }
-                | md::Command::ExecuteIndirect { .. }
-        ) || (state.state_object.is_some() && state.pipeline.is_none())
-        {
-            push_program_accesses(
-                capture,
-                frame,
-                command,
-                &state,
-                traces.get(&event_id),
-                &mut raw_accesses,
-                &mut dynamic,
-            );
-        }
+        let (raw_accesses, dynamic) =
+            event_accesses(capture, frame, command, &state, traces.get(&event_id));
         let accesses = raw_accesses
             .into_iter()
             .map(|(resource, access)| ResourceAccess { resource, access })
@@ -157,6 +136,39 @@ pub fn query_frame_with_access(
         state.apply(command);
     }
     result
+}
+
+fn event_accesses(
+    capture: &Capture,
+    frame: u32,
+    command: &md::Command,
+    state: &D3d12State,
+    dynamic_access: Option<&lampas_shader::access_trace::DynamicAccess>,
+) -> (Vec<(ObjectId, Access)>, Vec<crate::ResourceDynamicAccess>) {
+    let mut accesses = command_accesses(capture, frame, command, state);
+    let mut dynamic = Vec::new();
+    if matches!(
+        command,
+        md::Command::DrawInstanced { .. }
+            | md::Command::DrawIndexedInstanced { .. }
+            | md::Command::DispatchMesh { .. }
+            | md::Command::Dispatch { .. }
+            | md::Command::DispatchRays { .. }
+            | md::Command::DispatchGraph { .. }
+            | md::Command::ExecuteIndirect { .. }
+    ) || (state.state_object.is_some() && state.pipeline.is_none())
+    {
+        push_program_accesses(
+            capture,
+            frame,
+            command,
+            state,
+            dynamic_access,
+            &mut accesses,
+            &mut dynamic,
+        );
+    }
+    (accesses, dynamic)
 }
 
 fn direct_draw_parameters(command: &md::Command) -> Option<DrawParameters> {
@@ -4306,8 +4318,16 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
             stride: u64::from(view.stride),
         });
     }
-    let resources = crate::adapter::direct3d::command_resources(capture, frame, command);
-    let unique: BTreeSet<u32> = resources.iter().map(|resource| resource.raw()).collect();
+    let (accesses, _) = event_accesses(capture, frame, command, &state, None);
+    let mut unique: BTreeSet<u32> = accesses
+        .iter()
+        .map(|(resource, _)| resource.raw())
+        .collect();
+    unique.extend(
+        crate::adapter::direct3d::command_resources(capture, frame, command)
+            .into_iter()
+            .map(|resource| resource.raw()),
+    );
     report.resources = unique.into_iter().map(ObjectId::from_raw).collect();
     Ok(report)
 }

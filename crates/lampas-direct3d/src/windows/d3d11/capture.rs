@@ -315,12 +315,14 @@ struct Settings {
     first: u32,
     last: u32,
     capture_id: Option<u64>,
+    max_bytes: Option<u64>,
 }
 
 struct PendingWrite {
     path: PathBuf,
     records: Vec<md::Record>,
     capture_id: Option<u64>,
+    max_bytes: Option<u64>,
 }
 
 struct RemovedWatcher {
@@ -717,6 +719,7 @@ fn settings_from_environment() -> Option<Settings> {
         first: u32::MAX,
         last: 0,
         capture_id: None,
+        max_bytes: None,
     })
 }
 
@@ -1047,6 +1050,7 @@ fn reset_capture_session(guard: &mut State) {
     guard.settings.first = u32::MAX;
     guard.settings.last = 0;
     guard.settings.capture_id = None;
+    guard.settings.max_bytes = None;
     guard.frames = 0;
     guard.frame_touched = false;
     guard.finished = false;
@@ -1130,12 +1134,14 @@ fn finish_for_fault(guard: &mut State) -> Option<PendingWrite> {
         return None;
     };
     let capture_id = guard.settings.capture_id.take();
+    let max_bytes = guard.settings.max_bytes;
     let records = std::mem::take(&mut guard.records);
     clear_capture_state(guard);
     Some(PendingWrite {
         path,
         records,
         capture_id,
+        max_bytes,
     })
 }
 
@@ -6439,6 +6445,7 @@ fn accept_live_trigger(guard: &mut State, trigger: lampas_control::Trigger, star
     guard.settings.first = first;
     guard.settings.last = last;
     guard.settings.capture_id = Some(trigger.id);
+    guard.settings.max_bytes = trigger.max_bytes;
     set_failure_path(failure_journal(&trigger.path));
     true
 }
@@ -6866,6 +6873,7 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
         return Err("Direct3D 11 capture finished without an output path".to_owned());
     };
     let capture_id = guard.settings.capture_id.take();
+    let max_bytes = guard.settings.max_bytes;
     let all = std::mem::take(&mut guard.records);
     let (baseline, capture): (Vec<md::Record>, Vec<md::Record>) =
         all.into_iter().partition(persistent_record);
@@ -6877,6 +6885,7 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
         path,
         records,
         capture_id,
+        max_bytes,
     }))
 }
 
@@ -6888,9 +6897,10 @@ fn publish_capture(pending: Option<PendingWrite>) {
         path,
         mut records,
         capture_id,
+        max_bytes,
     } = pending;
     crate::debug::collect_d3d11(&mut records, &crate::debug::capture_search_roots(&path));
-    match crate::d3d11::write(&path, &records) {
+    match crate::d3d11::write_limited(&path, &records, max_bytes) {
         Ok(_) => {
             if let Some(id) = capture_id
                 && let Some(control) = lampas_control::global()
@@ -6904,7 +6914,7 @@ fn publish_capture(pending: Option<PendingWrite>) {
             if let Some(id) = capture_id
                 && let Some(control) = lampas_control::global()
             {
-                control.finish(id, Err(message));
+                control.reject(id, message);
             }
         }
     }

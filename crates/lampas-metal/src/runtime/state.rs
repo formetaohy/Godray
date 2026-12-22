@@ -194,6 +194,7 @@ pub struct Capturer {
     pub first_frame: u32,
     pub last_frame: u32,
     pub capture_id: Option<u64>,
+    pub max_bytes: Option<u64>,
     pub records: Vec<md::Record>,
     pub next_ids: ObjectAllocator,
     pub objects: BTreeMap<usize, (ObjectId, ObjectKind)>,
@@ -269,6 +270,7 @@ impl Capturer {
             first_frame: u32::MAX,
             last_frame: 0,
             capture_id: None,
+            max_bytes: None,
             records: Vec::new(),
             next_ids: ObjectAllocator::default(),
             objects: BTreeMap::new(),
@@ -691,6 +693,7 @@ impl Capturer {
         self.first_frame = first;
         self.last_frame = last;
         self.capture_id = Some(trigger.id);
+        self.max_bytes = trigger.max_bytes;
     }
 
     pub fn fail(&mut self, message: impl Into<String>) {
@@ -738,12 +741,13 @@ impl Capturer {
             .collect::<Vec<_>>();
         let mut records = baseline.clone();
         records.extend(capture);
-        match file::write(&path, &records) {
+        match file::write_limited(&path, &records, self.max_bytes) {
             Ok(_) => {
                 self.records = baseline;
                 self.path = None;
                 self.first_frame = u32::MAX;
                 self.last_frame = 0;
+                self.max_bytes = None;
                 self.frame_capture = None;
                 self.frames_presented = 0;
                 self.blockers_seen.clear();

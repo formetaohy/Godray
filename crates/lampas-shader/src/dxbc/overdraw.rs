@@ -3,9 +3,9 @@ use std::collections::BTreeSet;
 use crate::error::{Error, Result};
 
 use super::trace::{
-    Container, ResourceModel, SignatureInput, append_signature_inputs, dest_temp, emit, immediate,
-    input_register, is_declaration, parse_instructions, src_temp_component, uav_declaration,
-    uav_pointer_operand, used_uav_slots,
+    Container, SignatureInput, append_signature_inputs, dest_temp, emit, immediate, input_register,
+    is_declaration, parse_instructions, src_temp_component, uav_declaration, uav_pointer_operand,
+    used_uav_slots,
 };
 
 const OP_UMIN: u16 = 84;
@@ -86,17 +86,8 @@ pub fn instrument(
             "overdraw instrumentation requires a pixel shader".to_owned(),
         ));
     }
-    let major = (tokens[0] >> 4) & 0xf;
-    if major < 5 {
-        return Err(Error::DxbcUnsupported(format!(
-            "shader model {major} cannot run overdraw instrumentation"
-        )));
-    }
-    let model = if (tokens[0] & 0xf) >= 1 {
-        ResourceModel::FiveOne
-    } else {
-        ResourceModel::Legacy
-    };
+    let model = super::trace::upgrade_to_shader_model_5(&mut tokens)?;
+    container.chunks[chunk_index].0 = *b"SHEX";
     let instructions = parse_instructions(&tokens)?;
     let first_exec = instructions
         .iter()

@@ -698,18 +698,8 @@ pub fn instrument_reserved_with_lines(
             stage.name()
         )));
     }
-    let major = (tokens[0] >> 4) & 0xf;
-    let minor = tokens[0] & 0xf;
-    if major < 5 {
-        return Err(Error::DxbcUnsupported(format!(
-            "shader model {major}.{minor} cannot carry shader messages"
-        )));
-    }
-    let model = if major == 5 && minor >= 1 {
-        ResourceModel::FiveOne
-    } else {
-        ResourceModel::Legacy
-    };
+    let model = super::trace::upgrade_to_shader_model_5(&mut tokens)?;
+    container.chunks[chunk_index].0 = *b"SHEX";
     let instructions = parse_instructions(&tokens)?;
     let raw_messages = parse_messages(&tokens, &instructions, stage, site_base, lines)?;
     if raw_messages.is_empty() {

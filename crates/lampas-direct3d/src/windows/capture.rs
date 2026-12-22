@@ -49,8 +49,8 @@ static ORIGINAL_CREATE_DEVICE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_GET_INTERFACE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_GET_DEBUG_INTERFACE: AtomicUsize = AtomicUsize::new(0);
 static RECORDING: AtomicBool = AtomicBool::new(false);
+static RECORDING_SESSION: AtomicU64 = AtomicU64::new(0);
 static FINISHED: AtomicBool = AtomicBool::new(false);
-static BUNDLE_PRESENT: AtomicBool = AtomicBool::new(false);
 type WrapperEntry = (usize, Kind, u32);
 static WRAPPERS: OnceLock<Mutex<BTreeMap<usize, WrapperEntry>>> = OnceLock::new();
 
@@ -248,8 +248,8 @@ struct Wrapper {
     state_ops: Mutex<Vec<md::Command>>,
     diagnostics: Mutex<Vec<PendingDiagnostic>>,
     full_commands: AtomicBool,
+    recording_session: AtomicU64,
     always_record: bool,
-    descriptor_cursor: AtomicU64,
     self_pointer: AtomicUsize,
     proxies: Mutex<Vec<usize>>,
     _storage: Box<[usize]>,
@@ -450,6 +450,7 @@ struct PendingWrite {
     path: PathBuf,
     records: Vec<md::Record>,
     capture_id: Option<u64>,
+    max_bytes: Option<u64>,
 }
 
 struct SubmittedList {
@@ -536,7 +537,10 @@ struct Settings {
     path: Option<PathBuf>,
     first: u32,
     last: u32,
+    frames: u32,
+    incomplete: u32,
     capture_id: Option<u64>,
+    max_bytes: Option<u64>,
 }
 
 struct State {
@@ -567,8 +571,7 @@ struct State {
     query_heaps: BTreeMap<u32, LiveQueryHeap>,
     query_types: BTreeMap<u32, u32>,
     descriptors: BTreeMap<(u32, u32), md::Descriptor>,
-    descriptor_sequence: u64,
-    descriptor_writes: Vec<(u64, md::DescriptorWrite)>,
+    descriptor_writes: Vec<md::DescriptorWrite>,
     meta_commands: BTreeMap<u32, LiveMetaCommand>,
     shader_cache_sessions: BTreeMap<u32, usize>,
     default_psdb: Option<md::PsdbBinding>,
@@ -768,7 +771,10 @@ fn settings_from_environment() -> Option<Settings> {
         path: None,
         first: u32::MAX,
         last: 0,
+        frames: 0,
+        incomplete: 0,
         capture_id: None,
+        max_bytes: None,
     })
 }
 
@@ -810,7 +816,6 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         query_heaps: BTreeMap::new(),
         query_types: BTreeMap::new(),
         descriptors: BTreeMap::new(),
-        descriptor_sequence: 0,
         descriptor_writes: Vec::new(),
         meta_commands: BTreeMap::new(),
         shader_cache_sessions: BTreeMap::new(),
@@ -2195,8 +2200,12 @@ fn accept_live_trigger(guard: &mut State, trigger: lampas_control::Trigger, star
     guard.settings.path = Some(trigger.path.clone());
     guard.settings.first = first;
     guard.settings.last = last;
+    guard.settings.frames = trigger.frames;
+    guard.settings.incomplete = 0;
     guard.settings.capture_id = Some(trigger.id);
+    guard.settings.max_bytes = trigger.max_bytes;
     set_failure_path(failure_journal(&trigger.path));
+    RECORDING_SESSION.fetch_add(1, Ordering::AcqRel);
     RECORDING.store(true, Ordering::Release);
     true
 }
@@ -2259,12 +2268,14 @@ fn finish_for_fault(guard: &mut State) -> Option<PendingWrite> {
         return None;
     };
     let capture_id = guard.settings.capture_id.take();
+    let max_bytes = guard.settings.max_bytes;
     let records = std::mem::take(&mut guard.records);
     clear_capture_state(guard);
     Some(PendingWrite {
         path,
         records,
         capture_id,
+        max_bytes,
     })
 }
 
@@ -2316,18 +2327,96 @@ fn reset_capture_session(guard: &mut State) {
     guard.settings.path = None;
     guard.settings.first = u32::MAX;
     guard.settings.last = 0;
+    guard.settings.frames = 0;
+    guard.settings.incomplete = 0;
     guard.settings.capture_id = None;
+    guard.settings.max_bytes = None;
     guard.frames = 0;
     guard.frame_submissions = 0;
     guard.finished = false;
-    guard.mode = FrameMode::Legacy;
+    guard.mode = if guard.dxgi.swapchains.is_empty() {
+        FrameMode::Legacy
+    } else {
+        FrameMode::Present
+    };
     guard.active = None;
     guard.active_events = 0;
     guard.fault_keys.clear();
     guard.content_generations.clear();
     guard.content_baselines.clear();
-    guard.descriptor_sequence = 0;
     guard.descriptor_writes.clear();
+}
+
+fn discard_active_frame(guard: &mut State) {
+    let Some(active) = guard.active.take() else {
+        guard.active_events = 0;
+        return;
+    };
+    for (id, states) in active.states {
+        if let Some(resource) = guard.resources.get_mut(&id) {
+            resource.states = states;
+        }
+    }
+    for (id, layouts) in active.layouts {
+        if let Some(resource) = guard.resources.get_mut(&id) {
+            resource.layouts = layouts;
+        }
+    }
+    if active.record_start <= guard.records.len() {
+        let tail = guard.records.split_off(active.record_start);
+        guard
+            .records
+            .extend(tail.into_iter().filter(persistent_record));
+    }
+    guard.active_events = 0;
+}
+
+fn reschedule_capture_window(guard: &mut State, next_first: u32) -> Result<(), String> {
+    let frames = guard.settings.frames.max(1);
+    let last = next_first
+        .checked_add(frames.saturating_sub(1))
+        .ok_or_else(|| "Direct3D 12 capture frame range overflowed".to_owned())?;
+    guard.settings.first = next_first;
+    guard.settings.last = last;
+    Ok(())
+}
+
+const MAX_INCOMPLETE_CAPTURE_FRAMES: u32 = 300;
+
+fn fail_capture_session(guard: &mut State, message: &str) {
+    discard_active_frame(guard);
+    let capture_id = guard.settings.capture_id.take();
+    guard.records.retain(persistent_record);
+    reset_capture_session(guard);
+    RECORDING.store(false, Ordering::Release);
+    FINISHED.store(false, Ordering::Release);
+    if let Some(id) = capture_id
+        && let Some(control) = lampas_control::global()
+    {
+        control.reject(id, message.to_owned());
+    }
+}
+
+fn reject_incomplete_frame(guard: &mut State, frame: u32) {
+    guard.settings.incomplete = guard.settings.incomplete.saturating_add(1);
+    if guard.settings.incomplete > MAX_INCOMPLETE_CAPTURE_FRAMES {
+        fail_capture_session(
+            guard,
+            "Direct3D 12 capture could not find a frame whose command lists were all recorded after the capture trigger",
+        );
+        return;
+    }
+    discard_active_frame(guard);
+    if let Some(next) = frame.checked_add(1)
+        && let Err(message) = reschedule_capture_window(guard, next)
+    {
+        fail_capture_session(guard, &message);
+    } else if frame == u32::MAX {
+        fail_capture_session(
+            guard,
+            "Direct3D 12 capture frame range overflowed while skipping incomplete frames",
+        );
+    }
 }
 
 fn clear_capture_state(guard: &mut State) {
@@ -2335,7 +2424,6 @@ fn clear_capture_state(guard: &mut State) {
     guard.root_signature_blobs.clear();
     guard.descriptor_heaps.clear();
     guard.descriptors.clear();
-    guard.descriptor_sequence = 0;
     guard.descriptor_writes.clear();
     guard.queues.clear();
     guard.fences.clear();
@@ -2764,8 +2852,8 @@ unsafe fn wrap_object(
         state_ops: Mutex::new(Vec::new()),
         diagnostics: Mutex::new(Vec::new()),
         full_commands: AtomicBool::new(false),
+        recording_session: AtomicU64::new(0),
         always_record: false,
-        descriptor_cursor: AtomicU64::new(0),
         self_pointer: AtomicUsize::new(0),
         proxies: Mutex::new(Vec::new()),
         _storage: storage,
@@ -4655,6 +4743,23 @@ fn extended_resource_desc(
     desc
 }
 
+fn mark_command_list_recording(wrapper: &Wrapper) {
+    let recording = RECORDING.load(Ordering::Acquire);
+    wrapper
+        .full_commands
+        .store(recording || wrapper.always_record, Ordering::Release);
+    wrapper
+        .recording_session
+        .store(RECORDING_SESSION.load(Ordering::Acquire), Ordering::Release);
+}
+
+fn command_list_full(wrapper: &Wrapper) -> bool {
+    wrapper.always_record
+        || (wrapper.full_commands.load(Ordering::Acquire)
+            && wrapper.recording_session.load(Ordering::Acquire)
+                == RECORDING_SESSION.load(Ordering::Acquire))
+}
+
 fn reset_command_list_recording(wrapper: &Wrapper, pipeline: Option<ObjectId>) {
     wrapper
         .commands
@@ -4672,8 +4777,8 @@ fn reset_command_list_recording(wrapper: &Wrapper, pipeline: Option<ObjectId>) {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
     let recording = RECORDING.load(Ordering::Acquire);
+    mark_command_list_recording(wrapper);
     let full = recording || wrapper.always_record;
-    wrapper.full_commands.store(full, Ordering::Release);
     let Some(pipeline) = pipeline else {
         return;
     };
@@ -4728,7 +4833,7 @@ fn record_state_command(
         return;
     }
     if RECORDING.load(Ordering::Acquire) {
-        record_full_command(wrapper, build);
+        record_full_command_with_state(wrapper, build, true);
         return;
     }
     let command = {
@@ -4749,11 +4854,16 @@ fn record_state_command(
                 if foreign_take() {
                     return;
                 }
-                drop(guard);
-                abort_capture(&message);
+                fail_capture_session(&mut guard, &message);
+                return;
             }
         }
     };
+    wrapper
+        .state_ops
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(command.clone());
     if wrapper.always_record {
         let stack = {
             let mut guard = state();
@@ -4762,11 +4872,6 @@ fn record_state_command(
             }
             guard.capture_stack()
         };
-        wrapper
-            .state_ops
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(command.clone());
         let mut commands = wrapper
             .commands
             .lock()
@@ -4777,18 +4882,20 @@ fn record_state_command(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         commands.push(command);
         stacks.push(stack);
-    } else {
-        wrapper
-            .state_ops
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(command);
     }
 }
 
 fn record_full_command(
     wrapper: &Wrapper,
     build: impl FnOnce(&mut State) -> Result<md::Command, String>,
+) {
+    record_full_command_with_state(wrapper, build, false);
+}
+
+fn record_full_command_with_state(
+    wrapper: &Wrapper,
+    build: impl FnOnce(&mut State) -> Result<md::Command, String>,
+    state_op: bool,
 ) {
     let mut guard = state();
     if guard.finished {
@@ -4806,6 +4913,13 @@ fn record_full_command(
                 guard.capture_stack()
             };
             let diagnostics = drain_d3d12_diagnostics(&mut guard, None, None);
+            if state_op {
+                wrapper
+                    .state_ops
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(command.clone());
+            }
             let mut commands = wrapper
                 .commands
                 .lock()
@@ -4814,23 +4928,6 @@ fn record_full_command(
                 .command_stacks
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let cursor = wrapper.descriptor_cursor.load(Ordering::Relaxed);
-            let start = guard
-                .descriptor_writes
-                .partition_point(|(sequence, _)| *sequence <= cursor);
-            if start < guard.descriptor_writes.len() {
-                let writes: Vec<md::DescriptorWrite> = guard.descriptor_writes[start..]
-                    .iter()
-                    .map(|(_, write)| write.clone())
-                    .collect();
-                let sequence = guard
-                    .descriptor_writes
-                    .last()
-                    .map_or(cursor, |(sequence, _)| *sequence);
-                wrapper.descriptor_cursor.store(sequence, Ordering::Relaxed);
-                commands.push(md::Command::DescriptorWrites { writes });
-                stacks.push(0);
-            }
             commands.push(command);
             stacks.push(stack);
             if !diagnostics.is_empty() {
@@ -4849,8 +4946,7 @@ fn record_full_command(
             if foreign_take() {
                 return;
             }
-            drop(guard);
-            abort_capture(&message);
+            fail_capture_session(&mut guard, &message);
         }
     }
 }
@@ -4938,6 +5034,23 @@ fn drain_d3d12_diagnostics(
     guard.info_queue_next = count;
     drop(queue);
     messages
+}
+
+fn prepend_descriptor_writes(
+    guard: &mut State,
+    commands: &mut Vec<md::Command>,
+    stacks: &mut Vec<u32>,
+    pending: &mut [(u32, lampas_model::DiagnosticMessage)],
+) {
+    let writes = std::mem::take(&mut guard.descriptor_writes);
+    if writes.is_empty() {
+        return;
+    }
+    commands.insert(0, md::Command::DescriptorWrites { writes });
+    stacks.insert(0, 0);
+    for (index, _) in pending {
+        *index = index.saturating_add(1);
+    }
 }
 
 fn record_pending_diagnostics(
@@ -5136,10 +5249,7 @@ unsafe extern "system" fn device_create_command_list(
         }
         reset_command_list_recording(wrapper_ref, Some(pipeline));
     } else if wrapper_ref.kind == Kind::CommandList {
-        wrapper_ref.full_commands.store(
-            wrapper_ref.always_record || RECORDING.load(Ordering::Acquire),
-            Ordering::Release,
-        );
+        mark_command_list_recording(wrapper_ref);
     }
     unsafe { *output = wrapped };
     result
@@ -5190,13 +5300,7 @@ unsafe fn wrap_command_list_by_type(raw: *mut c_void, list_type: i32) -> *mut c_
     let wrapped = unsafe { wrap_object(raw, kind, 0, table) };
     let wrapper = unsafe { &mut *(wrapped as *mut Wrapper) };
     wrapper.always_record = video || list_type == D3D12_COMMAND_LIST_TYPE_BUNDLE.0;
-    if list_type == D3D12_COMMAND_LIST_TYPE_BUNDLE.0 {
-        BUNDLE_PRESENT.store(true, Ordering::Release);
-    }
-    wrapper.full_commands.store(
-        wrapper.always_record || RECORDING.load(Ordering::Acquire),
-        Ordering::Release,
-    );
+    mark_command_list_recording(wrapper);
     wrapped
 }
 
@@ -9647,19 +9751,14 @@ fn write_descriptor_slot(
             state.descriptors.remove(&(heap, index));
         }
     }
-    if RECORDING.load(Ordering::Acquire) || BUNDLE_PRESENT.load(Ordering::Acquire) {
-        state.descriptor_sequence += 1;
-        let sequence = state.descriptor_sequence;
-        state.descriptor_writes.push((
-            sequence,
-            md::DescriptorWrite {
-                reference: md::DescriptorRef {
-                    heap: ObjectId::from_raw(heap),
-                    index,
-                },
-                descriptor,
+    if RECORDING.load(Ordering::Acquire) {
+        state.descriptor_writes.push(md::DescriptorWrite {
+            reference: md::DescriptorRef {
+                heap: ObjectId::from_raw(heap),
+                index,
             },
-        ));
+            descriptor,
+        });
     }
 }
 
@@ -10556,22 +10655,15 @@ unsafe extern "system" fn command_list_resource_barrier(
         .command_stacks
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if recording {
-        for barrier in model_barriers {
-            commands.push(md::Command::Barrier(barrier));
-            stacks.push(stack);
-        }
-    } else {
-        let mut state_ops = wrapper
-            .state_ops
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for barrier in model_barriers {
-            let command = md::Command::Barrier(barrier);
-            state_ops.push(command.clone());
-            commands.push(command);
-            stacks.push(stack);
-        }
+    let mut state_ops = wrapper
+        .state_ops
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for barrier in model_barriers {
+        let command = md::Command::Barrier(barrier);
+        state_ops.push(command.clone());
+        commands.push(command);
+        stacks.push(stack);
     }
 }
 
@@ -12179,19 +12271,17 @@ unsafe extern "system" fn command_list_execute_bundle(this: *mut c_void, bundle:
         return;
     }
     let recording = RECORDING.load(Ordering::Acquire);
-    if !recording {
-        let state_ops = bundle_wrapper
+    let state_ops = bundle_wrapper
+        .state_ops
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if !state_ops.is_empty() {
+        wrapper
             .state_ops
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if !state_ops.is_empty() {
-            wrapper
-                .state_ops
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .extend(state_ops);
-        }
+            .extend(state_ops);
     }
     if recording || wrapper.always_record {
         let commands = bundle_wrapper
@@ -13879,7 +13969,7 @@ unsafe extern "system" fn queue_execute_command_lists(
         }
         let list = unsafe { &*(*pointer as *const Wrapper) };
         real_lists.push(list.inner);
-        if list.full_commands.load(Ordering::Acquire) {
+        if command_list_full(list) {
             let commands = list
                 .commands
                 .lock()
@@ -13931,18 +14021,16 @@ unsafe extern "system" fn queue_execute_command_lists(
     }
     poll_live_trigger(&mut guard);
     if guard.mode == FrameMode::Legacy {
-        guard.frames += 1;
+        guard.frames = guard.frames.saturating_add(1);
         let frame = guard.frames;
         if frame_is_active(&guard, frame) && !all_full {
-            drop(guard);
-            abort_capture(
-                "Direct3D 12 command list recorded before capture trigger was reused in a captured frame",
-            );
+            reject_incomplete_frame(&mut guard, frame);
         }
         if frame < guard.settings.first {
-            if let Err(message) = record_video_prestate(&mut guard, queue_id, &submitted) {
-                drop(guard);
-                abort_capture(&message);
+            if guard.settings.path.is_some()
+                && let Err(message) = record_video_prestate(&mut guard, queue_id, &submitted)
+            {
+                fail_capture_session(&mut guard, &message);
             }
             for entry in &submitted {
                 entry.apply_tracking(&mut guard);
@@ -13951,24 +14039,27 @@ unsafe extern "system" fn queue_execute_command_lists(
             unsafe { execute_queue(wrapper.inner, &real_lists) };
             return;
         }
-        if frame > guard.settings.last {
+        if frame > guard.settings.last || guard.settings.path.is_none() {
             for entry in &submitted {
-                let ops = if entry.full {
-                    &entry.commands
-                } else {
-                    &entry.state_ops
-                };
-                apply_descriptor_copies(&mut guard.descriptors, ops);
+                entry.apply_tracking(&mut guard);
             }
             drop(guard);
             unsafe { execute_queue(wrapper.inner, &real_lists) };
             return;
         }
-        let (commands, stacks, pending_diagnostics) = aggregate_submitted(submitted);
+        let (mut commands, mut stacks, mut pending_diagnostics) = aggregate_submitted(submitted);
         if let Err(message) = begin_frame(&mut guard, frame) {
+            fail_capture_session(&mut guard, &message);
             drop(guard);
-            abort_capture(&message);
+            unsafe { execute_queue(wrapper.inner, &real_lists) };
+            return;
         }
+        prepend_descriptor_writes(
+            &mut guard,
+            &mut commands,
+            &mut stacks,
+            &mut pending_diagnostics,
+        );
         record_pending_diagnostics(&mut guard, frame, &pending_diagnostics);
         apply_descriptor_copies(&mut guard.descriptors, &commands);
         let referenced = submission_references(&mut guard, &commands);
@@ -13977,8 +14068,10 @@ unsafe extern "system" fn queue_execute_command_lists(
         let capture_list = match ensure_start_resources_deferred(&mut guard, queue_id, &start_ids) {
             Ok(list) => list,
             Err(message) => {
+                fail_capture_session(&mut guard, &message);
                 drop(guard);
-                abort_capture(&message);
+                unsafe { execute_queue(wrapper.inner, &real_lists) };
+                return;
             }
         };
         mark_active_writes(
@@ -14021,8 +14114,8 @@ unsafe extern "system" fn queue_execute_command_lists(
         let pending = match finish_frame(&mut guard, None) {
             Ok(pending) => pending,
             Err(message) => {
-                drop(guard);
-                abort_capture(&message);
+                fail_capture_session(&mut guard, &message);
+                None
             }
         };
         drop(guard);
@@ -14030,19 +14123,16 @@ unsafe extern "system" fn queue_execute_command_lists(
         return;
     }
     let frame = guard.frames.saturating_add(1);
-    let frame_active = frame_is_active(&guard, frame);
-    if frame_active && !all_full {
-        drop(guard);
-        abort_capture(
-            "Direct3D 12 command list recorded before capture trigger was reused in a captured frame",
-        );
+    if frame_is_active(&guard, frame) && !all_full {
+        reject_incomplete_frame(&mut guard, frame);
     }
+    let frame_active = frame_is_active(&guard, frame);
     if !frame_active {
-        if frame < guard.settings.first
+        if guard.settings.path.is_some()
+            && frame < guard.settings.first
             && let Err(message) = record_video_prestate(&mut guard, queue_id, &submitted)
         {
-            drop(guard);
-            abort_capture(&message);
+            fail_capture_session(&mut guard, &message);
         }
         for entry in &submitted {
             entry.apply_tracking(&mut guard);
@@ -14051,11 +14141,19 @@ unsafe extern "system" fn queue_execute_command_lists(
         unsafe { execute_queue(wrapper.inner, &real_lists) };
         return;
     }
-    let (commands, stacks, pending_diagnostics) = aggregate_submitted(submitted);
+    let (mut commands, mut stacks, mut pending_diagnostics) = aggregate_submitted(submitted);
     if let Err(message) = prepare_queue_operation(&mut guard) {
+        fail_capture_session(&mut guard, &message);
         drop(guard);
-        abort_capture(&message);
+        unsafe { execute_queue(wrapper.inner, &real_lists) };
+        return;
     }
+    prepend_descriptor_writes(
+        &mut guard,
+        &mut commands,
+        &mut stacks,
+        &mut pending_diagnostics,
+    );
     if guard
         .active
         .as_ref()
@@ -14073,8 +14171,10 @@ unsafe extern "system" fn queue_execute_command_lists(
         capture_list = match ensure_start_resources_deferred(&mut guard, queue_id, &start_ids) {
             Ok(list) => list,
             Err(message) => {
+                fail_capture_session(&mut guard, &message);
                 drop(guard);
-                abort_capture(&message);
+                unsafe { execute_queue(wrapper.inner, &real_lists) };
+                return;
             }
         };
         mark_active_writes(
@@ -14115,8 +14215,7 @@ unsafe extern "system" fn queue_signal(
             return unsafe { (vtable.Signal)(wrapper.inner, fence_inner, value) };
         }
         if let Err(message) = prepare_queue_operation(&mut guard) {
-            drop(guard);
-            abort_capture(&message);
+            fail_capture_session(&mut guard, &message);
         }
     }
     let vtable = unsafe { queue_vtable(wrapper.inner) };
@@ -14150,8 +14249,7 @@ unsafe extern "system" fn queue_wait(this: *mut c_void, fence: *mut c_void, valu
             return unsafe { (vtable.Wait)(wrapper.inner, fence_inner, value) };
         }
         if let Err(message) = prepare_queue_operation(&mut guard) {
-            drop(guard);
-            abort_capture(&message);
+            fail_capture_session(&mut guard, &message);
         }
     }
     let vtable = unsafe { queue_vtable(wrapper.inner) };
@@ -14196,8 +14294,7 @@ unsafe fn queue_marker(
         return;
     }
     if let Err(message) = prepare_queue_operation(&mut guard) {
-        drop(guard);
-        abort_capture(&message);
+        fail_capture_session(&mut guard, &message);
     }
     record_present_submission(
         &mut guard,
@@ -14328,15 +14425,13 @@ unsafe extern "system" fn queue_update_tile_mappings(
             };
             flush_mapped_buffers(&mut guard, Some(&referenced));
             if let Err(message) = prepare_queue_operation(&mut guard) {
-                drop(guard);
-                abort_capture(&message);
+                fail_capture_session(&mut guard, &message);
             }
             if !resource_id.is_none()
                 && let Err(message) =
                     ensure_start_resources(&mut guard, &BTreeSet::from([resource_id]))
             {
-                drop(guard);
-                abort_capture(&message);
+                fail_capture_session(&mut guard, &message);
             }
         }
     }
@@ -14452,12 +14547,10 @@ unsafe extern "system" fn queue_copy_tile_mappings(
             }
             flush_mapped_buffers(&mut guard, Some(&referenced));
             if let Err(message) = prepare_queue_operation(&mut guard) {
-                drop(guard);
-                abort_capture(&message);
+                fail_capture_session(&mut guard, &message);
             }
             if let Err(message) = ensure_start_resources(&mut guard, &referenced) {
-                drop(guard);
-                abort_capture(&message);
+                fail_capture_session(&mut guard, &message);
             }
         }
     }
@@ -14888,9 +14981,10 @@ fn publish_capture(pending: Option<PendingWrite>) {
         path,
         mut records,
         capture_id,
+        max_bytes,
     } = pending;
     crate::debug::collect_d3d12(&mut records, &crate::debug::capture_search_roots(&path));
-    match crate::file::write(&path, &records) {
+    match crate::file::write_limited(&path, &records, max_bytes) {
         Ok(_) => {
             if let Some(id) = capture_id
                 && let Some(control) = lampas_control::global()
@@ -14904,7 +14998,7 @@ fn publish_capture(pending: Option<PendingWrite>) {
             if let Some(id) = capture_id
                 && let Some(control) = lampas_control::global()
             {
-                control.finish(id, Err(message));
+                control.reject(id, message);
             }
         }
     }
@@ -15767,6 +15861,7 @@ fn finish_frame(
         return Err("Direct3D 12 capture finished without an output path".to_owned());
     };
     let capture_id = guard.settings.capture_id.take();
+    let max_bytes = guard.settings.max_bytes;
     let all = std::mem::take(&mut guard.records);
     let (baseline, capture): (Vec<md::Record>, Vec<md::Record>) =
         all.into_iter().partition(persistent_record);
@@ -15795,6 +15890,7 @@ fn finish_frame(
         path,
         records,
         capture_id,
+        max_bytes,
     }))
 }
 

@@ -1129,7 +1129,30 @@ fn source_component_operand(operand: &Operand, component: u32) -> Option<Vec<u32
     }
 }
 
-fn emit_workgroup_allocate(
+pub(super) fn upgrade_to_shader_model_5(tokens: &mut [u32]) -> Result<ResourceModel> {
+    if tokens.is_empty() {
+        return Err(Error::DxbcMalformed("empty shader program"));
+    }
+    let major = (tokens[0] >> 4) & 0xf;
+    let minor = tokens[0] & 0xf;
+    if major < 4 {
+        return Err(Error::DxbcUnsupported(format!(
+            "shader model {major}.{minor} cannot be instrumented"
+        )));
+    }
+    if major == 4 {
+        tokens[0] = (tokens[0] & !0xff) | (5 << 4);
+    }
+    let major = (tokens[0] >> 4) & 0xf;
+    let minor = tokens[0] & 0xf;
+    Ok(if major > 5 || (major == 5 && minor >= 1) {
+        ResourceModel::FiveOne
+    } else {
+        ResourceModel::Legacy
+    })
+}
+
+pub(super) fn emit_workgroup_allocate(
     out: &mut Vec<u32>,
     slot: u32,
     capacity: u32,
@@ -1472,13 +1495,8 @@ pub fn instrument_reserved_scope_with_lines(
             scope.stage().name()
         )));
     }
-    let major = ((tokens[0] >> 4) & 0xf) as u8;
-    let minor = (tokens[0] & 0xf) as u8;
-    let model = if major == 5 && minor >= 1 {
-        ResourceModel::FiveOne
-    } else {
-        ResourceModel::Legacy
-    };
+    let model = upgrade_to_shader_model_5(&mut tokens)?;
+    container.chunks[chunk_index].0 = *b"SHEX";
     let instructions = parse_instructions(&tokens)?;
     let hull = scope.stage() == crate::trace::TraceStage::TessellationControl;
     let (region_start, region_end) = if hull {
@@ -1926,13 +1944,8 @@ pub fn instrument_hull_output(code: &[u8], reserved_uav_slots: u32) -> Result<Hu
             "shader program type {program_type} is not a hull shader"
         )));
     }
-    let major = ((tokens[0] >> 4) & 0xf) as u8;
-    let minor = (tokens[0] & 0xf) as u8;
-    let model = if major == 5 && minor >= 1 {
-        ResourceModel::FiveOne
-    } else {
-        ResourceModel::Legacy
-    };
+    let model = upgrade_to_shader_model_5(&mut tokens)?;
+    container.chunks[chunk_index].0 = *b"SHEX";
     let instructions = parse_instructions(&tokens)?;
     let phase = instructions
         .iter()
