@@ -53,6 +53,7 @@ mod vk_shader_object_graphics;
 mod vk_state;
 mod vk_timeline;
 mod vk_trace;
+mod vk_unsized_ubo;
 
 type Probe = (&'static str, fn() -> ExitCode);
 
@@ -111,6 +112,7 @@ const PROBES: &[Probe] = &[
     ("vk_state", vk_state::main),
     ("vk_timeline", vk_timeline::main),
     ("vk_trace", vk_trace::main),
+    ("vk_unsized_ubo", vk_unsized_ubo::main),
 ];
 
 pub(super) fn run() -> ExitCode {

@@ -2364,6 +2364,174 @@ fn vulkan_extended_feature_probes_replay_and_audit_clean_hardware() {
     }
 }
 
+#[test]
+fn vulkan_unsized_uniform_buffer_probe_captures_replays_and_queries_hardware() {
+    let directory = support::TempDir::new("vulkan-unsized-ubo");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "vulkan",
+        "unsized-ubo",
+        "vk_unsized_ubo",
+        &[],
+        &[],
+    ) else {
+        return;
+    };
+    let capture_path = directory.path().join("unsized-ubo.lcap");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if !target.capture_or_skip(&capture_path, 1, 30) {
+        return;
+    }
+    drop(target);
+
+    support::run_ok(
+        &registry,
+        &["validate", &capture_arg],
+        "unsized uniform buffer validation",
+    );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &capture_arg],
+        "unsized uniform buffer replay",
+    );
+    assert!(
+        replay.contains("compare identical"),
+        "unsized uniform buffer replay is not clean:\n{replay}"
+    );
+    let reflection = support::run_ok(
+        &registry,
+        &["reflection", &capture_arg],
+        "unsized uniform buffer reflection",
+    );
+    assert!(
+        reflection.contains("name=ShaderUniformBufferUnsizedArrayEXT")
+            && reflection.contains("path=values offset=16 size=0 type=float[] stride=4")
+            && reflection.contains("name=params size=16"),
+        "unsized uniform buffer reflection is incomplete:\n{reflection}"
+    );
+    let audit = support::run_ok(
+        &registry,
+        &["audit", &capture_arg],
+        "unsized uniform buffer audit",
+    );
+    assert!(
+        audit.contains("code=replay-capability-risk.shader-uniform-buffer-unsized-array"),
+        "unsized uniform buffer audit omits the capability risk:\n{audit}"
+    );
+    let events = support::run_ok(
+        &registry,
+        &["events", &capture_arg],
+        "unsized uniform buffer events",
+    );
+    let dispatch = event_id(&events, "dispatch")
+        .unwrap_or_else(|| panic!("unsized uniform buffer capture omits the dispatch:\n{events}"));
+    let constants = support::run_ok(
+        &registry,
+        &["constants", &capture_arg, dispatch, "--stage", "compute"],
+        "unsized uniform buffer constants",
+    );
+    assert!(
+        constants.contains("path=values offset=16 type=float[] value=[1.0,2.0,3.0,4.0]"),
+        "unsized uniform buffer constants omit the runtime tail:\n{constants}"
+    );
+    let resources = support::run_ok(
+        &registry,
+        &["resources", &capture_arg],
+        "unsized uniform buffer resources",
+    );
+    let output = resources
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let id = fields.next()?;
+            id.parse::<u32>().ok()?;
+            (fields.next()? == "buffer" && line.contains("size=16B")).then(|| id.to_owned())
+        })
+        .unwrap_or_else(|| {
+            panic!("unsized uniform buffer capture omits the output buffer:\n{resources}")
+        });
+    let rows = support::run_ok(
+        &registry,
+        &[
+            "buffer",
+            &capture_arg,
+            "--resource",
+            &output,
+            "--format",
+            "f32",
+        ],
+        "unsized uniform buffer output rows",
+    );
+    for (index, value) in ["2.0", "4.0", "6.0", "8.0"].into_iter().enumerate() {
+        let row = format!("\n{index} {} {value}\n", index * 4);
+        assert!(
+            rows.contains(&row),
+            "unsized uniform buffer output omits row {index}:\n{rows}"
+        );
+    }
+    let trace = support::run_ok(
+        &registry,
+        &[
+            "trace",
+            &capture_arg,
+            dispatch,
+            "--stage",
+            "compute",
+            "--invocation",
+            "0",
+            "0",
+            "0",
+        ],
+        "unsized uniform buffer trace",
+    );
+    assert!(
+        trace.contains("trace pipeline") && trace.contains("=> 2"),
+        "unsized uniform buffer trace is incomplete:\n{trace}"
+    );
+}
+
+#[test]
+fn direct3d12_probes_capture_replay_and_query_hardware() {
+    let directory = support::TempDir::new("d3d12-probes-hardware");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let mut tested = 0usize;
+    for probe in ["d3d12_access", "d3d12_trace", "d3d12_write", "d3d12_query"] {
+        let Some(target) = support::launch_or_skip(&registry, "direct3d", probe, probe, &[], &[])
+        else {
+            continue;
+        };
+        let capture_path = directory.path().join(format!("{probe}.lcap"));
+        let capture_arg = capture_path.to_string_lossy().into_owned();
+        if !target.capture_or_skip(&capture_path, 1, 30) {
+            continue;
+        }
+        drop(target);
+        support::run_ok(
+            &registry,
+            &["validate", &capture_arg],
+            &format!("{probe} capture validation"),
+        );
+        for attempt in 0..2 {
+            let replay = support::run_ok(
+                &registry,
+                &["replay", &capture_arg, "--validate"],
+                &format!("{probe} replay {attempt}"),
+            );
+            assert!(
+                replay.contains("compare identical") && replay.contains("validation errors 0"),
+                "{probe} replay {attempt} is not clean:\n{replay}"
+            );
+        }
+        tested += 1;
+    }
+    if tested == 0 {
+        eprintln!("skipping Direct3D 12 probe hardware test: no probe supported");
+    }
+}
+
 fn capture_d3d11_probe(
     registry: &std::path::Path,
     name: &str,

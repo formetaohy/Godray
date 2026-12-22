@@ -111,4 +111,17 @@ fn shader_feature_scan_recognizes_shader_clock_and_early_late_extensions() {
             .iter()
             .any(|feature| feature == "PushConstantBanksNV")
     );
+    let unsized_ubo = include_bytes!("../../../tests/fixtures/shaders/compiled/vk_unsized_ubo.bin");
+    let words: Vec<u32> = unsized_ubo
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
+        .collect();
+    let features = scan_features(&words).expect("unsized uniform buffer features");
+    assert!(
+        features
+            .iter()
+            .any(|feature| feature == "ShaderUniformBufferUnsizedArrayEXT")
+    );
 }

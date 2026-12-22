@@ -345,7 +345,7 @@ pub struct Profile {
     blocks: Vec<FeatureBlock>,
     queues: Vec<DeviceQueue>,
     reserved_external_compute_queues: Option<u32>,
-    shader_features: Vec<String>,
+    used_features: Vec<String>,
 }
 
 impl DevicePlan {
@@ -596,12 +596,12 @@ impl Profile {
         let device = capture.devices.get(device_index).ok_or(Error::NoDevice)?;
         let instance = capture.instance.as_ref();
         let (core, blocks) = split_core(&device.enabled_features);
-        let mut shader_features = Vec::new();
+        let mut used_features = Vec::new();
         for entry in capture.objects.iter() {
             match &entry.object {
                 Object::Shader(shader) => {
                     if let Ok(features) = lampas_shader::scan_features(&shader.code) {
-                        shader_features.extend(features);
+                        used_features.extend(features);
                     }
                 }
                 Object::ShaderObject(shader) if shader.code_type == SHADER_CODE_TYPE_SPIRV => {
@@ -613,14 +613,22 @@ impl Profile {
                         .map(|chunk| u32::from_le_bytes(*chunk))
                         .collect();
                     if let Ok(features) = lampas_shader::scan_features(&words) {
-                        shader_features.extend(features);
+                        used_features.extend(features);
                     }
                 }
                 _ => {}
             }
         }
-        shader_features.sort();
-        shader_features.dedup();
+        if device
+            .enabled_extensions
+            .iter()
+            .any(|name| name == "VK_KHR_device_address_commands")
+            && capture.uses_device_address_commands()?
+        {
+            used_features.push("DeviceAddressCommandsKHR".to_owned());
+        }
+        used_features.sort();
+        used_features.dedup();
         let mut profile = Self {
             instance_api_version: instance
                 .map(|instance| instance.api_version)
@@ -635,7 +643,7 @@ impl Profile {
             blocks,
             queues: device.queue_families.clone(),
             reserved_external_compute_queues: device.reserved_external_compute_queues,
-            shader_features,
+            used_features,
         };
         profile
             .enabled_extensions
@@ -1078,7 +1086,7 @@ impl Profile {
     }
 
     fn rule_used_by_shader(&self, rule: &lampas_model::capability::VulkanCapabilityRule) -> bool {
-        rule.uses_any(&self.shader_features)
+        rule.uses_any(&self.used_features)
     }
 
     fn capability_unavailable(
@@ -1152,7 +1160,7 @@ impl Profile {
                 .requirements
                 .iter()
                 .filter(|requirement| {
-                    self.shader_features
+                    self.used_features
                         .iter()
                         .any(|feature| feature == requirement.capability)
                 })
@@ -1969,7 +1977,7 @@ mod tests {
             blocks,
             queues: Vec::new(),
             reserved_external_compute_queues: None,
-            shader_features: Vec::new(),
+            used_features: Vec::new(),
         }
     }
 
@@ -2041,5 +2049,60 @@ mod tests {
                     .any(|name| name == extension)
             );
         }
+    }
+
+    #[test]
+    fn capability_rules_require_used_new_features_and_degrade_unused_ones() {
+        let mut required = profile(
+            API_VERSION_1_4,
+            &["VK_KHR_device_address_commands"],
+            vec![FeatureBlock::of(
+                1_000_318_006,
+                "device address commands",
+                vec![1],
+            )],
+        );
+        required
+            .used_features
+            .push("DeviceAddressCommandsKHR".to_owned());
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        required.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.capability == "device-address-commands"
+                    && diagnostic.code == lampas_model::capability::CODE_REPLAY_REQUIRED
+            }),
+            "missing device address commands must be required: {diagnostics:?}"
+        );
+        assert!(
+            !required
+                .enabled_extensions
+                .iter()
+                .any(|name| name == "VK_KHR_device_address_commands")
+        );
+
+        let mut unused = profile(
+            API_VERSION_1_4,
+            &["VK_EXT_shader_uniform_buffer_unsized_array"],
+            vec![FeatureBlock::of(
+                1_000_642_000,
+                "unsized uniform buffer array",
+                vec![1],
+            )],
+        );
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        unused.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "shader-uniform-buffer-unsized-array"
+                && diagnostic.code == lampas_model::capability::CODE_REPLAY_DEGRADED
+        }));
+        assert!(
+            !unused
+                .enabled_extensions
+                .iter()
+                .any(|name| name == "VK_EXT_shader_uniform_buffer_unsized_array")
+        );
     }
 }

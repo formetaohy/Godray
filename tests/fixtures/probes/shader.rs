@@ -156,6 +156,7 @@ pub fn bytecode(name: &str) -> Result<Vec<u8>, String> {
         "vk_state_mrt_frag" => include_bytes!("../shaders/compiled/vk_state_mrt_frag.bin"),
         "vk_trace_workgroup" => include_bytes!("../shaders/compiled/vk_trace_workgroup.bin"),
         "vk_trace_16bit" => include_bytes!("../shaders/compiled/vk_trace_16bit.bin"),
+        "vk_unsized_ubo" => include_bytes!("../shaders/compiled/vk_unsized_ubo.bin"),
         _ => return Err(format!("unknown probe shader {name}")),
     };
     if bytes.is_empty() {

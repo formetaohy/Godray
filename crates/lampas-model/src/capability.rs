@@ -281,6 +281,8 @@ const COOPERATIVE_VECTOR_EXT_FEATURES: i32 = 1_000_699_000;
 const UNTYPED_POINTERS_FEATURES: i32 = 1_000_387_000;
 const SHADER_LONG_VECTOR_FEATURES: i32 = 1_000_635_000;
 const PUSH_CONSTANT_BANK_FEATURES: i32 = 1_000_580_001;
+const SHADER_UNIFORM_BUFFER_UNSIZED_ARRAY_FEATURES: i32 = 1_000_642_000;
+const DEVICE_ADDRESS_COMMANDS_FEATURES: i32 = 1_000_318_006;
 
 pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
     VulkanCapabilityRule {
@@ -548,6 +550,24 @@ pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
         message: "the replay device does not support VK_NV_push_constant_bank, so replay clears push constant bank features that the captured shaders do not use",
         requires: &[],
         requirements: &[requirement("PushConstantBanksNV", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-uniform-buffer-unsized-array",
+        extension: "VK_EXT_shader_uniform_buffer_unsized_array",
+        feature_structure: SHADER_UNIFORM_BUFFER_UNSIZED_ARRAY_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_EXT_shader_uniform_buffer_unsized_array, so replay clears unsized uniform buffer array features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[requirement("ShaderUniformBufferUnsizedArrayEXT", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "device-address-commands",
+        extension: "VK_KHR_device_address_commands",
+        feature_structure: DEVICE_ADDRESS_COMMANDS_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_KHR_device_address_commands, so replay clears buffer device address command features that the capture does not use",
+        requires: &[],
+        requirements: &[requirement("DeviceAddressCommandsKHR", &[0])],
     },
 ];
 

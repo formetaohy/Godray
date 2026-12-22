@@ -1,0 +1,54 @@
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %gl_GlobalInvocationID %params %out
+OpExecutionMode %main LocalSize 1 1 1
+OpName %main "main"
+OpName %Params "Params"
+OpMemberName %Params 0 "scale"
+OpMemberName %Params 1 "values"
+OpName %params "params"
+OpName %OutBlock "OutBlock"
+OpMemberName %OutBlock 0 "results"
+OpName %out "out"
+OpDecorate %Params Block
+OpMemberDecorate %Params 0 Offset 0
+OpMemberDecorate %Params 1 Offset 16
+OpDecorate %RuntimeArray ArrayStride 4
+OpDecorate %OutBlock Block
+OpMemberDecorate %OutBlock 0 Offset 0
+OpDecorate %params DescriptorSet 0
+OpDecorate %params Binding 0
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 1
+OpDecorate %gl_GlobalInvocationID BuiltIn GlobalInvocationId
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%uint = OpTypeInt 32 0
+%v3uint = OpTypeVector %uint 3
+%uint_0 = OpConstant %uint 0
+%uint_1 = OpConstant %uint 1
+%RuntimeArray = OpTypeRuntimeArray %float
+%Params = OpTypeStruct %float %RuntimeArray
+%OutBlock = OpTypeStruct %RuntimeArray
+%ptr_Uniform_Params = OpTypePointer Uniform %Params
+%ptr_Storage_Out = OpTypePointer StorageBuffer %OutBlock
+%ptr_Uniform_float = OpTypePointer Uniform %float
+%ptr_Storage_float = OpTypePointer StorageBuffer %float
+%ptr_Input_v3uint = OpTypePointer Input %v3uint
+%gl_GlobalInvocationID = OpVariable %ptr_Input_v3uint Input
+%params = OpVariable %ptr_Uniform_Params Uniform
+%out = OpVariable %ptr_Storage_Out StorageBuffer
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%id = OpLoad %v3uint %gl_GlobalInvocationID
+%x = OpCompositeExtract %uint %id 0
+%scale_ptr = OpAccessChain %ptr_Uniform_float %params %uint_0
+%scale = OpLoad %float %scale_ptr
+%value_ptr = OpAccessChain %ptr_Uniform_float %params %uint_1 %x
+%value = OpLoad %float %value_ptr
+%result = OpFMul %float %value %scale
+%out_ptr = OpAccessChain %ptr_Storage_float %out %uint_0 %x
+OpStore %out_ptr %result
+OpReturn
+OpFunctionEnd

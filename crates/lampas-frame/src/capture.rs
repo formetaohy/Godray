@@ -1748,6 +1748,28 @@ impl Capture {
             .unwrap_or(0)
     }
 
+    pub fn uses_device_address_commands(&self) -> Result<bool, Error> {
+        if self.objects.iter().any(|entry| {
+            matches!(
+                &entry.object,
+                Object::AccelerationStructure(structure)
+                    if structure.kind
+                        == lampas_model::vulkan::acceleration::ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR
+            )
+        }) {
+            return Ok(true);
+        }
+        for recording in self.command_runs.keys() {
+            let mut stream = self.command_stream(*recording)?;
+            while let Some(command) = stream.next_command() {
+                if command?.uses_device_address_commands() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub fn recording_buffer(&self, recording: u32) -> Option<ObjectId> {
         self.recordings.get(&recording).map(|info| info.buffer)
     }
@@ -2376,5 +2398,39 @@ fn merge_physical_device(target: &mut PhysicalDeviceInfo, incoming: PhysicalDevi
         } else {
             target.ycbcr_image_mipmap_formats.push(format);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_address_command_use_is_detected_from_recorded_commands() {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        capture.seed_commands(
+            0,
+            ObjectId::NONE,
+            vec![lampas_model::vulkan::Command::BindIndexBuffer {
+                buffer: ObjectId::NONE,
+                offset: 0,
+                index_type: 0,
+                size: None,
+                address_flags: 0,
+            }],
+        );
+        assert!(!capture.uses_device_address_commands().unwrap());
+        capture.seed_commands(
+            0,
+            ObjectId::NONE,
+            vec![lampas_model::vulkan::Command::BindIndexBuffer {
+                buffer: ObjectId::NONE,
+                offset: 0,
+                index_type: 0,
+                size: None,
+                address_flags: 1,
+            }],
+        );
+        assert!(capture.uses_device_address_commands().unwrap());
     }
 }

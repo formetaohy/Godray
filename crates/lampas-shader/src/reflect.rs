@@ -272,7 +272,7 @@ impl Reflection {
             &constants,
             analysis.edits.raw(),
         );
-        let features = collect_features(&module, &analysis.edits);
+        let features = collect_features(&module, &analysis.edits, &types);
         let constant_data = collect_constant_data(&analysis.edits, &types, &names, &constants);
         Ok(Reflection {
             entry_points,
@@ -638,11 +638,25 @@ impl Disassembly {
 
 pub fn scan_features(words: &[u32]) -> Result<Vec<String>> {
     let analysis = load_analysis_module(words)?;
-    Ok(collect_features(&analysis.module, &analysis.edits))
+    let types = TypeIndex::collect_preserved(&analysis.module, Some(&analysis.edits));
+    Ok(collect_features(&analysis.module, &analysis.edits, &types))
 }
 
-fn collect_features(module: &Module, edits: &PreservedEdits) -> Vec<String> {
+fn collect_features(module: &Module, edits: &PreservedEdits, types: &TypeIndex) -> Vec<String> {
     let mut features = BTreeSet::new();
+    if types.variables.values().any(|(pointer, storage)| {
+        *storage == StorageClass::Uniform
+            && types
+                .pointee(*pointer)
+                .and_then(|pointee| types.node(pointee))
+                .is_some_and(|node| {
+                    node.struct_members().iter().any(|member| {
+                        matches!(types.node(*member), Some(TypeNode::RuntimeArray { .. }))
+                    })
+                })
+    }) {
+        features.insert("ShaderUniformBufferUnsizedArrayEXT");
+    }
     let extensions: HashSet<&str> = module
         .extensions
         .iter()

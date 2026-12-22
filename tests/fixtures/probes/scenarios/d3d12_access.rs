@@ -377,6 +377,7 @@ fn run() -> Result<(), String> {
                 list.ResourceBarrier(&[uav_barrier(&output)]);
                 list.SetComputeRoot32BitConstant(3, 1, 0);
                 list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[uav_barrier(&output)]);
                 list.SetPipelineState(&heap_pipeline);
                 list.SetComputeRootSignature(None::<&ID3D12RootSignature>);
                 list.SetDescriptorHeaps(&[Some(heap_probe_heap.clone())]);

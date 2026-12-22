@@ -2875,6 +2875,55 @@ impl DynamicState {
 }
 
 impl Command {
+    pub fn uses_device_address_commands(&self) -> bool {
+        match self {
+            Self::BindVertexBuffers { buffers, .. } => {
+                buffers.iter().any(|binding| binding.address_flags != 0)
+            }
+            Self::BindTransformFeedbackBuffers { buffers, .. } => {
+                buffers.iter().any(|binding| binding.address_flags != 0)
+            }
+            Self::BeginTransformFeedback { counters, .. }
+            | Self::EndTransformFeedback { counters, .. } => {
+                counters.iter().any(|counter| counter.address_flags != 0)
+            }
+            Self::BindIndexBuffer { address_flags, .. }
+            | Self::DrawIndirectByteCount { address_flags, .. }
+            | Self::DispatchIndirect { address_flags, .. }
+            | Self::ConditionalRenderingBegin { address_flags, .. }
+            | Self::CopyQueryPoolResultsMemory { address_flags, .. } => *address_flags != 0,
+            Self::WriteMemoryMarker { flags, .. }
+            | Self::FillMemory { flags, .. }
+            | Self::UpdateMemory { flags, .. } => *flags != 0,
+            Self::DrawIndirect {
+                stride,
+                address_flags,
+                ..
+            }
+            | Self::DrawMeshTasksIndirect {
+                stride,
+                address_flags,
+                ..
+            } => *address_flags != 0 || u32::try_from(*stride).is_err(),
+            Self::DrawIndirectCount {
+                stride,
+                address_flags,
+                count_address_flags,
+                ..
+            }
+            | Self::DrawMeshTasksIndirectCount {
+                stride,
+                address_flags,
+                count_address_flags,
+                ..
+            } => {
+                *address_flags != 0 || *count_address_flags != 0 || u32::try_from(*stride).is_err()
+            }
+            Self::CopyMemory { .. } | Self::CopyMemoryImage { .. } => true,
+            _ => false,
+        }
+    }
+
     pub fn deep_bytes(&self) -> u64 {
         let heap = match self {
             Self::BeginRenderPass {
