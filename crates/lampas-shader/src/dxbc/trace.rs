@@ -420,6 +420,14 @@ pub(super) fn uav_operand(slot: u32, mask: u8, model: ResourceModel) -> Vec<u32>
     }
 }
 
+pub(super) fn uav_source_operand(slot: u32, model: ResourceModel) -> Vec<u32> {
+    let descriptor = 2 | (1 << 2) | (OPERAND_TYPE_UNORDERED_ACCESS_VIEW << 12);
+    match model {
+        ResourceModel::Legacy => vec![descriptor | (1 << 20), slot],
+        ResourceModel::FiveOne => vec![descriptor | (1 << 21), 0, slot],
+    }
+}
+
 pub(super) fn uav_pointer_operand(slot: u32, model: ResourceModel) -> Vec<u32> {
     match model {
         ResourceModel::Legacy => vec![0x0011_e000, slot],

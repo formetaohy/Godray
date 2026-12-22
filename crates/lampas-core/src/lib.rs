@@ -2,6 +2,7 @@ pub mod api;
 pub mod binary;
 pub mod environment;
 pub mod id;
+pub mod overdraw;
 pub mod stack;
 pub mod version;
 

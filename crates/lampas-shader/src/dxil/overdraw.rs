@@ -10,21 +10,22 @@ pub struct Instrumented {
     pub buffer_bytes: u64,
 }
 
-pub fn instrument(
+pub fn instrument_log(
     ir: &str,
     width: u32,
     height: u32,
     reserved_uav_slots: &UavRanges,
+    capacity: u32,
 ) -> Result<Instrumented> {
-    instrument_with_base(ir, width, height, reserved_uav_slots, 0)
+    instrument_shader(ir, width, height, reserved_uav_slots, capacity)
 }
 
-pub fn instrument_with_base(
+fn instrument_shader(
     ir: &str,
     width: u32,
     height: u32,
     reserved_uav_slots: &UavRanges,
-    base_offset: u32,
+    capacity: u32,
 ) -> Result<Instrumented> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;
@@ -45,23 +46,17 @@ pub fn instrument_with_base(
             "overdraw instrumentation requires a pixel shader".to_owned(),
         ));
     }
-    instrument_module(
-        module,
-        entry,
-        reserved_uav_slots,
-        width,
-        height,
-        base_offset,
-    )
+    instrument_module(module, entry, reserved_uav_slots, width, height, capacity)
 }
 
-pub fn instrument_library(
+pub fn instrument_log_library(
     ir: &str,
     export: &str,
     stage: TraceStage,
     width: u32,
     height: u32,
     reserved_uav_slots: &UavRanges,
+    capacity: u32,
 ) -> Result<Instrumented> {
     if stage != TraceStage::Fragment {
         return Err(Error::DxilUnsupported(
@@ -72,7 +67,7 @@ pub fn instrument_library(
     let start = module_start(&lines)?;
     let module = ModuleText::parse(&lines[start..])?;
     let entry = module.library_entry(export, stage)?;
-    instrument_module(module, entry, reserved_uav_slots, width, height, 0)
+    instrument_module(module, entry, reserved_uav_slots, width, height, capacity)
 }
 
 fn instrument_module(
@@ -81,9 +76,10 @@ fn instrument_module(
     reserved_uav_slots: &UavRanges,
     width: u32,
     height: u32,
-    base_offset: u32,
+    capacity: u32,
 ) -> Result<Instrumented> {
-    let buffer_bytes = crate::overdraw::buffer_bytes(width, height)?;
+    crate::overdraw::buffer_bytes(width, height)?;
+    let buffer_bytes = crate::overdraw::log_buffer_bytes(capacity)?;
     let (major, minor) = module.shader_model();
     let library = module.is_library();
     let entry_node = entry.node;
@@ -91,6 +87,7 @@ fn instrument_module(
     let resource = module.add_trace_uav(entry_node, reserved_uav_slots, library)?;
     module.ensure_stage_flags(entry_node, TraceStage::Fragment)?;
     module.ensure_type("%dx.types.Handle = type { i8* }");
+    module.ensure_type("%dx.types.ResRet.i32 = type { i32, i32, i32, i32, i32 }");
     module.ensure_type("%struct.RWByteAddressBuffer = type { i32 }");
     let binding = major > 6 || (major == 6 && minor >= 6);
     let handle_lines = module.handle_access(&resource, binding, library)?;
@@ -100,6 +97,14 @@ fn instrument_module(
     );
     module.ensure_declaration(
         "declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32)",
+        "nounwind",
+    );
+    module.ensure_declaration(
+        "declare %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32, %dx.types.Handle, i32, i32)",
+        "nounwind readonly",
+    );
+    module.ensure_declaration(
+        "declare void @dx.op.bufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8)",
         "nounwind",
     );
     let position_signature = module.ensure_signature_element(
@@ -169,16 +174,33 @@ fn instrument_module(
     body.push(format!("  %ob.my = urem i32 %ob.uy, {height}"));
     body.push(format!("  %ob.row = mul i32 %ob.my, {width}"));
     body.push("  %ob.index = add i32 %ob.row, %ob.mx".to_owned());
-    body.push("  %ob.offset = mul i32 %ob.index, 4".to_owned());
-    if base_offset == 0 {
+    {
+        let last = capacity.saturating_sub(1);
         body.push(
-            "  %ob.count = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %tr.h, i32 0, i32 %ob.offset, i32 undef, i32 undef, i32 1)"
+            "  %ob.slot = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %tr.h, i32 0, i32 0, i32 undef, i32 undef, i32 1)"
                 .to_owned(),
         );
-    } else {
-        body.push(format!("  %ob.base = add i32 %ob.offset, {base_offset}"));
+        body.push(format!("  %ob.fits = icmp ult i32 %ob.slot, {capacity}"));
+        body.push(format!(
+            "  %ob.selected = select i1 %ob.fits, i32 %ob.slot, i32 {last}"
+        ));
+        body.push("  %ob.record = shl i32 %ob.selected, 3".to_owned());
+        body.push(format!(
+            "  %ob.address = add i32 %ob.record, {}",
+            crate::overdraw::LOG_HEADER_BYTES
+        ));
         body.push(
-            "  %ob.count = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %tr.h, i32 0, i32 %ob.base, i32 undef, i32 undef, i32 1)"
+            "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %ob.address, i32 undef, i32 %ob.index, i32 undef, i32 undef, i32 undef, i8 1)"
+                .to_owned(),
+        );
+        body.push(
+            "  %ob.tagret = call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle %tr.h, i32 4, i32 undef)"
+                .to_owned(),
+        );
+        body.push("  %ob.tagvalue = extractvalue %dx.types.ResRet.i32 %ob.tagret, 0".to_owned());
+        body.push("  %ob.tag = add i32 %ob.address, 4".to_owned());
+        body.push(
+            "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %ob.tag, i32 undef, i32 %ob.tagvalue, i32 undef, i32 undef, i32 undef, i8 1)"
                 .to_owned(),
         );
     }

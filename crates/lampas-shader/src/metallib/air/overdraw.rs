@@ -11,14 +11,17 @@ pub struct Instrumented {
     pub buffer_index: u32,
 }
 
-pub fn instrument_overdraw(
+pub fn instrument_overdraw_log(
     bitcode: &[u8],
     function: &str,
     reserved_buffers: &[u32],
     width: u32,
     height: u32,
+    capacity: u32,
+    tag: u32,
 ) -> Result<Instrumented> {
     crate::overdraw::buffer_bytes(width, height)?;
+    crate::overdraw::log_buffer_bytes(capacity)?;
     let mut module = super::decode(bitcode)?;
     let parsed = interface::parse(&module);
     let entry = parsed
@@ -72,7 +75,16 @@ pub fn instrument_overdraw(
             "Metal pixel shader position input is not a float4 vector",
         ));
     }
-    emit::ensure_common_constants(&mut module, &[i64::from(width), i64::from(height)])?;
+    let constants = [
+        i64::from(width),
+        i64::from(height),
+        i64::from(capacity),
+        i64::from(capacity.saturating_sub(1)),
+        i64::from(tag),
+        (crate::overdraw::LOG_HEADER_BYTES / 4) as i64,
+        (crate::overdraw::LOG_RECORD_BYTES / 4) as i64,
+    ];
+    emit::ensure_common_constants(&mut module, &constants)?;
     let (callee, atomic_ty) = emit::declare_atomic_add(&mut module, &types)?;
     let i32_ptr = module.ensure_type(Type::TypedPointer {
         pointee: types.i32,
@@ -118,17 +130,31 @@ pub fn instrument_overdraw(
     let row = code.binop(BinopKind::Mul, types.i32, my, width_id);
     let index = code.binop(BinopKind::Add, types.i32, row, mx);
     let base = code.cast(11, i32_ptr, buffer_arg);
-    let pointer = code.gep(types.i32, i32_ptr, base, &[index]);
     let one = i32_id(&module, 1)?;
     let zero = i32_id(&module, 0)?;
     let two = i32_id(&module, 2)?;
     let true_i1 = emit::bool_id(&module, true)?;
-    code.call(
+    let capacity_id = i32_id(&module, i64::from(capacity))?;
+    let last_id = i32_id(&module, i64::from(capacity.saturating_sub(1)))?;
+    let tag_id = i32_id(&module, i64::from(tag))?;
+    let header_words = i32_id(&module, (crate::overdraw::LOG_HEADER_BYTES / 4) as i64)?;
+    let record_words = i32_id(&module, (crate::overdraw::LOG_RECORD_BYTES / 4) as i64)?;
+    let counter = code.gep(types.i32, i32_ptr, base, &[zero]);
+    let slot = code.call(
         atomic_ty,
         callee,
-        vec![pointer, one, zero, two, true_i1],
+        vec![counter, one, zero, two, true_i1],
         Some(types.i32),
     );
+    let fits = code.cmp(36, types.i32, slot, capacity_id, types.i1, false);
+    let selected = code.select(fits, slot, last_id, types.i32);
+    let record_offset = code.binop(BinopKind::Mul, types.i32, selected, record_words);
+    let pixel_offset = code.binop(BinopKind::Add, types.i32, record_offset, header_words);
+    let pixel_pointer = code.gep(types.i32, i32_ptr, base, &[pixel_offset]);
+    code.store(index, pixel_pointer);
+    let tag_offset = code.binop(BinopKind::Add, types.i32, pixel_offset, one);
+    let tag_pointer = code.gep(types.i32, i32_ptr, base, &[tag_offset]);
+    code.store(tag_id, tag_pointer);
     let insert_at = module
         .function_body(global_index)
         .ok_or_else(|| metal("Metal function body is missing"))?

@@ -60,7 +60,7 @@ impl Runtime for Backend {
         _width: u32,
         _height: u32,
         _validate: bool,
-    ) -> Result<lampas_model::OverdrawCoverage, Error> {
+    ) -> Result<lampas_model::OverdrawSamples, Error> {
         Err(unavailable(
             "Direct3D 12 overdraw is only available on Windows",
         ))
@@ -71,7 +71,7 @@ impl Runtime for Backend {
         _frame: u32,
         requests: &[super::super::OverdrawRequest],
         _validate: bool,
-    ) -> Vec<Result<lampas_model::OverdrawCoverage, String>> {
+    ) -> Vec<Result<lampas_model::OverdrawSamples, String>> {
         requests
             .iter()
             .map(|_| Err("Direct3D 12 overdraw is only available on Windows".to_owned()))
@@ -83,7 +83,7 @@ impl Runtime for Backend {
         frame: u32,
         requests: &[super::super::OverdrawRequest],
         validate: bool,
-    ) -> Vec<Result<lampas_model::OverdrawCoverage, String>> {
+    ) -> Vec<Result<lampas_model::OverdrawSamples, String>> {
         crate::windows::d3d11::overdraw_batch(capture, frame, requests, validate)
     }
 
@@ -94,7 +94,7 @@ impl Runtime for Backend {
         _width: u32,
         _height: u32,
         _validate: bool,
-    ) -> Result<lampas_model::OverdrawCoverage, Error> {
+    ) -> Result<lampas_model::OverdrawSamples, Error> {
         Err(unavailable(
             "Direct3D 11 overdraw is only available on Windows",
         ))

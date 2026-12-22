@@ -108,7 +108,7 @@ pub fn overdraw(
     width: u32,
     height: u32,
     validate: bool,
-) -> Result<lampas_model::OverdrawCoverage, crate::file::Error> {
+) -> Result<lampas_model::OverdrawSamples, crate::file::Error> {
     backend::Backend::overdraw(capture, frame, event, width, height, validate)
 }
 
@@ -119,7 +119,7 @@ pub fn overdraw_batch(
     frame: u32,
     requests: &[OverdrawRequest],
     validate: bool,
-) -> Vec<Result<lampas_model::OverdrawCoverage, String>> {
+) -> Vec<Result<lampas_model::OverdrawSamples, String>> {
     backend::Backend::overdraw_batch(capture, frame, requests, validate)
 }
 
@@ -130,7 +130,7 @@ pub fn overdraw_d3d11(
     width: u32,
     height: u32,
     validate: bool,
-) -> Result<lampas_model::OverdrawCoverage, crate::file::Error> {
+) -> Result<lampas_model::OverdrawSamples, crate::file::Error> {
     backend::Backend::overdraw_d3d11(capture, frame, event, width, height, validate)
 }
 
@@ -139,7 +139,7 @@ pub fn overdraw_d3d11_batch(
     frame: u32,
     requests: &[OverdrawRequest],
     validate: bool,
-) -> Vec<Result<lampas_model::OverdrawCoverage, String>> {
+) -> Vec<Result<lampas_model::OverdrawSamples, String>> {
     backend::Backend::overdraw_d3d11_batch(capture, frame, requests, validate)
 }
 

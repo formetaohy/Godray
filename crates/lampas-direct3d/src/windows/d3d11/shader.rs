@@ -369,6 +369,187 @@ pub(super) fn create_instrumented_shader(
     }
 }
 
+pub(super) struct ProbeLogBuffer {
+    pub(super) uav: ID3D11UnorderedAccessView,
+    buffer: ID3D11Buffer,
+}
+
+fn create_staging_buffer(device: &ID3D11Device, bytes: u32) -> Result<ID3D11Buffer, Error> {
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: bytes.max(16),
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+        StructureByteStride: 0,
+    };
+    let mut staging: Option<ID3D11Buffer> = None;
+    unsafe {
+        device
+            .CreateBuffer(&desc, None, Some(&mut staging))
+            .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 overdraw log staging buffer creation failed: {error}"
+                ))
+            })?;
+    }
+    staging.ok_or_else(|| windows_error("Direct3D 11 created no overdraw log staging buffer"))
+}
+
+fn read_buffer_region(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    buffer: &ID3D11Buffer,
+    bytes: u32,
+) -> Result<Vec<u8>, Error> {
+    let staging = create_staging_buffer(device, bytes)?;
+    let copy = D3D11_BOX {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: bytes,
+        bottom: 1,
+        back: 1,
+    };
+    unsafe {
+        context.CopySubresourceRegion(&staging, 0, 0, 0, 0, buffer, 0, Some(&copy));
+    }
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    unsafe {
+        context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(|error| {
+                windows_error(format!("Direct3D 11 overdraw log Map failed: {error}"))
+            })?;
+    }
+    let outcome = if mapped.pData.is_null() {
+        Err(windows_error(
+            "Direct3D 11 overdraw log Map returned a null pointer",
+        ))
+    } else {
+        Ok(
+            unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), bytes as usize) }
+                .to_vec(),
+        )
+    };
+    unsafe { context.Unmap(&staging, 0) };
+    outcome
+}
+
+pub(super) fn create_log_probe_buffer(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    total_bytes: u64,
+) -> Result<ProbeLogBuffer, Error> {
+    let total_bytes = u32::try_from(total_bytes)
+        .map_err(|_| windows_error("Direct3D 11 overdraw log buffer exceeds 4 GiB"))?;
+    if total_bytes < 8 || !total_bytes.is_multiple_of(4) {
+        return Err(windows_error(
+            "Direct3D 11 overdraw log buffer size must be a non-zero multiple of four bytes",
+        ));
+    }
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: total_bytes,
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS.0 as u32,
+        StructureByteStride: 0,
+    };
+    let mut buffer: Option<ID3D11Buffer> = None;
+    unsafe {
+        device
+            .CreateBuffer(&desc, None, Some(&mut buffer))
+            .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 overdraw log buffer creation failed: {error}"
+                ))
+            })?;
+    }
+    let buffer =
+        buffer.ok_or_else(|| windows_error("Direct3D 11 created no overdraw log buffer"))?;
+    let header = [0u8; 8];
+    let initial = D3D11_SUBRESOURCE_DATA {
+        pSysMem: header.as_ptr().cast(),
+        SysMemPitch: 0,
+        SysMemSlicePitch: 0,
+    };
+    let source_desc = D3D11_BUFFER_DESC {
+        ByteWidth: 8,
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: 0,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+        StructureByteStride: 0,
+    };
+    let mut source: Option<ID3D11Buffer> = None;
+    unsafe {
+        device
+            .CreateBuffer(&source_desc, Some(&initial), Some(&mut source))
+            .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 overdraw log header buffer creation failed: {error}"
+                ))
+            })?;
+    }
+    let source =
+        source.ok_or_else(|| windows_error("Direct3D 11 created no overdraw log header buffer"))?;
+    let copy = D3D11_BOX {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: 8,
+        bottom: 1,
+        back: 1,
+    };
+    unsafe {
+        context.CopySubresourceRegion(&buffer, 0, 0, 0, 0, &source, 0, Some(&copy));
+    }
+    let mut view_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
+        ..Default::default()
+    };
+    view_desc.Anonymous.Buffer.FirstElement = 0;
+    view_desc.Anonymous.Buffer.NumElements = total_bytes / 4;
+    view_desc.Anonymous.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW.0 as u32;
+    let mut uav: Option<ID3D11UnorderedAccessView> = None;
+    unsafe {
+        device
+            .CreateUnorderedAccessView(&buffer, Some(&view_desc), Some(&mut uav))
+            .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 overdraw log UAV creation failed: {error}"
+                ))
+            })?;
+    }
+    let uav = uav.ok_or_else(|| windows_error("Direct3D 11 created no overdraw log UAV"))?;
+    Ok(ProbeLogBuffer { uav, buffer })
+}
+
+pub(super) fn read_log_probe_buffer(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    probe: &ProbeLogBuffer,
+    capacity: u32,
+) -> Result<Vec<u8>, Error> {
+    let header_bytes = lampas_shader::overdraw::LOG_HEADER_BYTES as u32;
+    let header = read_buffer_region(device, context, &probe.buffer, header_bytes)?;
+    let count = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    if count == 0 || count > capacity {
+        return Ok(header);
+    }
+    let length = u64::from(header_bytes)
+        .checked_add(
+            u64::from(count)
+                .checked_mul(lampas_shader::overdraw::LOG_RECORD_BYTES)
+                .ok_or_else(|| windows_error("Direct3D 11 overdraw log length overflows"))?,
+        )
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| windows_error("Direct3D 11 overdraw log length exceeds 4 GiB"))?;
+    read_buffer_region(device, context, &probe.buffer, length)
+}
+
 pub(super) fn create_probe_buffer(
     device: &ID3D11Device,
     initial: &[u8],

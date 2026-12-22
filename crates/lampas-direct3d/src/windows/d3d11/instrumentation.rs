@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use lampas_core::ObjectId;
-use lampas_model::OverdrawCoverage;
 use lampas_model::direct3d11 as md;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_QUERY_DATA_PIPELINE_STATISTICS, D3D11_QUERY_PIPELINE_STATISTICS, ID3D11Device,
@@ -17,8 +16,8 @@ use super::replay::{
     Scene, SceneOverdrawBatch, SceneOverdrawBatchProbe, SceneProbe, SceneStatistics, windows_error,
 };
 use super::shader::{
-    create_instrumented_shader, create_probe_buffer, read_probe_buffer, resolve_stage_shader,
-    scan_bound_shader, trace_stage,
+    create_instrumented_shader, create_log_probe_buffer, create_probe_buffer,
+    read_log_probe_buffer, read_probe_buffer, resolve_stage_shader, scan_bound_shader, trace_stage,
 };
 
 fn instrumentation_kind(command: &md::Command) -> Option<&'static str> {
@@ -118,68 +117,16 @@ pub fn overdraw(
     width: u32,
     height: u32,
     validate: bool,
-) -> Result<OverdrawCoverage, Error> {
-    let frame_entry = capture.check_replayable(frame)?;
-    let (shader_id, shader) = resolve_stage_shader(
-        capture,
-        frame,
+) -> Result<lampas_model::OverdrawSamples, Error> {
+    let request = OverdrawRequest {
         event,
-        md::ShaderStage::Pixel,
-        "Direct3D 11 overdraw",
-    )?;
-    let instrumented =
-        lampas_shader::dxbc::overdraw::instrument(&shader.bytecode, width, height, 0).map_err(
-            |error| windows_error(format!("Direct3D 11 overdraw instrumentation: {error}")),
-        )?;
-    let buffer_bytes = usize::try_from(instrumented.buffer_bytes)
-        .map_err(|_| windows_error("Direct3D 11 overdraw buffer size exceeds this host"))?;
-    let mut scene = Scene::new(capture, validate)?;
-    scene.apply_initial_tile_mappings(capture, frame)?;
-    scene.upload_start(capture, frame)?;
-    let linkage = match shader.class_linkage {
-        Some(id) => Some(scene.class_linkage(id)?),
-        None => None,
+        width,
+        height,
     };
-    let alternate = create_instrumented_shader(
-        &scene.device,
-        shader,
-        &instrumented.bytecode,
-        linkage.as_ref(),
-    )?;
-    let initial = vec![0u8; buffer_bytes];
-    let buffer = create_probe_buffer(&scene.device, &initial)?;
-    scene.probe = Some(SceneProbe {
-        stage: md::ShaderStage::Pixel,
-        shader: shader_id,
-        alternate: alternate.raw(),
-        uav: buffer.uav.clone(),
-        slot: instrumented.uav_slot,
-        event: event as usize,
-    });
-    let context = scene.context.clone();
-    scene.execute_commands(
-        capture,
-        &context,
-        &frame_entry.commands,
-        None,
-        Some(event as usize),
-        None,
-    )?;
-    flush_context(&context);
-    let bytes = read_probe_buffer(&context, &buffer)?;
-    drop(alternate);
-    if let Some(report) = scene.validation()
-        && report.errors > 0
-    {
-        return Err(windows_error(format!(
-            "Direct3D 11 overdraw raised {} validation error(s): {}",
-            report.errors,
-            report.messages.join("\n")
-        )));
-    }
-    let counts = lampas_shader::overdraw::decode(width, height, &bytes)
-        .map_err(|error| windows_error(format!("Direct3D 11 overdraw decoding: {error}")))?;
-    Ok(OverdrawCoverage::new(width, height, counts))
+    overdraw_batch(capture, frame, &[request], validate)
+        .pop()
+        .unwrap_or_else(|| Err("Direct3D 11 overdraw produced no result".to_owned()))
+        .map_err(|message| windows_error(format!("Direct3D 11 overdraw: {message}")))
 }
 
 struct OverdrawCandidate {
@@ -188,7 +135,6 @@ struct OverdrawCandidate {
     width: u32,
     height: u32,
     shader: ObjectId,
-    size: u64,
 }
 
 struct OverdrawBatchProbe {
@@ -196,9 +142,8 @@ struct OverdrawBatchProbe {
     event: u32,
     width: u32,
     height: u32,
+    tag: u32,
     shader: ObjectId,
-    offset: u64,
-    size: u64,
     bytecode: Vec<u8>,
     slot: u32,
 }
@@ -208,8 +153,8 @@ pub fn overdraw_batch(
     frame: u32,
     requests: &[OverdrawRequest],
     validate: bool,
-) -> Vec<Result<OverdrawCoverage, String>> {
-    let mut results: Vec<Option<Result<OverdrawCoverage, String>>> =
+) -> Vec<Result<lampas_model::OverdrawSamples, String>> {
+    let mut results: Vec<Option<Result<lampas_model::OverdrawSamples, String>>> =
         requests.iter().map(|_| None).collect();
     let frame_entry = match capture.check_replayable(frame) {
         Ok(frame_entry) => frame_entry,
@@ -286,20 +231,16 @@ pub fn overdraw_batch(
             )));
             continue;
         }
-        let size = match lampas_shader::overdraw::buffer_bytes(request.width, request.height) {
-            Ok(size) => size,
-            Err(error) => {
-                results[request_index] = Some(Err(format!("Direct3D 11 overdraw buffer: {error}")));
-                continue;
-            }
-        };
+        if let Err(error) = lampas_shader::overdraw::buffer_bytes(request.width, request.height) {
+            results[request_index] = Some(Err(format!("Direct3D 11 overdraw buffer: {error}")));
+            continue;
+        }
         candidates.push(OverdrawCandidate {
             index: request_index,
             event: request.event,
             width: request.width,
             height: request.height,
             shader: shader_id,
-            size,
         });
     }
     if candidates.is_empty() {
@@ -310,27 +251,15 @@ pub fn overdraw_batch(
             })
             .collect();
     }
-    let sizes: Vec<u64> = candidates.iter().map(|candidate| candidate.size).collect();
-    let batches = match lampas_model::plan_overdraw_batches(&sizes) {
-        Ok(batches) => batches,
-        Err(message) => {
-            for candidate in &candidates {
-                results[candidate.index] = Some(Err(message.clone()));
-            }
-            return results
-                .into_iter()
-                .map(|result| {
-                    result.unwrap_or_else(|| {
-                        Err("Direct3D 11 overdraw produced no result".to_owned())
-                    })
-                })
-                .collect();
-        }
-    };
-    for batch in batches {
-        let mut probes = Vec::new();
-        for placement in &batch.slots {
-            let candidate = &candidates[placement.index];
+    let capacity = lampas_shader::overdraw::log_capacity();
+    let dimensions: Vec<(u32, u32)> = candidates
+        .iter()
+        .map(|candidate| (candidate.width, candidate.height))
+        .collect();
+    for chunk in lampas_model::plan_overdraw_log_batches(&dimensions) {
+        let mut probes = Vec::with_capacity(chunk.len());
+        for (tag, &candidate_index) in chunk.iter().enumerate() {
+            let candidate = &candidates[candidate_index];
             let Some(shader) = capture.shaders.get(&candidate.shader) else {
                 results[candidate.index] = Some(Err(format!(
                     "Direct3D 11 shader {} is missing",
@@ -338,22 +267,22 @@ pub fn overdraw_batch(
                 )));
                 continue;
             };
-            let base_offset = match u32::try_from(placement.offset) {
-                Ok(offset) => offset,
+            let tag = match u32::try_from(tag) {
+                Ok(tag) => tag,
                 Err(_) => {
                     results[candidate.index] = Some(Err(
-                        "Direct3D 11 overdraw batch offset exceeds the shader address range"
-                            .to_owned(),
+                        "Direct3D 11 overdraw event tag exceeds 32 bits".to_owned(),
                     ));
                     continue;
                 }
             };
-            let instrumented = match lampas_shader::dxbc::overdraw::instrument_with_base(
+            let instrumented = match lampas_shader::dxbc::overdraw::instrument_log(
                 &shader.bytecode,
                 candidate.width,
                 candidate.height,
                 0,
-                base_offset,
+                capacity,
+                tag,
             ) {
                 Ok(instrumented) => instrumented,
                 Err(error) => {
@@ -368,9 +297,8 @@ pub fn overdraw_batch(
                 event: candidate.event,
                 width: candidate.width,
                 height: candidate.height,
+                tag,
                 shader: candidate.shader,
-                offset: placement.offset,
-                size: placement.size,
                 bytecode: instrumented.bytecode,
                 slot: instrumented.uav_slot,
             });
@@ -378,14 +306,7 @@ pub fn overdraw_batch(
         if probes.is_empty() {
             continue;
         }
-        match run_overdraw_batch(
-            capture,
-            frame,
-            &frame_entry.commands,
-            batch.total_bytes,
-            &probes,
-            validate,
-        ) {
+        match run_overdraw_batch(capture, frame, &frame_entry.commands, &probes, validate) {
             Ok(outcomes) => {
                 for (probe, outcome) in probes.iter().zip(outcomes) {
                     results[probe.index] = Some(outcome);
@@ -411,16 +332,16 @@ fn run_overdraw_batch(
     capture: &crate::d3d11::Capture,
     frame: u32,
     commands: &[md::Command],
-    total_bytes: u64,
     probes: &[OverdrawBatchProbe],
     validate: bool,
-) -> Result<Vec<Result<OverdrawCoverage, String>>, Error> {
+) -> Result<Vec<Result<lampas_model::OverdrawSamples, String>>, Error> {
+    let capacity = lampas_shader::overdraw::log_capacity();
+    let buffer_bytes = lampas_shader::overdraw::log_buffer_bytes(capacity)
+        .map_err(|error| windows_error(format!("Direct3D 11 overdraw log buffer: {error}")))?;
     let mut scene = Scene::new(capture, validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
-    let total_bytes = usize::try_from(total_bytes)
-        .map_err(|_| windows_error("Direct3D 11 overdraw batch buffer exceeds this host"))?;
-    let buffer = create_probe_buffer(&scene.device, &vec![0u8; total_bytes])?;
+    let buffer = create_log_probe_buffer(&scene.device, &scene.context, buffer_bytes)?;
     let mut alternates = Vec::with_capacity(probes.len());
     let mut pending = BTreeMap::new();
     for probe in probes {
@@ -460,7 +381,7 @@ fn run_overdraw_batch(
     let context = scene.context.clone();
     scene.execute_commands(capture, &context, commands, None, Some(max_event), None)?;
     flush_context(&context);
-    let bytes = read_probe_buffer(&context, &buffer)?;
+    let bytes = read_log_probe_buffer(&scene.device, &context, &buffer, capacity)?;
     drop(alternates);
     if let Some(report) = scene.validation()
         && report.errors > 0
@@ -471,24 +392,21 @@ fn run_overdraw_batch(
             report.messages.join("\n")
         )));
     }
-    let mut outcomes = Vec::with_capacity(probes.len());
-    for probe in probes {
-        let start = usize::try_from(probe.offset)
-            .map_err(|_| windows_error("Direct3D 11 overdraw offset exceeds this host"))?;
-        let size = usize::try_from(probe.size)
-            .map_err(|_| windows_error("Direct3D 11 overdraw size exceeds this host"))?;
-        let end = start
-            .checked_add(size)
-            .ok_or_else(|| windows_error("Direct3D 11 overdraw slot range overflows"))?;
-        let slice = bytes
-            .get(start..end)
-            .ok_or_else(|| windows_error("Direct3D 11 overdraw slot lies outside its buffer"))?;
-        let decoded = lampas_shader::overdraw::decode(probe.width, probe.height, slice)
-            .map(|counts| OverdrawCoverage::new(probe.width, probe.height, counts))
-            .map_err(|error| format!("Direct3D 11 overdraw decoding: {error}"));
-        outcomes.push(decoded);
+    let events: Vec<lampas_model::OverdrawLogEvent> = probes
+        .iter()
+        .map(|probe| lampas_model::OverdrawLogEvent {
+            tag: probe.tag,
+            width: probe.width,
+            height: probe.height,
+        })
+        .collect();
+    match lampas_model::decode_overdraw_log(&bytes, capacity, &events) {
+        Ok(decoded) => Ok(decoded.into_iter().map(Ok).collect()),
+        Err(error) => Ok(probes
+            .iter()
+            .map(|_| Err(format!("Direct3D 11 overdraw decoding: {error}")))
+            .collect()),
     }
-    Ok(outcomes)
 }
 
 pub fn shader_instrumentation(

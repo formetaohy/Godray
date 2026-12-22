@@ -335,6 +335,17 @@ fn run() -> Result<(), String> {
                 context.DrawInstanced(3, 1, 0, draw.instance);
             }
         }
+        let bulk_draws = match std::env::var("LAMPAS_PROBE_BULK_DRAWS") {
+            Ok(value) => value
+                .parse::<u32>()
+                .map_err(|_| format!("bulk draw count {value:?} is not a number"))?,
+            Err(_) => 0,
+        };
+        for _ in 0..bulk_draws {
+            unsafe {
+                context.DrawInstanced(3, 1, 0, 0);
+            }
+        }
         let present = unsafe { swapchain.Present(1, DXGI_PRESENT(0)) };
         if present.is_err() {
             return Err(format!("present: {present:?}"));

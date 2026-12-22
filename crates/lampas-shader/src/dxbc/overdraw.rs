@@ -3,15 +3,21 @@ use std::collections::BTreeSet;
 use crate::error::{Error, Result};
 
 use super::trace::{
-    Container, SignatureInput, append_signature_inputs, dest_temp, emit, immediate, input_register,
-    is_declaration, parse_instructions, src_temp_component, uav_declaration, uav_pointer_operand,
-    used_uav_slots,
+    Container, ResourceModel, SignatureInput, append_signature_inputs, dest_temp, emit,
+    emit_store_raw, immediate, input_register, is_declaration, parse_instructions,
+    src_temp_component, uav_declaration, uav_pointer_operand, uav_source_operand, used_uav_slots,
 };
 
 const OP_UMIN: u16 = 84;
 const OP_IMAD: u16 = 35;
 const OP_FTOU: u16 = 28;
-const OP_ATOMIC_IADD: u16 = 173;
+const OP_IMM_ATOMIC_IADD: u16 = 180;
+const OP_UGE: u16 = 80;
+const OP_ISHL: u16 = 41;
+const OP_IADD: u16 = 30;
+const OP_IF: u16 = 31;
+const OP_LD_RAW: u16 = 165;
+const OP_ENDIF: u16 = 21;
 const OP_DCL_TEMPS: u16 = 104;
 const OP_DCL_INPUT: u16 = 95;
 const OP_DCL_INPUT_PS_SIV: u16 = 100;
@@ -26,6 +32,12 @@ pub struct Instrumented {
     pub bytecode: Vec<u8>,
     pub uav_slot: u32,
     pub buffer_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+enum TagSource {
+    Immediate(u32),
+    Header,
 }
 
 fn position_input(
@@ -53,28 +65,106 @@ fn position_input(
     Ok(register)
 }
 
-pub fn instrument(
-    code: &[u8],
+fn emit_coordinates(
+    out: &mut Vec<u32>,
+    register: u32,
     width: u32,
     height: u32,
-    reserved_uav_slots: u32,
-) -> Result<Instrumented> {
-    instrument_with_base(code, width, height, reserved_uav_slots, 0)
+    x: u32,
+    y: u32,
+    index: u32,
+) {
+    let coordinate = |component: u32| -> u8 { (component as u8) * 0x55 };
+    emit(
+        out,
+        OP_FTOU,
+        0,
+        &[dest_temp(x, 1), input_register(register, coordinate(0))],
+    );
+    emit(
+        out,
+        OP_FTOU,
+        0,
+        &[dest_temp(y, 1), input_register(register, coordinate(1))],
+    );
+    emit(
+        out,
+        OP_UMIN,
+        0,
+        &[
+            dest_temp(x, 1),
+            src_temp_component(x, 0),
+            immediate(width - 1),
+        ],
+    );
+    emit(
+        out,
+        OP_UMIN,
+        0,
+        &[
+            dest_temp(y, 1),
+            src_temp_component(y, 0),
+            immediate(height - 1),
+        ],
+    );
+    emit(
+        out,
+        OP_IMAD,
+        0,
+        &[
+            dest_temp(index, 1),
+            src_temp_component(y, 0),
+            immediate(width),
+            src_temp_component(x, 0),
+        ],
+    );
 }
 
-pub fn instrument_with_base(
+pub fn instrument_log(
     code: &[u8],
     width: u32,
     height: u32,
     reserved_uav_slots: u32,
-    base_offset: u32,
+    capacity: u32,
+    tag: u32,
 ) -> Result<Instrumented> {
-    if !base_offset.is_multiple_of(4) {
-        return Err(Error::DxbcUnsupported(
-            "overdraw buffer base offset must be four-byte aligned".to_owned(),
-        ));
-    }
-    let buffer_bytes = crate::overdraw::buffer_bytes(width, height)?;
+    instrument_log_source(
+        code,
+        width,
+        height,
+        reserved_uav_slots,
+        capacity,
+        TagSource::Immediate(tag),
+    )
+}
+
+pub fn instrument_log_dynamic(
+    code: &[u8],
+    width: u32,
+    height: u32,
+    reserved_uav_slots: u32,
+    capacity: u32,
+) -> Result<Instrumented> {
+    instrument_log_source(
+        code,
+        width,
+        height,
+        reserved_uav_slots,
+        capacity,
+        TagSource::Header,
+    )
+}
+
+fn instrument_log_source(
+    code: &[u8],
+    width: u32,
+    height: u32,
+    reserved_uav_slots: u32,
+    capacity: u32,
+    tag: TagSource,
+) -> Result<Instrumented> {
+    crate::overdraw::buffer_bytes(width, height)?;
+    let buffer_bytes = crate::overdraw::log_buffer_bytes(capacity)?;
     let mut container = Container::parse(code)?;
     let chunk_index = container
         .chunks
@@ -101,6 +191,11 @@ pub fn instrument_with_base(
         ));
     }
     let model = super::trace::upgrade_to_shader_model_5(&mut tokens)?;
+    if matches!(tag, TagSource::Header) && model == ResourceModel::Legacy {
+        return Err(Error::DxbcUnsupported(
+            "dynamic overdraw tags require shader model 5.1".to_owned(),
+        ));
+    }
     container.chunks[chunk_index].0 = *b"SHEX";
     let instructions = parse_instructions(&tokens)?;
     let first_exec = instructions
@@ -160,73 +255,89 @@ pub fn instrument_with_base(
     let x = base_temp;
     let y = base_temp + 1;
     let index = base_temp + 2;
-    let offset = base_temp + 3;
-    let coordinate = |component: u32| -> u8 { (component as u8) * 0x55 };
     let mut prologue = Vec::new();
+    emit_coordinates(&mut prologue, register, width, height, x, y, index);
+    let slot = base_temp + 3;
+    let condition = base_temp + 4;
+    let address = base_temp + 5;
     emit(
         &mut prologue,
-        OP_FTOU,
-        0,
-        &[dest_temp(x, 1), input_register(register, coordinate(0))],
-    );
-    emit(
-        &mut prologue,
-        OP_FTOU,
-        0,
-        &[dest_temp(y, 1), input_register(register, coordinate(1))],
-    );
-    emit(
-        &mut prologue,
-        OP_UMIN,
+        OP_IMM_ATOMIC_IADD,
         0,
         &[
-            dest_temp(x, 1),
-            src_temp_component(x, 0),
-            immediate(width - 1),
-        ],
-    );
-    emit(
-        &mut prologue,
-        OP_UMIN,
-        0,
-        &[
-            dest_temp(y, 1),
-            src_temp_component(y, 0),
-            immediate(height - 1),
-        ],
-    );
-    emit(
-        &mut prologue,
-        OP_IMAD,
-        0,
-        &[
-            dest_temp(index, 1),
-            src_temp_component(y, 0),
-            immediate(width),
-            src_temp_component(x, 0),
-        ],
-    );
-    emit(
-        &mut prologue,
-        OP_IMAD,
-        0,
-        &[
-            dest_temp(offset, 1),
-            src_temp_component(index, 0),
-            immediate(4),
-            immediate(base_offset),
-        ],
-    );
-    emit(
-        &mut prologue,
-        OP_ATOMIC_IADD,
-        0,
-        &[
+            dest_temp(slot, 1),
             uav_pointer_operand(uav_slot, model),
-            src_temp_component(offset, 0),
+            immediate(0),
             immediate(1),
         ],
     );
+    emit(
+        &mut prologue,
+        OP_UGE,
+        0,
+        &[
+            dest_temp(condition, 1),
+            src_temp_component(slot, 0),
+            immediate(capacity),
+        ],
+    );
+    emit(&mut prologue, OP_IF, 0, &[src_temp_component(condition, 0)]);
+    emit(
+        &mut prologue,
+        OP_ISHL,
+        0,
+        &[
+            dest_temp(address, 1),
+            src_temp_component(slot, 0),
+            immediate(3),
+        ],
+    );
+    emit(
+        &mut prologue,
+        OP_IADD,
+        0,
+        &[
+            dest_temp(address, 1),
+            src_temp_component(address, 0),
+            immediate(crate::overdraw::LOG_HEADER_BYTES as u32),
+        ],
+    );
+    emit_store_raw(
+        &mut prologue,
+        uav_slot,
+        address,
+        src_temp_component(index, 0),
+        model,
+    );
+    emit(
+        &mut prologue,
+        OP_IADD,
+        0,
+        &[
+            dest_temp(address, 1),
+            src_temp_component(address, 0),
+            immediate(4),
+        ],
+    );
+    let tag_source = match tag {
+        TagSource::Immediate(tag) => immediate(tag),
+        TagSource::Header => {
+            let tag_temp = base_temp + 6;
+            emit(
+                &mut prologue,
+                OP_LD_RAW,
+                0,
+                &[
+                    dest_temp(tag_temp, 1),
+                    immediate(4),
+                    uav_source_operand(uav_slot, model),
+                ],
+            );
+            src_temp_component(tag_temp, 0)
+        }
+    };
+    emit_store_raw(&mut prologue, uav_slot, address, tag_source, model);
+    emit(&mut prologue, OP_ENDIF, 0, &[]);
     let mut output = Vec::with_capacity(tokens.len() + prologue.len() + new_decls.len());
     output.push(tokens[0]);
     output.push(0);

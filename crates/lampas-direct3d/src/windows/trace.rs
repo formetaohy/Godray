@@ -738,9 +738,10 @@ enum PlanMode {
     Access {
         capacity: u32,
     },
-    Overdraw {
+    OverdrawLog {
         width: u32,
         height: u32,
+        capacity: u32,
     },
 }
 
@@ -751,14 +752,14 @@ impl PlanMode {
             Self::Counts => "shader instrumentation",
             Self::Messages { .. } => "shader messages",
             Self::Access { .. } => "dynamic access trace",
-            Self::Overdraw { .. } => "overdraw",
+            Self::OverdrawLog { .. } => "overdraw",
         }
     }
 
     fn parameters(self) -> (Option<TraceScope>, u32) {
         match self {
             Self::Trace { scope, capacity } => (Some(scope), capacity),
-            Self::Counts | Self::Overdraw { .. } => (None, 0),
+            Self::Counts | Self::OverdrawLog { .. } => (None, 0),
             Self::Messages { capacity, .. } | Self::Access { capacity } => (None, capacity),
         }
     }
@@ -769,7 +770,7 @@ impl PlanMode {
             Self::Counts => "Direct3D 12 shader instrumentation",
             Self::Messages { .. } => "Direct3D 12 shader messages instrumentation",
             Self::Access { .. } => "Direct3D 12 dynamic access instrumentation",
-            Self::Overdraw { .. } => "Direct3D 12 overdraw instrumentation",
+            Self::OverdrawLog { .. } => "Direct3D 12 overdraw instrumentation",
         }
     }
 }
@@ -1514,14 +1515,19 @@ fn prepare_state_object_data(
                 },
             )
         }
-        PlanMode::Overdraw { width, height } => {
-            let instrumented = lampas_shader::dxil::overdraw::instrument_library(
+        PlanMode::OverdrawLog {
+            width,
+            height,
+            capacity,
+        } => {
+            let instrumented = lampas_shader::dxil::overdraw::instrument_log_library(
                 &ir,
                 &context.candidate.original_name,
                 stage,
                 width,
                 height,
                 &context.occupied_uav_slots,
+                capacity,
             )
             .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
             (
@@ -1887,18 +1893,21 @@ fn instrument_pipeline_shader(
                     zero_initialized: true,
                 })
             }
-            PlanMode::Overdraw { width, height } => {
+            PlanMode::OverdrawLog {
+                width,
+                height,
+                capacity,
+            } => {
                 if stage != TraceStage::Fragment {
                     return Err(windows_error(format!(
                         "{}: overdraw requires a pixel shader",
                         mode.error_prefix()
                     )));
                 }
-                let instrumented =
-                    lampas_shader::dxil::overdraw::instrument(&ir, width, height, occupied)
-                        .map_err(|error| {
-                            windows_error(format!("{}: {error}", mode.error_prefix()))
-                        })?;
+                let instrumented = lampas_shader::dxil::overdraw::instrument_log(
+                    &ir, width, height, occupied, capacity,
+                )
+                .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
                 let assembled =
                     super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
                 Ok(TracedShader {
@@ -2031,18 +2040,21 @@ fn instrument_pipeline_shader(
                     zero_initialized: true,
                 })
             }
-            PlanMode::Overdraw { width, height } => {
+            PlanMode::OverdrawLog {
+                width,
+                height,
+                capacity,
+            } => {
                 if stage != TraceStage::Fragment {
                     return Err(windows_error(format!(
                         "{}: overdraw requires a pixel shader",
                         mode.error_prefix()
                     )));
                 }
-                let instrumented =
-                    lampas_shader::dxbc::overdraw::instrument(bytecode, width, height, occupied)
-                        .map_err(|error| {
-                            windows_error(format!("{}: {error}", mode.error_prefix()))
-                        })?;
+                let instrumented = lampas_shader::dxbc::overdraw::instrument_log_dynamic(
+                    bytecode, width, height, occupied, capacity,
+                )
+                .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
                 Ok(TracedShader {
                     bytecode: instrumented.bytecode,
                     points: Vec::new(),
@@ -2100,13 +2112,18 @@ pub(super) fn plan_overdraw(
     height: u32,
 ) -> Result<TracePlan, Error> {
     validate_overdraw_buffer(width, height)?;
+    let capacity = lampas_shader::overdraw::log_capacity();
     plan_instrumented(
         capture,
         frame,
         event,
         TraceStage::Fragment,
         None,
-        PlanMode::Overdraw { width, height },
+        PlanMode::OverdrawLog {
+            width,
+            height,
+            capacity,
+        },
     )
 }
 
@@ -2127,7 +2144,7 @@ pub(super) fn plan_overdraw_many(
         requests.iter().map(|_| None).collect();
     let mut cursor = 0usize;
     while cursor < indexed.len() && indexed[cursor].1 == 0 {
-        let (original, _, _, _) = indexed[cursor];
+        let (original, ..) = indexed[cursor];
         results[original] = Some(Err(windows_error(
             "Direct3D 12 overdraw event ids start at 1",
         )));
@@ -2137,7 +2154,7 @@ pub(super) fn plan_overdraw_many(
     let mut state_object = None;
     let mut program = None;
     let mut graphics_root = None;
-    let mut cache: BTreeMap<(ObjectId, ObjectId, u32, u32), TracePlan> = BTreeMap::new();
+    let mut cache: BTreeMap<OverdrawPlanKey, TracePlan> = BTreeMap::new();
     for (index, command) in commands.iter().enumerate() {
         let event = u32::try_from(index + 1).unwrap_or(u32::MAX);
         while cursor < indexed.len() && indexed[cursor].1 == event {
@@ -2190,7 +2207,7 @@ pub(super) fn plan_overdraw_many(
         }
     }
     while cursor < indexed.len() {
-        let (original, event, _, _) = indexed[cursor];
+        let (original, event, ..) = indexed[cursor];
         results[original] = Some(if event == 0 {
             Err(windows_error("Direct3D 12 overdraw event ids start at 1"))
         } else {
@@ -2212,6 +2229,22 @@ pub(super) fn plan_overdraw_many(
         .collect())
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum OverdrawPlanKey {
+    Pipeline {
+        pipeline: ObjectId,
+        root_signature: ObjectId,
+        width: u32,
+        height: u32,
+    },
+    Program {
+        state_object: ObjectId,
+        program_name: String,
+        width: u32,
+        height: u32,
+    },
+}
+
 fn plan_overdraw_bound(
     capture: &crate::file::Capture,
     frame: u32,
@@ -2222,19 +2255,45 @@ fn plan_overdraw_bound(
     state_object: Option<ObjectId>,
     program: Option<md::ProgramIdentifier>,
     graphics_root: Option<ObjectId>,
-    cache: &mut BTreeMap<(ObjectId, ObjectId, u32, u32), TracePlan>,
+    cache: &mut BTreeMap<OverdrawPlanKey, TracePlan>,
 ) -> Result<TracePlan, Error> {
     validate_overdraw_buffer(width, height)?;
     if event == 0 {
         return Err(windows_error("Direct3D 12 overdraw event ids start at 1"));
     }
-    if program.is_some() || state_object.is_some() {
+    if let Some(identifier) = program {
+        if let Ok((owner, program_name, _)) = find_captured_program(capture, &identifier)
+            && state_object.is_none_or(|bound| bound == owner)
+        {
+            let key = OverdrawPlanKey::Program {
+                state_object: owner,
+                program_name,
+                width,
+                height,
+            };
+            if let Some(template) = cache.get(&key) {
+                let mut plan = template.clone();
+                plan.event = event;
+                return Ok(plan);
+            }
+            let plan = plan_overdraw(capture, frame, event, width, height)?;
+            cache.insert(key, plan.clone());
+            return Ok(plan);
+        }
+        return plan_overdraw(capture, frame, event, width, height);
+    }
+    if state_object.is_some() {
         return plan_overdraw(capture, frame, event, width, height);
     }
     let (Some(pipeline), Some(root_signature)) = (pipeline, graphics_root) else {
         return plan_overdraw(capture, frame, event, width, height);
     };
-    let key = (pipeline, root_signature, width, height);
+    let key = OverdrawPlanKey::Pipeline {
+        pipeline,
+        root_signature,
+        width,
+        height,
+    };
     if let Some(template) = cache.get(&key) {
         let mut plan = template.clone();
         plan.event = event;
@@ -2256,11 +2315,16 @@ fn plan_overdraw_bound(
     let root_blob = root_signature::resolve_root_signature_blob(root).map_err(windows_error)?;
     let (root_parameter, occupied) = inspect_root_signature(&root_blob)?;
     let lines = crate::debug::shader_lines(&capture.path, &capture.debug_files, &bytecode);
+    let capacity = lampas_shader::overdraw::log_capacity();
     let instrumented = instrument_pipeline_shader(
         TraceStage::Fragment,
         &bytecode,
         &occupied,
-        PlanMode::Overdraw { width, height },
+        PlanMode::OverdrawLog {
+            width,
+            height,
+            capacity,
+        },
         lines.as_ref(),
     )?;
     let plan = TracePlan {

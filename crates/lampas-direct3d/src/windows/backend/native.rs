@@ -54,7 +54,7 @@ impl Runtime for Backend {
         width: u32,
         height: u32,
         validate: bool,
-    ) -> Result<lampas_model::OverdrawCoverage, Error> {
+    ) -> Result<lampas_model::OverdrawSamples, Error> {
         crate::windows::replay::shader_overdraw(capture, frame, event, width, height, validate)
     }
 
@@ -63,7 +63,7 @@ impl Runtime for Backend {
         frame: u32,
         requests: &[super::super::OverdrawRequest],
         validate: bool,
-    ) -> Vec<Result<lampas_model::OverdrawCoverage, String>> {
+    ) -> Vec<Result<lampas_model::OverdrawSamples, String>> {
         crate::windows::replay::shader_overdraw_batch(capture, frame, requests, validate)
     }
 
@@ -74,7 +74,7 @@ impl Runtime for Backend {
         width: u32,
         height: u32,
         validate: bool,
-    ) -> Result<lampas_model::OverdrawCoverage, Error> {
+    ) -> Result<lampas_model::OverdrawSamples, Error> {
         crate::windows::d3d11::overdraw(capture, frame, event, width, height, validate)
     }
 
@@ -83,7 +83,7 @@ impl Runtime for Backend {
         frame: u32,
         requests: &[super::super::OverdrawRequest],
         validate: bool,
-    ) -> Vec<Result<lampas_model::OverdrawCoverage, String>> {
+    ) -> Vec<Result<lampas_model::OverdrawSamples, String>> {
         crate::windows::d3d11::overdraw_batch(capture, frame, requests, validate)
     }
 

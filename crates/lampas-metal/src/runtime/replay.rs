@@ -5546,8 +5546,10 @@ impl Replay {
                 "Metal overdraw batch output buffer has no CPU contents",
             ));
         }
+        let header_bytes = usize::try_from(lampas_shader::overdraw::LOG_HEADER_BYTES)
+            .map_err(|_| metal("Metal overdraw log header size does not fit this host"))?;
         unsafe {
-            std::ptr::write_bytes(pointer, 0, length);
+            std::ptr::write_bytes(pointer, 0, header_bytes.min(length));
         }
         let mut compiled = BTreeMap::new();
         let mut probes = Vec::with_capacity(plans.len());
@@ -5558,6 +5560,7 @@ impl Replay {
                 plan.buffer_index,
                 plan.width,
                 plan.height,
+                plan.tag,
             );
             let probe = match compiled.entry(key) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -5571,8 +5574,6 @@ impl Replay {
                     )?)
                 }
             };
-            let offset = usize::try_from(plan.offset)
-                .map_err(|_| metal("Metal overdraw batch offset exceeds addressable memory"))?;
             probes.push(ProbeState {
                 event: plan.event,
                 pipeline: plan.pipeline,
@@ -5580,7 +5581,7 @@ impl Replay {
                 buffer_index: plan.buffer_index as usize,
                 buffer: buffer.clone(),
                 buffer_length: length,
-                offset,
+                offset: 0,
                 library: probe.library.clone(),
                 function: probe.function.clone(),
                 render_pipeline: Some(probe.render_pipeline.clone()),
@@ -12852,7 +12853,30 @@ pub fn shader_instrumentation_batch(
             "Metal overdraw batch output buffer has no CPU contents",
         ));
     }
-    let bytes = unsafe { std::slice::from_raw_parts(pointer, state.buffer_length) }.to_vec();
+    let header_bytes = usize::try_from(lampas_shader::overdraw::LOG_HEADER_BYTES)
+        .map_err(|_| metal("Metal overdraw log header size does not fit this host"))?;
+    if state.buffer_length < header_bytes {
+        return Err(metal(
+            "Metal overdraw log buffer is shorter than its header",
+        ));
+    }
+    let header = unsafe { std::slice::from_raw_parts(pointer, header_bytes) };
+    let count = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let capacity = lampas_shader::overdraw::log_capacity();
+    if count == 0 || count > capacity {
+        return Ok(header.to_vec());
+    }
+    let record_bytes = usize::try_from(lampas_shader::overdraw::LOG_RECORD_BYTES)
+        .map_err(|_| metal("Metal overdraw log record size does not fit this host"))?;
+    let length = header_bytes
+        .checked_add(
+            (count as usize)
+                .checked_mul(record_bytes)
+                .ok_or_else(|| metal("Metal overdraw log length overflows"))?,
+        )
+        .filter(|length| *length <= state.buffer_length)
+        .ok_or_else(|| metal("Metal overdraw log output is truncated"))?;
+    let bytes = unsafe { std::slice::from_raw_parts(pointer, length) }.to_vec();
     Ok(bytes)
 }
 

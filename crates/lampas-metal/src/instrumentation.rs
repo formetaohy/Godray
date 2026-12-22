@@ -153,10 +153,9 @@ pub struct OverdrawBatchPlan {
     pub shader: ObjectId,
     pub width: u32,
     pub height: u32,
+    pub tag: u32,
     pub instrumented: InstrumentedShader,
     pub buffer_index: u32,
-    pub offset: u64,
-    pub slot_bytes: u64,
 }
 
 struct CachedOverdraw {
@@ -165,7 +164,7 @@ struct CachedOverdraw {
     buffer_bytes: u64,
 }
 
-type OverdrawCacheKey = (ObjectId, ObjectId, u32, u32);
+type OverdrawCacheKey = (ObjectId, ObjectId, u32, u32, u32);
 type OverdrawCache = HashMap<OverdrawCacheKey, CachedOverdraw>;
 
 pub fn plan_overdraw(
@@ -183,6 +182,7 @@ pub fn plan_overdraw(
         event,
         width,
         height,
+        0,
         pipeline,
         function_id,
         indirect,
@@ -196,14 +196,21 @@ fn plan_overdraw_target(
     event: u32,
     width: u32,
     height: u32,
+    tag: u32,
     pipeline: ObjectId,
     function_id: ObjectId,
     indirect: Option<IndirectTracePlan>,
     cache: Option<&mut OverdrawCache>,
 ) -> Result<InstrumentationPlan, Error> {
-    let buffer_bytes = lampas_shader::overdraw::buffer_bytes(width, height)
-        .map_err(|error| Error::Metal(format!("Metal overdraw buffer: {error}")))?;
-    let key = (pipeline, function_id, width, height);
+    if width == 0 || height == 0 {
+        return Err(Error::Metal(format!(
+            "Metal overdraw buffer: zero extent {width}x{height}"
+        )));
+    }
+    let capacity = lampas_shader::overdraw::log_capacity();
+    let buffer_bytes = lampas_shader::overdraw::log_buffer_bytes(capacity)
+        .map_err(|error| Error::Metal(format!("Metal overdraw log buffer: {error}")))?;
+    let key = (pipeline, function_id, width, height, tag);
     if let Some(cached) = cache.as_deref().and_then(|cache| cache.get(&key)) {
         return Ok(InstrumentationPlan {
             pipeline,
@@ -248,7 +255,7 @@ fn plan_overdraw_target(
         let source = std::str::from_utf8(&library.data)
             .map_err(|_| Error::Metal("Metal shader source is not valid UTF-8".to_owned()))?;
         let options = crate::msl_compile_options(library);
-        let instrumented = lampas_shader::msl::overdraw::instrument(
+        let instrumented = lampas_shader::msl::overdraw::instrument_log(
             source,
             &lampas_shader::msl::overdraw::Config {
                 function: function.name.clone(),
@@ -257,6 +264,8 @@ fn plan_overdraw_target(
             &options,
             width,
             height,
+            capacity,
+            tag,
         )
         .map_err(|error| Error::Metal(format!("Metal overdraw instrumentation: {error}")))?;
         let buffer_index = instrumented.buffer_index;
@@ -302,12 +311,14 @@ fn plan_overdraw_target(
         ))
     })?;
     let reserved: Vec<u32> = reserved.into_iter().collect();
-    let instrumented = lampas_shader::metallib::air::overdraw::instrument_overdraw(
+    let instrumented = lampas_shader::metallib::air::overdraw::instrument_overdraw_log(
         bitcode,
         &function.name,
         &reserved,
         width,
         height,
+        capacity,
+        tag,
     )
     .map_err(|error| Error::Metal(format!("Metal overdraw instrumentation: {error}")))?;
     let buffer_index = instrumented.buffer_index;
@@ -342,6 +353,7 @@ struct PlannedOverdraw {
     event: u32,
     width: u32,
     height: u32,
+    tag: u32,
     plan: InstrumentationPlan,
 }
 
@@ -350,8 +362,8 @@ pub fn overdraw_batch(
     frame: u32,
     requests: &[lampas_model::OverdrawRequest],
     validate: bool,
-) -> Vec<Result<lampas_model::OverdrawCoverage, String>> {
-    let mut results: Vec<Option<Result<lampas_model::OverdrawCoverage, String>>> =
+) -> Vec<Result<lampas_model::OverdrawSamples, String>> {
+    let mut results: Vec<Option<Result<lampas_model::OverdrawSamples, String>>> =
         requests.iter().map(|_| None).collect();
     let events: Vec<u32> = requests.iter().map(|request| request.event).collect();
     let resolved = match crate::probe::resolve_fragment_draw_targets(capture, frame, &events) {
@@ -365,10 +377,22 @@ pub fn overdraw_batch(
     let mut planned: Vec<PlannedOverdraw> = Vec::new();
     let mut fallback = Vec::new();
     for (request_index, (request, resolution)) in requests.iter().zip(resolved).enumerate() {
-        if let Err(error) = lampas_shader::overdraw::buffer_bytes(request.width, request.height) {
-            results[request_index] = Some(Err(format!("Metal overdraw buffer: {error}")));
+        if request.width == 0 || request.height == 0 {
+            results[request_index] = Some(Err(format!(
+                "Metal overdraw buffer: zero extent {}x{}",
+                request.width, request.height
+            )));
             continue;
         }
+        let tag = match u32::try_from(request_index) {
+            Ok(tag) => tag,
+            Err(_) => {
+                results[request_index] = Some(Err(
+                    "Metal overdraw request count exceeds 32 bits".to_owned()
+                ));
+                continue;
+            }
+        };
         match resolution {
             Err(error) => results[request_index] = Some(Err(error.to_string())),
             Ok(None) => fallback.push((request_index, *request)),
@@ -379,6 +403,7 @@ pub fn overdraw_batch(
                     request.event,
                     request.width,
                     request.height,
+                    tag,
                     target.pipeline,
                     target.function,
                     None,
@@ -389,6 +414,7 @@ pub fn overdraw_batch(
                         event: request.event,
                         width: request.width,
                         height: request.height,
+                        tag,
                         plan,
                     }),
                     Err(error) => results[request_index] = Some(Err(error.to_string())),
@@ -414,103 +440,82 @@ pub fn overdraw_batch(
             results[entry.request_index] = Some(Err(message.clone()));
         }
     } else {
-        let sizes: Vec<u64> = planned
-            .iter()
-            .map(|entry| entry.plan.buffer_bytes)
-            .collect();
-        match lampas_model::plan_overdraw_batches(&sizes) {
-            Ok(batches) => {
-                for batch in batches {
-                    let total_bytes = batch.total_bytes;
-                    let mut entries = Vec::with_capacity(batch.slots.len());
-                    for placement in &batch.slots {
-                        let entry = &planned[placement.index];
-                        entries.push((
-                            entry.request_index,
-                            entry.width,
-                            entry.height,
-                            OverdrawBatchPlan {
-                                event: entry.event,
-                                pipeline: entry.plan.pipeline,
-                                shader: entry.plan.shader,
-                                width: entry.width,
-                                height: entry.height,
-                                instrumented: entry.plan.instrumented.clone(),
-                                buffer_index: entry.plan.buffer_index,
-                                offset: placement.offset,
-                                slot_bytes: placement.size,
-                            },
-                        ));
-                    }
-                    let plans: Vec<OverdrawBatchPlan> =
-                        entries.iter().map(|entry| entry.3.clone()).collect();
-                    match execute_overdraw_batch(capture, frame, &plans, total_bytes) {
-                        Ok(bytes) => {
-                            for (request_index, width, height, plan) in entries {
-                                let start = match usize::try_from(plan.offset) {
-                                    Ok(start) => start,
-                                    Err(_) => {
-                                        results[request_index] = Some(Err(
-                                            "Metal overdraw batch offset exceeds this host"
-                                                .to_owned(),
-                                        ));
-                                        continue;
-                                    }
-                                };
-                                let length = match usize::try_from(plan.slot_bytes) {
-                                    Ok(length) => length,
-                                    Err(_) => {
-                                        results[request_index] = Some(Err(
-                                            "Metal overdraw batch size exceeds this host"
-                                                .to_owned(),
-                                        ));
-                                        continue;
-                                    }
-                                };
-                                let Some(end) = start.checked_add(length) else {
-                                    results[request_index] = Some(Err(
-                                        "Metal overdraw batch range overflows".to_owned(),
-                                    ));
-                                    continue;
-                                };
-                                let Some(slice) = bytes.get(start..end) else {
-                                    results[request_index] = Some(Err(
-                                        "Metal overdraw batch slot is out of bounds".to_owned(),
-                                    ));
-                                    continue;
-                                };
-                                results[request_index] = Some(
-                                    lampas_shader::overdraw::decode(width, height, slice)
-                                        .map(|counts| {
-                                            lampas_model::OverdrawCoverage::new(
-                                                width, height, counts,
-                                            )
-                                        })
-                                        .map_err(|error| {
-                                            format!("Metal overdraw decoding: {error}")
-                                        }),
-                                );
-                            }
-                        }
-                        Err(error) => {
-                            let message = error.to_string();
-                            for (request_index, ..) in entries {
-                                results[request_index] = Some(Err(message.clone()));
-                            }
-                        }
-                    }
-                }
-            }
-            Err(message) => {
+        let capacity = lampas_shader::overdraw::log_capacity();
+        let total_bytes = match lampas_shader::overdraw::log_buffer_bytes(capacity) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let message = format!("Metal overdraw log buffer: {error}");
                 for entry in &planned {
                     results[entry.request_index] = Some(Err(message.clone()));
+                }
+                0
+            }
+        };
+        if !planned.is_empty() && total_bytes > 0 {
+            let dimensions: Vec<(u32, u32)> = planned
+                .iter()
+                .map(|entry| (entry.width, entry.height))
+                .collect();
+            for chunk in lampas_model::plan_overdraw_log_batches(&dimensions) {
+                let mut entries = Vec::with_capacity(chunk.len());
+                for &index in &chunk {
+                    let entry = &planned[index];
+                    entries.push((
+                        entry.request_index,
+                        entry.width,
+                        entry.height,
+                        entry.tag,
+                        OverdrawBatchPlan {
+                            event: entry.event,
+                            pipeline: entry.plan.pipeline,
+                            shader: entry.plan.shader,
+                            width: entry.width,
+                            height: entry.height,
+                            tag: entry.tag,
+                            instrumented: entry.plan.instrumented.clone(),
+                            buffer_index: entry.plan.buffer_index,
+                        },
+                    ));
+                }
+                let plans: Vec<OverdrawBatchPlan> =
+                    entries.iter().map(|entry| entry.4.clone()).collect();
+                match execute_overdraw_batch(capture, frame, &plans, total_bytes) {
+                    Ok(bytes) => {
+                        let log_events: Vec<lampas_model::OverdrawLogEvent> = entries
+                            .iter()
+                            .map(|entry| lampas_model::OverdrawLogEvent {
+                                tag: entry.3,
+                                width: entry.1,
+                                height: entry.2,
+                            })
+                            .collect();
+                        match lampas_model::decode_overdraw_log(&bytes, capacity, &log_events) {
+                            Ok(decoded) => {
+                                for (entry, samples) in entries.iter().zip(decoded) {
+                                    results[entry.0] = Some(Ok(samples));
+                                }
+                            }
+                            Err(error) => {
+                                let message = format!("Metal overdraw decoding: {error}");
+                                for entry in &entries {
+                                    results[entry.0] = Some(Err(message.clone()));
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        for entry in &entries {
+                            results[entry.0] = Some(Err(message.clone()));
+                        }
+                    }
                 }
             }
         }
     }
     for (request_index, request) in fallback {
         results[request_index] = Some(
-            overdraw(
+            overdraw_single(
                 capture,
                 frame,
                 request.event,
@@ -549,14 +554,14 @@ fn execute_overdraw_batch(
     ))
 }
 
-pub fn overdraw(
+fn overdraw_single(
     capture: &Capture,
     frame: u32,
     event: u32,
     width: u32,
     height: u32,
     validate: bool,
-) -> Result<lampas_model::OverdrawCoverage, Error> {
+) -> Result<lampas_model::OverdrawSamples, Error> {
     let plan = plan_overdraw(capture, frame, event, width, height)?;
     if validate {
         let report = crate::validation::validate_frame(capture, frame, None);
@@ -568,10 +573,42 @@ pub fn overdraw(
             )));
         }
     }
-    let bytes = execute(capture, frame, &plan, validate)?;
-    let counts = lampas_shader::overdraw::decode(width, height, &bytes)
+    let capacity = lampas_shader::overdraw::log_capacity();
+    let total_bytes = lampas_shader::overdraw::log_buffer_bytes(capacity)
+        .map_err(|error| Error::Metal(format!("Metal overdraw log buffer: {error}")))?;
+    let batch = [OverdrawBatchPlan {
+        event,
+        pipeline: plan.pipeline,
+        shader: plan.shader,
+        width,
+        height,
+        tag: 0,
+        instrumented: plan.instrumented,
+        buffer_index: plan.buffer_index,
+    }];
+    let bytes = execute_overdraw_batch(capture, frame, &batch, total_bytes)?;
+    let events = [lampas_model::OverdrawLogEvent {
+        tag: 0,
+        width,
+        height,
+    }];
+    let decoded = lampas_model::decode_overdraw_log(&bytes, capacity, &events)
         .map_err(|error| Error::Metal(format!("Metal overdraw decoding: {error}")))?;
-    Ok(lampas_model::OverdrawCoverage::new(width, height, counts))
+    decoded
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::Metal("Metal overdraw decoding produced no result".to_owned()))
+}
+
+pub fn overdraw(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    width: u32,
+    height: u32,
+    validate: bool,
+) -> Result<lampas_model::OverdrawSamples, Error> {
+    overdraw_single(capture, frame, event, width, height, validate)
 }
 
 pub fn instrument(

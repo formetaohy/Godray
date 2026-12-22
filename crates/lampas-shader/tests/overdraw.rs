@@ -73,10 +73,11 @@ fn fragment_air_fixture() -> Vec<u8> {
 }
 
 #[test]
-fn air_fragment_overdraw_instrumentation_keeps_argument_ids_valid() {
+fn air_fragment_overdraw_log_instrumentation_keeps_argument_ids_valid() {
     let bitcode = fragment_air_fixture();
-    let instrumented = air::overdraw::instrument_overdraw(&bitcode, "main", &[], 4096, 64)
-        .expect("AIR overdraw instrumentation");
+    let instrumented =
+        air::overdraw::instrument_overdraw_log(&bitcode, "main", &[], 4096, 64, 1024, 7)
+            .expect("AIR overdraw instrumentation");
     assert_eq!(instrumented.buffer_index, 0);
     let module = air::decode(&instrumented.bitcode).expect("decode instrumented AIR");
     let interface = air::interface::parse(&module);
@@ -99,55 +100,37 @@ fn air_fragment_overdraw_instrumentation_keeps_argument_ids_valid() {
         .expect("position argument");
     assert_eq!(position.param_index, 1);
 
-    let module_count = module.module_value_count();
     let body = module
         .function_body(entry.global_index)
         .expect("fragment body");
-    let mut extract_vectors = Vec::new();
-    let mut buffer_cast = None;
-    let mut pointer = None;
-    let mut atomic_pointer = None;
     let atomic_callee = module
         .globals
         .iter()
         .position(|global| global.name == "air.atomic.global.add.u.i32")
         .map(|index| index as u32)
         .expect("atomic callee");
-    for (index, instruction) in body.instructions.iter().enumerate() {
-        let value = body.instruction_values.get(index).copied().flatten();
+    let mut atomic_calls = 0usize;
+    let mut stores = 0usize;
+    for instruction in &body.instructions {
         match instruction {
-            Instruction::ExtractElement { vector, .. } => extract_vectors.push(*vector),
-            Instruction::Cast {
-                opcode: 11,
-                operand,
-                ..
-            } if *operand == module_count => buffer_cast = value,
-            Instruction::Gep { operands, .. } => {
-                if value.is_some() && operands.first() == buffer_cast.as_ref() {
-                    pointer = value;
-                }
-            }
             Instruction::Call { callee, args, .. } if *callee == atomic_callee => {
                 assert_eq!(args.len(), 5);
-                atomic_pointer = Some(args[0]);
+                atomic_calls += 1;
             }
+            Instruction::Store { .. } => stores += 1,
             _ => {}
         }
     }
-    assert_eq!(extract_vectors.len(), 2);
-    assert!(
-        extract_vectors
-            .iter()
-            .all(|vector| *vector == module_count + 1)
-    );
-    let pointer = pointer.expect("instrumented buffer GEP");
-    assert_eq!(atomic_pointer, Some(pointer));
-    assert!(
-        module
-            .constants
-            .iter()
-            .any(|entry| { matches!(entry.constant, Constant::Integer { value: 4096, .. }) })
-    );
+    assert_eq!(atomic_calls, 1);
+    assert_eq!(stores, 2);
+    for value in [4096i64, 64, 1024, 1023, 7] {
+        assert!(
+            module.constants.iter().any(|entry| {
+                matches!(entry.constant, Constant::Integer { value: candidate, .. } if candidate == value)
+            }),
+            "missing constant {value}"
+        );
+    }
 }
 
 #[test]
@@ -193,7 +176,7 @@ fragment float4 fragment_main(StageIn in [[stage_in]], constant Params& params [
     assert!(!uv.flat);
     assert!(!uv.interpolation_known);
 
-    let instrumented = msl::overdraw::instrument(
+    let instrumented = msl::overdraw::instrument_log(
         source,
         &msl::overdraw::Config {
             function: "fragment_main".to_owned(),
@@ -202,6 +185,8 @@ fragment float4 fragment_main(StageIn in [[stage_in]], constant Params& params [
         &CompileOptions::default(),
         4096,
         64,
+        1024,
+        7,
     )
     .expect("MSL overdraw instrumentation");
     assert_eq!(instrumented.buffer_index, 1);
@@ -211,6 +196,7 @@ fragment float4 fragment_main(StageIn in [[stage_in]], constant Params& params [
     assert!(text.contains("static_cast<metal::uint>(in.position.x) % 4096u"));
     assert!(text.contains("static_cast<metal::uint>(in.position.y) % 64u"));
     assert!(text.contains("atomic_fetch_add_explicit"));
+    assert!(text.contains("__lampas_overdraw_records[1] = 7u;"));
 }
 
 #[test]

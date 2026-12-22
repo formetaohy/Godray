@@ -513,7 +513,7 @@ pub(crate) fn dispatch(
                 GraphicsApi::Vulkan => unreachable!("Vulkan overdraw uses the log probe batch"),
             };
             for (entry, outcome) in prepared.iter().zip(outcomes) {
-                collector.record(entry, outcome.map(OverdrawSamples::Dense))?;
+                collector.record(entry, outcome)?;
             }
         }
         _ => {
@@ -528,7 +528,6 @@ pub(crate) fn dispatch(
                     entry.height,
                     *validate,
                 )
-                .map(OverdrawSamples::Dense)
                 .map_err(|error| error.to_string());
                 collector.record(entry, outcome)?;
             }
@@ -606,7 +605,7 @@ fn replay_overdraw(
     width: u32,
     height: u32,
     validate: bool,
-) -> Result<OverdrawCoverage, Error> {
+) -> Result<OverdrawSamples, Error> {
     match api {
         GraphicsApi::Vulkan => {
             let entry = session.load(capture)?;
@@ -622,7 +621,7 @@ fn replay_overdraw(
                     count: validation.errors(),
                 });
             }
-            Ok(result.value)
+            Ok(OverdrawSamples::Dense(result.value))
         }
         GraphicsApi::Direct3D12 => {
             let data = session.direct3d(capture)?;

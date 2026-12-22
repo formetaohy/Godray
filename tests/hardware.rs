@@ -1087,6 +1087,78 @@ fn vulkan_overdraw_batch_splits_large_captures_hardware() {
 }
 
 #[test]
+fn direct3d_overdraw_batch_handles_large_captures_hardware() {
+    let cases = [("direct3d", "d3d11_state"), ("direct3d", "d3d12_state")];
+    for (api, probe) in cases {
+        let directory = support::TempDir::new(&format!("{probe}-overdraw-bulk"));
+        let registry = directory.path().join("registry");
+        fs::create_dir_all(&registry).unwrap();
+        let Some(target) = support::launch_or_skip(
+            &registry,
+            api,
+            &format!("{probe}-bulk-overdraw"),
+            probe,
+            &[],
+            &[("LAMPAS_PROBE_BULK_DRAWS", "520")],
+        ) else {
+            continue;
+        };
+        let capture_path = directory.path().join("bulk-overdraw.lcap");
+        let capture_arg = capture_path.to_string_lossy().into_owned();
+        if !target.capture_or_skip(&capture_path, 1, 30) {
+            continue;
+        }
+        drop(target);
+        support::run_ok(
+            &registry,
+            &["validate", &capture_arg],
+            &format!("{probe} bulk overdraw validation"),
+        );
+        let batch = support::run_ok(
+            &registry,
+            &["overdraw", &capture_arg],
+            &format!("{probe} bulk overdraw batch"),
+        );
+        assert!(
+            batch.contains("events=526 passes=1 diagnostics=0"),
+            "{probe} bulk overdraw summary:\n{batch}"
+        );
+        let lines: Vec<&str> = batch
+            .lines()
+            .filter(|line| line.starts_with("overdrawEvent "))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            526,
+            "{probe} bulk overdraw event count:\n{}",
+            lines.len()
+        );
+        for index in [0usize, 255, 511, 512, 525] {
+            let line = lines[index];
+            let event = line
+                .split_whitespace()
+                .find_map(|token| token.strip_prefix("event="))
+                .unwrap_or_else(|| panic!("{probe} bulk overdraw line has no event: {line}"));
+            let single = support::run_ok(
+                &registry,
+                &["overdraw", &capture_arg, "--event", event],
+                &format!("{probe} bulk overdraw single event"),
+            );
+            let single_line = single
+                .lines()
+                .find(|candidate| candidate.starts_with("overdrawEvent "))
+                .unwrap_or_else(|| {
+                    panic!("{probe} single overdraw omitted event {event}:\n{single}")
+                });
+            assert_eq!(
+                single_line, line,
+                "{probe} bulk batched overdraw diverged for event {event}"
+            );
+        }
+    }
+}
+
+#[test]
 fn rearm_captures_live_target_repeatedly_hardware() {
     let directory = support::TempDir::new("rearm-hardware");
     let registry = directory.path().join("registry");

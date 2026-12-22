@@ -1,6 +1,7 @@
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::ManuallyDrop;
 
 use lampas_core::{GraphicsApi, ObjectId};
@@ -448,6 +449,7 @@ struct ComputeState {
     root_arguments: Vec<RootArgument>,
 }
 
+#[derive(Clone)]
 enum TraceBinding {
     Pipeline {
         pipeline: ID3D12PipelineState,
@@ -487,13 +489,13 @@ struct TraceState {
 }
 
 struct TraceBatchTarget {
-    readback: ID3D12Resource,
-    offset: u64,
+    initialize: bool,
+    tag_offset: u64,
 }
 
 struct TraceBatch {
-    readback: ID3D12Resource,
-    total: u64,
+    buffer: ID3D12Resource,
+    capacity: u32,
     slots: Vec<TraceBatchSlot>,
     traces: BTreeMap<u32, TraceState>,
 }
@@ -501,14 +503,12 @@ struct TraceBatch {
 struct TraceBatchShared {
     buffer: ID3D12Resource,
     upload: ID3D12Resource,
-    readback: ID3D12Resource,
 }
 
 struct TraceBatchSlot {
     plan_index: usize,
     event: u32,
-    offset: u64,
-    size: u64,
+    tag: u32,
     width: u32,
     height: u32,
 }
@@ -518,6 +518,7 @@ struct OverdrawBatchPlan {
     event: u32,
     width: u32,
     height: u32,
+    tag: u32,
     plan: d3d_trace::TracePlan,
 }
 
@@ -4991,15 +4992,59 @@ fn apply_trace(
     trace: &TraceState,
 ) -> Result<(), Error> {
     let raw = Interface::as_raw(&trace.buffer);
-    unsafe { list.CopyBufferRegion(&trace.buffer, 0, &trace.upload, 0, trace.size) };
-    let barrier = transition_barrier(
-        raw,
-        0,
-        D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
-        0,
-    );
-    unsafe { list.ResourceBarrier(&[barrier]) };
+    match &trace.batch {
+        Some(target) if target.initialize => {
+            unsafe {
+                list.CopyBufferRegion(
+                    &trace.buffer,
+                    0,
+                    &trace.upload,
+                    target.tag_offset,
+                    lampas_shader::overdraw::LOG_HEADER_BYTES,
+                )
+            };
+            let barrier = transition_barrier(
+                raw,
+                0,
+                D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                0,
+            );
+            unsafe { list.ResourceBarrier(&[barrier]) };
+        }
+        Some(target) => {
+            let to_dest = transition_barrier(
+                raw,
+                0,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+                0,
+            );
+            unsafe { list.ResourceBarrier(&[to_dest]) };
+            unsafe {
+                list.CopyBufferRegion(&trace.buffer, 4, &trace.upload, target.tag_offset + 4, 4)
+            };
+            let to_uav = transition_barrier(
+                raw,
+                0,
+                D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                0,
+            );
+            unsafe { list.ResourceBarrier(&[to_uav]) };
+        }
+        None => {
+            unsafe { list.CopyBufferRegion(&trace.buffer, 0, &trace.upload, 0, trace.size) };
+            let barrier = transition_barrier(
+                raw,
+                0,
+                D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                0,
+            );
+            unsafe { list.ResourceBarrier(&[barrier]) };
+        }
+    }
     let address = unsafe { trace.buffer.GetGPUVirtualAddress() };
     match &trace.binding {
         TraceBinding::Pipeline { pipeline, compute } => {
@@ -5361,23 +5406,97 @@ fn prepare_trace(
     capture: &Capture,
     plan: &d3d_trace::TracePlan,
 ) -> Result<(), Error> {
-    let trace = build_trace_state(state, capture, plan, None)?;
+    let trace = build_trace_state(state, capture, plan, None, None)?;
     state.trace = Some(trace);
     Ok(())
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum TraceBuildKey {
+    Pipeline {
+        pipeline: ObjectId,
+        root_signature: ObjectId,
+        shader: u64,
+    },
+    GenericProgram {
+        state_object: ObjectId,
+        program_name: String,
+        shader: u64,
+    },
+}
+
+type TracePipelineCache = BTreeMap<TraceBuildKey, (ID3D12RootSignature, TraceBinding)>;
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn state_object_patches_hash(
+    patches: &BTreeMap<ObjectId, d3d_trace::StateObjectPatch>,
+    root_blob: &[u8],
+    root_node_mask: u32,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for (owner, patch) in patches {
+        owner.raw().hash(&mut hasher);
+        for library in &patch.libraries {
+            library.subobject.hash(&mut hasher);
+            library.bytes.hash(&mut hasher);
+        }
+        match &patch.root {
+            None => 0u8.hash(&mut hasher),
+            Some(d3d_trace::RootSignaturePatch::Reference { root_signature }) => {
+                1u8.hash(&mut hasher);
+                root_signature.raw().hash(&mut hasher);
+            }
+            Some(d3d_trace::RootSignaturePatch::Serialized { subobject, blob }) => {
+                2u8.hash(&mut hasher);
+                subobject.hash(&mut hasher);
+                blob.hash(&mut hasher);
+            }
+            Some(d3d_trace::RootSignaturePatch::AppendSerialized { blob }) => {
+                3u8.hash(&mut hasher);
+                blob.hash(&mut hasher);
+            }
+        }
+    }
+    root_blob.hash(&mut hasher);
+    root_node_mask.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn build_trace_state(
     state: &mut ReplayState,
     capture: &Capture,
     plan: &d3d_trace::TracePlan,
-    batch: Option<(&TraceBatchShared, u64)>,
+    batch: Option<(&TraceBatchShared, bool, u64)>,
+    cache: Option<&mut TracePipelineCache>,
 ) -> Result<TraceState, Error> {
-    let (root_parameter, root_signature, binding) = match &plan.target {
+    match &plan.target {
         d3d_trace::TraceTarget::Pipeline {
             pipeline,
             root_signature: root_signature_id,
             root_parameter,
         } => {
+            let cache_key = TraceBuildKey::Pipeline {
+                pipeline: *pipeline,
+                root_signature: *root_signature_id,
+                shader: hash_bytes(&plan.instrumented.bytecode),
+            };
+            if let Some((root_signature, binding)) =
+                cache.as_ref().and_then(|cache| cache.get(&cache_key))
+            {
+                return build_trace_state_finish(
+                    state,
+                    plan,
+                    *root_parameter,
+                    root_signature.clone(),
+                    binding.clone(),
+                    batch,
+                );
+            }
             let root = capture.root_signatures.get(root_signature_id).ok_or(
                 Error::MissingRootSignature {
                     root_signature: root_signature_id.raw(),
@@ -5596,14 +5715,14 @@ fn build_trace_state(
                 }
                 _ => unreachable!("traced pipeline kind matches its trace stage"),
             };
-            (
-                *root_parameter,
-                root_signature,
-                TraceBinding::Pipeline {
-                    pipeline: pipeline_state,
-                    compute,
-                },
-            )
+            let binding = TraceBinding::Pipeline {
+                pipeline: pipeline_state,
+                compute,
+            };
+            if let Some(cache) = cache {
+                cache.insert(cache_key, (root_signature.clone(), binding.clone()));
+            }
+            build_trace_state_finish(state, plan, *root_parameter, root_signature, binding, batch)
         }
         d3d_trace::TraceTarget::Raytracing {
             state_object,
@@ -5627,13 +5746,16 @@ fn build_trace_state(
                     .relocation
                     .redirect_identifier(identifier.captured(), &traced_identifier)?;
             }
-            (
+            build_trace_state_finish(
+                state,
+                plan,
                 *root_parameter,
                 root_signature,
                 TraceBinding::Raytracing {
                     state_object: bound,
                     _keep_alive: keep_alive,
                 },
+                batch,
             )
         }
         d3d_trace::TraceTarget::WorkGraph {
@@ -5657,13 +5779,16 @@ fn build_trace_state(
             state
                 .relocation
                 .redirect_identifier(captured_program_identifier, &traced_identifier)?;
-            (
+            build_trace_state_finish(
+                state,
+                plan,
                 *root_parameter,
                 root_signature,
                 TraceBinding::WorkGraph {
                     _state_object: bound,
                     _keep_alive: keep_alive,
                 },
+                batch,
             )
         }
         d3d_trace::TraceTarget::GenericProgram {
@@ -5674,6 +5799,23 @@ fn build_trace_state(
             root_node_mask,
             root_parameter,
         } => {
+            let cache_key = TraceBuildKey::GenericProgram {
+                state_object: *state_object,
+                program_name: program_name.clone(),
+                shader: state_object_patches_hash(patches, root_blob, *root_node_mask),
+            };
+            if let Some((root_signature, binding)) =
+                cache.as_ref().and_then(|cache| cache.get(&cache_key))
+            {
+                return build_trace_state_finish(
+                    state,
+                    plan,
+                    *root_parameter,
+                    root_signature.clone(),
+                    binding.clone(),
+                    batch,
+                );
+            }
             let (bound, root_signature, keep_alive) = build_traced_state_object(
                 state,
                 capture,
@@ -5690,18 +5832,28 @@ fn build_trace_state(
                         .expect("thirty-two byte program identifier"),
                 )
             });
-            (
-                *root_parameter,
-                root_signature,
-                TraceBinding::GenericProgram {
-                    program_identifier,
-                    _keep_alive: keep_alive,
-                },
-            )
+            let binding = TraceBinding::GenericProgram {
+                program_identifier,
+                _keep_alive: keep_alive,
+            };
+            if let Some(cache) = cache {
+                cache.insert(cache_key, (root_signature.clone(), binding.clone()));
+            }
+            build_trace_state_finish(state, plan, *root_parameter, root_signature, binding, batch)
         }
-    };
+    }
+}
+
+fn build_trace_state_finish(
+    state: &mut ReplayState,
+    plan: &d3d_trace::TracePlan,
+    root_parameter: u32,
+    root_signature: ID3D12RootSignature,
+    binding: TraceBinding,
+    batch: Option<(&TraceBatchShared, bool, u64)>,
+) -> Result<TraceState, Error> {
     let size = plan.instrumented.buffer_bytes;
-    if let Some((shared, offset)) = batch {
+    if let Some((shared, initialize, tag_offset)) = batch {
         if !plan.instrumented.zero_initialized || plan.instrumented.counter_offset.is_some() {
             return Err(Error::Windows(
                 "Direct3D 12 batched trace requires a zero-initialized buffer without a counter"
@@ -5717,8 +5869,8 @@ fn build_trace_state(
             size,
             binding,
             batch: Some(TraceBatchTarget {
-                readback: shared.readback.clone(),
-                offset,
+                initialize,
+                tag_offset,
             }),
         });
     }
@@ -6917,39 +7069,6 @@ pub fn mesh_capture(
         }
     }
     Ok(crate::windows::mesh::MeshExtraction { plan, bytes })
-}
-
-fn finish_trace_copy(list: &ID3D12GraphicsCommandList, trace: &TraceState) -> Result<(), Error> {
-    let Some(target) = &trace.batch else {
-        return Ok(());
-    };
-    let raw = Interface::as_raw(&trace.buffer);
-    let to_source = transition_barrier(
-        raw,
-        0,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
-        D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
-        0,
-    );
-    unsafe { list.ResourceBarrier(&[to_source]) };
-    unsafe {
-        list.CopyBufferRegion(
-            &target.readback,
-            target.offset,
-            &trace.buffer,
-            0,
-            trace.size,
-        )
-    };
-    let to_dest = transition_barrier(
-        raw,
-        0,
-        D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
-        D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
-        0,
-    );
-    unsafe { list.ResourceBarrier(&[to_dest]) };
-    Ok(())
 }
 
 fn read_trace(state: &mut ReplayState) -> Result<Vec<u8>, Error> {
@@ -10864,7 +10983,6 @@ fn run_commands_until(
                         restore_history_variant(state, &list)?;
                     }
                     if let Some(trace) = batch_trace {
-                        finish_trace_copy(&list, &trace)?;
                         if let Some(batch) = state.trace_batch.as_mut() {
                             batch.traces.insert(event, trace);
                         }
@@ -11611,28 +11729,20 @@ pub fn shader_overdraw(
     width: u32,
     height: u32,
     validate: bool,
-) -> Result<lampas_model::OverdrawCoverage, Error> {
+) -> Result<lampas_model::OverdrawSamples, Error> {
     let plan = d3d_trace::plan_overdraw(capture, frame, event, width, height)?;
-    let frame_ref = capture.check_replayable(frame)?;
-    let mut state = ReplayState::create(capture, frame, validate)?;
-    initialize_frame_state(&mut state, capture, frame)?;
-    prepare_trace(&mut state, capture, &plan)?;
-    upload_start(&mut state, capture, frame)?;
-    run_commands_until(&mut state, capture, frame, frame_ref, Some(event), None)?;
-    let bytes = read_trace(&mut state)?;
-    if let Some(info) = &state.info_queue {
-        let report = collect_validation(info)?;
-        if report.errors > 0 {
-            return Err(Error::Windows(format!(
-                "Direct3D 12 overdraw raised {} validation error(s): {}",
-                report.errors,
-                report.messages.join("\n")
-            )));
-        }
-    }
-    let counts = lampas_shader::overdraw::decode(width, height, &bytes)
-        .map_err(|error| Error::Windows(format!("Direct3D 12 overdraw decoding: {error}")))?;
-    Ok(lampas_model::OverdrawCoverage::new(width, height, counts))
+    let planned = [OverdrawBatchPlan {
+        index: 0,
+        event,
+        width,
+        height,
+        tag: 0,
+        plan,
+    }];
+    run_overdraw_batch(capture, frame, &planned, validate)
+        .pop()
+        .unwrap_or_else(|| Err("Direct3D 12 overdraw produced no result".to_owned()))
+        .map_err(Error::Windows)
 }
 
 fn create_trace_buffer(device: &ID3D12Device, size: u64) -> Result<ID3D12Resource, Error> {
@@ -11674,10 +11784,9 @@ pub fn shader_overdraw_batch(
     frame: u32,
     requests: &[OverdrawRequest],
     validate: bool,
-) -> Vec<Result<lampas_model::OverdrawCoverage, String>> {
-    let mut results: Vec<Option<Result<lampas_model::OverdrawCoverage, String>>> =
+) -> Vec<Result<lampas_model::OverdrawSamples, String>> {
+    let mut results: Vec<Option<Result<lampas_model::OverdrawSamples, String>>> =
         requests.iter().map(|_| None).collect();
-    let mut planned = Vec::new();
     let mut draw_requests = Vec::new();
     for (index, request) in requests.iter().enumerate() {
         let draw = usize::try_from(request.event.saturating_sub(1))
@@ -11705,19 +11814,32 @@ pub fn shader_overdraw_batch(
             );
         }
     }
-    if !draw_requests.is_empty() {
-        let inputs: Vec<(u32, u32, u32)> = draw_requests
+    draw_requests.sort_by_key(|entry| (entry.1, entry.0));
+    let dimensions: Vec<(u32, u32)> = draw_requests
+        .iter()
+        .map(|&(_, _, width, height)| (width, height))
+        .collect();
+    for chunk in lampas_model::plan_overdraw_log_batches(&dimensions) {
+        let inputs: Vec<(u32, u32, u32)> = chunk
             .iter()
-            .map(|&(_, event, width, height)| (event, width, height))
+            .map(|&local| {
+                let (_, event, width, height) = draw_requests[local];
+                (event, width, height)
+            })
             .collect();
+        let mut planned = Vec::new();
         match d3d_trace::plan_overdraw_many(capture, frame, &inputs) {
             Ok(outcomes) => {
-                for (&(index, event, width, height), outcome) in draw_requests.iter().zip(outcomes)
-                {
+                for (position, outcome) in outcomes.into_iter().enumerate() {
+                    let local = chunk[position];
+                    let (index, event, width, height) = draw_requests[local];
                     match outcome {
                         Ok(plan)
-                            if matches!(plan.target, d3d_trace::TraceTarget::Pipeline { .. })
-                                && plan.instrumented.zero_initialized
+                            if matches!(
+                                plan.target,
+                                d3d_trace::TraceTarget::Pipeline { .. }
+                                    | d3d_trace::TraceTarget::GenericProgram { .. }
+                            ) && plan.instrumented.zero_initialized
                                 && plan.instrumented.counter_offset.is_none()
                                 && plan.instrumented.buffer_bytes > 0 =>
                         {
@@ -11726,6 +11848,7 @@ pub fn shader_overdraw_batch(
                                 event,
                                 width,
                                 height,
+                                tag: position as u32,
                                 plan,
                             });
                         }
@@ -11741,35 +11864,18 @@ pub fn shader_overdraw_batch(
             }
             Err(error) => {
                 let message = error.to_string();
-                for &(index, _, _, _) in &draw_requests {
+                for &local in &chunk {
+                    let (index, ..) = draw_requests[local];
                     results[index] = Some(Err(message.clone()));
                 }
             }
         }
-    }
-    planned.sort_by_key(|entry| entry.event);
-    let sizes: Vec<u64> = planned
-        .iter()
-        .map(|entry| entry.plan.instrumented.buffer_bytes)
-        .collect();
-    let batches = match lampas_model::plan_overdraw_batches(&sizes) {
-        Ok(batches) => batches,
-        Err(message) => {
-            for entry in &planned {
-                results[entry.index] = Some(Err(message.clone()));
+        if !planned.is_empty() {
+            planned.sort_by_key(|entry| entry.event);
+            let outcomes = run_overdraw_batch(capture, frame, &planned, validate);
+            for (entry, outcome) in planned.iter().zip(outcomes) {
+                results[entry.index] = Some(outcome);
             }
-            Vec::new()
-        }
-    };
-    for batch in batches {
-        let (Some(first), Some(last)) = (batch.slots.first(), batch.slots.last()) else {
-            continue;
-        };
-        let start = first.index;
-        let end = last.index + 1;
-        let outcomes = run_overdraw_batch(capture, frame, &planned[start..end], validate);
-        for (entry, outcome) in planned[start..end].iter().zip(outcomes) {
-            results[entry.index] = Some(outcome);
         }
     }
     results
@@ -11785,7 +11891,7 @@ fn run_overdraw_batch(
     frame: u32,
     plans: &[OverdrawBatchPlan],
     validate: bool,
-) -> Vec<Result<lampas_model::OverdrawCoverage, String>> {
+) -> Vec<Result<lampas_model::OverdrawSamples, String>> {
     match run_overdraw_batch_inner(capture, frame, plans, validate) {
         Ok(results) => results,
         Err(error) => {
@@ -11795,70 +11901,126 @@ fn run_overdraw_batch(
     }
 }
 
+fn read_overdraw_log(
+    state: &mut ReplayState,
+    buffer: &ID3D12Resource,
+    capacity: u32,
+) -> Result<Vec<u8>, Error> {
+    let header_bytes = lampas_shader::overdraw::LOG_HEADER_BYTES;
+    let record_bytes = lampas_shader::overdraw::LOG_RECORD_BYTES;
+    let header_readback = create_buffer(
+        &state.device,
+        md::HeapType::Readback,
+        header_bytes,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    )?;
+    let raw = Interface::as_raw(buffer);
+    state.internal.begin()?;
+    let list = state.internal.list.clone();
+    let barriers = [
+        uav_barrier(raw),
+        transition_barrier(
+            raw,
+            0,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+            D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
+            0,
+        ),
+    ];
+    unsafe {
+        list.ResourceBarrier(&barriers);
+        list.CopyBufferRegion(&header_readback, 0, buffer, 0, header_bytes);
+    }
+    state.internal.close()?;
+    state.internal.finish()?;
+    let header = map_read(&header_readback, header_bytes)?;
+    let count = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    if count == 0 || count > capacity {
+        return Ok(header);
+    }
+    let length = header_bytes
+        .checked_add(u64::from(count).saturating_mul(record_bytes))
+        .ok_or_else(|| Error::Windows("Direct3D 12 overdraw log length overflows".to_owned()))?;
+    let readback = create_buffer(
+        &state.device,
+        md::HeapType::Readback,
+        length,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    )?;
+    state.internal.begin()?;
+    let list = state.internal.list.clone();
+    unsafe { list.CopyBufferRegion(&readback, 0, buffer, 0, length) };
+    state.internal.close()?;
+    state.internal.finish()?;
+    map_read(&readback, length)
+}
+
 fn run_overdraw_batch_inner(
     capture: &Capture,
     frame: u32,
     plans: &[OverdrawBatchPlan],
     validate: bool,
-) -> Result<Vec<Result<lampas_model::OverdrawCoverage, String>>, Error> {
+) -> Result<Vec<Result<lampas_model::OverdrawSamples, String>>, Error> {
     let frame_ref = capture.check_replayable(frame)?;
-    let mut offsets = Vec::with_capacity(plans.len());
-    let mut total = 0u64;
-    let mut max_size = 0u64;
-    for planned in plans {
-        let size = planned.plan.instrumented.buffer_bytes;
-        let aligned = size
-            .checked_add(lampas_model::OVERDRAW_BATCH_ALIGNMENT - 1)
-            .map(|value| value & !(lampas_model::OVERDRAW_BATCH_ALIGNMENT - 1))
-            .ok_or_else(|| {
-                Error::Windows("Direct3D 12 overdraw readback size overflows".to_owned())
-            })?;
-        offsets.push((total, size));
-        total = total.checked_add(aligned).ok_or_else(|| {
-            Error::Windows("Direct3D 12 overdraw readback size overflows".to_owned())
-        })?;
-        max_size = max_size.max(size);
-    }
+    let capacity = lampas_shader::overdraw::log_capacity();
+    let buffer_bytes = lampas_shader::overdraw::log_buffer_bytes(capacity)
+        .map_err(|error| Error::Windows(format!("Direct3D 12 overdraw log buffer: {error}")))?;
+    let tag_stride = 8u64;
+    let tags_bytes = u64::try_from(plans.len())
+        .ok()
+        .and_then(|count| count.checked_mul(tag_stride))
+        .ok_or_else(|| Error::Windows("Direct3D 12 overdraw tag table overflows".to_owned()))?;
     let mut state = ReplayState::create(capture, frame, validate)?;
     initialize_frame_state(&mut state, capture, frame)?;
-    let buffer = create_trace_buffer(&state.device, max_size)?;
+    let buffer = create_trace_buffer(&state.device, buffer_bytes)?;
     let upload = create_buffer(
         &state.device,
         md::HeapType::Upload,
-        max_size.max(1),
+        tags_bytes.max(1),
         D3D12_RESOURCE_STATE_GENERIC_READ,
     )?;
-    let length = usize::try_from(max_size).map_err(|_| {
-        Error::Windows("Direct3D 12 overdraw trace buffer size does not fit this host".to_owned())
-    })?;
-    map_write(&upload, &vec![0u8; length])?;
-    let readback = create_buffer(
-        &state.device,
-        md::HeapType::Readback,
-        total.max(1),
-        D3D12_RESOURCE_STATE_COPY_DEST,
-    )?;
+    let mut tags = vec![
+        0u8;
+        usize::try_from(tags_bytes.max(1)).map_err(|_| {
+            Error::Windows("Direct3D 12 overdraw tag table does not fit this host".to_owned())
+        })?
+    ];
+    for (index, planned) in plans.iter().enumerate() {
+        let start = index * tag_stride as usize;
+        tags[start..start + 4].fill(0);
+        tags[start + 4..start + 8].copy_from_slice(&planned.tag.to_le_bytes());
+    }
+    map_write(&upload, &tags)?;
     let shared = TraceBatchShared {
-        buffer,
+        buffer: buffer.clone(),
         upload,
-        readback: readback.clone(),
     };
-    let mut results: Vec<Result<lampas_model::OverdrawCoverage, String>> = plans
+    let mut results: Vec<Result<lampas_model::OverdrawSamples, String>> = plans
         .iter()
         .map(|_| Err("Direct3D 12 overdraw batch did not run".to_owned()))
         .collect();
     let mut slots = Vec::new();
     let mut traces = BTreeMap::new();
+    let mut pipeline_cache = TracePipelineCache::new();
     for (plan_index, planned) in plans.iter().enumerate() {
-        let (offset, size) = offsets[plan_index];
-        match build_trace_state(&mut state, capture, &planned.plan, Some((&shared, offset))) {
+        let initialize = traces.is_empty();
+        let tag_offset = u64::try_from(plan_index)
+            .ok()
+            .and_then(|index| index.checked_mul(tag_stride))
+            .unwrap_or(0);
+        match build_trace_state(
+            &mut state,
+            capture,
+            &planned.plan,
+            Some((&shared, initialize, tag_offset)),
+            Some(&mut pipeline_cache),
+        ) {
             Ok(trace) => {
                 traces.insert(planned.event, trace);
                 slots.push(TraceBatchSlot {
                     plan_index,
                     event: planned.event,
-                    offset,
-                    size,
+                    tag: planned.tag,
                     width: planned.width,
                     height: planned.height,
                 });
@@ -11875,8 +12037,8 @@ fn run_overdraw_batch_inner(
         .max()
         .expect("slots are not empty");
     state.trace_batch = Some(TraceBatch {
-        readback,
-        total,
+        buffer,
+        capacity,
         slots,
         traces,
     });
@@ -11896,24 +12058,29 @@ fn run_overdraw_batch_inner(
         .trace_batch
         .take()
         .expect("Direct3D 12 overdraw batch state exists");
-    let bytes = map_read(&batch.readback, batch.total)?;
-    for slot in &batch.slots {
-        let start = usize::try_from(slot.offset).map_err(|_| {
-            Error::Windows("Direct3D 12 overdraw readback offset does not fit this host".to_owned())
-        })?;
-        let length = usize::try_from(slot.size).map_err(|_| {
-            Error::Windows("Direct3D 12 overdraw readback size does not fit this host".to_owned())
-        })?;
-        let end = start.checked_add(length).ok_or_else(|| {
-            Error::Windows("Direct3D 12 overdraw readback range overflows".to_owned())
-        })?;
-        let slice = bytes.get(start..end).ok_or_else(|| {
-            Error::Windows("Direct3D 12 overdraw readback range is out of bounds".to_owned())
-        })?;
-        let counts = lampas_shader::overdraw::decode(slot.width, slot.height, slice)
-            .map_err(|error| format!("Direct3D 12 overdraw decoding: {error}"));
-        results[slot.plan_index] = counts
-            .map(|counts| lampas_model::OverdrawCoverage::new(slot.width, slot.height, counts));
+    let bytes = read_overdraw_log(&mut state, &batch.buffer, batch.capacity)?;
+    let slots = batch.slots;
+    drop(batch.buffer);
+    drop(state);
+    let events: Vec<lampas_model::OverdrawLogEvent> = slots
+        .iter()
+        .map(|slot| lampas_model::OverdrawLogEvent {
+            tag: slot.tag,
+            width: slot.width,
+            height: slot.height,
+        })
+        .collect();
+    match lampas_model::decode_overdraw_log(&bytes, capacity, &events) {
+        Ok(decoded) => {
+            for (slot, samples) in slots.iter().zip(decoded) {
+                results[slot.plan_index] = Ok(samples);
+            }
+        }
+        Err(error) => {
+            for slot in &slots {
+                results[slot.plan_index] = Err(format!("Direct3D 12 overdraw decoding: {error}"));
+            }
+        }
     }
     Ok(results)
 }

@@ -13,14 +13,17 @@ pub struct Instrumented {
     pub buffer_index: u32,
 }
 
-pub fn instrument(
+pub fn instrument_log(
     source: &str,
     config: &Config,
     options: &super::CompileOptions,
     width: u32,
     height: u32,
+    capacity: u32,
+    tag: u32,
 ) -> Result<Instrumented> {
     crate::overdraw::buffer_bytes(width, height)?;
+    crate::overdraw::log_buffer_bytes(capacity)?;
     let processed = super::preprocess::preprocess(source, options)?;
     let source = processed.as_ref();
     let tokens = lex(source)?;
@@ -51,8 +54,11 @@ pub fn instrument(
     } else {
         format!(", {param}")
     };
+    let last = capacity.saturating_sub(1);
+    let header = crate::overdraw::LOG_HEADER_BYTES / 4;
+    let record = crate::overdraw::LOG_RECORD_BYTES / 4;
     let body = format!(
-        "\n  device metal::atomic_uint* __lampas_overdraw_atomic = reinterpret_cast<device metal::atomic_uint*>(__lampas_overdraw_buffer);\n  metal::uint __lampas_overdraw_x = static_cast<metal::uint>({position_name}.x) % {width}u;\n  metal::uint __lampas_overdraw_y = static_cast<metal::uint>({position_name}.y) % {height}u;\n  metal::atomic_fetch_add_explicit(&__lampas_overdraw_atomic[__lampas_overdraw_y * {width}u + __lampas_overdraw_x], 1u, metal::memory_order_relaxed);\n"
+        "\n  device metal::atomic_uint* __lampas_overdraw_counter = reinterpret_cast<device metal::atomic_uint*>(__lampas_overdraw_buffer);\n  metal::uint __lampas_overdraw_x = static_cast<metal::uint>({position_name}.x) % {width}u;\n  metal::uint __lampas_overdraw_y = static_cast<metal::uint>({position_name}.y) % {height}u;\n  metal::uint __lampas_overdraw_slot = metal::atomic_fetch_add_explicit(__lampas_overdraw_counter, 1u, metal::memory_order_relaxed);\n  metal::uint __lampas_overdraw_selected = __lampas_overdraw_slot < {capacity}u ? __lampas_overdraw_slot : {last}u;\n  device metal::uint* __lampas_overdraw_records = __lampas_overdraw_buffer + {header}u + __lampas_overdraw_selected * {record}u;\n  __lampas_overdraw_records[0] = __lampas_overdraw_y * {width}u + __lampas_overdraw_x;\n  __lampas_overdraw_records[1] = {tag}u;\n"
     );
     let mut edits: Vec<(usize, u8, String)> = vec![
         (0, 0, "#include <metal_stdlib>\n".to_owned()),
