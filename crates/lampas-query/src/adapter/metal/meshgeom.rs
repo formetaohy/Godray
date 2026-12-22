@@ -3,7 +3,7 @@ use std::path::Path;
 use lampas_metal::file::Capture;
 
 use crate::adapter::Error;
-use crate::adapter::format::{quote, short};
+use crate::adapter::format::short;
 
 fn metal_error(message: impl Into<String>) -> Error {
     Error::Metal(lampas_metal::file::Error::Metal(message.into()))
@@ -16,17 +16,15 @@ pub fn meshstage_meshlets_report(
 ) -> Result<(String, crate::view::GeometryView), Error> {
     let extraction = lampas_metal::meshstage_capture(capture, frame, event)
         .map_err(|error| metal_error(format!("mesh shader capture: {error}")))?;
-    let geometry = lampas_frame::meshgeom::decode_mesh(
+    let mut geometry = lampas_frame::meshgeom::decode_mesh(
         &extraction.plan.mesh_output,
         &extraction.mesh_bytes,
         extraction.meshlets,
     )
     .map_err(|error| metal_error(format!("mesh shader capture decode: {error}")))?;
-    let out = meshlets_text(event, &geometry);
-    let mut view = crate::view::GeometryView::mesh(event, &geometry);
-    if let Some(mesh) = view.mesh.as_mut() {
-        mesh.event = event;
-    }
+    geometry.event = event;
+    let out = crate::adapter::query_report::mesh_geometry_text(&geometry);
+    let view = crate::view::GeometryView::mesh(event, &geometry);
     Ok((out, view))
 }
 
@@ -34,87 +32,20 @@ pub fn meshstage_meshlets_text(capture: &Capture, frame: u32, event: u32) -> Res
     Ok(meshstage_meshlets_report(capture, frame, event)?.0)
 }
 
-fn meshlets_text(event: u32, geometry: &lampas_frame::meshgeom::MeshGeometry) -> String {
-    use std::fmt::Write as _;
-    let mut out = format!("event {} meshlets={}\n", event, geometry.meshlets.len());
-    for column in &geometry.vertex_columns {
-        let _ = writeln!(
-            out,
-            "vertexColumn name={} builtin={} components={}",
-            quote(&column.name),
-            column.built_in.clone().unwrap_or_else(|| "-".to_owned()),
-            column.components
-        );
-    }
-    for column in &geometry.primitive_columns {
-        let _ = writeln!(
-            out,
-            "primitiveColumn name={} builtin={} components={}",
-            quote(&column.name),
-            column.built_in.clone().unwrap_or_else(|| "-".to_owned()),
-            column.components
-        );
-    }
-    for meshlet in &geometry.meshlets {
-        let _ = writeln!(
-            out,
-            "meshlet {} vertices={} primitives={}",
-            meshlet.meshlet, meshlet.vertex_count, meshlet.primitive_count
-        );
-        out.push_str("vertex");
-        for column in &geometry.vertex_columns {
-            out.push_str(&format!(" {}", column.name));
-        }
-        out.push('\n');
-        for vertex in &meshlet.vertices {
-            out.push_str(&vertex.vertex.to_string());
-            for (column, values) in geometry.vertex_columns.iter().zip(vertex.values.iter()) {
-                out.push(' ');
-                let shown = usize::from(column.components).max(1);
-                let parts: Vec<String> = values[..shown.min(values.len())]
-                    .iter()
-                    .map(|value| short(*value))
-                    .collect();
-                out.push_str(&parts.join(","));
-            }
-            out.push('\n');
-        }
-        out.push_str("primitive indices");
-        for column in &geometry.primitive_columns {
-            out.push_str(&format!(" {}", column.name));
-        }
-        out.push('\n');
-        for primitive in &meshlet.primitives {
-            out.push_str(&primitive.primitive.to_string());
-            out.push(' ');
-            out.push_str(
-                &primitive
-                    .indices
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
-            for (column, values) in geometry
-                .primitive_columns
-                .iter()
-                .zip(primitive.values.iter())
-            {
-                out.push(' ');
-                let shown = usize::from(column.components).max(1);
-                let parts: Vec<String> = values[..shown.min(values.len())]
-                    .iter()
-                    .map(|value| short(*value))
-                    .collect();
-                out.push_str(&parts.join(","));
-            }
-            if primitive.culled {
-                out.push_str(" culled");
-            }
-            out.push('\n');
-        }
-    }
-    out
+pub fn meshstage_analysis(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+) -> Result<lampas_frame::meshgeom::MeshAnalysis, Error> {
+    let extraction = lampas_metal::meshstage_capture(capture, frame, event)
+        .map_err(|error| metal_error(format!("mesh shader capture: {error}")))?;
+    let geometry = lampas_frame::meshgeom::decode_mesh(
+        &extraction.plan.mesh_output,
+        &extraction.mesh_bytes,
+        extraction.meshlets,
+    )
+    .map_err(|error| metal_error(format!("mesh shader capture decode: {error}")))?;
+    Ok(geometry.analysis())
 }
 
 pub fn meshstage_export_text(

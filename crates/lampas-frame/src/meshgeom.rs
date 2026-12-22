@@ -64,6 +64,153 @@ pub struct MeshGeometry {
     pub primitive_columns: Vec<MeshColumn>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshColumnAnalysis {
+    pub name: String,
+    pub location: Option<u32>,
+    pub built_in: Option<String>,
+    pub components: u8,
+    pub finite: u64,
+    pub non_finite: u64,
+    pub min: [Option<f64>; 4],
+    pub max: [Option<f64>; 4],
+    pub mean: [Option<f64>; 4],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshAnalysis {
+    pub topology: Option<&'static str>,
+    pub meshlets: u64,
+    pub vertices: u64,
+    pub primitives: u64,
+    pub degenerate: u64,
+    pub culled: u64,
+    pub non_finite_vertices: u64,
+    pub columns: Vec<MeshColumnAnalysis>,
+}
+
+struct MeshColumnAccumulator {
+    finite: u64,
+    non_finite: u64,
+    minimum: [f64; 4],
+    maximum: [f64; 4],
+    sum: [f64; 4],
+    count: [u64; 4],
+}
+
+impl MeshColumnAccumulator {
+    fn new() -> Self {
+        Self {
+            finite: 0,
+            non_finite: 0,
+            minimum: [f64::INFINITY; 4],
+            maximum: [f64::NEG_INFINITY; 4],
+            sum: [0.0; 4],
+            count: [0; 4],
+        }
+    }
+}
+
+impl MeshGeometry {
+    pub fn analysis(&self) -> MeshAnalysis {
+        let mut columns: Vec<MeshColumnAccumulator> = self
+            .vertex_columns
+            .iter()
+            .map(|_| MeshColumnAccumulator::new())
+            .collect();
+        let mut vertices = 0u64;
+        let mut non_finite_vertices = 0u64;
+        let mut primitives = 0u64;
+        let mut degenerate = 0u64;
+        let mut culled = 0u64;
+        let mut topology = None;
+        for meshlet in &self.meshlets {
+            for vertex in &meshlet.vertices {
+                vertices += 1;
+                let mut vertex_non_finite = false;
+                for (column_index, column) in self.vertex_columns.iter().enumerate() {
+                    let accumulator = &mut columns[column_index];
+                    let components = usize::from(column.components).min(4);
+                    let values = vertex.values.get(column_index).copied().unwrap_or([0.0; 4]);
+                    for component in 0..components {
+                        let value = values[component];
+                        if value.is_finite() {
+                            accumulator.finite += 1;
+                            accumulator.count[component] += 1;
+                            accumulator.sum[component] += value;
+                            accumulator.minimum[component] =
+                                accumulator.minimum[component].min(value);
+                            accumulator.maximum[component] =
+                                accumulator.maximum[component].max(value);
+                        } else {
+                            accumulator.non_finite += 1;
+                            vertex_non_finite = true;
+                        }
+                    }
+                }
+                if vertex_non_finite {
+                    non_finite_vertices += 1;
+                }
+            }
+            for primitive in &meshlet.primitives {
+                primitives += 1;
+                if primitive.culled {
+                    culled += 1;
+                }
+                if topology.is_none() {
+                    topology = match primitive.indices.len() {
+                        1 => Some("point-list"),
+                        2 => Some("line-list"),
+                        3 => Some("triangle-list"),
+                        _ => None,
+                    };
+                }
+                if primitive.indices.len() >= 3 {
+                    let first = primitive.indices[0];
+                    if primitive.indices[1..3].contains(&first)
+                        || primitive.indices[1] == primitive.indices[2]
+                    {
+                        degenerate += 1;
+                    }
+                }
+            }
+        }
+        let columns = self
+            .vertex_columns
+            .iter()
+            .zip(columns)
+            .map(|(column, accumulator)| MeshColumnAnalysis {
+                name: column.name.clone(),
+                location: column.location,
+                built_in: column.built_in.clone(),
+                components: column.components,
+                finite: accumulator.finite,
+                non_finite: accumulator.non_finite,
+                min: std::array::from_fn(|component| {
+                    (accumulator.count[component] > 0).then_some(accumulator.minimum[component])
+                }),
+                max: std::array::from_fn(|component| {
+                    (accumulator.count[component] > 0).then_some(accumulator.maximum[component])
+                }),
+                mean: std::array::from_fn(|component| {
+                    (accumulator.count[component] > 0)
+                        .then(|| accumulator.sum[component] / accumulator.count[component] as f64)
+                }),
+            })
+            .collect();
+        MeshAnalysis {
+            topology,
+            meshlets: self.meshlets.len() as u64,
+            vertices,
+            primitives,
+            degenerate,
+            culled,
+            non_finite_vertices,
+            columns,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum MeshShape {
     Direct { groups: [u32; 3] },
@@ -450,5 +597,73 @@ fn payload_leaf_values(leaf: &OutputLeaf, bytes: &[u8], base: usize) -> [f64; 4]
             }
             out
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(name: &str, components: u8) -> MeshColumn {
+        MeshColumn {
+            name: name.to_owned(),
+            location: Some(0),
+            built_in: None,
+            components,
+        }
+    }
+
+    fn vertex(vertex: u32, values: [f64; 3]) -> MeshVertex {
+        MeshVertex {
+            vertex,
+            values: vec![[values[0], values[1], values[2], 0.0]],
+        }
+    }
+
+    fn primitive(primitive: u32, indices: &[u32], culled: bool) -> MeshPrimitive {
+        MeshPrimitive {
+            primitive,
+            indices: indices.to_vec(),
+            values: Vec::new(),
+            culled,
+        }
+    }
+
+    #[test]
+    fn mesh_analysis_reports_degenerate_culled_and_non_finite_vertices() {
+        let geometry = MeshGeometry {
+            event: 3,
+            vertex_columns: vec![column("position", 3)],
+            primitive_columns: Vec::new(),
+            meshlets: vec![Meshlet {
+                meshlet: 0,
+                vertex_count: 4,
+                primitive_count: 3,
+                vertices: vec![
+                    vertex(0, [0.0, 1.0, 2.0]),
+                    vertex(1, [f64::NAN, 1.0, 2.0]),
+                    vertex(2, [2.0, 1.0, 2.0]),
+                    vertex(3, [4.0, 5.0, 6.0]),
+                ],
+                primitives: vec![
+                    primitive(0, &[0, 1, 2], false),
+                    primitive(1, &[1, 2, 1], true),
+                    primitive(2, &[0, 2, 3], false),
+                ],
+            }],
+        };
+        let analysis = geometry.analysis();
+        assert_eq!(analysis.topology, Some("triangle-list"));
+        assert_eq!(analysis.meshlets, 1);
+        assert_eq!(analysis.vertices, 4);
+        assert_eq!(analysis.primitives, 3);
+        assert_eq!(analysis.degenerate, 1);
+        assert_eq!(analysis.culled, 1);
+        assert_eq!(analysis.non_finite_vertices, 1);
+        let column = &analysis.columns[0];
+        assert_eq!(column.finite, 11);
+        assert_eq!(column.non_finite, 1);
+        assert_eq!(column.min, [Some(0.0), Some(1.0), Some(2.0), None]);
+        assert_eq!(column.max, [Some(4.0), Some(5.0), Some(6.0), None]);
     }
 }

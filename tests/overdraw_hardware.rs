@@ -69,28 +69,42 @@ fn assert_probe_overdraw(api: &str, probe: &str, expect_reflection_io: bool) {
             .any(|line| line.starts_with("histogram r bins=16 ")),
         "{probe} stats lacks a channel histogram:\n{stats}"
     );
-    if probe == "vk_state" {
-        let events = support::run_ok(&registry, &["events", &capture_arg, "--draws"], "events");
-        let event = events
-            .lines()
-            .find_map(|line| {
-                if !line.contains("draw") {
-                    return None;
-                }
-                line.split_whitespace()
-                    .find_map(|token| token.parse::<u32>().ok())
-            })
-            .unwrap_or_else(|| panic!("{probe} lists no draw event:\n{events}"));
-        let geometry = support::run_ok(
-            &registry,
-            &["geometry", &capture_arg, &event.to_string()],
-            "geometry",
-        );
-        assert!(
-            geometry.contains("mesh topology=triangle-list"),
-            "{probe} geometry lacks mesh analysis:\n{geometry}"
-        );
-    }
+    let overlay_path = directory.path().join(format!("{probe}-overlay.png"));
+    let overlay_arg = overlay_path.to_string_lossy().into_owned();
+    let stats_overlay = support::run_ok(
+        &registry,
+        &["stats", &capture_arg, "--out", &overlay_arg],
+        "stats overlay",
+    );
+    assert_eq!(
+        stats_overlay, stats,
+        "{probe} stats output changed with --out"
+    );
+    let png = std::fs::read(&overlay_path).unwrap();
+    assert!(
+        png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() > 8,
+        "{probe} stats --out did not write a PNG"
+    );
+    let events = support::run_ok(&registry, &["events", &capture_arg, "--draws"], "events");
+    let event = events
+        .lines()
+        .find_map(|line| {
+            if !line.contains("draw") {
+                return None;
+            }
+            line.split_whitespace()
+                .find_map(|token| token.parse::<u32>().ok())
+        })
+        .unwrap_or_else(|| panic!("{probe} lists no draw event:\n{events}"));
+    let geometry = support::run_ok(
+        &registry,
+        &["geometry", &capture_arg, &event.to_string()],
+        "geometry",
+    );
+    assert!(
+        geometry.contains("mesh topology=triangle-list"),
+        "{probe} geometry lacks mesh analysis:\n{geometry}"
+    );
 }
 
 #[test]

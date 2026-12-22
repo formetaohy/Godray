@@ -1235,6 +1235,133 @@ pub(crate) fn geometry_analysis_text(analysis: &geometry::GeometryAnalysis) -> S
     out
 }
 
+pub(crate) fn mesh_analysis_text(analysis: &lampas_frame::meshgeom::MeshAnalysis) -> String {
+    let component_list = |values: &[Option<f64>; 4], components: u8| {
+        values[..usize::from(components).min(4)]
+            .iter()
+            .map(|value| statistics_optional(*value))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut out = format!(
+        "mesh topology={} meshlets={} vertices={} primitives={} degenerate={} culled={} nonFinite={}\n",
+        analysis.topology.unwrap_or("-"),
+        analysis.meshlets,
+        analysis.vertices,
+        analysis.primitives,
+        analysis.degenerate,
+        analysis.culled,
+        analysis.non_finite_vertices
+    );
+    for column in &analysis.columns {
+        let _ = writeln!(
+            out,
+            "meshColumn name={} builtin={} components={} finite={} nonFinite={} min={} max={} mean={}",
+            quote(&column.name),
+            column.built_in.as_deref().unwrap_or("-"),
+            column.components,
+            column.finite,
+            column.non_finite,
+            component_list(&column.min, column.components),
+            component_list(&column.max, column.components),
+            component_list(&column.mean, column.components)
+        );
+    }
+    out
+}
+
+pub(crate) fn mesh_geometry_text(geometry: &lampas_frame::meshgeom::MeshGeometry) -> String {
+    let mut out = format!(
+        "event {} meshlets={}\n",
+        geometry.event,
+        geometry.meshlets.len()
+    );
+    out.push_str(&mesh_analysis_text(&geometry.analysis()));
+    for column in &geometry.vertex_columns {
+        let _ = writeln!(
+            out,
+            "vertexColumn name={} location={} builtin={} components={}",
+            quote(&column.name),
+            column
+                .location
+                .map_or_else(|| "-".to_owned(), |location| location.to_string()),
+            column.built_in.as_deref().unwrap_or("-"),
+            column.components
+        );
+    }
+    for column in &geometry.primitive_columns {
+        let _ = writeln!(
+            out,
+            "primitiveColumn name={} location={} builtin={} components={}",
+            quote(&column.name),
+            column
+                .location
+                .map_or_else(|| "-".to_owned(), |location| location.to_string()),
+            column.built_in.as_deref().unwrap_or("-"),
+            column.components
+        );
+    }
+    for meshlet in &geometry.meshlets {
+        let _ = writeln!(
+            out,
+            "meshlet {} vertices={} primitives={}",
+            meshlet.meshlet, meshlet.vertex_count, meshlet.primitive_count
+        );
+        out.push_str("vertex");
+        for column in &geometry.vertex_columns {
+            let _ = write!(out, " {}", column.name);
+        }
+        out.push('\n');
+        for vertex in &meshlet.vertices {
+            let _ = write!(out, "{}", vertex.vertex);
+            for (column, values) in geometry.vertex_columns.iter().zip(vertex.values.iter()) {
+                out.push(' ');
+                let shown = usize::from(column.components).max(1);
+                let parts: Vec<String> = values[..shown.min(values.len())]
+                    .iter()
+                    .map(|value| short(*value))
+                    .collect();
+                out.push_str(&parts.join(","));
+            }
+            out.push('\n');
+        }
+        out.push_str("primitive indices");
+        for column in &geometry.primitive_columns {
+            let _ = write!(out, " {}", column.name);
+        }
+        out.push('\n');
+        for primitive in &meshlet.primitives {
+            let _ = write!(out, "{} ", primitive.primitive);
+            out.push_str(
+                &primitive
+                    .indices
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            for (column, values) in geometry
+                .primitive_columns
+                .iter()
+                .zip(primitive.values.iter())
+            {
+                out.push(' ');
+                let shown = usize::from(column.components).max(1);
+                let parts: Vec<String> = values[..shown.min(values.len())]
+                    .iter()
+                    .map(|value| short(*value))
+                    .collect();
+                out.push_str(&parts.join(","));
+            }
+            if primitive.culled {
+                out.push_str(" culled");
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
 pub(crate) fn geometry_text(geometry: &geometry::Geometry) -> String {
     let draw = geometry.draw;
     let mut out = format!(

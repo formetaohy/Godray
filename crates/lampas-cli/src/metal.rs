@@ -250,6 +250,8 @@ pub(crate) fn dispatch(
             slice,
             event,
             validate,
+            out,
+            force,
             ..
         } => {
             if !is_metal(capture)? {
@@ -291,10 +293,20 @@ pub(crate) fn dispatch(
                     data_content(&data, index, resource, stage)?
                 }
             };
-            let statistics = statistics_data(&data, resource, content, stage, *event, selection)?;
-            Ok(Some(lampas_query::adapter::query_report::statistics_text(
+            let statistics = statistics_data(
+                &data,
+                resource,
+                content,
+                stage,
+                *event,
+                selection,
+                out.is_some(),
+            )?;
+            Ok(Some(crate::content::finish_statistics(
                 &statistics,
-            )))
+                out.as_deref(),
+                *force,
+            )?))
         }
         Command::Replay {
             capture,
@@ -1700,6 +1712,7 @@ fn statistics_data(
     stage: ContentStage,
     event: Option<u32>,
     selection: Selection,
+    overlay: bool,
 ) -> Result<lampas_query::statistics::Statistics, Error> {
     use lampas_query::statistics::{Statistics, StatisticsData, buffer_statistics};
     let entry = capture.resource(resource)?;
@@ -1741,6 +1754,7 @@ fn statistics_data(
         ),
         _ => unreachable!("checked resource kinds have no statistics"),
     };
+    let mut overlay_image = None;
     let content = match &entry.resource.kind {
         md::ResourceKind::Buffer(_) => {
             if selection.mip_level != 0
@@ -1875,7 +1889,13 @@ fn statistics_data(
             };
             let view = ImageView::new(format, aspect, extent, selected.row_bytes, data)
                 .map_err(|error| metal_error(format!("Metal texture view failed: {error}")))?;
-            StatisticsData::Image(Box::new(view.statistics()?))
+            if overlay {
+                let (statistics, image) = view.statistics_with_overlay()?;
+                overlay_image = Some(image);
+                StatisticsData::Image(Box::new(statistics))
+            } else {
+                StatisticsData::Image(Box::new(view.statistics()?))
+            }
         }
         _ => unreachable!("checked resource kinds have no statistics"),
     };
@@ -1887,6 +1907,7 @@ fn statistics_data(
         event,
         selection,
         data: content,
+        overlay: overlay_image,
     })
 }
 

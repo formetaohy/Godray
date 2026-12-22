@@ -105,6 +105,8 @@ pub enum Error {
     MissingAspect { id: u32, aspect: &'static str },
     #[error("resource {id} is {kind}, not a buffer")]
     NotBuffer { id: u32, kind: String },
+    #[error("stats --out requires an image resource")]
+    StatsOverlayBuffer,
     #[error("{0}")]
     BufferQuery(#[from] lampas_query::buffer::Error),
     #[error("{path}: unsupported buffer export; use .csv or .json")]

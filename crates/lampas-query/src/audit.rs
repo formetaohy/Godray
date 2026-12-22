@@ -149,6 +149,7 @@ pub struct AuditInput<'a> {
     pub frame_warnings: &'a [String],
     pub capabilities: &'a [CapabilityDiagnostic],
     pub interfaces: &'a [InterfaceFinding],
+    pub geometry: &'a [crate::geometry::GeometryIssue],
 }
 
 fn diagnostic_severity(name: &str) -> AuditSeverity {
@@ -299,6 +300,15 @@ pub fn audit_report(frame: u32, input: AuditInput<'_>) -> AuditReport {
             Some(finding.event),
             finding.code,
             format!("{}: {}", finding.key, finding.message),
+        ));
+    }
+    for issue in input.geometry {
+        findings.push(AuditFinding::new(
+            AuditSeverity::Warning,
+            "geometry",
+            Some(issue.event),
+            issue.code,
+            issue.message.clone(),
         ));
     }
     findings.sort_by(finding_order);

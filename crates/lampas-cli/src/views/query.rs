@@ -245,7 +245,7 @@ pub(crate) fn audit_report(
             let entry = session.load(capture)?;
             let index = select_frame(&entry.borrow(), capture, frame)?;
             let model = session.frame(capture, index)?;
-            let data = entry.borrow();
+            let mut data = entry.borrow_mut();
             let diagnostics =
                 lampas_query::adapter::vulkan::diagnostics_report(&data, &model, &filter);
             let sync = lampas_query::adapter::vulkan::sync_report(&data, &model);
@@ -268,6 +268,8 @@ pub(crate) fn audit_report(
                     })
                     .collect(),
             );
+            let geometry =
+                lampas_query::adapter::vulkan::geometry_issues(&mut data, capture, &model, index)?;
 
             Ok(lampas_query::audit_report(
                 index,
@@ -280,6 +282,7 @@ pub(crate) fn audit_report(
                     frame_warnings: &model.warnings,
                     capabilities: &capabilities,
                     interfaces: &interfaces,
+                    geometry: &geometry,
                 },
             ))
         }
@@ -308,6 +311,7 @@ pub(crate) fn audit_report(
                     })
                     .collect(),
             );
+            let geometry = lampas_query::adapter::direct3d::geometry_issues(&data, index)?;
             Ok(lampas_query::audit_report(
                 index,
                 lampas_query::AuditInput {
@@ -319,6 +323,7 @@ pub(crate) fn audit_report(
                     frame_warnings: &[],
                     capabilities: &capabilities,
                     interfaces: &interfaces,
+                    geometry: &geometry,
                 },
             ))
         }
@@ -347,6 +352,7 @@ pub(crate) fn audit_report(
                     })
                     .collect(),
             );
+            let geometry = lampas_query::adapter::direct3d11::geometry_issues(&data, index)?;
             Ok(lampas_query::audit_report(
                 index,
                 lampas_query::AuditInput {
@@ -358,6 +364,7 @@ pub(crate) fn audit_report(
                     frame_warnings: &[],
                     capabilities: &capabilities,
                     interfaces: &interfaces,
+                    geometry: &geometry,
                 },
             ))
         }
@@ -384,6 +391,7 @@ pub(crate) fn audit_report(
                     })
                     .collect(),
             );
+            let geometry = lampas_query::adapter::metal::geometry_issues(&data, index)?;
             Ok(lampas_query::audit_report(
                 index,
                 lampas_query::AuditInput {
@@ -395,6 +403,7 @@ pub(crate) fn audit_report(
                     frame_warnings: &[],
                     capabilities: &capabilities,
                     interfaces: &interfaces,
+                    geometry: &geometry,
                 },
             ))
         }

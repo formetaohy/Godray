@@ -23,6 +23,7 @@ use crate::adapter::debug::DebugSearch;
 use crate::adapter::direct3d11::command_description;
 use crate::adapter::direct3d11::sampling::resource_format;
 use crate::adapter::names;
+use crate::geometry::{GeometryIssue, analysis_issues, empty_draw};
 use crate::view::{AttachmentView, EventsView, FrameView, FramesView, PassView, PassesView};
 
 pub fn shader_instrumentation_text(
@@ -2303,6 +2304,49 @@ pub fn geometry_text(
     )
 }
 
+pub fn geometry_issues(capture: &Capture, frame: u32) -> Result<Vec<GeometryIssue>, Error> {
+    let query = query_frame(capture, frame);
+    let mut issues = Vec::new();
+    for event in &query.events {
+        if !matches!(
+            event.kind,
+            crate::EventKind::Draw | crate::EventKind::ExecuteIndirect
+        ) {
+            continue;
+        }
+        let mut buffers = EventBuffers::new(capture, frame, event.id);
+        let Ok(input) = geometry_input(capture, frame, event.id, &mut buffers) else {
+            continue;
+        };
+        let Ok(contents) = geometry_contents(&mut buffers, &input) else {
+            continue;
+        };
+        if let Some(issue) = empty_draw(event.id, &event.label, &input.draws) {
+            issues.push(issue);
+        }
+        for sub in 0..input.draws.len() as u32 {
+            let Ok(geometry) = input.decode(
+                &contents,
+                crate::geometry::Selection {
+                    instance: 0,
+                    sub,
+                    first: 0,
+                    count: None,
+                },
+            ) else {
+                continue;
+            };
+            let label = if input.draws.len() > 1 {
+                format!("{} sub {sub}", event.label)
+            } else {
+                event.label.clone()
+            };
+            issues.extend(analysis_issues(event.id, &label, &geometry.analysis));
+        }
+    }
+    Ok(issues)
+}
+
 struct EventBuffers<'a> {
     capture: &'a Capture,
     frame: u32,
@@ -2407,7 +2451,6 @@ fn geometry_contents(
 fn draw_state_parts(
     capture: &Capture,
     state: &D3d11DrawState,
-    event: u32,
 ) -> Result<
     (
         Vec<crate::geometry::Attribute>,
@@ -2415,9 +2458,9 @@ fn draw_state_parts(
     ),
     Error,
 > {
-    let layout_id = state
-        .input_layout
-        .ok_or_else(|| d3d_error(format!("event {event} has no input layout")))?;
+    let Some(layout_id) = state.input_layout else {
+        return Ok((Vec::new(), Vec::new()));
+    };
     let layout = capture.input_layouts.get(&layout_id).ok_or_else(|| {
         d3d_error(format!(
             "Direct3D 11 input layout {} is missing",
@@ -2605,7 +2648,7 @@ fn command_draw(
             return Err(d3d_error(format!("event {event} is not a draw")));
         }
     };
-    let (attributes, bindings) = draw_state_parts(capture, state, event)?;
+    let (attributes, bindings) = draw_state_parts(capture, state)?;
     let index = geometry_index(state, event, indexed)?;
     Ok(GeometryDraw {
         parameters,

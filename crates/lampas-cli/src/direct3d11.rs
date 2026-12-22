@@ -292,6 +292,8 @@ pub(crate) fn dispatch(
             slice,
             event,
             validate,
+            out,
+            force,
             ..
         } => {
             if !is_direct3d11(capture)? {
@@ -351,13 +353,23 @@ pub(crate) fn dispatch(
                         "Direct3D 11 replay produced no content for resource {id} at event {event}"
                     ))
                 })?;
-                statistics_data(&data, resource, bytes, stage, Some(*event), selection)?
+                statistics_data(
+                    &data,
+                    resource,
+                    bytes,
+                    stage,
+                    Some(*event),
+                    selection,
+                    out.is_some(),
+                )?
             } else {
-                statistics(&data, resource, stage, index, selection)?
+                statistics(&data, resource, stage, index, selection, out.is_some())?
             };
-            Ok(Some(lampas_query::adapter::query_report::statistics_text(
+            Ok(Some(crate::content::finish_statistics(
                 &statistics,
-            )))
+                out.as_deref(),
+                *force,
+            )?))
         }
         Command::Replay {
             capture,
@@ -1825,6 +1837,7 @@ fn statistics(
     stage: ContentStage,
     frame: u32,
     selection: Selection,
+    overlay: bool,
 ) -> Result<lampas_query::statistics::Statistics, Error> {
     let data = capture.content(frame, resource, stage).ok_or_else(|| {
         d3d_error(format!(
@@ -1836,7 +1849,7 @@ fn statistics(
             }
         ))
     })?;
-    statistics_data(capture, resource, data, stage, None, selection)
+    statistics_data(capture, resource, data, stage, None, selection, overlay)
 }
 
 fn statistics_data(
@@ -1846,11 +1859,13 @@ fn statistics_data(
     stage: ContentStage,
     event: Option<u32>,
     selection: Selection,
+    overlay: bool,
 ) -> Result<lampas_query::statistics::Statistics, Error> {
     use lampas_query::statistics::{Statistics, StatisticsData, buffer_statistics};
     let entry = capture.resource(resource)?;
     let kind = entry.resource.kind.kind_name().to_owned();
     let name = capture.names.get(&resource).cloned().unwrap_or_default();
+    let mut overlay_image = None;
     let content = if matches!(entry.resource.kind, md::ResourceKind::Buffer(_)) {
         if selection.mip_level != 0
             || selection.array_layer != 0
@@ -1874,7 +1889,13 @@ fn statistics_data(
             texture_view(entry, data, selection, resource.raw())?;
         let view = ImageView::new(format, aspect, extent, row_pitch, slice)
             .map_err(|error| d3d_error(format!("Direct3D 11 texture view failed: {error}")))?;
-        StatisticsData::Image(Box::new(view.statistics()?))
+        if overlay {
+            let (statistics, image) = view.statistics_with_overlay()?;
+            overlay_image = Some(image);
+            StatisticsData::Image(Box::new(statistics))
+        } else {
+            StatisticsData::Image(Box::new(view.statistics()?))
+        }
     };
     Ok(Statistics {
         resource,
@@ -1884,6 +1905,7 @@ fn statistics_data(
         event,
         selection,
         data: content,
+        overlay: overlay_image,
     })
 }
 

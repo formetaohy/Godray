@@ -31,6 +31,8 @@ pub enum Error {
     EmptyExtent(u32, u32),
     #[error("image extent {width}x{height}x{depth} exceeds the supported decoded size")]
     ExtentTooLarge { width: u32, height: u32, depth: u32 },
+    #[error("anomaly overlay requires one depth slice, but the image holds {depth}")]
+    OverlayDepth { depth: u32 },
     #[error("{format} requires power of two dimensions, got {width}x{height}")]
     NonPowerOfTwo {
         format: &'static str,

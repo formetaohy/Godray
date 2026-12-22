@@ -43,6 +43,7 @@ pub use frame::{
     StencilFaceReport, SubmissionInfo, Usage, UsageRow, VertexStream, ViewportStateReport,
     normalize_resource_kind, usage,
 };
+pub use geometry::GeometryIssue;
 pub use history::{
     History, HistoryEntry, HistoryOutcome, HistoryReading, HistoryRequest, HistoryResolution,
     HistorySampleChange, HistorySnapshot, HistoryTests, HistoryVariantResult, HistoryWriter,

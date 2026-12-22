@@ -345,8 +345,65 @@ pub struct MeshletView {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MeshColumnAnalysisView {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builtin: Option<String>,
+    pub components: u8,
+    pub finite: u64,
+    pub non_finite: u64,
+    pub min: [Option<f64>; 4],
+    pub max: [Option<f64>; 4],
+    pub mean: [Option<f64>; 4],
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MeshAnalysisView {
+    pub topology: Option<String>,
+    pub meshlets: u64,
+    pub vertices: u64,
+    pub primitives: u64,
+    pub degenerate: u64,
+    pub culled: u64,
+    pub non_finite_vertices: u64,
+    pub columns: Vec<MeshColumnAnalysisView>,
+}
+
+impl From<&lampas_frame::meshgeom::MeshAnalysis> for MeshAnalysisView {
+    fn from(value: &lampas_frame::meshgeom::MeshAnalysis) -> Self {
+        Self {
+            topology: value.topology.map(str::to_owned),
+            meshlets: value.meshlets,
+            vertices: value.vertices,
+            primitives: value.primitives,
+            degenerate: value.degenerate,
+            culled: value.culled,
+            non_finite_vertices: value.non_finite_vertices,
+            columns: value
+                .columns
+                .iter()
+                .map(|column| MeshColumnAnalysisView {
+                    name: column.name.clone(),
+                    location: column.location,
+                    builtin: column.built_in.clone(),
+                    components: column.components,
+                    finite: column.finite,
+                    non_finite: column.non_finite,
+                    min: column.min,
+                    max: column.max,
+                    mean: column.mean,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MeshGeometryView {
     pub event: u32,
+    pub analysis: MeshAnalysisView,
     pub meshlets: Vec<MeshletView>,
     pub vertex_columns: Vec<GeometryColumnView>,
     pub primitive_columns: Vec<GeometryColumnView>,
@@ -356,6 +413,7 @@ impl From<&lampas_frame::meshgeom::MeshGeometry> for MeshGeometryView {
     fn from(geometry: &lampas_frame::meshgeom::MeshGeometry) -> Self {
         Self {
             event: geometry.event,
+            analysis: MeshAnalysisView::from(&geometry.analysis()),
             meshlets: geometry
                 .meshlets
                 .iter()

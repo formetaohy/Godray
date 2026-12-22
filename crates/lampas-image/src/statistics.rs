@@ -1,8 +1,8 @@
 use crate::block::BlockCodec;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::format::{NumericKind, PixelFormat, Role, srgb_to_linear};
 use crate::pixel::ImageAspect;
-use crate::view::ImageView;
+use crate::view::{ImageView, RgbaImage};
 
 pub const HISTOGRAM_BINS: usize = 16;
 
@@ -300,20 +300,121 @@ impl Tracker {
     }
 }
 
+struct Overlay {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl Overlay {
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            pixels: vec![0; width as usize * height as usize * 4],
+        }
+    }
+
+    fn observe(&mut self, coordinate: [u32; 3], values: impl IntoIterator<Item = (f64, bool)>) {
+        let mut nan = false;
+        let mut positive_infinity = false;
+        let mut negative_infinity = false;
+        let mut negative = false;
+        let mut above_one = false;
+        let mut luminance = 0.0;
+        let mut channels = 0u32;
+        for (value, range_checked) in values {
+            if value.is_nan() {
+                nan = true;
+                continue;
+            }
+            if value.is_infinite() {
+                if value > 0.0 {
+                    positive_infinity = true;
+                } else {
+                    negative_infinity = true;
+                }
+                continue;
+            }
+            luminance += value.clamp(0.0, 1.0);
+            channels += 1;
+            if range_checked {
+                negative |= value < 0.0;
+                above_one |= value > 1.0;
+            }
+        }
+        let color = if nan {
+            [255, 0, 255, 255]
+        } else if positive_infinity {
+            [255, 32, 32, 255]
+        } else if negative_infinity {
+            [32, 96, 255, 255]
+        } else if negative {
+            [0, 208, 208, 255]
+        } else if above_one {
+            [255, 224, 0, 255]
+        } else {
+            let level = if channels > 0 {
+                (luminance / f64::from(channels) * 0.4 * 255.0).round() as u8
+            } else {
+                0
+            };
+            [level, level, level, 255]
+        };
+        let index = (coordinate[1] as usize * self.width as usize + coordinate[0] as usize) * 4;
+        if let Some(pixel) = self.pixels.get_mut(index..index + 4) {
+            pixel.copy_from_slice(&color);
+        }
+    }
+
+    fn finish(self) -> RgbaImage {
+        RgbaImage {
+            width: self.width,
+            height: self.height,
+            pixels: self.pixels,
+        }
+    }
+}
+
 pub(crate) fn image(statistics: &ImageView<'_>) -> Result<ImageStatistics> {
+    Ok(image_parts(statistics, false)?.0)
+}
+
+pub(crate) fn image_with_overlay(
+    statistics: &ImageView<'_>,
+) -> Result<(ImageStatistics, RgbaImage)> {
+    let (statistics, overlay) = image_parts(statistics, true)?;
+    Ok((statistics, overlay.expect("overlay was requested")))
+}
+
+fn image_parts(
+    statistics: &ImageView<'_>,
+    with_overlay: bool,
+) -> Result<(ImageStatistics, Option<RgbaImage>)> {
     let format = statistics.format();
     let aspect = statistics.aspect();
     let extent = statistics.extent();
-    if format.is_compressed() {
-        return compressed(statistics, format, aspect, extent);
+    if with_overlay && extent[2] != 1 {
+        return Err(Error::OverlayDepth { depth: extent[2] });
     }
-    if format.plane_layout(aspect).is_some() {
-        return planar(statistics, format, aspect, extent);
-    }
-    if let Some(source) = format.aspect_channels(aspect) {
-        return channels(statistics, format, aspect, extent, source);
-    }
-    decoded(statistics, format, aspect, extent, &["r", "g", "b", "a"])
+    let mut overlay = with_overlay.then(|| Overlay::new(extent[0].max(1), extent[1].max(1)));
+    let result = if format.is_compressed() {
+        compressed(statistics, format, aspect, extent, overlay.as_mut())
+    } else if format.plane_layout(aspect).is_some() {
+        planar(statistics, format, aspect, extent, overlay.as_mut())
+    } else if let Some(source) = format.aspect_channels(aspect) {
+        channels(statistics, format, aspect, extent, source, overlay.as_mut())
+    } else {
+        decoded(
+            statistics,
+            format,
+            aspect,
+            extent,
+            &["r", "g", "b", "a"],
+            overlay.as_mut(),
+        )
+    }?;
+    Ok((result, overlay.map(Overlay::finish)))
 }
 
 fn compressed(
@@ -321,6 +422,7 @@ fn compressed(
     format: PixelFormat,
     aspect: ImageAspect,
     extent: [u32; 3],
+    overlay: Option<&mut Overlay>,
 ) -> Result<ImageStatistics> {
     let names: &'static [&'static str] = match format.codec() {
         Some(BlockCodec::Grid(
@@ -340,7 +442,7 @@ fn compressed(
         )) => &["r", "g", "b"],
         _ => &["r", "g", "b", "a"],
     };
-    decoded(statistics, format, aspect, extent, names)
+    decoded(statistics, format, aspect, extent, names, overlay)
 }
 
 fn decoded(
@@ -349,6 +451,7 @@ fn decoded(
     aspect: ImageAspect,
     extent: [u32; 3],
     names: &[&'static str],
+    mut overlay: Option<&mut Overlay>,
 ) -> Result<ImageStatistics> {
     let image = statistics.to_rgba32f()?;
     let width = extent[0].max(1);
@@ -389,6 +492,14 @@ fn decoded(
                 .iter()
                 .map(|value| (*value, range_checked)),
         );
+        if let Some(overlay) = overlay.as_deref_mut() {
+            overlay.observe(
+                coordinate,
+                values[..accumulators.len()]
+                    .iter()
+                    .map(|value| (*value, range_checked)),
+            );
+        }
         tracker.observe(coordinate, nonzero);
     }
     let mut histograms = vec![[0u64; HISTOGRAM_BINS]; accumulators.len()];
@@ -423,6 +534,7 @@ fn planar(
     format: PixelFormat,
     aspect: ImageAspect,
     extent: [u32; 3],
+    mut overlay: Option<&mut Overlay>,
 ) -> Result<ImageStatistics> {
     let layout = format
         .aspect_layout(aspect)
@@ -472,6 +584,14 @@ fn planar(
                         .iter()
                         .map(|value| (*value, true)),
                 );
+                if let Some(overlay) = overlay.as_deref_mut() {
+                    overlay.observe(
+                        coordinate,
+                        values[..accumulators.len()]
+                            .iter()
+                            .map(|value| (*value, true)),
+                    );
+                }
                 tracker.observe(coordinate, nonzero);
             }
         }
@@ -513,6 +633,7 @@ fn channels(
     aspect: ImageAspect,
     extent: [u32; 3],
     source: &'static [crate::format::Channel],
+    mut overlay: Option<&mut Overlay>,
 ) -> Result<ImageStatistics> {
     let layout = format
         .aspect_layout(aspect)
@@ -540,6 +661,9 @@ fn channels(
             let value = channel.value(pixel);
             let nonzero = accumulator.observe(value, coordinate);
             anomaly_accumulator.observe(coordinate, [(value, range_checked)]);
+            if let Some(overlay) = overlay.as_deref_mut() {
+                overlay.observe(coordinate, [(value, range_checked)]);
+            }
             tracker.observe(coordinate, nonzero);
         });
         let mut histogram = [0u64; HISTOGRAM_BINS];
@@ -596,6 +720,9 @@ fn channels(
             anomaly_count += 1;
         }
         anomaly_accumulator.observe(coordinate, anomaly_values[..anomaly_count].iter().copied());
+        if let Some(overlay) = overlay.as_deref_mut() {
+            overlay.observe(coordinate, anomaly_values[..anomaly_count].iter().copied());
+        }
         tracker.observe(coordinate, nonzero);
     });
     let mut histograms = [[0u64; HISTOGRAM_BINS]; 4];
@@ -685,7 +812,14 @@ mod tests {
             &data,
         )
         .unwrap();
-        let statistics = view.statistics().unwrap();
+        let (statistics, overlay) = view.statistics_with_overlay().unwrap();
+        assert_eq!((overlay.width, overlay.height), (3, 2));
+        assert_eq!(&overlay.pixels[0..4], &[45, 45, 45, 255]);
+        assert_eq!(&overlay.pixels[4..8], &[255, 0, 255, 255]);
+        assert_eq!(&overlay.pixels[8..12], &[0, 208, 208, 255]);
+        assert_eq!(&overlay.pixels[12..16], &[255, 32, 32, 255]);
+        assert_eq!(&overlay.pixels[16..20], &[32, 96, 255, 255]);
+        assert_eq!(&overlay.pixels[20..24], &[83, 83, 83, 255]);
         assert_eq!(statistics.pixels, 6);
         assert_eq!(statistics.nonzero_pixels, 6);
         assert_eq!(statistics.anomalies.nan.first, Some([1, 0, 0]));

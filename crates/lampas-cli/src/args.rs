@@ -986,6 +986,14 @@ pub(crate) enum Command {
             help = "Zero based depth slice of a 3D image to inspect instead of the whole volume"
         )]
         slice: Option<u32>,
+        #[arg(
+            long,
+            value_name = "FILE",
+            help = "Write an anomaly overlay PNG to this file (NaN, +Inf, -Inf, negative and above-one pixels are colored)"
+        )]
+        out: Option<PathBuf>,
+        #[arg(long, help = "Overwrite an existing overlay file")]
+        force: bool,
         #[command(flatten)]
         target: ReplayTargetArgs,
     },

@@ -29,6 +29,7 @@ use crate::adapter::Error;
 use crate::adapter::debug::DebugSearch;
 use crate::adapter::direct3d::descriptor_resource_id;
 use crate::adapter::names;
+use crate::geometry::{GeometryIssue, analysis_issues, empty_draw, mesh_issues};
 use lampas_direct3d::windows::root_signature::{
     RootDescriptorKind, RootParameterBody, RootSignatureDesc, parse_root_signature,
 };
@@ -1626,6 +1627,57 @@ pub fn interface_stages(
 }
 
 #[cfg(windows)]
+fn mesh_shader_geometry(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    validate: bool,
+) -> Result<lampas_frame::meshgeom::MeshGeometry, Error> {
+    let extraction = lampas_direct3d::windows::mesh_shader_capture(capture, frame, event, validate)
+        .map_err(|error| d3d12_error(format!("mesh shader capture: {error}")))?;
+    let plan = &extraction.plan;
+    let mut geometry = lampas_frame::dxmesh::decode_mesh_mirror(
+        &plan.mesh_instrumented.layout,
+        &extraction.bytes,
+        extraction.meshlets,
+    )
+    .map_err(|error| d3d12_error(format!("mesh shader geometry decode: {error}")))?;
+    geometry.event = event;
+    Ok(geometry)
+}
+
+#[cfg(not(windows))]
+fn mesh_shader_geometry(
+    _capture: &Capture,
+    _frame: u32,
+    _event: u32,
+    _validate: bool,
+) -> Result<lampas_frame::meshgeom::MeshGeometry, Error> {
+    Err(d3d12_error(
+        "Direct3D 12 mesh shader geometry requires a Windows device",
+    ))
+}
+
+fn is_mesh_dispatch(capture: &Capture, frame: u32, event: u32) -> bool {
+    let command = capture.frames.get(&frame).and_then(|entry| {
+        entry
+            .commands()
+            .nth(usize::try_from(event.saturating_sub(1)).unwrap_or(usize::MAX))
+    });
+    match command {
+        Some(md::Command::DispatchMesh { .. }) => true,
+        Some(md::Command::ExecuteIndirect {
+            command_signature, ..
+        }) => capture
+            .command_signatures
+            .get(command_signature)
+            .and_then(|signature| signature.arguments.last())
+            .is_some_and(|argument| matches!(argument, md::IndirectArgument::DispatchMesh)),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
 fn export_mesh_pipeline_obj(
     capture: &Capture,
     frame: u32,
@@ -1990,6 +2042,17 @@ fn geometry_output(
             crate::adapter::query_report::geometry_stages_text(&stages)
         ));
     }
+    if is_mesh_dispatch(capture, frame, event) {
+        let geometry = mesh_shader_geometry(capture, frame, event, validate)?;
+        let mut text = crate::adapter::query_report::mesh_geometry_text(&geometry);
+        text.push_str(&crate::adapter::query_report::geometry_stages_text(&stages));
+        let view = crate::view::GeometryView::mesh(event, &geometry).with_stages(stages);
+        return if json {
+            Ok(crate::serde_support::json(&view)?)
+        } else {
+            Ok(text)
+        };
+    }
     let mut buffers = EventBuffers::new(capture, frame, event);
     let input = geometry_input(capture, frame, event, &mut buffers)?;
     let contents = geometry_contents(&mut buffers, &input)?;
@@ -2085,6 +2148,85 @@ pub fn geometry_text(
         capture, frame, event, validate, instance, sub, first, count, out, stage, cage, force,
         false,
     )
+}
+
+pub fn geometry_issues(capture: &Capture, frame: u32) -> Result<Vec<GeometryIssue>, Error> {
+    let query = query_frame(capture, frame);
+    let mut issues = Vec::new();
+    for event in &query.events {
+        if !matches!(
+            event.kind,
+            crate::EventKind::Draw
+                | crate::EventKind::ExecuteIndirect
+                | crate::EventKind::DispatchMesh
+        ) {
+            continue;
+        }
+        if is_mesh_dispatch(capture, frame, event.id) {
+            let command = capture.frames.get(&frame).and_then(|entry| {
+                entry
+                    .commands()
+                    .nth(usize::try_from(event.id.saturating_sub(1)).unwrap_or(usize::MAX))
+            });
+            if let Some(md::Command::DispatchMesh { x, y, z }) = command
+                && (*x == 0 || *y == 0 || *z == 0)
+            {
+                issues.push(GeometryIssue {
+                    event: event.id,
+                    code: "empty-draw",
+                    message: format!(
+                        "event {} mesh dispatch {} issues no work: {}x{}x{} groups",
+                        event.id,
+                        crate::adapter::format::quote(&event.label),
+                        x,
+                        y,
+                        z
+                    ),
+                });
+                continue;
+            }
+            if let Ok(geometry) = mesh_shader_geometry(capture, frame, event.id, false) {
+                issues.extend(mesh_issues(event.id, &event.label, &geometry.analysis()));
+            }
+            continue;
+        }
+        if !matches!(
+            event.kind,
+            crate::EventKind::Draw | crate::EventKind::ExecuteIndirect
+        ) {
+            continue;
+        }
+        let mut buffers = EventBuffers::new(capture, frame, event.id);
+        let Ok(input) = geometry_input(capture, frame, event.id, &mut buffers) else {
+            continue;
+        };
+        let Ok(contents) = geometry_contents(&mut buffers, &input) else {
+            continue;
+        };
+        if let Some(issue) = empty_draw(event.id, &event.label, &input.draws) {
+            issues.push(issue);
+        }
+        for sub in 0..input.draws.len() as u32 {
+            let Ok(geometry) = input.decode(
+                &contents,
+                crate::geometry::Selection {
+                    instance: 0,
+                    sub,
+                    first: 0,
+                    count: None,
+                },
+            ) else {
+                continue;
+            };
+            let label = if input.draws.len() > 1 {
+                format!("{} sub {sub}", event.label)
+            } else {
+                event.label.clone()
+            };
+            issues.extend(analysis_issues(event.id, &label, &geometry.analysis));
+        }
+    }
+    Ok(issues)
 }
 
 struct EventBuffers<'a> {
@@ -3642,18 +3784,24 @@ fn geometry_input(
     }
     let command = commands[event as usize - 1];
     let state = d3d12_state(capture, frame, event)?;
+    let program_graphics = if state.pipeline.is_none() {
+        resolve_generic_program(capture, &state)?
+    } else {
+        None
+    };
     let topology = state
         .topology
         .and_then(crate::geometry::Topology::from_direct3d)
         .or_else(|| {
             let graphics = capture.pipelines.get(&state.pipeline?)?.graphics()?;
             crate::geometry::Topology::from_direct3d_type(graphics.primitive_topology_type)
+        })
+        .or_else(|| {
+            program_graphics
+                .as_ref()
+                .and_then(|graphics| graphics.primitive_topology)
+                .and_then(crate::geometry::Topology::from_direct3d_type)
         });
-    let program_graphics = if state.pipeline.is_none() {
-        resolve_generic_program(capture, &state)?
-    } else {
-        None
-    };
     let (input_layout, strip_cut_value) = if let Some(pipeline_id) = state.pipeline {
         let Some(graphics) = capture
             .pipelines

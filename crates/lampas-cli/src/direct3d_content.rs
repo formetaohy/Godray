@@ -143,6 +143,7 @@ pub(crate) fn statistics(
     stage: ContentStage,
     frame: u32,
     selection: Selection,
+    overlay: bool,
 ) -> Result<Statistics, Error> {
     let data = capture.content(frame, resource, stage).ok_or_else(|| {
         d3d_error(format!(
@@ -154,7 +155,7 @@ pub(crate) fn statistics(
             }
         ))
     })?;
-    statistics_data(capture, resource, data, stage, None, selection)
+    statistics_data(capture, resource, data, stage, None, selection, overlay)
 }
 
 pub(crate) fn statistics_data(
@@ -164,10 +165,12 @@ pub(crate) fn statistics_data(
     stage: ContentStage,
     event: Option<u32>,
     selection: Selection,
+    overlay: bool,
 ) -> Result<Statistics, Error> {
     let entry = capture.resource(resource)?;
     let kind = entry.resource.kind.kind_name().to_owned();
     let name = entry.name.clone();
+    let mut overlay_image = None;
     let content = match &entry.resource.kind {
         md::ResourceKind::Buffer { .. } => {
             if selection.mip_level != 0
@@ -200,7 +203,13 @@ pub(crate) fn statistics_data(
                 })?,
                 None => view,
             };
-            StatisticsData::Image(Box::new(view.statistics()?))
+            if overlay {
+                let (statistics, image) = view.statistics_with_overlay()?;
+                overlay_image = Some(image);
+                StatisticsData::Image(Box::new(statistics))
+            } else {
+                StatisticsData::Image(Box::new(view.statistics()?))
+            }
         }
     };
     Ok(Statistics {
@@ -211,6 +220,7 @@ pub(crate) fn statistics_data(
         event,
         selection,
         data: content,
+        overlay: overlay_image,
     })
 }
 

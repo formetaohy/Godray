@@ -290,6 +290,8 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             sample,
             aspect,
             slice,
+            out,
+            force,
             ..
         } => {
             let entry = session.load(&capture)?;
@@ -313,8 +315,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     }),
                     depth_slice: slice,
                 },
+                out.is_some(),
             )?;
-            lampas_query::adapter::query_report::statistics_text(&statistics)
+            content::finish_statistics(&statistics, out.as_deref(), force)?
         }
         Command::Replay {
             capture,

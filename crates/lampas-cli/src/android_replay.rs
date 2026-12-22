@@ -680,6 +680,8 @@ impl Plan {
                 sample,
                 aspect,
                 slice,
+                out,
+                force,
                 ..
             } => {
                 builder.arg("stats");
@@ -698,6 +700,14 @@ impl Plan {
                 builder.arg(sample.to_string());
                 builder.value("--aspect", aspect.map(image_aspect_arg_name));
                 builder.value("--slice", *slice);
+                if let Some(out) = out {
+                    let remote = builder.output(out, *force);
+                    builder.arg("--out");
+                    builder.arg(remote);
+                    builder.flag(*force, "--force");
+                } else {
+                    builder.flag(*force, "--force");
+                }
             }
             crate::Command::Texel {
                 resource,

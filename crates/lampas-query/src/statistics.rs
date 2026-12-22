@@ -64,6 +64,7 @@ pub struct Statistics {
     pub event: Option<u32>,
     pub selection: Selection,
     pub data: StatisticsData,
+    pub overlay: Option<lampas_image::RgbaImage>,
 }
 
 impl Statistics {

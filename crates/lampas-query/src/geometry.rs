@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use lampas_core::ObjectId;
+use lampas_frame::meshgeom::MeshAnalysis;
 use lampas_image::{Channel, ImageAspect, PixelFormat};
 use thiserror::Error;
 
@@ -224,6 +225,130 @@ pub struct GeometryAnalysis {
     pub index_range: Option<[u32; 2]>,
     pub vertex_range: Option<[u32; 2]>,
     pub attributes: Vec<AttributeAnalysis>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeometryIssue {
+    pub event: u32,
+    pub code: &'static str,
+    pub message: String,
+}
+
+fn geometry_label(label: &str) -> String {
+    crate::adapter::format::quote(label)
+}
+
+pub fn empty_draw(event: u32, label: &str, draws: &[DrawParameters]) -> Option<GeometryIssue> {
+    let (sub, draw) = draws
+        .iter()
+        .enumerate()
+        .find(|(_, draw)| draw.elements() == 0 || draw.instance_count == 0)?;
+    let subject = if draws.len() > 1 {
+        format!("sub-draw {sub}")
+    } else {
+        format!("draw {}", geometry_label(label))
+    };
+    Some(GeometryIssue {
+        event,
+        code: "empty-draw",
+        message: format!(
+            "event {event} {subject} issues no work: {} element(s), {} instance(s)",
+            draw.elements(),
+            draw.instance_count
+        ),
+    })
+}
+
+pub fn analysis_issues(event: u32, label: &str, analysis: &GeometryAnalysis) -> Vec<GeometryIssue> {
+    let mut issues = Vec::new();
+    if analysis.degenerate > 0 {
+        let primitives = analysis
+            .primitives
+            .map_or_else(|| "-".to_owned(), |count| count.to_string());
+        issues.push(GeometryIssue {
+            event,
+            code: "degenerate-primitives",
+            message: format!(
+                "event {event} draw {} has {} degenerate of {primitives} primitive(s)",
+                geometry_label(label),
+                analysis.degenerate
+            ),
+        });
+    }
+    if analysis.non_finite_rows > 0 {
+        let locations: Vec<String> = analysis
+            .attributes
+            .iter()
+            .filter(|attribute| attribute.non_finite > 0)
+            .map(|attribute| attribute.location.to_string())
+            .collect();
+        let detail = if locations.is_empty() {
+            String::new()
+        } else {
+            format!(" (attribute locations {})", locations.join(","))
+        };
+        issues.push(GeometryIssue {
+            event,
+            code: "non-finite-vertices",
+            message: format!(
+                "event {event} draw {} has {} vertex row(s) with non-finite attributes{detail}",
+                geometry_label(label),
+                analysis.non_finite_rows
+            ),
+        });
+    }
+    issues
+}
+
+pub fn mesh_issues(event: u32, label: &str, analysis: &MeshAnalysis) -> Vec<GeometryIssue> {
+    let mut issues = Vec::new();
+    if analysis.meshlets == 0 || analysis.primitives == 0 {
+        issues.push(GeometryIssue {
+            event,
+            code: "empty-draw",
+            message: format!(
+                "event {event} mesh dispatch {} emits no primitives: {} meshlet(s), {} vertices",
+                geometry_label(label),
+                analysis.meshlets,
+                analysis.vertices
+            ),
+        });
+    }
+    if analysis.degenerate > 0 {
+        issues.push(GeometryIssue {
+            event,
+            code: "degenerate-primitives",
+            message: format!(
+                "event {event} mesh dispatch {} has {} degenerate of {} primitive(s)",
+                geometry_label(label),
+                analysis.degenerate,
+                analysis.primitives
+            ),
+        });
+    }
+    if analysis.non_finite_vertices > 0 {
+        let columns: Vec<String> = analysis
+            .columns
+            .iter()
+            .filter(|column| column.non_finite > 0)
+            .map(|column| column.name.clone())
+            .collect();
+        let detail = if columns.is_empty() {
+            String::new()
+        } else {
+            format!(" (columns {})", columns.join(","))
+        };
+        issues.push(GeometryIssue {
+            event,
+            code: "non-finite-vertices",
+            message: format!(
+                "event {event} mesh dispatch {} has {} vertex/vertices with non-finite attributes{detail}",
+                geometry_label(label),
+                analysis.non_finite_vertices
+            ),
+        });
+    }
+    issues
 }
 
 #[derive(Clone, Debug)]
@@ -885,5 +1010,11 @@ mod tests {
         assert_eq!(attribute.non_finite, 1);
         assert_eq!(attribute.min, [Some(0.0), Some(0.0), Some(0.0), None]);
         assert_eq!(attribute.max, [Some(1.0), Some(0.0), Some(2.0), None]);
+        let issues = analysis_issues(7, "draw", &analysis);
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0].code, "degenerate-primitives");
+        assert_eq!(issues[1].code, "non-finite-vertices");
+        let empty = empty_draw(7, "draw", &[DrawParameters::direct(0, 0, 1, 0, 0, 0, 0)]).unwrap();
+        assert_eq!(empty.code, "empty-draw");
     }
 }

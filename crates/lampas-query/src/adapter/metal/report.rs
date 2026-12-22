@@ -17,6 +17,7 @@ use lampas_model::profile::{GpuProfile, ProfileCommand, ProfileKind, ProfileSamp
 
 use crate::adapter::Error;
 use crate::adapter::selection::Selection;
+use crate::geometry::{GeometryIssue, analysis_issues, empty_draw, mesh_issues};
 use crate::texel::{TexelData, TexelRegion, TexelSample};
 use crate::view::{AttachmentView, EventsView, FrameView, FramesView, PassView, PassesView};
 
@@ -3278,6 +3279,56 @@ pub fn geometry_text(
     )
 }
 
+pub fn geometry_issues(capture: &Capture, frame: u32) -> Result<Vec<GeometryIssue>, Error> {
+    let query = query_frame(capture, frame);
+    let mut issues = Vec::new();
+    for event in &query.events {
+        if !matches!(event.kind, EventKind::Draw | EventKind::ExecuteIndirect) {
+            continue;
+        }
+        if meshstage_event(capture, frame, event.id) {
+            if let Ok(analysis) =
+                crate::adapter::metal::meshgeom::meshstage_analysis(capture, frame, event.id)
+            {
+                issues.extend(mesh_issues(event.id, &event.label, &analysis));
+            }
+            continue;
+        }
+        if tessellation_event(capture, frame, event.id) {
+            continue;
+        }
+        let Ok(input) = geometry_input(capture, frame, event.id) else {
+            continue;
+        };
+        let Ok(contents) = geometry_contents(capture, frame, &input, event.id) else {
+            continue;
+        };
+        if let Some(issue) = empty_draw(event.id, &event.label, &input.draws) {
+            issues.push(issue);
+        }
+        for sub in 0..input.draws.len() as u32 {
+            let Ok(geometry) = input.decode(
+                &contents,
+                crate::geometry::Selection {
+                    instance: 0,
+                    sub,
+                    first: 0,
+                    count: None,
+                },
+            ) else {
+                continue;
+            };
+            let label = if input.draws.len() > 1 {
+                format!("{} sub {sub}", event.label)
+            } else {
+                event.label.clone()
+            };
+            issues.extend(analysis_issues(event.id, &label, &geometry.analysis));
+        }
+    }
+    Ok(issues)
+}
+
 fn geometry_contents(
     capture: &Capture,
     frame: u32,
@@ -3733,12 +3784,7 @@ fn geometry_input(
     };
     let (descriptor, topology) = match pipeline {
         md::RenderPipelineDesc::Vertex(pipeline) => (
-            pipeline.vertex_descriptor.as_ref().ok_or_else(|| {
-                metal_error(format!(
-                    "Metal render pipeline {} has no vertex descriptor",
-                    pipeline_id.raw()
-                ))
-            })?,
+            pipeline.vertex_descriptor.as_ref(),
             crate::geometry::Topology::from_metal(pipeline.input_primitive_topology),
         ),
         md::RenderPipelineDesc::Mesh(_) | md::RenderPipelineDesc::Tile(_) => {
@@ -3749,22 +3795,24 @@ fn geometry_input(
         }
     };
     let mut attributes = Vec::new();
-    for (location, attribute) in descriptor.attributes.iter().enumerate() {
-        let Some(attribute) = attribute else {
-            continue;
-        };
-        let format = mtl_vertex_format(attribute.format).ok_or_else(|| {
-            metal_error(format!(
-                "vertex attribute {location} uses Metal format {}, which geometry cannot decode",
-                attribute.format
-            ))
-        })?;
-        attributes.push(crate::geometry::Attribute {
-            location: location as u32,
-            binding: attribute.buffer_index,
-            offset: attribute.offset,
-            format,
-        });
+    if let Some(descriptor) = descriptor {
+        for (location, attribute) in descriptor.attributes.iter().enumerate() {
+            let Some(attribute) = attribute else {
+                continue;
+            };
+            let format = mtl_vertex_format(attribute.format).ok_or_else(|| {
+                metal_error(format!(
+                    "vertex attribute {location} uses Metal format {}, which geometry cannot decode",
+                    attribute.format
+                ))
+            })?;
+            attributes.push(crate::geometry::Attribute {
+                location: location as u32,
+                binding: attribute.buffer_index,
+                offset: attribute.offset,
+                format,
+            });
+        }
     }
     let mut bindings = Vec::new();
     for (slot, (resource, offset)) in &vertex_buffers {
@@ -3772,8 +3820,7 @@ fn geometry_input(
             continue;
         };
         let layout = descriptor
-            .layouts
-            .get(*slot as usize)
+            .and_then(|descriptor| descriptor.layouts.get(*slot as usize))
             .copied()
             .unwrap_or(md::VertexBufferLayoutDesc::DEFAULT);
         bindings.push(crate::geometry::Binding {

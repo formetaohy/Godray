@@ -142,6 +142,8 @@ pub(crate) fn dispatch(
             slice,
             event,
             validate,
+            out,
+            force,
             ..
         } => {
             if !is_vulkan(capture)? {
@@ -202,9 +204,10 @@ pub(crate) fn dispatch(
                 Some(*event),
                 &result.value,
                 selection,
+                out.is_some(),
             )?;
 
-            let text = lampas_query::adapter::query_report::statistics_text(&statistics);
+            let text = crate::content::finish_statistics(&statistics, out.as_deref(), *force)?;
             Ok(Some(crate::finish_probe(text, result.validation.as_ref())?))
         }
         Command::Stack {

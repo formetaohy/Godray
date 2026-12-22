@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::geometry::{
-    Attribute, Binding, DrawState, ExportStage, IndexBinding, IndexFormat, Input, Selection,
+    Attribute, Binding, DrawState, ExportStage, GeometryIssue, IndexBinding, IndexFormat, Input,
+    Selection, analysis_issues, empty_draw, mesh_issues,
 };
 use lampas_core::ObjectId;
 use lampas_frame::dgc::{GeneratedDraw, GeneratedIndexFormat, GeneratedInvocation};
@@ -1152,98 +1153,7 @@ fn mesh_indirect_patch(
     Ok(Some(lampas_replay::mesh::MeshPatch { writes }))
 }
 
-fn mesh_geometry_output(geometry: &lampas_frame::meshgeom::MeshGeometry) -> String {
-    let mut out = format!(
-        "event {} meshlets={}\n",
-        geometry.event,
-        geometry.meshlets.len()
-    );
-    for column in &geometry.vertex_columns {
-        out.push_str(&format!(
-            "vertexColumn name={} location={} builtin={} components={}\n",
-            quote(&column.name),
-            column
-                .location
-                .map(|location| location.to_string())
-                .unwrap_or_else(|| "-".to_owned()),
-            column.built_in.clone().unwrap_or_else(|| "-".to_owned()),
-            column.components
-        ));
-    }
-    for column in &geometry.primitive_columns {
-        out.push_str(&format!(
-            "primitiveColumn name={} location={} builtin={} components={}\n",
-            quote(&column.name),
-            column
-                .location
-                .map(|location| location.to_string())
-                .unwrap_or_else(|| "-".to_owned()),
-            column.built_in.clone().unwrap_or_else(|| "-".to_owned()),
-            column.components
-        ));
-    }
-    for meshlet in &geometry.meshlets {
-        out.push_str(&format!(
-            "meshlet {} vertices={} primitives={}\n",
-            meshlet.meshlet, meshlet.vertex_count, meshlet.primitive_count
-        ));
-        out.push_str("vertex");
-        for column in &geometry.vertex_columns {
-            out.push_str(&format!(" {}", column.name));
-        }
-        out.push('\n');
-        for vertex in &meshlet.vertices {
-            out.push_str(&vertex.vertex.to_string());
-            for (column, values) in geometry.vertex_columns.iter().zip(vertex.values.iter()) {
-                out.push(' ');
-                let shown = usize::from(column.components).max(1);
-                let parts: Vec<String> = values[..shown.min(values.len())]
-                    .iter()
-                    .map(|value| short(*value))
-                    .collect();
-                out.push_str(&parts.join(","));
-            }
-            out.push('\n');
-        }
-        out.push_str("primitive indices");
-        for column in &geometry.primitive_columns {
-            out.push_str(&format!(" {}", column.name));
-        }
-        out.push('\n');
-        for primitive in &meshlet.primitives {
-            out.push_str(&primitive.primitive.to_string());
-            out.push(' ');
-            out.push_str(
-                &primitive
-                    .indices
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
-            for (column, values) in geometry
-                .primitive_columns
-                .iter()
-                .zip(primitive.values.iter())
-            {
-                out.push(' ');
-                let shown = usize::from(column.components).max(1);
-                let parts: Vec<String> = values[..shown.min(values.len())]
-                    .iter()
-                    .map(|value| short(*value))
-                    .collect();
-                out.push_str(&parts.join(","));
-            }
-            if primitive.culled {
-                out.push_str(" culled");
-            }
-            out.push('\n');
-        }
-    }
-    out
-}
-
-fn mesh_geometry_text(
+fn mesh_geometry_data(
     data: &mut Capture,
     path: &Path,
     model: &Frame,
@@ -1251,10 +1161,10 @@ fn mesh_geometry_text(
     index: u32,
     validate: bool,
     sub: Option<u32>,
-) -> Result<Option<lampas_replay::ProbeResult<(String, crate::view::GeometryView)>>, Error> {
-    let Ok(shape) = lampas_frame::meshgeom::MeshShape::of(data, model, event) else {
+) -> Result<Option<lampas_replay::ProbeResult<lampas_frame::meshgeom::MeshGeometry>>, Error> {
+    if lampas_frame::meshgeom::MeshShape::of(data, model, event).is_err() {
         return Ok(None);
-    };
+    }
     data.attach_content(path, |frame_id, _, stage| {
         frame_id == index && stage == ContentStage::Start
     })?;
@@ -1279,7 +1189,6 @@ fn mesh_geometry_text(
             path: path.to_path_buf(),
             event,
         })?;
-    let _ = shape;
     let extraction = lampas_replay::mesh::extract(
         data,
         event,
@@ -1296,16 +1205,159 @@ fn mesh_geometry_text(
     let mut geometry =
         lampas_frame::meshgeom::decode_mesh(mesh_output, &extraction.bytes, extraction.meshlets)?;
     geometry.event = event;
+    Ok(Some(lampas_replay::ProbeResult {
+        value: geometry,
+        validation: extraction.validation,
+    }))
+}
+
+fn mesh_geometry_text(
+    data: &mut Capture,
+    path: &Path,
+    model: &Frame,
+    event: u32,
+    index: u32,
+    validate: bool,
+    sub: Option<u32>,
+) -> Result<Option<lampas_replay::ProbeResult<(String, crate::view::GeometryView)>>, Error> {
+    let Some(result) = mesh_geometry_data(data, path, model, event, index, validate, sub)? else {
+        return Ok(None);
+    };
+    let geometry = result.value;
     let stages = super::stageio::event_stages(data, model, event);
-    let mut text = mesh_geometry_output(&geometry);
+    let mut text = crate::adapter::query_report::mesh_geometry_text(&geometry);
     text.push_str(&crate::adapter::query_report::geometry_stages_text(&stages));
     Ok(Some(lampas_replay::ProbeResult {
         value: (
             text,
             crate::view::GeometryView::mesh(event, &geometry).with_stages(stages),
         ),
-        validation: extraction.validation,
+        validation: result.validation,
     }))
+}
+
+fn draw_geometry_issues(
+    capture: &mut Capture,
+    frame: &Frame,
+    frame_index: u32,
+    event: u32,
+    label: &str,
+    validate: bool,
+) -> Result<Vec<GeometryIssue>, Error> {
+    let plan = Plan::of(capture, frame, event)?;
+    let entry = frame
+        .events
+        .iter()
+        .find(|candidate| candidate.id.raw() == event)
+        .expect("geometry event checked present");
+    let options = || Options {
+        compare: false,
+        validate,
+        profile: false,
+        profile_counters: false,
+        boundary: Some(Boundary {
+            event,
+            depth: entry.depth,
+            resource: None,
+            probe: None,
+        }),
+        target: None,
+        frame: Some(frame_index),
+        variant: None,
+        overrides: Default::default(),
+        state: Default::default(),
+        image_compare: None,
+    };
+    let probe = lampas_replay::read_buffers(capture, &options(), plan.ranges())?;
+    let mut validation = probe.validation;
+    let mut contents: BTreeMap<ObjectId, Vec<u8>> = probe
+        .value
+        .into_iter()
+        .map(|read| (read.buffer, read.data))
+        .collect();
+    let extra = plan.extra_buffers(capture, &contents)?;
+    if !extra.is_empty() {
+        let extra_read = lampas_replay::read_buffers(capture, &options(), &extra)?;
+        lampas_replay::merge_validation(&mut validation, extra_read.validation);
+        for read in extra_read.value {
+            contents.insert(read.buffer, read.data);
+        }
+    }
+    let (input, _) = plan.input(capture, &contents)?;
+    let mut issues = Vec::new();
+    if let Some(issue) = empty_draw(event, label, &input.draws) {
+        issues.push(issue);
+    }
+    for sub in 0..input.draws.len() as u32 {
+        let selection = Selection {
+            instance: 0,
+            sub,
+            first: 0,
+            count: None,
+        };
+        let Ok(geometry) = input.decode(&contents, selection) else {
+            continue;
+        };
+        let label = if input.draws.len() > 1 {
+            format!("{label} sub {sub}")
+        } else {
+            label.to_owned()
+        };
+        issues.extend(analysis_issues(event, &label, &geometry.analysis));
+    }
+    Ok(issues)
+}
+
+pub fn geometry_issues(
+    capture: &mut Capture,
+    path: &Path,
+    frame: &Frame,
+    frame_index: u32,
+) -> Result<Vec<GeometryIssue>, Error> {
+    if capture
+        .attach_content(path, |frame_id, _, stage| {
+            frame_id == frame_index && stage == ContentStage::Start
+        })
+        .is_err()
+    {
+        return Ok(Vec::new());
+    }
+    let mut issues = Vec::new();
+    for entry in &frame.events {
+        if entry.kind != EventKind::Draw {
+            continue;
+        }
+        let event = entry.id.raw();
+        let label = entry.label.clone();
+        if let Ok(shape) = lampas_frame::meshgeom::MeshShape::of(capture, frame, event) {
+            if let lampas_frame::meshgeom::MeshShape::Direct { groups } = shape
+                && groups.contains(&0)
+            {
+                issues.push(GeometryIssue {
+                    event,
+                    code: "empty-draw",
+                    message: format!(
+                        "event {event} mesh dispatch {} issues no work: {}x{}x{} groups",
+                        crate::adapter::format::quote(&label),
+                        groups[0],
+                        groups[1],
+                        groups[2]
+                    ),
+                });
+                continue;
+            }
+            if let Ok(Some(result)) =
+                mesh_geometry_data(capture, path, frame, event, frame_index, false, None)
+            {
+                issues.extend(mesh_issues(event, &label, &result.value.analysis()));
+            }
+            continue;
+        }
+        if let Ok(found) = draw_geometry_issues(capture, frame, frame_index, event, &label, false) {
+            issues.extend(found);
+        }
+    }
+    Ok(issues)
 }
 
 fn event_has_stage(

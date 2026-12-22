@@ -303,6 +303,8 @@ pub(crate) fn dispatch(
             slice,
             event,
             validate,
+            out,
+            force,
             ..
         } => {
             if !is_direct3d(capture)? {
@@ -370,13 +372,23 @@ pub(crate) fn dispatch(
                     stage,
                     Some(*event),
                     selection,
+                    out.is_some(),
                 )?
             } else {
-                crate::direct3d_content::statistics(&data, resource, stage, index, selection)?
+                crate::direct3d_content::statistics(
+                    &data,
+                    resource,
+                    stage,
+                    index,
+                    selection,
+                    out.is_some(),
+                )?
             };
-            Ok(Some(lampas_query::adapter::query_report::statistics_text(
+            Ok(Some(crate::content::finish_statistics(
                 &statistics,
-            )))
+                out.as_deref(),
+                *force,
+            )?))
         }
         Command::Replay {
             capture,

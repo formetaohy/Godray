@@ -24,7 +24,7 @@ pub use constants::{
 };
 pub use diagnostics::diagnostics_report;
 pub use fault::{fault_text, fault_view};
-pub use geometry::{geometry_json, geometry_text};
+pub use geometry::{geometry_issues, geometry_json, geometry_text};
 pub use history::{history_json, history_text};
 pub use memory::memory_report;
 pub use model::{query_frame, query_frame_with_access};

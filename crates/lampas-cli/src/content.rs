@@ -95,9 +95,10 @@ pub fn statistics(
     id: ObjectId,
     stage: ContentStage,
     selection: Selection,
+    overlay: bool,
 ) -> Result<Statistics, Error> {
     let content = snapshot(capture, frame, id, stage)?;
-    statistics_snapshot(capture, id, stage, None, content, selection)
+    statistics_snapshot(capture, id, stage, None, content, selection, overlay)
 }
 
 pub fn statistics_snapshot(
@@ -107,6 +108,7 @@ pub fn statistics_snapshot(
     event: Option<u32>,
     content: &lampas_model::vulkan::ContentSnapshot,
     selection: Selection,
+    overlay: bool,
 ) -> Result<Statistics, Error> {
     let kind = capture
         .objects
@@ -114,6 +116,7 @@ pub fn statistics_snapshot(
         .map(|entry| entry.object.kind().name().replace(' ', "_"))
         .unwrap_or_else(|| "resource".to_owned());
     let name = capture.objects.name_of(id).unwrap_or_default().to_owned();
+    let mut overlay_image = None;
     let data = match &content.content {
         Content::Buffer { data, .. } => {
             if selection.mip_level != 0
@@ -155,7 +158,13 @@ pub fn statistics_snapshot(
                 }
                 None => view,
             };
-            StatisticsData::Image(Box::new(view.statistics()?))
+            if overlay {
+                let (statistics, image) = view.statistics_with_overlay()?;
+                overlay_image = Some(image);
+                StatisticsData::Image(Box::new(statistics))
+            } else {
+                StatisticsData::Image(Box::new(view.statistics()?))
+            }
         }
         Content::Alias { .. } | Content::Sparse { .. } => {
             unreachable!("content aliases resolve to their source before statistics")
@@ -169,7 +178,31 @@ pub fn statistics_snapshot(
         event,
         selection,
         data,
+        overlay: overlay_image,
     })
+}
+
+pub(crate) fn finish_statistics(
+    statistics: &Statistics,
+    out: Option<&Path>,
+    force: bool,
+) -> Result<String, Error> {
+    let text = lampas_query::adapter::query_report::statistics_text(statistics);
+    let Some(out) = out else {
+        return Ok(text);
+    };
+    let overlay = statistics
+        .overlay
+        .as_ref()
+        .ok_or(Error::StatsOverlayBuffer)?;
+    let png = encode_png(overlay.width, overlay.height, &overlay.pixels)?;
+    write_file(out, &png, force)?;
+    crate::note(format!(
+        "wrote {} anomaly png bytes={}",
+        out.display(),
+        png.len()
+    ));
+    Ok(text)
 }
 
 pub fn export(

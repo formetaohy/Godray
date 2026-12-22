@@ -2,7 +2,7 @@ use crate::error::{Error, Result};
 use crate::format::PixelFormat;
 use crate::pixel::{self, AspectLayout, ImageAspect};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RgbaImage {
     pub width: u32,
     pub height: u32,
@@ -219,6 +219,10 @@ impl<'a> ImageView<'a> {
 
     pub fn statistics(&self) -> Result<crate::ImageStatistics> {
         crate::statistics::image(self)
+    }
+
+    pub fn statistics_with_overlay(&self) -> Result<(crate::ImageStatistics, crate::RgbaImage)> {
+        crate::statistics::image_with_overlay(self)
     }
 }
 
