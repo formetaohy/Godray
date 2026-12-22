@@ -151,8 +151,10 @@ pub(crate) fn apply_instrumentation(
         (ObjectId, ObjectId),
         Vec<&InstrumentedModule>,
     > = std::collections::BTreeMap::new();
-    let mut shader_object_groups: std::collections::BTreeMap<ObjectId, Vec<&InstrumentedModule>> =
-        std::collections::BTreeMap::new();
+    let mut shader_object_groups: std::collections::BTreeMap<
+        (ObjectId, Option<u32>),
+        Vec<&InstrumentedModule>,
+    > = std::collections::BTreeMap::new();
     for module in &instrumentation.modules {
         let Some(object) = capture
             .objects
@@ -174,7 +176,15 @@ pub(crate) fn apply_instrumentation(
                         module.pipeline.raw()
                     )));
                 }
-                shader_object_groups.entry(anchor).or_default().push(module);
+                let mode = if module.destination == module.pipeline {
+                    None
+                } else {
+                    Some(module.destination.raw().wrapping_sub(module.pipeline.raw()))
+                };
+                shader_object_groups
+                    .entry((anchor, mode))
+                    .or_default()
+                    .push(module);
             }
             _ => {
                 let subject = format!("instrumented shader #{}", module.module.raw());
@@ -336,11 +346,10 @@ pub(crate) fn apply_instrumentation(
             _ => return Err(Error::MissingObject(pipeline_id.raw())),
         }
     }
-    for modules in shader_object_groups.values() {
+    for ((anchor, mode), modules) in shader_object_groups {
         let first = modules[0];
-        let members = crate::shader_probe::shader_object_link_group(capture, first.pipeline)?;
-        let mut mode: Option<Option<u32>> = None;
-        for module in modules {
+        let members = crate::shader_probe::shader_object_link_group(capture, anchor)?;
+        for module in &modules {
             if !members.contains(&module.pipeline) {
                 return Err(Error::UnsupportedCapture(
                     "shader object instrumentation grouped modules from different linked shader object groups"
@@ -352,15 +361,11 @@ pub(crate) fn apply_instrumentation(
             } else {
                 Some(module.destination.raw().wrapping_sub(module.pipeline.raw()))
             };
-            match mode {
-                None => mode = Some(current),
-                Some(existing) if existing != current => {
-                    return Err(Error::UnsupportedCapture(
-                        "shader object instrumentation mixes alternate and in-place shader object replacements"
-                            .to_owned(),
-                    ));
-                }
-                Some(_) => {}
+            if current != mode {
+                return Err(Error::UnsupportedCapture(
+                    "shader object instrumentation mixes alternate and in-place shader object replacements"
+                        .to_owned(),
+                ));
             }
         }
         let mut patches = std::collections::BTreeMap::new();
@@ -404,7 +409,7 @@ pub(crate) fn apply_instrumentation(
                 )));
             }
         }
-        match mode.expect("shader object module group is not empty") {
+        match mode {
             None => scene.replace_shader_object_group(context, capture, &patches)?,
             Some(base) => {
                 let owner = scene.owner(first.pipeline)?;

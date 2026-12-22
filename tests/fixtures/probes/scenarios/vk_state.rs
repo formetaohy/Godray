@@ -372,6 +372,17 @@ fn build_command(
             device.cmd_draw(command, 3, 1, 0, instance);
         }
     }
+    let bulk_draws = match std::env::var("LAMPAS_PROBE_BULK_DRAWS") {
+        Ok(value) => value
+            .parse::<u32>()
+            .map_err(|_| format!("bulk draw count {value:?} is not a number"))?,
+        Err(_) => 0,
+    };
+    for _ in 0..bulk_draws {
+        unsafe {
+            device.cmd_draw(command, 3, 1, 0, 0);
+        }
+    }
     unsafe {
         device.cmd_end_render_pass(command);
     }

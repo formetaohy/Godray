@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use lampas_core::ObjectId;
 use lampas_frame::{Capture, Frame};
@@ -27,6 +27,40 @@ struct PlannedOverdraw {
     target: StageTarget,
     spirv: Vec<u32>,
     spec_id: u32,
+    shader_object_delta: Option<u32>,
+    shader_object_members: Vec<(ObjectId, u32)>,
+}
+
+const SHADER_OBJECT_ALTERNATE_START: u32 = 0x2000_0000;
+
+fn allocate_shader_object_delta(
+    members: &[(ObjectId, u32)],
+    used: &mut BTreeSet<ObjectId>,
+) -> Result<u32, String> {
+    let mut delta = SHADER_OBJECT_ALTERNATE_START;
+    loop {
+        let mut destinations = Vec::with_capacity(members.len());
+        let mut fits = true;
+        for (member, _) in members {
+            let destination = ObjectId::from_raw(delta.wrapping_add(member.raw()));
+            if destination.raw() == 0
+                || used.contains(&destination)
+                || destinations.contains(&destination)
+            {
+                fits = false;
+                break;
+            }
+            destinations.push(destination);
+        }
+        if fits {
+            used.extend(destinations);
+            return Ok(delta);
+        }
+        delta = delta.wrapping_add(1);
+        if delta == 0 {
+            return Err("shader object overdraw alternate ids are exhausted".to_owned());
+        }
+    }
 }
 
 fn probe_options(event_id: u32, depth: u32, frame: u32, validate: bool) -> Options {
@@ -164,6 +198,15 @@ pub fn probe_batch(
         running_start = running_start.max(event.command_end);
     }
     let mut cache: HashMap<(ObjectId, u32, u32), CachedInstrumentation> = HashMap::new();
+    let mut used: BTreeSet<ObjectId> = capture.objects.iter().map(|entry| entry.id).collect();
+    for position in 0..requests.len() {
+        used.insert(ObjectId::from_raw(
+            0x7ffd_0000u32.wrapping_add(position as u32),
+        ));
+        used.insert(ObjectId::from_raw(
+            0x7ffe_0000u32.wrapping_add(position as u32),
+        ));
+    }
     let mut planned: Vec<PlannedOverdraw> = Vec::new();
     let mut fallback = Vec::new();
     for (request_index, request) in requests.iter().enumerate() {
@@ -197,12 +240,27 @@ pub fn probe_batch(
                 continue;
             }
         };
-        if !matches!(target.binding, ProbeBinding::Pipeline { bind_point: 0 })
-            || target.patch != ModulePatch::Stage
-        {
-            fallback.push((request_index, *request));
-            continue;
-        }
+        let shader_object_members = match target.binding {
+            ProbeBinding::Pipeline { bind_point: 0 } if target.patch == ModulePatch::Stage => {
+                Vec::new()
+            }
+            ProbeBinding::ShaderObject if target.patch == ModulePatch::Stage => {
+                match crate::shader_probe::shader_object_alternates(capture, target.pipeline, 0) {
+                    Ok(entries) => entries
+                        .into_iter()
+                        .map(|(original, _, stage)| (original, stage))
+                        .collect(),
+                    Err(error) => {
+                        results[request_index] = Some(Err(error.to_string()));
+                        continue;
+                    }
+                }
+            }
+            _ => {
+                fallback.push((request_index, *request));
+                continue;
+            }
+        };
         let key = (target.module, request.width, request.height);
         let (spirv, spec_id) = if let Some(cached) = cache.get(&key) {
             (cached.spirv.clone(), cached.spec_id)
@@ -229,6 +287,17 @@ pub fn probe_batch(
             );
             (instrumented.spirv, instrumented.spec_id)
         };
+        let shader_object_delta = if matches!(target.binding, ProbeBinding::ShaderObject) {
+            match allocate_shader_object_delta(&shader_object_members, &mut used) {
+                Ok(delta) => Some(delta),
+                Err(message) => {
+                    results[request_index] = Some(Err(message));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         planned.push(PlannedOverdraw {
             request_index,
             event: request.event,
@@ -238,6 +307,8 @@ pub fn probe_batch(
             target,
             spirv,
             spec_id,
+            shader_object_delta,
+            shader_object_members,
         });
     }
     planned.sort_by_key(|entry| entry.event);
@@ -252,24 +323,44 @@ pub fn probe_batch(
                     let entry = &planned[placement.index];
                     let alternate = ObjectId::from_raw(0x7ffd_0000 + position as u32);
                     let module_id = ObjectId::from_raw(0x7ffe_0000 + position as u32);
-                    let bind_point = match entry.target.binding {
-                        ProbeBinding::Pipeline { bind_point } => bind_point,
+                    let (binding, destination) = match entry.target.binding {
+                        ProbeBinding::Pipeline { bind_point } => (
+                            ShaderProbeBinding::Pipeline {
+                                original: entry.target.pipeline,
+                                alternate,
+                                bind_point,
+                            },
+                            alternate,
+                        ),
                         ProbeBinding::ShaderObject => {
-                            unreachable!("shader object overdraw is not batched")
+                            let delta = entry
+                                .shader_object_delta
+                                .expect("shader object overdraw plan carries an alternate delta");
+                            let bindings = entry
+                                .shader_object_members
+                                .iter()
+                                .map(|(original, stage)| ShaderObjectBinding {
+                                    original: *original,
+                                    alternate: ObjectId::from_raw(
+                                        delta.wrapping_add(original.raw()),
+                                    ),
+                                    stage: *stage,
+                                })
+                                .collect();
+                            (
+                                ShaderProbeBinding::ShaderObjects(bindings),
+                                ObjectId::from_raw(delta.wrapping_add(entry.target.module.raw())),
+                            )
                         }
                     };
                     windows.push(ShaderProbeWindow {
-                        binding: ShaderProbeBinding::Pipeline {
-                            original: entry.target.pipeline,
-                            alternate,
-                            bind_point,
-                        },
+                        binding,
                         start: entry.target.start,
                         end: entry.target.end,
                     });
                     modules.push(InstrumentedModule {
                         pipeline: entry.target.pipeline,
-                        destination: alternate,
+                        destination,
                         stage: entry.target.stage_flag,
                         module: module_id,
                         original: entry.target.module,
@@ -386,4 +477,33 @@ pub fn probe_batch(
         .into_iter()
         .map(|result| result.unwrap_or_else(|| Err("overdraw produced no result".to_owned())))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shader_object_alternate_deltas_avoid_captured_and_sibling_ids() {
+        let members = [(ObjectId::from_raw(1), 0x10), (ObjectId::from_raw(2), 0x20)];
+        let mut used = BTreeSet::from([ObjectId::from_raw(0x2000_0001)]);
+        let first =
+            allocate_shader_object_delta(&members, &mut used).expect("first alternate delta");
+        assert_eq!(first, 0x2000_0001);
+        let second =
+            allocate_shader_object_delta(&members, &mut used).expect("second alternate delta");
+        assert_eq!(second, 0x2000_0003);
+        let mut destinations: Vec<u32> = [first, second]
+            .into_iter()
+            .flat_map(|delta| {
+                members
+                    .iter()
+                    .map(move |(member, _)| delta.wrapping_add(member.raw()))
+            })
+            .collect();
+        destinations.sort_unstable();
+        destinations.dedup();
+        assert_eq!(destinations.len(), 4);
+        assert!(!destinations.contains(&0x2000_0001));
+    }
 }
