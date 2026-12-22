@@ -164,7 +164,7 @@ pub fn events_text(
     let mut out = String::new();
     let mut written = 0usize;
     for event in &frame.events {
-        if only_draws && !is_draw(event.kind) {
+        if only_draws && !event.is_draw_like() {
             continue;
         }
         if !filter.matches(event) {
@@ -191,7 +191,7 @@ pub fn events_view(
     let matching: Vec<&Event> = frame
         .events
         .iter()
-        .filter(|event| !only_draws || is_draw(event.kind))
+        .filter(|event| !only_draws || event.is_draw_like())
         .filter(|event| filter.matches(event))
         .collect();
     let total = matching.len();

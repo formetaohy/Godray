@@ -184,6 +184,11 @@ pub fn query_frame_cached(
         )
         .with_accesses(accesses);
         event.dynamic = dynamic;
+        if matches!(command, md::Command::ExecuteCommandList { .. })
+            && super::command_contains_draw(capture, command)
+        {
+            event.contains_draw = true;
+        }
         if let Some(draw) = direct_draw_parameters(command) {
             event.draw = Some(draw);
         }

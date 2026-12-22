@@ -116,6 +116,13 @@ impl EventKindFilter {
             Self::Exact(expected) => kind == expected,
         }
     }
+
+    pub fn matches_event(self, event: &Event) -> bool {
+        match self {
+            Self::Group(EventKindGroup::Draw) if event.contains_draw => true,
+            _ => self.matches(event.kind),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,7 +175,7 @@ impl EventFilter {
     }
 
     pub fn matches(&self, event: &Event) -> bool {
-        if !self.kinds.is_empty() && !self.kinds.iter().any(|filter| filter.matches(event.kind)) {
+        if !self.kinds.is_empty() && !self.kinds.iter().any(|filter| filter.matches_event(event)) {
             return false;
         }
         if let Some(find) = self.find.as_deref() {

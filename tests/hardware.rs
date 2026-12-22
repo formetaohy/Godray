@@ -2363,3 +2363,1633 @@ fn vulkan_extended_feature_probes_replay_and_audit_clean_hardware() {
         eprintln!("skipping Vulkan extended feature audit hardware test: no probe supported");
     }
 }
+
+fn capture_d3d11_probe(
+    registry: &std::path::Path,
+    name: &str,
+    probe: &str,
+    environment: &[(&str, &str)],
+    frames: u32,
+    capture: &std::path::Path,
+) -> bool {
+    let Some(target) = support::launch_or_skip(registry, "direct3d", name, probe, &[], environment)
+    else {
+        return false;
+    };
+    let captured = target.capture_or_skip(capture, frames, 30);
+    drop(target);
+    captured
+}
+
+fn capture_d3d11_ready_probe(
+    registry: &std::path::Path,
+    name: &str,
+    probe: &str,
+    frames: u32,
+    capture: &std::path::Path,
+) -> bool {
+    let Some(target) = support::launch_or_skip(registry, "direct3d", name, probe, &[], &[]) else {
+        return false;
+    };
+    let log = registry.join(name).join("output.log");
+    let ready = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if fs::read_to_string(&log).is_ok_and(|text| text.contains("probe ready")) {
+            break;
+        }
+        if std::time::Instant::now() >= ready {
+            panic!(
+                "{name} probe never became ready:\n{}",
+                fs::read_to_string(&log).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let captured = target.capture_or_skip(capture, frames, 30);
+    drop(target);
+    captured
+}
+
+fn d3d11_replay_clean(
+    registry: &std::path::Path,
+    capture: &std::path::Path,
+    label: &str,
+) -> String {
+    let capture = capture.to_string_lossy().into_owned();
+    let replay = support::run_ok(registry, &["replay", &capture, "--validate"], label);
+    assert!(
+        replay.contains("compare identical") && replay.contains("validation errors 0"),
+        "{label} is not clean:\n{replay}"
+    );
+    replay
+}
+
+fn d3d11_last_draw_event(registry: &std::path::Path, capture: &std::path::Path) -> u32 {
+    let capture = capture.to_string_lossy().into_owned();
+    let listing = support::run_ok(registry, &["events", &capture, "--draws"], "draw events");
+    listing
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let first = fields.next()?;
+            if first == "event" {
+                fields.next()?.parse::<u32>().ok()
+            } else {
+                first.parse::<u32>().ok().filter(|_| {
+                    fields
+                        .next()
+                        .is_some_and(|label| label.to_ascii_lowercase().starts_with("draw"))
+                })
+            }
+        })
+        .unwrap_or_else(|| panic!("capture omits draw events:\n{listing}"))
+}
+
+#[test]
+fn direct3d11_access_and_trace_probes_capture_replay_and_query_hardware() {
+    let directory = support::TempDir::new("d3d11-access-trace-hardware");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+
+    let access_capture = directory.path().join("access.lcap");
+    if capture_d3d11_probe(
+        &registry,
+        "d3d11-access",
+        "d3d11_access",
+        &[],
+        1,
+        &access_capture,
+    ) {
+        let capture_arg = access_capture.to_string_lossy().into_owned();
+        support::run_ok(
+            &registry,
+            &["validate", &capture_arg],
+            "access capture validation",
+        );
+        d3d11_replay_clean(&registry, &access_capture, "access replay");
+        let memory = support::run_ok(&registry, &["memory", &capture_arg], "access memory");
+        let header = memory.lines().next().unwrap_or_default();
+        assert!(
+            header.starts_with("memory frame=")
+                && !header.contains("resources=0 ")
+                && !header.contains("bytes=0B"),
+            "memory omits captured Direct3D 11 resources:\n{memory}"
+        );
+        let audit = support::run_ok(&registry, &["audit", &capture_arg], "access audit");
+        assert!(
+            !audit.contains("category=sync") && !audit.contains("severity=error"),
+            "access capture raised false findings:\n{audit}"
+        );
+
+        let capture = lampas_direct3d::d3d11::Capture::load(
+            &access_capture,
+            lampas_format::Verification::Complete,
+        )
+        .expect("access capture loads");
+        let frame = capture
+            .frame_indices()
+            .into_iter()
+            .next()
+            .expect("access capture holds a frame");
+        let commands = &capture.frames[&frame].commands;
+        let dispatches: Vec<u32> = commands
+            .iter()
+            .enumerate()
+            .filter(|(_, command)| matches!(command, md11::Command::Dispatch { .. }))
+            .map(|(index, _)| index as u32 + 1)
+            .collect();
+        assert_eq!(dispatches.len(), 2, "probe dispatch events: {dispatches:?}");
+        let first = dispatches[0];
+        let second = dispatches[1];
+
+        let first_access =
+            lampas_direct3d::windows::dynamic_access_d3d11(&capture, frame, first, true)
+                .expect("first dispatch dynamic access");
+        let first_stage = first_access
+            .stage(lampas_shader::ShaderStage::Compute)
+            .expect("first dispatch compute stage");
+        assert!(
+            first_stage.complete(),
+            "first dispatch trace is incomplete: {first_stage:?}"
+        );
+        let read = lampas_shader::access::BindingAccess::from_bools(true, false);
+        let write = lampas_shader::access::BindingAccess::from_bools(false, true);
+        let constant = |register| {
+            lampas_shader::access::Binding::new(
+                lampas_shader::access::BindingClass::ConstantBuffer,
+                0,
+                register,
+            )
+        };
+        let resource = |register| {
+            lampas_shader::access::Binding::new(
+                lampas_shader::access::BindingClass::ShaderResource,
+                0,
+                register,
+            )
+        };
+        let uav = |register| {
+            lampas_shader::access::Binding::new(
+                lampas_shader::access::BindingClass::UnorderedAccess,
+                0,
+                register,
+            )
+        };
+        assert_eq!(first_stage.binding_access(constant(0), 0), Some(read));
+        assert_eq!(first_stage.binding_access(constant(1), 0), Some(read));
+        assert_eq!(first_stage.binding_access(constant(2), 0), None);
+        assert_eq!(first_stage.binding_access(resource(0), 0), Some(read));
+        assert_eq!(first_stage.binding_access(resource(1), 0), None);
+        assert_eq!(first_stage.binding_access(uav(0), 0), None);
+        assert_eq!(first_stage.binding_access(uav(1), 0), Some(write));
+
+        let second_access =
+            lampas_direct3d::windows::dynamic_access_d3d11(&capture, frame, second, true)
+                .expect("second dispatch dynamic access");
+        let second_stage = second_access
+            .stage(lampas_shader::ShaderStage::Compute)
+            .expect("second dispatch compute stage");
+        assert!(
+            second_stage.complete(),
+            "second dispatch trace is incomplete: {second_stage:?}"
+        );
+        assert_eq!(second_stage.binding_access(constant(0), 0), None);
+        assert_eq!(second_stage.binding_access(constant(1), 0), Some(read));
+        assert_eq!(second_stage.binding_access(constant(2), 0), Some(read));
+        assert_eq!(second_stage.binding_access(resource(0), 0), None);
+        assert_eq!(second_stage.binding_access(resource(1), 0), Some(read));
+        assert_eq!(second_stage.binding_access(uav(0), 0), Some(write));
+        assert_eq!(second_stage.binding_access(uav(1), 0), Some(write));
+
+        let textures: Vec<ObjectId> = capture
+            .resources
+            .values()
+            .filter(|resource| {
+                matches!(
+                    &resource.resource.kind,
+                    md11::ResourceKind::Texture2D(desc)
+                        if desc.width == 2 && desc.height == 2 && desc.bind_flags == 8
+                )
+            })
+            .map(|resource| resource.id)
+            .collect();
+        assert_eq!(textures.len(), 2, "input textures: {textures:?}");
+        let input1 = textures[1];
+        let target0 = capture
+            .resources
+            .values()
+            .find(|resource| {
+                matches!(
+                    &resource.resource.kind,
+                    md11::ResourceKind::Texture2D(desc)
+                        if desc.width == 2 && desc.height == 2 && desc.bind_flags & 0x80 != 0
+                )
+            })
+            .map(|resource| resource.id)
+            .expect("capture holds the access target texture");
+        let frame_arg = frame.to_string();
+        let first_arg = first.to_string();
+        let second_arg = second.to_string();
+        let input_arg = input1.raw().to_string();
+
+        let usage_dynamic = support::run_ok(
+            &registry,
+            &[
+                "usage",
+                &capture_arg,
+                &input_arg,
+                "--frame",
+                &frame_arg,
+                "--dynamic",
+            ],
+            "dynamic usage",
+        );
+        assert!(
+            usage_dynamic.lines().any(|line| {
+                line.starts_with(&format!("{second} read"))
+                    && line.contains("elements=compute:0:1:0=read")
+            }),
+            "dynamic usage misses the executed resource access:\n{usage_dynamic}"
+        );
+        assert!(
+            !usage_dynamic
+                .lines()
+                .any(|line| line.starts_with(&format!("{first} "))),
+            "dynamic usage kept the unexecuted branch access:\n{usage_dynamic}"
+        );
+        let usage_static = support::run_ok(
+            &registry,
+            &["usage", &capture_arg, &input_arg, "--frame", &frame_arg],
+            "static usage",
+        );
+        assert!(
+            usage_static
+                .lines()
+                .any(|line| line.starts_with(&format!("{first} read")))
+                && usage_static
+                    .lines()
+                    .any(|line| line.starts_with(&format!("{second} read"))),
+            "static usage should keep the conservative branch edge:\n{usage_static}"
+        );
+        let constants = support::run_ok(
+            &registry,
+            &[
+                "constants",
+                &capture_arg,
+                &second_arg,
+                "--frame",
+                &frame_arg,
+                "--dynamic",
+            ],
+            "dynamic constants",
+        );
+        let constant_line = |name: &str| {
+            constants
+                .lines()
+                .find(|line| {
+                    line.starts_with("constant ")
+                        && line.contains("stage=compute")
+                        && line.contains(&format!("name={name}"))
+                })
+                .unwrap_or_else(|| panic!("dynamic constants miss {name}:\n{constants}"))
+        };
+        assert!(
+            constant_line("Params").contains("access=unused"),
+            "{constants}"
+        );
+        assert!(
+            constant_line("Control").contains("access=read"),
+            "{constants}"
+        );
+        assert!(
+            constant_line("Extra").contains("access=read"),
+            "{constants}"
+        );
+        assert!(
+            constants
+                .lines()
+                .any(|line| line == "element stage=compute set=0 binding=1 element=0 access=read"),
+            "dynamic constants miss the executed binding 1:\n{constants}"
+        );
+        assert!(
+            !constants.lines().any(|line| {
+                line.starts_with("element ")
+                    && line.contains("stage=compute")
+                    && line.contains("set=0 binding=0 ")
+            }),
+            "dynamic constants kept the unexecuted binding:\n{constants}"
+        );
+        let target_arg = target0.raw().to_string();
+        let history_dynamic = support::run_ok(
+            &registry,
+            &[
+                "history",
+                &capture_arg,
+                "0",
+                "0",
+                "--resource",
+                &target_arg,
+                "--frame",
+                &frame_arg,
+                "--dynamic",
+            ],
+            "dynamic history",
+        );
+        assert!(
+            history_dynamic
+                .lines()
+                .any(|line| line.starts_with("mip=") && line.contains("writers=1"))
+                && history_dynamic.lines().any(|line| {
+                    line.starts_with(&format!("event {second} "))
+                        && line.contains("elements=compute:0:0:0=write")
+                }),
+            "dynamic history misses the executed writer:\n{history_dynamic}"
+        );
+        let history_static = support::run_ok(
+            &registry,
+            &[
+                "history",
+                &capture_arg,
+                "0",
+                "0",
+                "--resource",
+                &target_arg,
+                "--frame",
+                &frame_arg,
+            ],
+            "static history",
+        );
+        assert!(
+            history_static
+                .lines()
+                .any(|line| line.starts_with("mip=") && line.contains("writers=2")),
+            "static history keeps both conservative branch writers:\n{history_static}"
+        );
+        let flow = support::run_ok(
+            &registry,
+            &[
+                "flow",
+                &capture_arg,
+                &first_arg,
+                "--frame",
+                &frame_arg,
+                "--dynamic",
+            ],
+            "dynamic flow",
+        );
+        assert!(
+            flow.lines()
+                .any(|line| line.starts_with(&format!("flow frame={frame} event={first} "))),
+            "dynamic flow misses its header:\n{flow}"
+        );
+    }
+
+    let trace_capture = directory.path().join("trace.lcap");
+    if capture_d3d11_probe(
+        &registry,
+        "d3d11-trace",
+        "d3d11_trace",
+        &[],
+        1,
+        &trace_capture,
+    ) {
+        let capture_arg = trace_capture.to_string_lossy().into_owned();
+        support::run_ok(
+            &registry,
+            &["validate", &capture_arg],
+            "trace capture validation",
+        );
+        d3d11_replay_clean(&registry, &trace_capture, "trace replay");
+        let events = support::run_ok(&registry, &["events", &capture_arg], "trace events");
+        let event = event_id(&events, "dispatch")
+            .unwrap_or_else(|| panic!("trace capture omits the dispatch event:\n{events}"));
+        let report_path = directory.path().join("workgroup-trace.json");
+        let report_arg = report_path.to_string_lossy().into_owned();
+        let note = support::run_ok(
+            &registry,
+            &[
+                "trace",
+                &capture_arg,
+                event,
+                "--stage",
+                "compute",
+                "--workgroup",
+                "0",
+                "0",
+                "0",
+                "--out",
+                &report_arg,
+                "--force",
+            ],
+            "Direct3D 11 workgroup trace export",
+        );
+        assert!(note.contains("wrote "), "{note}");
+        let trace_json = fs::read_to_string(&report_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&trace_json).unwrap();
+        assert_eq!(parsed["stage"], "compute");
+        assert_eq!(parsed["workgroup"], serde_json::json!([0, 0, 0]));
+        assert!(parsed.get("invocation").is_none(), "{trace_json}");
+        let simulation = &parsed["simulation"];
+        let invocations: Vec<u64> = simulation["invocations"]
+            .as_array()
+            .expect("simulation invocations")
+            .iter()
+            .map(|value| value.as_u64().unwrap())
+            .collect();
+        assert_eq!(invocations, (0..32).collect::<Vec<_>>(), "{trace_json}");
+        assert_eq!(simulation["consistent"], true, "{trace_json}");
+        let phases = simulation["phases"].as_array().unwrap();
+        assert!(phases.len() >= 2, "{trace_json}");
+        let barrier_total: usize = phases
+            .iter()
+            .map(|phase| phase["barriers"].as_array().unwrap().len())
+            .sum();
+        assert_eq!(barrier_total, 64, "{trace_json}");
+        let records = parsed["records"].as_array().unwrap();
+        let mut shared_stores = 0usize;
+        let mut shared_reads = 0usize;
+        let mut shared_atomics = 0usize;
+        let mut barriers = 0usize;
+        let mut saw_invocation = std::collections::BTreeSet::new();
+        for record in records {
+            let invocation = record["invocation"].as_u64().expect("record invocation");
+            saw_invocation.insert(invocation);
+            if record["memory"] == "workgroup" {
+                match record["access"].as_str() {
+                    Some("write") => {
+                        shared_stores += 1;
+                        let values = record["values"].as_array().unwrap();
+                        assert_eq!(values.len(), 1, "{record}");
+                        assert_eq!(
+                            values[0].as_u64().unwrap(),
+                            invocation + 1,
+                            "shared store value must belong to its invocation: {record}"
+                        );
+                    }
+                    Some("read") => shared_reads += 1,
+                    Some("atomic") => shared_atomics += 1,
+                    _ => {}
+                }
+            }
+            if record["barrier"] == "control" {
+                barriers += 1;
+            }
+        }
+        assert_eq!(saw_invocation.len(), 32, "every invocation must be traced");
+        assert_eq!(shared_stores, 32);
+        assert_eq!(shared_reads, 33);
+        assert_eq!(shared_atomics, 32);
+        assert_eq!(barriers, 64);
+        let trace_text = support::run_ok(
+            &registry,
+            &[
+                "trace",
+                &capture_arg,
+                event,
+                "--stage",
+                "compute",
+                "--workgroup",
+                "0",
+                "0",
+                "0",
+            ],
+            "Direct3D 11 workgroup trace text",
+        );
+        let header = trace_text.lines().next().unwrap();
+        assert!(
+            header.contains("scope workgroup=0,0,0 invocations 32") && header.contains("phases "),
+            "{header}"
+        );
+        assert!(trace_text.contains("barrier control"), "{trace_text}");
+    }
+}
+
+fn d3d11_stage_names(output: &str) -> Vec<&str> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut tokens = line.split_whitespace();
+            (tokens.next()? == "stage").then(|| tokens.next())?
+        })
+        .collect()
+}
+
+#[test]
+fn direct3d11_geometry_probe_modes_export_query_and_replay_hardware() {
+    let directory = support::TempDir::new("d3d11-geometry-hardware");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+
+    for (mode, instances, expected_stages, expected_topology, expected_primitives) in [
+        ("vertex", 3u32, vec!["vertex"], "triangle-list", 2u64),
+        ("strip", 2, vec!["vertex"], "triangle-strip", 7),
+        ("indirect", 2, vec!["vertex"], "triangle-list", 3),
+        (
+            "geometry",
+            2,
+            vec!["vertex", "geometry"],
+            "triangle-list",
+            2,
+        ),
+        (
+            "tess",
+            2,
+            vec!["vertex", "tessellation-control", "tessellation-evaluation"],
+            "patch-list",
+            128,
+        ),
+        (
+            "tess_geometry",
+            2,
+            vec![
+                "vertex",
+                "tessellation-control",
+                "tessellation-evaluation",
+                "geometry",
+            ],
+            "patch-list",
+            128,
+        ),
+    ] {
+        let name = format!("geometry-{mode}");
+        let instances_text = instances.to_string();
+        let environment = [
+            ("LAMPAS_PROBE_MODE", mode),
+            ("LAMPAS_PROBE_INSTANCES", instances_text.as_str()),
+        ];
+        let capture_path = directory.path().join(format!("{mode}.lcap"));
+        if !capture_d3d11_probe(
+            &registry,
+            &name,
+            "d3d11_geometry",
+            &environment,
+            1,
+            &capture_path,
+        ) {
+            continue;
+        }
+        let capture_arg = capture_path.to_string_lossy().into_owned();
+        support::run_ok(
+            &registry,
+            &["validate", &capture_arg],
+            &format!("{mode} capture validation"),
+        );
+        d3d11_replay_clean(&registry, &capture_path, &format!("{mode} replay"));
+        let event = d3d11_last_draw_event(&registry, &capture_path);
+        let event_arg = event.to_string();
+        let listing = support::run_ok(
+            &registry,
+            &["geometry", &capture_arg, &event_arg],
+            &format!("{mode} geometry listing"),
+        );
+        assert!(
+            listing.contains(&format!("mesh topology={expected_topology}")),
+            "{mode} geometry lacks the mesh summary:\n{listing}"
+        );
+        assert_eq!(
+            d3d11_stage_names(&listing),
+            expected_stages,
+            "{mode} geometry stages:\n{listing}"
+        );
+        let out = directory.path().join(format!("{mode}.obj"));
+        let out_arg = out.to_string_lossy().into_owned();
+        let export = support::run_ok(
+            &registry,
+            &[
+                "geometry",
+                &capture_arg,
+                &event_arg,
+                "--instance",
+                "0",
+                "--out",
+                &out_arg,
+                "--force",
+            ],
+            &format!("{mode} geometry export"),
+        );
+        assert!(
+            export.contains(&format!("primitives={expected_primitives}")),
+            "{mode} geometry export count:\n{export}"
+        );
+        let obj = fs::read_to_string(&out).expect("geometry OBJ was written");
+        assert!(obj.contains("v "), "{mode} geometry OBJ has no vertices");
+        if mode == "tess" {
+            assert!(
+                export.contains("vertices=384") && export.contains("stage=tessellation-evaluation"),
+                "tessellation mesh export:\n{export}"
+            );
+            let cage = directory.path().join("tess-cage.obj");
+            let cage_arg = cage.to_string_lossy().into_owned();
+            let cage_export = support::run_ok(
+                &registry,
+                &[
+                    "geometry",
+                    &capture_arg,
+                    &event_arg,
+                    "--stage",
+                    "tessellation-control",
+                    "--out",
+                    &cage_arg,
+                    "--force",
+                ],
+                "tessellation cage export",
+            );
+            assert!(
+                cage_export.contains("vertices=16")
+                    && cage_export.contains("primitives=16")
+                    && cage_export.contains("cage")
+                    && cage_export.contains("stage=tessellation-control"),
+                "tessellation cage export:\n{cage_export}"
+            );
+        }
+        if mode == "geometry" {
+            assert!(
+                export.contains("stage=geometry"),
+                "geometry stage export:\n{export}"
+            );
+        }
+        if mode == "tess_geometry" {
+            assert!(
+                export.contains("stage=geometry") && export.contains("vertices=384"),
+                "tessellation geometry export:\n{export}"
+            );
+        }
+        if mode == "tess_geometry" {
+            let stage_out = directory.path().join("tess-geometry-stage.obj");
+            let stage_out_arg = stage_out.to_string_lossy().into_owned();
+            let stage_export = support::run_ok(
+                &registry,
+                &[
+                    "geometry",
+                    &capture_arg,
+                    &event_arg,
+                    "--stage",
+                    "geometry",
+                    "--out",
+                    &stage_out_arg,
+                    "--force",
+                ],
+                "tessellation geometry stage export",
+            );
+            assert!(
+                stage_export.contains("stage=geometry") && stage_export.contains("primitives=128"),
+                "tessellation geometry stage export:\n{stage_export}"
+            );
+        }
+    }
+
+    for (mode, instances, expected) in [
+        ("command_list", 1u32, "draws=2"),
+        ("draw_auto", 1, "draw-auto"),
+    ] {
+        let name = format!("geometry-{mode}");
+        let instances_text = instances.to_string();
+        let environment = [
+            ("LAMPAS_PROBE_MODE", mode),
+            ("LAMPAS_PROBE_INSTANCES", instances_text.as_str()),
+        ];
+        let capture_path = directory.path().join(format!("{mode}.lcap"));
+        if !capture_d3d11_probe(
+            &registry,
+            &name,
+            "d3d11_geometry",
+            &environment,
+            1,
+            &capture_path,
+        ) {
+            continue;
+        }
+        let capture_arg = capture_path.to_string_lossy().into_owned();
+        support::run_ok(
+            &registry,
+            &["validate", &capture_arg],
+            &format!("{mode} capture validation"),
+        );
+        if mode == "draw_auto" {
+            let replay = support::run_ok(&registry, &["replay", &capture_arg], "draw-auto replay");
+            assert!(
+                replay.contains("compare identical"),
+                "draw-auto replay differs:\n{replay}"
+            );
+        } else {
+            d3d11_replay_clean(&registry, &capture_path, &format!("{mode} replay"));
+        }
+        let events = support::run_ok(
+            &registry,
+            &["events", &capture_arg, "--draws"],
+            &format!("{mode} draw events"),
+        );
+        if mode == "draw_auto" {
+            assert!(
+                events.contains("draw"),
+                "{mode} events --draws omits the draw-bearing event:\n{events}"
+            );
+        }
+        if mode == "command_list" {
+            assert!(
+                events.contains("execute-command-list"),
+                "command list draw event is not listed:\n{events}"
+            );
+            let kind_draw = support::run_ok(
+                &registry,
+                &["events", &capture_arg, "--kind", "draw"],
+                "command list kind draw filter",
+            );
+            assert!(
+                kind_draw
+                    .lines()
+                    .any(|line| line.contains("execute-command-list")),
+                "--kind draw omits the draw-bearing command list:\n{kind_draw}"
+            );
+        }
+        let event = d3d11_last_draw_event(&registry, &capture_path);
+        if mode == "draw_auto" {
+            let listing = support::run_ok(
+                &registry,
+                &["geometry", &capture_arg, &event.to_string()],
+                "draw-auto geometry listing",
+            );
+            assert!(
+                listing.contains("draw-auto"),
+                "draw-auto geometry listing omits the DrawAuto event:\n{listing}"
+            );
+        }
+        let out = directory.path().join(format!("{mode}.obj"));
+        let out_arg = out.to_string_lossy().into_owned();
+        let export = support::run_ok(
+            &registry,
+            &[
+                "geometry",
+                &capture_arg,
+                &event.to_string(),
+                "--instance",
+                "0",
+                "--out",
+                &out_arg,
+                "--force",
+            ],
+            &format!("{mode} geometry export"),
+        );
+        if mode == "command_list" {
+            assert!(
+                export.contains(expected),
+                "{mode} geometry export misses {expected}:\n{export}"
+            );
+        }
+        let (vertices, primitives) = if mode == "command_list" {
+            ("vertices=12", "primitives=4")
+        } else {
+            ("vertices=6", "primitives=2")
+        };
+        assert!(
+            export.contains(vertices) && export.contains(primitives),
+            "{mode} geometry export counts:\n{export}"
+        );
+    }
+
+    let markers_path = directory.path().join("markers.lcap");
+    let markers_env = [
+        ("LAMPAS_PROBE_MODE", "markers"),
+        ("LAMPAS_PROBE_INSTANCES", "1"),
+    ];
+    if capture_d3d11_probe(
+        &registry,
+        "geometry-markers",
+        "d3d11_geometry",
+        &markers_env,
+        1,
+        &markers_path,
+    ) {
+        let capture_arg = markers_path.to_string_lossy().into_owned();
+        support::run_ok(
+            &registry,
+            &["validate", &capture_arg],
+            "markers capture validation",
+        );
+        d3d11_replay_clean(&registry, &markers_path, "markers replay");
+        let events = support::run_ok(&registry, &["events", &capture_arg], "marker events");
+        for expected in [
+            "begin-event \"frame pass\" 0",
+            "marker \"before draw\" 0",
+            "marker \"after draw\" 0",
+            "end-event",
+            "draw-instanced",
+        ] {
+            assert!(
+                events.contains(expected),
+                "marker events miss {expected:?}:\n{events}"
+            );
+        }
+        let draws = support::run_ok(
+            &registry,
+            &["events", &capture_arg, "--draws"],
+            "marker draw events",
+        );
+        assert!(
+            draws.contains("draw-instanced")
+                && !draws.contains("begin-event")
+                && !draws.contains("marker "),
+            "marker --draws filter:\n{draws}"
+        );
+    }
+}
+
+#[test]
+fn direct3d11_shader_messages_probe_capture_replay_hardware() {
+    let directory = support::TempDir::new("d3d11-messages-hardware");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    for (mode, kind, expected_stage, expected) in [
+        (
+            "message",
+            "draw",
+            "fragment",
+            vec!["pixel ", "count=7", "truncated 1"],
+        ),
+        (
+            "message_compute",
+            "dispatch",
+            "compute",
+            vec!["dxbc compute 0,0,0", "dxbc compute 1,0,0", "truncated 0"],
+        ),
+    ] {
+        let name = format!("message-{mode}");
+        let environment = [
+            ("LAMPAS_PROBE_MODE", mode),
+            ("LAMPAS_PROBE_INSTANCES", "1"),
+            ("LAMPAS_PROBE_DEBUG_LAYER", "1"),
+        ];
+        let capture_path = directory.path().join(format!("{mode}.lcap"));
+        if !capture_d3d11_probe(
+            &registry,
+            &name,
+            "d3d11_geometry",
+            &environment,
+            1,
+            &capture_path,
+        ) {
+            continue;
+        }
+        let capture_arg = capture_path.to_string_lossy().into_owned();
+        support::run_ok(
+            &registry,
+            &["validate", &capture_arg],
+            &format!("{mode} capture validation"),
+        );
+        d3d11_replay_clean(&registry, &capture_path, &format!("{mode} replay"));
+        let events = support::run_ok(
+            &registry,
+            &["events", &capture_arg],
+            &format!("{mode} events"),
+        );
+        let event = event_id(&events, kind)
+            .unwrap_or_else(|| panic!("{mode} capture omits its {kind} event:\n{events}"));
+        let messages = support::run_ok(
+            &registry,
+            &[
+                "messages",
+                &capture_arg,
+                event,
+                "--stage",
+                expected_stage,
+                "--limit",
+                "64",
+                "--validate",
+            ],
+            &format!("{mode} shader messages"),
+        );
+        assert!(
+            messages.contains("sites=1") && messages.contains("capacity=64"),
+            "{mode} messages header:\n{messages}"
+        );
+        for needle in expected {
+            assert!(
+                messages.contains(needle),
+                "{mode} messages omit {needle:?}:\n{messages}"
+            );
+        }
+    }
+}
+
+const D3D11_BACKGROUND: [u8; 4] = [26, 51, 77, 255];
+const D3D11_BLUE: [u8; 4] = [51, 77, 230, 255];
+const D3D11_GREEN: [u8; 4] = [51, 230, 77, 255];
+const D3D11_RED: [u8; 4] = [230, 51, 51, 255];
+const D3D11_BLENDED: [u8; 4] = [77, 57, 134, 255];
+const D3D11_UNBLENDED: [u8; 4] = [128, 64, 191, 128];
+const D3D11_WRITE_COLOR: [u8; 4] = [204, 153, 102, 255];
+const D3D11_WRITE_RED: [u8; 4] = [204, 51, 77, 255];
+const D3D11_WRITE_RED_GREEN: [u8; 4] = [204, 153, 77, 255];
+const D3D11_A2C_BLENDED: [u8; 4] = [52, 54, 106, 255];
+const D3D11_ONE_SAMPLE_BLENDED: [u8; 4] = [39, 53, 91, 255];
+const D3D11_SLOT_RED_MASK: [u8; 4] = [77, 51, 77, 255];
+
+fn d3d11_pixel(bytes: &[u8], x: u32, y: u32) -> [i32; 4] {
+    assert_eq!(bytes.len(), 64 * 64 * 4);
+    let index = ((y * 64 + x) * 4) as usize;
+    [
+        i32::from(bytes[index]),
+        i32::from(bytes[index + 1]),
+        i32::from(bytes[index + 2]),
+        i32::from(bytes[index + 3]),
+    ]
+}
+
+fn assert_d3d11_pixel(bytes: &[u8], x: u32, y: u32, expected: [u8; 4], label: &str) {
+    let values = d3d11_pixel(bytes, x, y);
+    for (channel, (value, target)) in values.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (value - i32::from(*target)).abs() <= 3,
+            "{label}: pixel ({x},{y}) channel {channel} is {value}, expected {target} (all {values:?})"
+        );
+    }
+}
+
+fn d3d11_replay_state(
+    registry: &std::path::Path,
+    capture: &std::path::Path,
+    out: &std::path::Path,
+    states: &[&str],
+    label: &str,
+) -> String {
+    let capture = capture.to_string_lossy().into_owned();
+    let out = out.to_string_lossy().into_owned();
+    let mut arguments = vec![
+        "replay".to_owned(),
+        capture,
+        "--out".to_owned(),
+        out,
+        "--force".to_owned(),
+        "--validate".to_owned(),
+    ];
+    arguments.extend(states.iter().map(|state| format!("--state={state}")));
+    let refs: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let text = support::run_ok(registry, &refs, label);
+    assert!(
+        text.contains("validation errors 0")
+            && (states.is_empty() && text.contains("compare identical")
+                || !states.is_empty() && !text.contains("compare differs")),
+        "{label} is not clean:\n{text}"
+    );
+    for state in states {
+        let key = state.split_once('=').expect("state spec has a key").0;
+        assert!(
+            text.contains(&format!("override state {key}=")),
+            "{label} report omits override state {key}:\n{text}"
+        );
+    }
+    text
+}
+
+#[test]
+fn direct3d11_state_probe_overrides_state_diff_and_msaa_hardware() {
+    let directory = support::TempDir::new("d3d11-state-hardware");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let capture_path = directory.path().join("state.lcap");
+    if !capture_d3d11_probe(
+        &registry,
+        "d3d11-state",
+        "d3d11_state",
+        &[],
+        1,
+        &capture_path,
+    ) {
+        return;
+    }
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    support::run_ok(&registry, &["validate", &capture_arg], "state validation");
+    let baseline_path = directory.path().join("baseline.raw");
+    let baseline_text = d3d11_replay_state(
+        &registry,
+        &capture_path,
+        &baseline_path,
+        &[],
+        "state baseline replay",
+    );
+    assert!(baseline_text.contains("compare identical"));
+    let baseline = fs::read(&baseline_path).expect("baseline raw image written");
+    assert_d3d11_pixel(&baseline, 16, 16, D3D11_BLUE, "baseline depth");
+    assert_d3d11_pixel(&baseline, 48, 16, D3D11_GREEN, "baseline cull");
+    assert_d3d11_pixel(&baseline, 16, 48, D3D11_BLENDED, "baseline blend");
+    assert_d3d11_pixel(&baseline, 48, 48, D3D11_WRITE_COLOR, "baseline write mask");
+
+    let check = |name: &str, states: &[&str], samples: &[(u32, u32, [u8; 4], &str)]| {
+        let path = directory.path().join(format!("{name}.raw"));
+        d3d11_replay_state(&registry, &capture_path, &path, states, name);
+        let bytes = fs::read(&path).expect("override raw image written");
+        for (x, y, expected, label) in samples {
+            assert_d3d11_pixel(&bytes, *x, *y, *expected, &format!("{name} {label}"));
+        }
+    };
+    check(
+        "depth-write-off",
+        &["depth-write=off"],
+        &[(16, 16, D3D11_GREEN, "depth quadrant")],
+    );
+    check(
+        "depth-test-off",
+        &["depth-test=off"],
+        &[(16, 16, D3D11_GREEN, "depth quadrant")],
+    );
+    check(
+        "depth-compare-greater",
+        &["depth-compare=greater"],
+        &[(16, 16, D3D11_BACKGROUND, "depth quadrant")],
+    );
+    check(
+        "cull-front",
+        &["cull=front"],
+        &[(48, 16, D3D11_RED, "cull quadrant")],
+    );
+    check(
+        "cull-none",
+        &["cull=none"],
+        &[(48, 16, D3D11_GREEN, "cull quadrant")],
+    );
+    check(
+        "blend-off",
+        &["blend=off"],
+        &[(16, 48, D3D11_UNBLENDED, "blend quadrant")],
+    );
+    check(
+        "write-mask-red",
+        &["write-mask=r"],
+        &[(48, 48, D3D11_WRITE_RED, "write mask quadrant")],
+    );
+    check(
+        "write-mask-rg",
+        &["write-mask=rg"],
+        &[(48, 48, D3D11_WRITE_RED_GREEN, "write mask quadrant")],
+    );
+    check(
+        "viewport-small",
+        &["viewport=0,0,16,16"],
+        &[
+            (8, 8, D3D11_BLUE, "inside viewport"),
+            (24, 24, D3D11_BACKGROUND, "outside viewport"),
+        ],
+    );
+    check(
+        "scissor-small",
+        &["scissor=0,0,16,16"],
+        &[
+            (8, 8, D3D11_BLUE, "inside scissor"),
+            (24, 24, D3D11_BACKGROUND, "outside scissor"),
+        ],
+    );
+    check(
+        "front-face-ccw",
+        &["front-face=ccw"],
+        &[(48, 16, D3D11_RED, "cull quadrant")],
+    );
+    check(
+        "fill-mode-wireframe",
+        &["fill-mode=wireframe"],
+        &[(16, 16, D3D11_BACKGROUND, "depth quadrant")],
+    );
+    check(
+        "depth-bias-positive",
+        &["depth-bias=1000000000,0,0"],
+        &[(16, 16, D3D11_BACKGROUND, "depth quadrant")],
+    );
+    check(
+        "blend-one-zero",
+        &["blend-src-color=one", "blend-dst-color=zero"],
+        &[(16, 48, [128, 64, 191, 255], "blend quadrant")],
+    );
+    check(
+        "sample-mask-zero",
+        &["sample-mask=0xfffffffe"],
+        &[
+            (16, 16, D3D11_BACKGROUND, "depth quadrant"),
+            (48, 16, D3D11_BACKGROUND, "cull quadrant"),
+            (16, 48, D3D11_BACKGROUND, "blend quadrant"),
+            (48, 48, D3D11_BACKGROUND, "write mask quadrant"),
+        ],
+    );
+    check(
+        "stencil-read-mask-zero",
+        &[
+            "stencil-test=on",
+            "stencil-reference=1",
+            "stencil-front=keep,replace,keep,equal",
+            "stencil-read-mask=0",
+            "stencil-write-mask=0xff",
+        ],
+        &[
+            (16, 16, D3D11_BLUE, "depth quadrant"),
+            (48, 16, D3D11_GREEN, "cull quadrant"),
+            (16, 48, D3D11_BLENDED, "blend quadrant"),
+            (48, 48, D3D11_WRITE_COLOR, "write mask quadrant"),
+        ],
+    );
+
+    let capture =
+        lampas_direct3d::d3d11::Capture::load(&capture_path, lampas_format::Verification::Complete)
+            .expect("state capture loads");
+    let frame = capture
+        .frame_indices()
+        .into_iter()
+        .next()
+        .expect("state capture holds a frame");
+    let draws: Vec<u32> = capture.frames[&frame]
+        .commands
+        .iter()
+        .enumerate()
+        .filter(|(_, command)| matches!(command, md11::Command::DrawInstanced { .. }))
+        .map(|(index, _)| index as u32 + 1)
+        .collect();
+    assert_eq!(draws.len(), 6, "state probe draw events: {draws:?}");
+    let same = support::run_ok(
+        &registry,
+        &[
+            "state-diff",
+            &capture_arg,
+            &draws[0].to_string(),
+            &draws[0].to_string(),
+        ],
+        "state-diff identical events",
+    );
+    assert!(
+        same.starts_with("state-diff identical=1"),
+        "identical events differ:\n{same}"
+    );
+    let different = support::run_ok(
+        &registry,
+        &[
+            "state-diff",
+            &capture_arg,
+            &draws[0].to_string(),
+            &draws[5].to_string(),
+        ],
+        "state-diff different events",
+    );
+    assert!(
+        different.contains("identical=0") && different.contains("difference category="),
+        "different events report no differences:\n{different}"
+    );
+
+    let msaa_path = directory.path().join("state-msaa.lcap");
+    let msaa_env = [("LAMPAS_PROBE_SCENARIO", "msaa-mrt")];
+    if capture_d3d11_probe(
+        &registry,
+        "d3d11-state-msaa",
+        "d3d11_state",
+        &msaa_env,
+        1,
+        &msaa_path,
+    ) {
+        let msaa_arg = msaa_path.to_string_lossy().into_owned();
+        support::run_ok(&registry, &["validate", &msaa_arg], "MSAA state validation");
+        let events = support::run_ok(&registry, &["events", &msaa_arg], "MSAA events");
+        assert!(
+            events.contains("resolve-subresource") && events.contains("copy-subresource"),
+            "MSAA probe events omit resolve/copy:\n{events}"
+        );
+        let baseline_path = directory.path().join("msaa-baseline.raw");
+        d3d11_replay_state(
+            &registry,
+            &msaa_path,
+            &baseline_path,
+            &[],
+            "MSAA baseline replay",
+        );
+        let baseline = fs::read(&baseline_path).expect("MSAA baseline raw image written");
+        assert_d3d11_pixel(&baseline, 16, 32, D3D11_BLENDED, "MSAA slot 0");
+        assert_d3d11_pixel(&baseline, 48, 32, D3D11_BLENDED, "MSAA slot 1");
+        let check_msaa = |name: &str, states: &[&str], left: [u8; 4], right: [u8; 4]| {
+            let path = directory.path().join(format!("msaa-{name}.raw"));
+            d3d11_replay_state(&registry, &msaa_path, &path, states, name);
+            let bytes = fs::read(&path).expect("MSAA override raw image written");
+            assert_d3d11_pixel(&bytes, 16, 32, left, &format!("{name} slot 0"));
+            assert_d3d11_pixel(&bytes, 48, 32, right, &format!("{name} slot 1"));
+        };
+        check_msaa(
+            "alpha-to-coverage",
+            &["alpha-to-coverage=on"],
+            D3D11_A2C_BLENDED,
+            D3D11_A2C_BLENDED,
+        );
+        check_msaa(
+            "sample-mask-one",
+            &["sample-mask=0x1"],
+            D3D11_ONE_SAMPLE_BLENDED,
+            D3D11_ONE_SAMPLE_BLENDED,
+        );
+        check_msaa(
+            "slot-blend-off",
+            &["blend[1]=off"],
+            D3D11_BLENDED,
+            D3D11_UNBLENDED,
+        );
+        check_msaa(
+            "slot-write-mask-red",
+            &["write-mask[1]=r"],
+            D3D11_BLENDED,
+            D3D11_SLOT_RED_MASK,
+        );
+        check_msaa(
+            "slot-write-mask-none",
+            &["write-mask[1]=none"],
+            D3D11_BLENDED,
+            D3D11_BACKGROUND,
+        );
+    }
+}
+
+#[test]
+fn direct3d12_video_encoder_probe_capture_replay_hardware() {
+    let directory = support::TempDir::new("d3d12-video-encode-hardware");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "direct3d",
+        "video-encode",
+        "d3d12_video_encode",
+        &[],
+        &[],
+    ) else {
+        return;
+    };
+    let capture_path = directory.path().join("encode.lcap");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if !target.capture_or_skip(&capture_path, 2, 30) {
+        return;
+    }
+    drop(target);
+    let validate = support::run_ok(
+        &registry,
+        &["validate", &capture_arg],
+        "video encode validation",
+    );
+    assert!(
+        validate.contains("valid ") && validate.contains("video 2"),
+        "video encode validation omitted its video objects:\n{validate}"
+    );
+    let events = support::run_ok(&registry, &["events", &capture_arg], "video encode events");
+    assert!(
+        events.contains("video-encode") && events.contains("video-resolve-metadata"),
+        "video encode events:\n{events}"
+    );
+    let capture =
+        lampas_direct3d::file::Capture::load(&capture_path, lampas_format::Verification::Complete)
+            .expect("video encode capture loads");
+    let frames: Vec<u32> = capture.frame_indices();
+    assert!(
+        frames.len() >= 2,
+        "video encode capture must hold two frames"
+    );
+    assert!(
+        capture
+            .video_objects
+            .values()
+            .any(|object| matches!(object, md::VideoObject::Encoder { .. }))
+            && capture
+                .video_objects
+                .values()
+                .any(|object| matches!(object, md::VideoObject::EncoderHeap { .. })),
+        "video encode capture omits its encoder objects"
+    );
+    let bitstream = capture
+        .resources
+        .iter()
+        .find(|(_, entry)| entry.name == "encode-bitstream")
+        .map(|(id, _)| *id)
+        .expect("capture holds the bitstream buffer");
+    let resolved = capture
+        .resources
+        .iter()
+        .find(|(_, entry)| entry.name == "encode-resolved")
+        .map(|(id, _)| *id)
+        .expect("capture holds the resolved metadata buffer");
+    for &frame in &frames {
+        assert!(
+            capture.frames[&frame]
+                .commands()
+                .any(|command| matches!(command, md::Command::VideoEncodeFrame { .. })),
+            "frame {frame} omits VideoEncodeFrame"
+        );
+        assert!(
+            capture.frames[&frame].commands().any(|command| matches!(
+                command,
+                md::Command::VideoResolveEncoderOutputMetadata { .. }
+            )),
+            "frame {frame} omits VideoResolveEncoderOutputMetadata"
+        );
+        let bitstream_bytes = capture
+            .content(frame, bitstream, ContentStage::End)
+            .expect("bitstream end content");
+        assert!(
+            bitstream_bytes.len() >= 5
+                && bitstream_bytes[..4] == [0, 0, 0, 1]
+                && bitstream_bytes[4] & 0x1f == 5,
+            "frame {frame} bitstream does not start with an IDR NAL unit: {:?}",
+            &bitstream_bytes[..bitstream_bytes.len().min(8)]
+        );
+        let metadata = capture
+            .content(frame, resolved, ContentStage::End)
+            .expect("resolved metadata end content");
+        assert!(
+            metadata.len() >= 0x40,
+            "frame {frame} resolved metadata is short"
+        );
+        let encode_errors = u64::from_le_bytes(metadata[..8].try_into().unwrap());
+        let written = u64::from_le_bytes(metadata[0x38..0x40].try_into().unwrap());
+        assert_eq!(encode_errors, 0, "frame {frame} reported encode errors");
+        assert!(
+            written > 0 && written <= 1024 * 1024,
+            "frame {frame} reports {written} written bitstream bytes"
+        );
+
+        let frame_arg = frame.to_string();
+        let replay = support::run_ok(
+            &registry,
+            &["replay", &capture_arg, "--frame", &frame_arg, "--validate"],
+            "video encode replay",
+        );
+        assert!(
+            replay.contains("compare identical") && replay.contains("validation errors 0"),
+            "video encode frame {frame} replay is not clean:\n{replay}"
+        );
+    }
+    let audit = support::run_ok(&registry, &["audit", &capture_arg], "video encode audit");
+    assert!(
+        !audit.contains("category=sync") && !audit.contains("severity=error"),
+        "video encode audit raised false findings:\n{audit}"
+    );
+}
+
+fn d3d11_tile_pattern(tag: u8) -> Vec<u8> {
+    let mut data = vec![0u8; 65536];
+    for (index, byte) in data.iter_mut().enumerate() {
+        *byte = tag
+            .wrapping_mul(31)
+            .wrapping_add((index % 251) as u8)
+            .wrapping_add((index / 997) as u8);
+    }
+    data
+}
+
+fn d3d11_buffer_flags(desc: &md11::ResourceDesc) -> Option<u32> {
+    match &desc.kind {
+        md11::ResourceKind::Buffer(buffer) => Some(buffer.misc_flags),
+        _ => None,
+    }
+}
+
+fn d3d11_texture_flags(desc: &md11::ResourceDesc) -> Option<u32> {
+    match &desc.kind {
+        md11::ResourceKind::Texture2D(texture) => Some(texture.misc_flags),
+        _ => None,
+    }
+}
+
+#[test]
+fn direct3d11_sparse_and_reuse_probe_capture_replay_hardware() {
+    let directory = support::TempDir::new("d3d11-content-hardware");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+
+    let sparse_path = directory.path().join("sparse.lcap");
+    if capture_d3d11_ready_probe(&registry, "d3d11-sparse", "d3d11_sparse", 2, &sparse_path) {
+        let capture_arg = sparse_path.to_string_lossy().into_owned();
+        let validate = support::run_ok(&registry, &["validate", &capture_arg], "sparse validation");
+        assert!(
+            validate.contains("valid ") && validate.contains("tileOperations "),
+            "sparse validation omits tile operations:\n{validate}"
+        );
+        let sync = support::run_ok(&registry, &["sync", &capture_arg], "sparse sync");
+        assert!(
+            sync.contains("tiled-resource-barrier"),
+            "sparse sync omits the tiled resource barrier:\n{sync}"
+        );
+        let capture = lampas_direct3d::d3d11::Capture::load(
+            &sparse_path,
+            lampas_format::Verification::Complete,
+        )
+        .expect("sparse capture loads");
+        let frame = capture.select_frame(None).unwrap();
+        assert!(
+            capture
+                .tile_operations
+                .iter()
+                .any(|(_, operation)| matches!(
+                    operation,
+                    md11::TileOperation::Resize { new_size, .. } if *new_size == 8 * 65536
+                )),
+            "capture did not record the tile pool resize"
+        );
+        assert!(
+            capture
+                .tile_operations
+                .iter()
+                .any(|(_, operation)| matches!(operation, md11::TileOperation::Update(_))),
+            "capture did not record tile mapping updates"
+        );
+        assert!(
+            capture
+                .tile_operations
+                .iter()
+                .any(|(_, operation)| matches!(operation, md11::TileOperation::Copy(_))),
+            "capture did not record tile mapping copies"
+        );
+        let tiled_buffer = capture
+            .resources
+            .values()
+            .find(|entry| {
+                d3d11_buffer_flags(&entry.resource).is_some_and(|flags| flags & 0x4_0000 != 0)
+            })
+            .map(|entry| entry.id)
+            .expect("captured tiled buffer");
+        let readback = capture
+            .resources
+            .values()
+            .find(|entry| {
+                matches!(
+                    &entry.resource.kind,
+                    md11::ResourceKind::Buffer(buffer)
+                        if buffer.misc_flags == 0 && buffer.byte_width == 65536
+                )
+            })
+            .map(|entry| entry.id)
+            .expect("captured readback buffer");
+        let tiled_texture = capture
+            .resources
+            .values()
+            .find(|entry| {
+                d3d11_texture_flags(&entry.resource).is_some_and(|flags| flags & 0x4_0000 != 0)
+            })
+            .map(|entry| entry.id)
+            .expect("captured tiled texture");
+        let tile_pools: Vec<_> = capture
+            .resources
+            .values()
+            .filter(|entry| {
+                d3d11_buffer_flags(&entry.resource).is_some_and(|flags| flags & 0x2_0000 != 0)
+            })
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(tile_pools.len(), 2, "probe creates two tile pools");
+        let pool_content: Vec<_> = tile_pools
+            .iter()
+            .filter_map(|pool| {
+                capture
+                    .content(frame, *pool, ContentStage::End)
+                    .map(|data| (*pool, data))
+            })
+            .collect();
+        assert_eq!(pool_content.len(), 1, "buffer tile pool is snapshotted");
+        assert_eq!(pool_content[0].1.len(), 8 * 65536);
+        let expected = d3d11_tile_pattern(2);
+        let readback_content = capture
+            .content(frame, readback, ContentStage::End)
+            .expect("readback end content");
+        assert_eq!(readback_content, expected.as_slice());
+        let buffer_start = capture
+            .content(frame, tiled_buffer, ContentStage::Start)
+            .expect("tiled buffer start content");
+        let buffer_end = capture
+            .content(frame, tiled_buffer, ContentStage::End)
+            .expect("tiled buffer end content");
+        assert_eq!(buffer_start.len(), 4 * 65536);
+        assert_eq!(buffer_end.len(), 4 * 65536);
+        assert_eq!(
+            &buffer_start[..65536],
+            d3d11_tile_pattern(1).as_slice(),
+            "copied tile mapping content is captured at frame start"
+        );
+        assert_eq!(
+            &buffer_start[65536..2 * 65536],
+            d3d11_tile_pattern(1).as_slice(),
+            "tiled buffer second tile is captured"
+        );
+        assert_eq!(
+            &buffer_end[3 * 65536..4 * 65536],
+            d3d11_tile_pattern(0xc3).as_slice(),
+            "frame tile update is captured at frame end"
+        );
+        let texture_size =
+            lampas_direct3d::d3d11::canonical_size(&capture.resources[&tiled_texture].resource)
+                .unwrap() as usize;
+        let texture_start = capture
+            .content(frame, tiled_texture, ContentStage::Start)
+            .expect("tiled texture start content");
+        let texture_end = capture
+            .content(frame, tiled_texture, ContentStage::End)
+            .expect("tiled texture end content");
+        assert_eq!(texture_start.len(), texture_size);
+        assert_eq!(texture_end.len(), texture_size);
+
+        let replay = d3d11_replay_clean(&registry, &sparse_path, "sparse replay");
+        assert!(replay.contains("compare identical"));
+        let exported = directory.path().join("readback.raw");
+        let exported_arg = exported.to_string_lossy().into_owned();
+        let readback_arg = readback.raw().to_string();
+        support::run_ok(
+            &registry,
+            &[
+                "content",
+                &capture_arg,
+                "--resource",
+                &readback_arg,
+                "--stage",
+                "end",
+                "--out",
+                &exported_arg,
+                "--force",
+            ],
+            "readback content export",
+        );
+        let bytes = fs::read(&exported).expect("exported readback");
+        assert_eq!(bytes, expected);
+    }
+
+    let reuse_path = directory.path().join("reuse.lcap");
+    if capture_d3d11_probe(&registry, "d3d11-reuse", "d3d11_reuse", &[], 2, &reuse_path) {
+        let capture_arg = reuse_path.to_string_lossy().into_owned();
+        support::run_ok(&registry, &["validate", &capture_arg], "reuse validation");
+        let capture = lampas_direct3d::d3d11::Capture::load(
+            &reuse_path,
+            lampas_format::Verification::Complete,
+        )
+        .expect("reuse capture loads");
+        let frames: Vec<u32> = capture.frame_indices().into_iter().take(2).collect();
+        assert_eq!(frames.len(), 2, "reuse capture must hold two frames");
+        let (resource_id, resource) = capture
+            .resources
+            .iter()
+            .find(|(_, entry)| {
+                matches!(
+                    &entry.resource.kind,
+                    md11::ResourceKind::Texture2D(texture)
+                        if texture.width == 16
+                            && texture.height == 16
+                            && texture.mip_levels == 3
+                            && texture.format == 28
+                )
+            })
+            .expect("reuse capture holds the 16x16 mipmapped partial texture");
+        let resource_id = *resource_id;
+        let ranges = lampas_direct3d::d3d11::content_ranges(&resource.resource)
+            .expect("mipmapped texture has subresource ranges");
+        assert_eq!(
+            ranges.iter().map(|range| range.len).collect::<Vec<_>>(),
+            vec![1024, 256, 64]
+        );
+        let mut previous_end: Option<Vec<u8>> = None;
+        for &frame in &frames {
+            let entry = capture.frames.get(&frame).expect("captured frame exists");
+            let writes: Vec<&md11::Command> = entry
+                .commands
+                .iter()
+                .filter(|command| {
+                    matches!(
+                        command,
+                        md11::Command::UpdateSubresource {
+                            destination,
+                            destination_subresource: 0,
+                            ..
+                        } if *destination == resource_id
+                    )
+                })
+                .collect();
+            assert_eq!(writes.len(), 1, "frame {frame} subresource update count");
+            let md11::Command::UpdateSubresource { data, .. } = writes[0] else {
+                unreachable!();
+            };
+            let start = capture
+                .content(frame, resource_id, ContentStage::Start)
+                .unwrap();
+            let end = capture
+                .content(frame, resource_id, ContentStage::End)
+                .unwrap();
+            assert_eq!(start.len(), 1344);
+            assert_eq!(end.len(), 1344);
+            assert_eq!(&end[..1024], data.as_slice());
+            assert_eq!(&end[1024..], &start[1024..]);
+            if let Some(previous) = &previous_end {
+                assert_eq!(start, previous.as_slice());
+            }
+            previous_end = Some(end.to_vec());
+            if frame == frames[1] {
+                assert!(
+                    capture.content_part_reuses.contains_key(&(
+                        frame,
+                        resource_id,
+                        ContentStage::End
+                    )),
+                    "frame {frame} partial texture end must reuse unchanged subresources"
+                );
+            }
+        }
+        d3d11_replay_clean(&registry, &reuse_path, "reuse replay");
+        let summary = support::run_ok(&registry, &["summary", &capture_arg], "reuse summary");
+        assert!(
+            summary.contains("contentCapture ") && summary.contains("contentDedup "),
+            "reuse summary lacks content statistics:\n{summary}"
+        );
+    }
+}

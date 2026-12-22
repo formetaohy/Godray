@@ -50,16 +50,29 @@ struct Shaders {
 }
 
 fn create_shaders(device: &ID3D11Device, mode: &str) -> Result<Shaders, String> {
-    let vs_bytes = shader::bytecode("d3d11_geometry_vs")?;
-    let ps_bytes = shader::bytecode("d3d11_geometry_ps")?;
+    let vs_bytes = if mode == "message" {
+        shader::bytecode("d3d11_message_vs")?
+    } else {
+        shader::bytecode("d3d11_geometry_vs")?
+    };
+    let ps_bytes = if mode == "message" {
+        shader::bytecode("d3d11_message_ps")?
+    } else {
+        shader::bytecode("d3d11_geometry_ps")?
+    };
     let mut vs: Option<ID3D11VertexShader> = None;
     unsafe { device.CreateVertexShader(&vs_bytes, None, Some(&mut vs)) }
         .map_err(|error| format!("vertex shader: {error}"))?;
     let mut ps: Option<ID3D11PixelShader> = None;
     unsafe { device.CreatePixelShader(&ps_bytes, None, Some(&mut ps)) }
         .map_err(|error| format!("pixel shader: {error}"))?;
-    let cs = if mode == "compute" {
-        let bytes = shader::bytecode("d3d11_geometry_cs")?;
+    let cs = if mode == "compute" || mode == "message_compute" {
+        let name = if mode == "message_compute" {
+            "d3d11_message_cs"
+        } else {
+            "d3d11_geometry_cs"
+        };
+        let bytes = shader::bytecode(name)?;
         let mut shader: Option<ID3D11ComputeShader> = None;
         unsafe { device.CreateComputeShader(&bytes, None, Some(&mut shader)) }
             .map_err(|error| format!("compute shader: {error}"))?;
@@ -418,7 +431,7 @@ fn run(mode: &str) -> Result<(), String> {
                     None => context.DSSetShader(None, None),
                 }
                 match mode {
-                    "vertex" => {
+                    "vertex" | "message" => {
                         context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                         context.DrawInstanced(6, instances, 2, 1);
                     }

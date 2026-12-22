@@ -19,6 +19,9 @@ pub fn bytecode(name: &str) -> Result<Vec<u8>, String> {
         "d3d11_geometry_auto_gs" => {
             include_bytes!("../shaders/compiled/d3d11_geometry_auto_gs.bin")
         }
+        "d3d11_message_vs" => include_bytes!("../shaders/compiled/d3d11_message_vs.bin"),
+        "d3d11_message_ps" => include_bytes!("../shaders/compiled/d3d11_message_ps.bin"),
+        "d3d11_message_cs" => include_bytes!("../shaders/compiled/d3d11_message_cs.bin"),
         "d3d11_state_vs" => include_bytes!("../shaders/compiled/d3d11_state_vs.bin"),
         "d3d11_state_ps" => include_bytes!("../shaders/compiled/d3d11_state_ps.bin"),
         "d3d11_state_mrt_ps" => include_bytes!("../shaders/compiled/d3d11_state_mrt_ps.bin"),

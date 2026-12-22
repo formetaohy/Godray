@@ -280,6 +280,7 @@ pub struct Event {
     pub id: u32,
     pub kind: EventKind,
     pub label: String,
+    pub contains_draw: bool,
     pub accesses: Vec<ResourceAccess>,
     pub dynamic: Vec<ResourceDynamicAccess>,
     pub draw: Option<DrawParameters>,
@@ -295,6 +296,7 @@ impl Event {
             id,
             kind,
             label,
+            contains_draw: false,
             accesses: Vec::new(),
             dynamic: Vec::new(),
             draw: None,
@@ -303,6 +305,10 @@ impl Event {
             queue: None,
             submission: None,
         }
+    }
+
+    pub fn is_draw_like(&self) -> bool {
+        self.contains_draw || crate::view::is_draw(self.kind)
     }
 
     pub fn dynamic_access(&self, resource: ObjectId) -> Option<&ResourceDynamicAccess> {

@@ -24,6 +24,7 @@ mod d3d12_state;
 mod d3d12_swizzle;
 mod d3d12_trace;
 mod d3d12_video_decode;
+mod d3d12_video_encode;
 mod d3d12_work_graph;
 mod d3d12_write;
 mod d3d_mesh;
@@ -81,6 +82,7 @@ const PROBES: &[Probe] = &[
     ("d3d12_swizzle", d3d12_swizzle::main),
     ("d3d12_trace", d3d12_trace::main),
     ("d3d12_video_decode", d3d12_video_decode::main),
+    ("d3d12_video_encode", d3d12_video_encode::main),
     ("d3d12_write", d3d12_write::main),
     ("d3d12_work_graph", d3d12_work_graph::main),
     ("d3d_mesh", d3d_mesh::main),
