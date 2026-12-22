@@ -361,25 +361,93 @@ struct ReplayResource {
 }
 
 struct ScratchDescriptors {
+    chunks: Vec<ScratchChunk>,
+}
+
+struct ScratchChunk {
     _cpu_heap: ID3D12DescriptorHeap,
-    cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    cpu_start: D3D12_CPU_DESCRIPTOR_HANDLE,
+    gpu_heap: ID3D12DescriptorHeap,
+    gpu_cpu_start: D3D12_CPU_DESCRIPTOR_HANDLE,
+    gpu_start: D3D12_GPU_DESCRIPTOR_HANDLE,
+    increment: u32,
+    next: u32,
+}
+
+const SCRATCH_DESCRIPTOR_CHUNK: u32 = 64;
+
+impl ScratchChunk {
+    fn create(device: &ID3D12Device) -> Result<Self, Error> {
+        let heap = |flags| {
+            let heap: ID3D12DescriptorHeap = unsafe {
+                device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: SCRATCH_DESCRIPTOR_CHUNK,
+                    Flags: flags,
+                    NodeMask: 0,
+                })
+            }
+            .map_err(windows_error("CreateDescriptorHeap"))?;
+            Ok::<_, Error>(heap)
+        };
+        let cpu_heap = heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?;
+        let gpu_heap = heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?;
+        let increment = unsafe {
+            device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        };
+        Ok(Self {
+            cpu_start: unsafe { cpu_heap.GetCPUDescriptorHandleForHeapStart() },
+            gpu_cpu_start: unsafe { gpu_heap.GetCPUDescriptorHandleForHeapStart() },
+            gpu_start: unsafe { gpu_heap.GetGPUDescriptorHandleForHeapStart() },
+            increment,
+            next: 0,
+            _cpu_heap: cpu_heap,
+            gpu_heap,
+        })
+    }
 }
 
 impl ScratchDescriptors {
-    fn create(device: &ID3D12Device) -> Result<Self, Error> {
-        let cpu_heap: ID3D12DescriptorHeap = unsafe {
-            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 1,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-                NodeMask: 0,
-            })
+    fn create() -> Self {
+        Self { chunks: Vec::new() }
+    }
+
+    fn next_chunk_slot(
+        &mut self,
+        device: &ID3D12Device,
+    ) -> Result<
+        (
+            ID3D12DescriptorHeap,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+            D3D12_GPU_DESCRIPTOR_HANDLE,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+        ),
+        Error,
+    > {
+        if self
+            .chunks
+            .last()
+            .is_none_or(|chunk| chunk.next >= SCRATCH_DESCRIPTOR_CHUNK)
+        {
+            self.chunks.push(ScratchChunk::create(device)?);
         }
-        .map_err(windows_error("CreateDescriptorHeap"))?;
-        Ok(Self {
-            cpu: unsafe { cpu_heap.GetCPUDescriptorHandleForHeapStart() },
-            _cpu_heap: cpu_heap,
-        })
+        let chunk = self.chunks.last_mut().expect("scratch chunk exists");
+        let index = chunk.next;
+        chunk.next += 1;
+        let offset_cpu = index as usize * chunk.increment as usize;
+        let offset_gpu = u64::from(index) * u64::from(chunk.increment);
+        Ok((
+            chunk.gpu_heap.clone(),
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: chunk.gpu_cpu_start.ptr + offset_cpu,
+            },
+            D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: chunk.gpu_start.ptr + offset_gpu,
+            },
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: chunk.cpu_start.ptr + offset_cpu,
+            },
+        ))
     }
 }
 
@@ -1777,7 +1845,7 @@ impl ReplayState {
             None
         };
         let internal = Internal::new(&device)?;
-        let scratch_descriptors = ScratchDescriptors::create(&device)?;
+        let scratch_descriptors = ScratchDescriptors::create();
         let mut state = Self {
             device,
             internal,
@@ -2297,6 +2365,24 @@ impl ReplayState {
             )));
         }
         Ok(entry.gpu_base + address.offset)
+    }
+
+    fn scratch_descriptor_pair(
+        &mut self,
+        descriptor: &md::Descriptor,
+    ) -> Result<
+        (
+            ID3D12DescriptorHeap,
+            D3D12_GPU_DESCRIPTOR_HANDLE,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+        ),
+        Error,
+    > {
+        let (gpu_heap, gpu_cpu, gpu, cpu) =
+            self.scratch_descriptors.next_chunk_slot(&self.device)?;
+        create_descriptor_at(self, gpu_cpu, descriptor)?;
+        create_descriptor_at(self, cpu, descriptor)?;
+        Ok((gpu_heap, gpu, cpu))
     }
 
     fn state_object(&self, id: ObjectId) -> Result<&ID3D12StateObject, Error> {
@@ -3066,6 +3152,53 @@ fn clear_descriptor(state: &ReplayState, reference: md::DescriptorRef) -> Result
         }
     }
     Ok(())
+}
+
+fn prepare_clear_uav(
+    state: &mut ReplayState,
+    list: &ID3D12GraphicsCommandList,
+    descriptor: Option<&md::Descriptor>,
+    gpu_view: md::DescriptorRef,
+    cpu_view: md::DescriptorRef,
+) -> Result<
+    (
+        D3D12_GPU_DESCRIPTOR_HANDLE,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+        Option<Vec<ID3D12DescriptorHeap>>,
+    ),
+    Error,
+> {
+    let Some(descriptor) = descriptor else {
+        return Ok((
+            state.gpu_handle(gpu_view)?,
+            state.cpu_handle(cpu_view)?,
+            None,
+        ));
+    };
+    let (gpu_heap, gpu, cpu) = state.scratch_descriptor_pair(descriptor)?;
+    let restore = state
+        .bound_heaps
+        .iter()
+        .map(|heap| {
+            state
+                .descriptor_heaps
+                .get(heap)
+                .map(|entry| entry.heap.clone())
+                .ok_or(Error::MissingDescriptorHeap { heap: heap.raw() })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    unsafe { list.SetDescriptorHeaps(&[Some(gpu_heap)]) };
+    Ok((gpu, cpu, Some(restore)))
+}
+
+fn restore_clear_uav_heaps(
+    list: &ID3D12GraphicsCommandList,
+    restore: Option<Vec<ID3D12DescriptorHeap>>,
+) {
+    if let Some(restore) = restore {
+        let heaps: Vec<Option<ID3D12DescriptorHeap>> = restore.into_iter().map(Some).collect();
+        unsafe { list.SetDescriptorHeaps(&heaps) };
+    }
 }
 
 fn apply_descriptor_writes(
@@ -7943,13 +8076,8 @@ fn record_command(
             values,
             rects,
         } => {
-            let (gpu, cpu) = match descriptor.as_deref() {
-                Some(descriptor) => {
-                    create_descriptor_at(state, state.scratch_descriptors.cpu, descriptor)?;
-                    (state.gpu_handle(*gpu_view)?, state.scratch_descriptors.cpu)
-                }
-                None => (state.gpu_handle(*gpu_view)?, state.cpu_handle(*cpu_view)?),
-            };
+            let (gpu, cpu, restore) =
+                prepare_clear_uav(state, list, descriptor.as_deref(), *gpu_view, *cpu_view)?;
             let entry = state
                 .resources
                 .get(resource)
@@ -7960,6 +8088,7 @@ fn record_command(
             unsafe {
                 list.ClearUnorderedAccessViewUint(gpu, cpu, &entry.resource, values, &converted)
             };
+            restore_clear_uav_heaps(list, restore);
         }
         md::Command::ClearUnorderedAccessViewFloat {
             gpu_view,
@@ -7969,13 +8098,8 @@ fn record_command(
             values,
             rects,
         } => {
-            let (gpu, cpu) = match descriptor.as_deref() {
-                Some(descriptor) => {
-                    create_descriptor_at(state, state.scratch_descriptors.cpu, descriptor)?;
-                    (state.gpu_handle(*gpu_view)?, state.scratch_descriptors.cpu)
-                }
-                None => (state.gpu_handle(*gpu_view)?, state.cpu_handle(*cpu_view)?),
-            };
+            let (gpu, cpu, restore) =
+                prepare_clear_uav(state, list, descriptor.as_deref(), *gpu_view, *cpu_view)?;
             let entry = state
                 .resources
                 .get(resource)
@@ -7986,6 +8110,7 @@ fn record_command(
             unsafe {
                 list.ClearUnorderedAccessViewFloat(gpu, cpu, &entry.resource, values, &converted)
             };
+            restore_clear_uav_heaps(list, restore);
         }
         md::Command::ResolveSubresource {
             destination,

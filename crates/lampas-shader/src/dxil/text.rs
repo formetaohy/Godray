@@ -1324,6 +1324,8 @@ pub(crate) fn renumber_body(body: &mut [String]) -> BTreeMap<u32, u32> {
                 next += 1;
                 assigned
             });
+        } else if trimmed.starts_with("; No predecessors!") {
+            next += 1;
         } else if trimmed.starts_with('%')
             && let Some((result, _)) = trimmed.split_once(" = ")
             && let Some(number) = result.strip_prefix('%')
@@ -1349,4 +1351,36 @@ pub(crate) fn renumber_body(body: &mut [String]) -> BTreeMap<u32, u32> {
         }
     }
     mapping
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renumber_body_reserves_slots_for_unreachable_blocks() {
+        let mut body = vec![
+            "  %1 = alloca i32".to_owned(),
+            "  %ob.px = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 0, i32 undef)"
+                .to_owned(),
+            "  br label %2".to_owned(),
+            "; <label>:2                                       ; preds = %0".to_owned(),
+            "  br label %4".to_owned(),
+            "                                                  ; No predecessors!".to_owned(),
+            "  br label %2".to_owned(),
+            "; <label>:4                                       ; preds = %2".to_owned(),
+            "  %5 = phi float [ 0.0, %3 ]".to_owned(),
+        ];
+        renumber_body(&mut body);
+        assert_eq!(
+            body[3],
+            "; <label>:2                                       ; preds = %0"
+        );
+        assert_eq!(
+            body[7],
+            "; <label>:4                                       ; preds = %2"
+        );
+        assert_eq!(body[8], "  %5 = phi float [ 0.0, %3 ]");
+        assert_eq!(body[0], "  %1 = alloca i32");
+    }
 }

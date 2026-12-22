@@ -1,7 +1,7 @@
 use crate::d3d12_support::{
-    add_gpu, barrier, create_buffer, create_command_queue, create_compute_pipeline, create_device,
-    create_factory, create_swapchain, serialize_root_signature, set_name, uav_barrier,
-    upload_buffer,
+    add_cpu, add_gpu, barrier, create_buffer, create_command_queue, create_compute_pipeline,
+    create_device, create_factory, create_swapchain, serialize_root_signature, set_name,
+    uav_barrier, upload_buffer,
 };
 use crate::shader;
 use crate::support::{Window, pump_messages, running};
@@ -203,10 +203,23 @@ fn run() -> Result<(), String> {
             )
         })
         .collect::<Result<_, _>>()?;
+    let clear_buffers: Vec<ID3D12Resource> = ["clear-a", "clear-b"]
+        .into_iter()
+        .map(|name| {
+            create_buffer(
+                &device,
+                D3D12_HEAP_TYPE_DEFAULT,
+                16,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+                name,
+            )
+        })
+        .collect::<Result<_, _>>()?;
     let heap: ID3D12DescriptorHeap = unsafe {
         device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 8,
+            NumDescriptors: 10,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             NodeMask: 0,
         })
@@ -268,6 +281,43 @@ fn run() -> Result<(), String> {
         };
         unsafe { device.CreateUnorderedAccessView(texture, None, Some(&view), handle) };
         handle.ptr += increment as usize;
+    }
+    let clear_view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_UINT,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: 0,
+                NumElements: 4,
+                StructureByteStride: 0,
+                CounterOffsetInBytes: 0,
+                Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+            },
+        },
+    };
+    for buffer in &clear_buffers {
+        unsafe { device.CreateUnorderedAccessView(buffer, None, Some(&clear_view), handle) };
+        handle.ptr += increment as usize;
+    }
+    let cpu_heap: ID3D12DescriptorHeap = unsafe {
+        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 2,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        })
+    }
+    .map_err(|error| format!("access clear heap: {error}"))?;
+    let cpu_base = unsafe { cpu_heap.GetCPUDescriptorHandleForHeapStart() };
+    for (index, buffer) in clear_buffers.iter().enumerate() {
+        unsafe {
+            device.CreateUnorderedAccessView(
+                buffer,
+                None,
+                Some(&clear_view),
+                add_cpu(cpu_base, index as u32, increment),
+            )
+        };
     }
     let heap_probe_heap: ID3D12DescriptorHeap = unsafe {
         device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -370,7 +420,27 @@ fn run() -> Result<(), String> {
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         )
                     }));
+                    barriers.extend(clear_buffers.iter().map(|buffer| {
+                        barrier(
+                            buffer,
+                            D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )
+                    }));
                     list.ResourceBarrier(&barriers);
+                }
+                let clear_gpu = heap.GetGPUDescriptorHandleForHeapStart();
+                let clear_values = [[11u32, 12, 13, 14], [21, 22, 23, 24]];
+                for (index, (buffer, values)) in
+                    clear_buffers.iter().zip(clear_values.iter()).enumerate()
+                {
+                    list.ClearUnorderedAccessViewUint(
+                        add_gpu(clear_gpu, 8 + index as u32, increment),
+                        add_cpu(cpu_base, index as u32, increment),
+                        buffer,
+                        values,
+                        &[],
+                    );
                 }
                 list.SetComputeRoot32BitConstant(3, 0, 0);
                 list.Dispatch(1, 1, 1);

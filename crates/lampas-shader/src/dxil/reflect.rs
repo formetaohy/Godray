@@ -271,7 +271,7 @@ fn align_up(value: u32, alignment: u32) -> u32 {
     value.div_ceil(alignment).saturating_mul(alignment)
 }
 
-fn natural_layout(module: &Module, ty: u32, depth: u32) -> Option<LayoutType> {
+pub(super) fn natural_layout(module: &Module, ty: u32, depth: u32) -> Option<LayoutType> {
     if depth >= 32 {
         return None;
     }

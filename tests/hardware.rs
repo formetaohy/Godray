@@ -2650,6 +2650,21 @@ fn direct3d12_probes_capture_replay_and_query_hardware() {
             &["validate", &capture_arg],
             &format!("{probe} capture validation"),
         );
+        if probe == "d3d12_access" {
+            let events = support::run_ok(
+                &registry,
+                &["events", &capture_arg, "--find", "clear-uav"],
+                "d3d12_access clear events",
+            );
+            assert!(
+                events
+                    .lines()
+                    .filter(|line| line.contains("clear-uav-"))
+                    .count()
+                    >= 2,
+                "d3d12_access capture omits clear UAV events:\n{events}"
+            );
+        }
         for attempt in 0..2 {
             let replay = support::run_ok(
                 &registry,

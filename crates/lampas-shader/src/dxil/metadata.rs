@@ -1073,7 +1073,19 @@ pub fn cbuffer_layout(
         annotations,
         depth: 0,
     };
-    let inner = ctx.shape(ty, None)?;
+    let mut inner = ctx.shape(ty, None)?;
+    let has_declared_members = matches!(
+        &inner,
+        LayoutType::Struct { members, .. }
+            if members.iter().any(|member| !member.origin.is_inferred())
+    );
+    if !has_declared_members
+        && inner.size() > resource.size
+        && let Some(packed) = crate::dxil::reflect::natural_layout(module, ty, 0)
+        && packed.size() < inner.size()
+    {
+        inner = packed;
+    }
     if let LayoutType::Struct {
         name,
         members,
@@ -1100,4 +1112,114 @@ pub fn cbuffer_layout(
         }],
         size: resource.size,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cbuffer_layout_falls_back_to_packed_types_when_declared_size_is_smaller() {
+        let mut module = Module::default();
+        let float = 0;
+        module.types.push(IrType::Float);
+        let array = 1;
+        module.types.push(IrType::Array {
+            count: 24,
+            element: float,
+        });
+        let state = 2;
+        module.types.push(IrType::Struct {
+            name: "state".to_owned(),
+            packed: false,
+            elements: vec![array],
+        });
+        let resource = CBufferResource {
+            name: "state".to_owned(),
+            space: 0,
+            register: 100000,
+            count: 1,
+            size: 96,
+            ty: Some(state),
+            tbuffer: false,
+        };
+        let layout = cbuffer_layout(&module, &[], &resource).expect("packed cbuffer layout");
+        assert_eq!(layout.size(), 96);
+        let LayoutType::Struct { members, .. } = layout else {
+            panic!("cbuffer layout is a struct");
+        };
+        let LayoutType::Array { stride, .. } = members[0].ty else {
+            panic!("state member is an array");
+        };
+        assert_eq!(stride, 4);
+
+        let vector = 3;
+        module.types.push(IrType::Vector {
+            count: 4,
+            element: float,
+        });
+        let legacy = 4;
+        module.types.push(IrType::Struct {
+            name: "legacy".to_owned(),
+            packed: false,
+            elements: vec![array, vector],
+        });
+        let resource = CBufferResource {
+            name: "legacy".to_owned(),
+            size: 400,
+            ty: Some(legacy),
+            ..resource
+        };
+        let layout = cbuffer_layout(&module, &[], &resource).expect("legacy cbuffer layout");
+        assert_eq!(layout.size(), 400);
+        let LayoutType::Struct { members, .. } = layout else {
+            panic!("cbuffer layout is a struct");
+        };
+        let LayoutType::Array { stride, .. } = members[0].ty else {
+            panic!("array member is an array");
+        };
+        assert_eq!(stride, 16);
+        assert_eq!(members[1].offset, 384);
+
+        let uint = 5;
+        module.types.push(IrType::Integer(32));
+        let root_constants = 6;
+        module.types.push(IrType::Struct {
+            name: "LocalParams".to_owned(),
+            packed: false,
+            elements: vec![uint, uint],
+        });
+        let annotation = StructAnnotation {
+            ty: root_constants,
+            cbuffer_size: 8,
+            fields: vec![
+                FieldAnnotation {
+                    name: Some("localBase".to_owned()),
+                    cbuffer_offset: Some(0),
+                    ..FieldAnnotation::default()
+                },
+                FieldAnnotation {
+                    name: Some("localScale".to_owned()),
+                    cbuffer_offset: Some(4),
+                    ..FieldAnnotation::default()
+                },
+            ],
+        };
+        let resource = CBufferResource {
+            name: "LocalParams".to_owned(),
+            register: 1,
+            size: 8,
+            ty: Some(root_constants),
+            ..resource
+        };
+        let layout =
+            cbuffer_layout(&module, &[annotation], &resource).expect("annotated cbuffer layout");
+        let LayoutType::Struct { members, .. } = layout else {
+            panic!("annotated cbuffer layout is a struct");
+        };
+        assert_eq!(members[0].name, "localBase");
+        assert_eq!(members[1].name, "localScale");
+        assert_eq!(members[1].offset, 4);
+        assert!(!members[0].origin.is_inferred());
+    }
 }

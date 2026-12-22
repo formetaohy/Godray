@@ -11896,13 +11896,13 @@ unsafe fn clear_uav_common(
             let gpu_view = guard.resolve_gpu_handle(gpu_view)?;
             let descriptor = guard
                 .descriptor_heaps
-                .get(heap)
-                .and_then(|heap| heap.descriptors.get(index))
+                .get(gpu_view.heap.raw())
+                .and_then(|heap| heap.descriptors.get(gpu_view.index))
                 .or_else(|| {
                     guard
                         .descriptor_heaps
-                        .get(gpu_view.heap.raw())
-                        .and_then(|heap| heap.descriptors.get(gpu_view.index))
+                        .get(heap)
+                        .and_then(|heap| heap.descriptors.get(index))
                 })
                 .cloned()
                 .map(Box::new);
@@ -11938,13 +11938,13 @@ unsafe fn clear_uav_common(
             let gpu_view = guard.resolve_gpu_handle(gpu_view)?;
             let descriptor = guard
                 .descriptor_heaps
-                .get(heap)
-                .and_then(|heap| heap.descriptors.get(index))
+                .get(gpu_view.heap.raw())
+                .and_then(|heap| heap.descriptors.get(gpu_view.index))
                 .or_else(|| {
                     guard
                         .descriptor_heaps
-                        .get(gpu_view.heap.raw())
-                        .and_then(|heap| heap.descriptors.get(gpu_view.index))
+                        .get(heap)
+                        .and_then(|heap| heap.descriptors.get(index))
                 })
                 .cloned()
                 .map(Box::new);
