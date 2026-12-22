@@ -6,6 +6,7 @@ pub mod layout;
 pub mod slices;
 pub mod standard_swizzle;
 pub mod subresource;
+mod video_journal;
 pub mod windows;
 
 pub const LIBRARY_ENV: &str = "LAMPAS_DIRECT3D_LIBRARY";

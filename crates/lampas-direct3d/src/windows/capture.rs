@@ -9,7 +9,7 @@ pub(super) use crate::windows::com::{
     raw_add_ref, raw_query_interface, raw_query_interface_object, raw_release,
 };
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, c_void};
 use std::fs;
 use std::mem::ManuallyDrop;
@@ -22,6 +22,7 @@ use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
 
 use crate::standard_swizzle::StandardSwizzle;
+use crate::video_journal::VideoPrestateJournal;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -693,8 +694,7 @@ struct State {
     finished: bool,
     mode: FrameMode,
     records: Vec<md::Record>,
-    video_prestate: VecDeque<md::VideoPrestate>,
-    video_prestate_bytes: u64,
+    video_prestate_journal: VideoPrestateJournal,
     resources: BTreeMap<u32, LiveResource>,
     gpu_buffers: BTreeMap<u64, Vec<GpuBufferEntry>>,
     gpu_interval_overlap: bool,
@@ -1091,8 +1091,10 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         finished: false,
         mode: FrameMode::Legacy,
         records: Vec::new(),
-        video_prestate: VecDeque::new(),
-        video_prestate_bytes: 0,
+        video_prestate_journal: VideoPrestateJournal::new(
+            MAX_VIDEO_PRESTATE_ENTRIES,
+            MAX_VIDEO_PRESTATE_BYTES,
+        ),
         resources: BTreeMap::new(),
         gpu_buffers: BTreeMap::new(),
         gpu_interval_overlap: false,
@@ -2510,10 +2512,12 @@ fn accept_live_trigger(guard: &mut State, trigger: lampas_control::Trigger, star
 }
 
 fn flush_video_prestate(guard: &mut State) {
-    for prestate in guard.video_prestate.drain(..) {
+    for prestate in guard.video_prestate_journal.drain() {
         guard.records.push(md::Record::VideoPrestate(prestate));
     }
-    guard.video_prestate_bytes = 0;
+    if let Some(warning) = guard.video_prestate_journal.take_warning() {
+        guard.records.push(md::Record::Warning(warning));
+    }
 }
 
 fn poll_live_trigger(guard: &mut State) {
@@ -2639,8 +2643,7 @@ fn reset_capture_session(guard: &mut State) {
     guard.settings.max_bytes = None;
     guard.frames = 0;
     guard.frame_submissions = 0;
-    guard.video_prestate.clear();
-    guard.video_prestate_bytes = 0;
+    guard.video_prestate_journal.clear();
     guard.finished = false;
     guard.mode = if guard.dxgi.swapchains.is_empty() {
         FrameMode::Legacy
@@ -15462,31 +15465,7 @@ fn journal_video_prestate(guard: &mut State, queue_id: ObjectId, submitted: &[Su
     let Ok(Some(prestate)) = build_video_prestate(guard, queue_id, submitted, true) else {
         return;
     };
-    let bytes = prestate
-        .contents
-        .iter()
-        .map(|content| content.data.len() as u64)
-        .sum::<u64>()
-        .saturating_add(64);
-    if bytes > MAX_VIDEO_PRESTATE_BYTES {
-        return;
-    }
-    while !guard.video_prestate.is_empty()
-        && (guard.video_prestate.len() >= MAX_VIDEO_PRESTATE_ENTRIES
-            || guard.video_prestate_bytes.saturating_add(bytes) > MAX_VIDEO_PRESTATE_BYTES)
-    {
-        if let Some(dropped) = guard.video_prestate.pop_front() {
-            let dropped_bytes = dropped
-                .contents
-                .iter()
-                .map(|content| content.data.len() as u64)
-                .sum::<u64>()
-                .saturating_add(64);
-            guard.video_prestate_bytes = guard.video_prestate_bytes.saturating_sub(dropped_bytes);
-        }
-    }
-    guard.video_prestate_bytes = guard.video_prestate_bytes.saturating_add(bytes);
-    guard.video_prestate.push_back(prestate);
+    guard.video_prestate_journal.push(queue_id, prestate);
 }
 
 fn build_video_prestate(

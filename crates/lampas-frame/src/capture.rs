@@ -7,8 +7,8 @@ use lampas_model::ContentCaptureStats;
 use lampas_model::Record;
 use lampas_model::annotation::Annotations;
 use lampas_model::vulkan::{
-    AccelerationStructureBuild, Acquire, CaptureInfo, CombinedImageSamplerIndex, Content,
-    ContentSnapshot, ContentStage, CustomBorderColorEvent, DescriptorBinding,
+    AccelerationStructureBuild, Acquire, BuildGeometry, CaptureInfo, CombinedImageSamplerIndex,
+    Command, Content, ContentSnapshot, ContentStage, CustomBorderColorEvent, DescriptorBinding,
     DescriptorBindingContent, DescriptorContent, DescriptorSetContent, DeviceFaultEvent,
     DeviceInfo, DriverState, HostDescriptorWrite, HostEvent, ImageViewAddress, ImageViewHandleKey,
     InstanceInfo, LayoutRange, MemoryBinding, Object, PhysicalDeviceInfo, Present,
@@ -856,6 +856,65 @@ impl Capture {
         let resource = choose(&capture);
         capture.attach_content(path, |_, candidate, _stage| candidate == resource)?;
         Ok(capture)
+    }
+
+    pub fn attach_acceleration_instance_content(
+        &mut self,
+        path: &Path,
+        frame: u32,
+    ) -> Result<(), Error> {
+        let mut pending: Vec<u32> = self
+            .frame_ops_for(frame)
+            .filter_map(|operation| match operation {
+                FrameOp::Submit(submission) => Some(
+                    submission
+                        .command_buffers
+                        .iter()
+                        .map(|recording| recording.recording)
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let mut visited = BTreeSet::new();
+        let mut buffers = BTreeSet::new();
+        while let Some(recording) = pending.pop() {
+            if !visited.insert(recording) || !self.recordings.contains_key(&recording) {
+                continue;
+            }
+            let mut stream = self.command_stream(recording)?;
+            while let Some(command) = stream.next_command() {
+                let command = command?;
+                match command.as_ref() {
+                    Command::BuildAccelerationStructures { builds } => {
+                        for build in builds.iter() {
+                            for geometry in &build.geometries {
+                                if let BuildGeometry::Instances { instances, .. } = geometry
+                                    && !instances.buffer.is_none()
+                                {
+                                    buffers.insert(instances.buffer);
+                                }
+                            }
+                        }
+                    }
+                    Command::ExecuteCommands { command_buffers } => {
+                        pending.extend(command_buffers.iter().map(|recording| recording.recording));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let missing: BTreeSet<ObjectId> = buffers
+            .into_iter()
+            .filter(|buffer| self.resource_content(frame, *buffer).is_none())
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        self.attach_content(path, |candidate, resource, _stage| {
+            candidate == frame && missing.contains(&resource)
+        })
     }
 
     pub fn attach_content(

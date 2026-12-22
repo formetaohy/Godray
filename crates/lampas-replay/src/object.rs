@@ -1554,6 +1554,16 @@ impl Scene {
         Ok(structure.nv_handle)
     }
 
+    pub fn acceleration_structure_nv_reference(&self, id: ObjectId) -> Result<u64, Error> {
+        let structure = self.acceleration_structure(id)?;
+        if structure.nv_handle == vk::AccelerationStructureNV::null() {
+            return Err(Error::UnsupportedCapture(format!(
+                "acceleration structure #{id} was not created through VK_NV_ray_tracing"
+            )));
+        }
+        Ok(structure.nv_reference)
+    }
+
     pub fn indirect_layout(&self, id: ObjectId) -> Result<u64, Error> {
         self.indirect_layouts
             .get(&id)

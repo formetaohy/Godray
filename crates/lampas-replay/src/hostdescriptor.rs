@@ -341,6 +341,10 @@ pub fn apply_one(
                 lampas_model::vulkan::ResourceDescriptor::AccelerationStructure {
                     structure,
                     ..
+                }
+                | lampas_model::vulkan::ResourceDescriptor::AccelerationStructureNv {
+                    structure,
+                    ..
                 } => *structure,
                 lampas_model::vulkan::ResourceDescriptor::Tensor { tensor, .. } => *tensor,
             };
@@ -387,6 +391,17 @@ pub fn apply_one(
                     references.push(ResourceRef::Range(device_ranges.len()));
                     device_ranges.push(DeviceAddressRange {
                         address: scene.acceleration_structure(*structure)?.address,
+                        size: *size,
+                    });
+                }
+                lampas_model::vulkan::ResourceDescriptor::AccelerationStructureNv {
+                    structure,
+                    size,
+                    ..
+                } => {
+                    references.push(ResourceRef::Range(device_ranges.len()));
+                    device_ranges.push(DeviceAddressRange {
+                        address: scene.acceleration_structure_nv_reference(*structure)?,
                         size: *size,
                     });
                 }
@@ -583,6 +598,10 @@ pub fn apply_one(
                         descriptor_type, ..
                     }
                     | lampas_model::vulkan::ResourceDescriptor::AccelerationStructure {
+                        descriptor_type,
+                        ..
+                    }
+                    | lampas_model::vulkan::ResourceDescriptor::AccelerationStructureNv {
                         descriptor_type,
                         ..
                     }

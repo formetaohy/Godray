@@ -1823,6 +1823,7 @@ impl HostDescriptorTable {
                     }
                 }
                 ResourceDescriptor::AccelerationStructure { .. }
+                | ResourceDescriptor::AccelerationStructureNv { .. }
                 | ResourceDescriptor::Tensor { .. } => {}
             }
         }
@@ -3590,6 +3591,22 @@ pub fn acceleration_structure_at_address(address: u64) -> Option<ObjectId> {
         .acceleration_structures
         .get(&address)
         .copied()?;
+    tables().referenced.insert(id);
+    Some(id)
+}
+
+pub fn nv_acceleration_structure_at_handle(handle: u64) -> Option<ObjectId> {
+    let id = {
+        let objects = tables().pending_read();
+        objects.iter().find_map(|(id, entry)| match &entry.object {
+            Object::AccelerationStructure(structure)
+                if structure.nv.as_ref().is_some_and(|nv| nv.handle == handle) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })?
+    };
     tables().referenced.insert(id);
     Some(id)
 }

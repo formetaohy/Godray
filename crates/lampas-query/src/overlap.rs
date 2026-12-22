@@ -539,6 +539,43 @@ mod tests {
     }
 
     #[test]
+    fn reports_nested_mid_level_overlaps() {
+        let mut scene = scene();
+        scene.structures.push(Structure {
+            event: 1,
+            key: StructureKey {
+                id: ObjectId::from_raw(12),
+                offset: 0,
+            },
+            kind: StructureKind::MidLevel,
+            flags: 0,
+            geometries: Vec::new(),
+            instances: vec![instance(10, 1.0)],
+            source: None,
+        });
+        scene.structures.push(Structure {
+            event: 2,
+            key: StructureKey {
+                id: ObjectId::from_raw(21),
+                offset: 0,
+            },
+            kind: StructureKind::TopLevel,
+            flags: 0,
+            geometries: Vec::new(),
+            instances: vec![instance(12, 0.0), instance(12, 1.0)],
+            source: None,
+        });
+        let report = analyze(&scene, Some(2), Some(21), 8);
+        assert_eq!(report.structures, 1);
+        assert_eq!(report.instances, 2);
+        assert_eq!(report.total_pairs, 1);
+        let pair = &report.pairs[0];
+        assert_eq!((pair.first_blas, pair.second_blas), (12, 12));
+        assert_eq!(pair.intersection.min, [2.0, 0.0, 0.0]);
+        assert_eq!(pair.intersection.max, [3.0, 1.0, 0.0]);
+    }
+
+    #[test]
     fn reports_unresolved_instances() {
         let mut scene = scene();
         let tlas = scene.structures.last_mut().expect("test has a top level");

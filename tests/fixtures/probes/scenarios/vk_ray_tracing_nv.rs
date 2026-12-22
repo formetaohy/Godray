@@ -389,7 +389,8 @@ fn record_acceleration_builds(
     }
     barrier(
         vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR,
-        vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR,
+        vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR
+            | vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR,
         vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR,
     );
     let aabbs = vk::GeometryAABBNV::default()
@@ -420,7 +421,8 @@ fn record_acceleration_builds(
     }
     barrier(
         vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR,
-        vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR,
+        vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR
+            | vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR,
         vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR,
     );
     let tlas_info = vk::AccelerationStructureInfoNV::default()

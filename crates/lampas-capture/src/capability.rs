@@ -1,12 +1,7 @@
-use std::ffi::CStr;
-
 use ash::vk;
 use lampas_core::{ObjectId, ObjectKind};
 
 use crate::state;
-
-const DESCRIPTOR_HEAP_EXTENSIONS: [&[u8]; 2] =
-    [b"VK_EXT_descriptor_heap", b"VK_KHR_descriptor_heap"];
 
 #[derive(Clone, Copy)]
 pub enum ExternalSync {
@@ -52,42 +47,11 @@ pub fn external_sync_blocker(
     )
 }
 
-pub fn descriptor_heap_extension(info: &vk::DeviceCreateInfo<'_>) -> Option<&'static str> {
-    if info.pp_enabled_extension_names.is_null() {
-        return None;
-    }
-    let names = unsafe {
-        std::slice::from_raw_parts(
-            info.pp_enabled_extension_names,
-            info.enabled_extension_count as usize,
-        )
-    };
-    names.iter().find_map(|name| {
-        if name.is_null() {
-            return None;
-        }
-        let name = unsafe { CStr::from_ptr(*name) }.to_bytes();
-        DESCRIPTOR_HEAP_EXTENSIONS
-            .iter()
-            .copied()
-            .find(|known| *known == name)
-            .map(|known| std::str::from_utf8(known).expect("extension names are ascii"))
-    })
-}
-
 pub fn descriptor_heap_command_blocker_detail(function: &str, detail: Option<&str>) -> String {
     format!(
         "the captured program used {function}{}, whose descriptor heap contents lampas cannot reconstruct, so the capture is marked unsupported",
         detail.unwrap_or("")
     )
-}
-
-pub fn audit_device_create(info: &vk::DeviceCreateInfo<'_>) {
-    if let Some(name) = descriptor_heap_extension(info) {
-        state::warning_now(format!(
-            "the captured program enabled {name}; resource descriptor types other than buffer, texel, image and acceleration structure will mark the capture unsupported"
-        ));
-    }
 }
 
 pub fn audit_descriptor_heap_command_detail(function: &str, detail: Option<String>) {

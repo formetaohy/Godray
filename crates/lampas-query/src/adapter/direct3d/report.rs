@@ -302,6 +302,101 @@ fn push_access(out: &mut Vec<(ObjectId, Access)>, resource: ObjectId, access: Ac
     }
 }
 
+fn d3d_buffer_content(capture: &Capture, frame: u32, resource: ObjectId) -> Option<&[u8]> {
+    capture
+        .content(frame, resource, ContentStage::End)
+        .or_else(|| capture.content(frame, resource, ContentStage::Start))
+}
+
+fn d3d_buffer_at_address(capture: &Capture, address: u64) -> Option<(ObjectId, u64)> {
+    if address == 0 {
+        return None;
+    }
+    let mut best: Option<(u64, ObjectId)> = None;
+    for (&resource, &base) in &capture.buffer_addresses {
+        let Some(entry) = capture.resources.get(&resource) else {
+            continue;
+        };
+        let md::ResourceKind::Buffer { size } = &entry.resource.kind else {
+            continue;
+        };
+        if address >= base
+            && address - base < (*size).max(1)
+            && best.is_none_or(|(best_base, _)| base >= best_base)
+        {
+            best = Some((base, resource));
+        }
+    }
+    best.map(|(base, resource)| (resource, address - base))
+}
+
+fn read_u64_le(bytes: &[u8], offset: u64) -> Option<u64> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(8)?;
+    Some(u64::from_le_bytes(
+        bytes.get(start..end)?.try_into().expect("eight bytes"),
+    ))
+}
+
+fn push_rtas_instance_references(
+    capture: &Capture,
+    frame: u32,
+    build: &md::AccelerationStructureBuild,
+    out: &mut Vec<(ObjectId, Access)>,
+) {
+    let md::AccelerationStructureInputs::TopLevel {
+        descs_layout,
+        num_descs,
+        instance_descs: Some(address),
+        ..
+    } = &build.inputs
+    else {
+        return;
+    };
+    let Some(content) = d3d_buffer_content(capture, frame, address.resource) else {
+        return;
+    };
+    let array_of_pointers = *descs_layout == 1;
+    for index in 0..u64::from(*num_descs) {
+        let reference = if array_of_pointers {
+            let Some(pointer_offset) = address.offset.checked_add(index.saturating_mul(8)) else {
+                return;
+            };
+            let Some(pointer) = read_u64_le(content, pointer_offset) else {
+                return;
+            };
+            let Some((buffer, offset)) = d3d_buffer_at_address(capture, pointer) else {
+                continue;
+            };
+            let Some(target) = d3d_buffer_content(capture, frame, buffer) else {
+                continue;
+            };
+            let Some(reference) = read_u64_le(target, offset.saturating_add(56)) else {
+                continue;
+            };
+            reference
+        } else {
+            let Some(offset) = address
+                .offset
+                .checked_add(index.saturating_mul(64))
+                .and_then(|offset| offset.checked_add(56))
+            else {
+                return;
+            };
+            let Some(reference) = read_u64_le(content, offset) else {
+                return;
+            };
+            reference
+        };
+        if reference == 0 {
+            continue;
+        }
+        if let Some((resource, _)) = d3d_buffer_at_address(capture, reference) {
+            push_access(out, resource, Access::Read);
+        }
+    }
+}
+
 pub(crate) fn command_graphics_state(
     capture: &Capture,
     state: &D3d12State,
@@ -838,6 +933,7 @@ fn command_accesses(
                     if let Some(address) = instance_descs {
                         out.push((address.resource, Access::Read));
                     }
+                    push_rtas_instance_references(capture, frame, build, &mut out);
                 }
                 md::AccelerationStructureInputs::BottomLevel { geometries, .. } => {
                     for geometry in geometries {

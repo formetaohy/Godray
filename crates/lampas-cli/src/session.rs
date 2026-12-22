@@ -82,8 +82,12 @@ impl Session {
         let key = self.refresh(path)?;
         if !self.frames.contains_key(&(key.clone(), index)) {
             let entry = self.load(path)?;
-            let frame = Frame::build(&entry.borrow(), index)?;
-            self.frames.insert((key.clone(), index), Rc::new(frame));
+            let frame = {
+                let mut capture = entry.borrow_mut();
+                capture.attach_acceleration_instance_content(path, index)?;
+                Rc::new(Frame::build(&capture, index)?)
+            };
+            self.frames.insert((key.clone(), index), frame);
         }
         let frame = self
             .frames

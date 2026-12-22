@@ -1153,6 +1153,10 @@ struct ImageViewSampleWeightCreateInfoRaw {
 const RESOURCE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_002;
 const TEXEL_BUFFER_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_000;
 const IMAGE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_001;
+const SAMPLE_WEIGHT_IMAGE_QCOM: u32 = 1_000_440_000;
+const BLOCK_MATCH_IMAGE_QCOM: u32 = 1_000_440_001;
+const ACCELERATION_STRUCTURE_NV: u32 = 1_000_165_000;
+const PARTITIONED_ACCELERATION_STRUCTURE_NV: u32 = 1_000_570_000;
 const IMAGE_VIEW_USAGE_CREATE_INFO: i32 = 1_000_117_002;
 const IMAGE_VIEW_MIN_LOD_CREATE_INFO: i32 = 1_000_391_001;
 const IMAGE_VIEW_SLICED_CREATE_INFO: i32 = 1_000_418_001;
@@ -1275,23 +1279,28 @@ unsafe fn capture_resource_descriptors(
                 resource.s_type
             ));
         }
+        let raw_type = resource.descriptor_type as u32;
         let kind = vk::DescriptorType::from_raw(resource.descriptor_type);
-        let supported = matches!(
+        let tensor = raw_type == lampas_model::vulkan::tensor::DESCRIPTOR_TYPE_TENSOR_ARM as u32;
+        let partitioned = raw_type == PARTITIONED_ACCELERATION_STRUCTURE_NV;
+        let qcom_image = matches!(raw_type, SAMPLE_WEIGHT_IMAGE_QCOM | BLOCK_MATCH_IMAGE_QCOM);
+        let image = matches!(
             kind,
-            vk::DescriptorType::ACCELERATION_STRUCTURE_KHR
-                | vk::DescriptorType::SAMPLED_IMAGE
+            vk::DescriptorType::SAMPLED_IMAGE
                 | vk::DescriptorType::STORAGE_IMAGE
                 | vk::DescriptorType::INPUT_ATTACHMENT
-                | vk::DescriptorType::STORAGE_BUFFER
+        ) || qcom_image;
+        let buffer = matches!(
+            kind,
+            vk::DescriptorType::STORAGE_BUFFER
                 | vk::DescriptorType::UNIFORM_BUFFER
                 | vk::DescriptorType::UNIFORM_TEXEL_BUFFER
                 | vk::DescriptorType::STORAGE_TEXEL_BUFFER
-        ) || resource.descriptor_type as u32
-            == lampas_model::vulkan::tensor::DESCRIPTOR_TYPE_TENSOR_ARM as u32;
-        if !supported {
-            let name =
-                lampas_model::vulkan::names::descriptor_type(resource.descriptor_type as u32)
-                    .unwrap_or("unknown");
+        ) || partitioned;
+        let acceleration = kind == vk::DescriptorType::ACCELERATION_STRUCTURE_KHR;
+        let acceleration_nv = raw_type == ACCELERATION_STRUCTURE_NV;
+        if !(acceleration || acceleration_nv || image || buffer || tensor) {
+            let name = lampas_model::vulkan::names::descriptor_type(raw_type).unwrap_or("unknown");
             return Err(format!(
                 "descriptor type {} ({name}) is not supported in resource heaps",
                 resource.descriptor_type
@@ -1303,7 +1312,22 @@ unsafe fn capture_resource_descriptors(
                 resource.descriptor_type
             ));
         }
-        if kind == vk::DescriptorType::ACCELERATION_STRUCTURE_KHR {
+        if acceleration_nv {
+            let range = unsafe { &*resource.data };
+            let Some(structure) = state::nv_acceleration_structure_at_handle(range.address) else {
+                return Err(format!(
+                    "nv acceleration structure descriptor handle 0x{:x} does not belong to a captured acceleration structure",
+                    range.address
+                ));
+            };
+            targets.push(ResourceDescriptor::AccelerationStructureNv {
+                structure,
+                descriptor_type: raw_type,
+                size: range.size,
+            });
+            continue;
+        }
+        if acceleration {
             let range = unsafe { &*resource.data };
             let Some(structure) = state::acceleration_structure_at_address(range.address) else {
                 return Err(format!(
@@ -1313,14 +1337,12 @@ unsafe fn capture_resource_descriptors(
             };
             targets.push(ResourceDescriptor::AccelerationStructure {
                 structure,
-                descriptor_type: resource.descriptor_type as u32,
+                descriptor_type: raw_type,
                 size: range.size,
             });
             continue;
         }
-        if resource.descriptor_type as u32
-            == lampas_model::vulkan::tensor::DESCRIPTOR_TYPE_TENSOR_ARM as u32
-        {
+        if tensor {
             let info = unsafe {
                 &*(resource.data as *const lampas_model::vulkan::tensor::TensorViewCreateInfoArm)
             };
@@ -1336,18 +1358,13 @@ unsafe fn capture_resource_descriptors(
             }
             targets.push(ResourceDescriptor::Tensor {
                 tensor,
-                descriptor_type: resource.descriptor_type as u32,
+                descriptor_type: raw_type,
                 flags: info.flags,
                 format: info.format as u32,
             });
             continue;
         }
-        if matches!(
-            kind,
-            vk::DescriptorType::SAMPLED_IMAGE
-                | vk::DescriptorType::STORAGE_IMAGE
-                | vk::DescriptorType::INPUT_ATTACHMENT
-        ) {
+        if image {
             let info = unsafe { &*(resource.data as *const ImageDescriptorInfoRaw) };
             if info.s_type != IMAGE_DESCRIPTOR_INFO_EXT || info.view.is_null() {
                 return Err("image descriptor carries no image view create info".to_owned());
@@ -1399,20 +1416,25 @@ unsafe fn capture_resource_descriptors(
             });
             continue;
         }
-        let (range, format) = match kind {
-            vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::UNIFORM_BUFFER => {
-                (unsafe { &*resource.data }, 0)
-            }
-            vk::DescriptorType::UNIFORM_TEXEL_BUFFER | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
-                let info = unsafe { &*(resource.data as *const TexelBufferDescriptorInfoRaw) };
-                if info.s_type != TEXEL_BUFFER_DESCRIPTOR_INFO_EXT {
-                    return Err(
-                        "texel buffer descriptor carries an unexpected structure".to_owned()
-                    );
+        let (range, format) = if partitioned {
+            (unsafe { &*resource.data }, 0)
+        } else {
+            match kind {
+                vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::UNIFORM_BUFFER => {
+                    (unsafe { &*resource.data }, 0)
                 }
-                (&info.address_range, info.format as u32)
+                vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+                | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
+                    let info = unsafe { &*(resource.data as *const TexelBufferDescriptorInfoRaw) };
+                    if info.s_type != TEXEL_BUFFER_DESCRIPTOR_INFO_EXT {
+                        return Err(
+                            "texel buffer descriptor carries an unexpected structure".to_owned()
+                        );
+                    }
+                    (&info.address_range, info.format as u32)
+                }
+                _ => unreachable!("descriptor type support was checked above"),
             }
-            _ => unreachable!("descriptor type support was checked above"),
         };
         let Some((buffer, offset)) = state::buffer_span_at_address(range.address, range.size)
         else {
@@ -1456,7 +1478,8 @@ unsafe fn capture_resource_descriptors(
         let resource = match target {
             ResourceDescriptor::Buffer { buffer, .. } => *buffer,
             ResourceDescriptor::Image { image, .. } => *image,
-            ResourceDescriptor::AccelerationStructure { structure, .. } => *structure,
+            ResourceDescriptor::AccelerationStructure { structure, .. }
+            | ResourceDescriptor::AccelerationStructureNv { structure, .. } => *structure,
             ResourceDescriptor::Tensor { tensor, .. } => *tensor,
         };
         state::note_host_descriptor_resource(resource);

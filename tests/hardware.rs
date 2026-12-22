@@ -543,6 +543,21 @@ fn direct3d12_ray_tracing_probe_reports_sbt_and_overlap_hardware() {
         overlap.contains("structures=1") && overlap.contains("instances=2"),
         "overlap omits the Direct3D 12 top level instances:\n{overlap}"
     );
+    let unused = support::run_ok(&registry, &["unused", &capture_arg], "Direct3D 12 unused");
+    assert!(
+        !unused.contains("probe-blas"),
+        "Direct3D 12 top level instance references are not treated as reads:\n{unused}"
+    );
+    let audit = support::run_ok(&registry, &["audit", &capture_arg], "Direct3D 12 audit");
+    let blas_unused = audit
+        .lines()
+        .any(|line| line.contains("category=unused-target") && line.contains("probe-blas"));
+    assert!(
+        !blas_unused
+            && !audit.contains("category=frame-warning")
+            && !audit.contains("severity=error"),
+        "Direct3D 12 ray tracing audit reports false positives:\n{audit}"
+    );
 }
 
 fn decode_picture(command: &md::Command) -> Option<&[u8]> {
@@ -2059,6 +2074,22 @@ fn vulkan_ray_tracing_probe_reports_sbt_and_overlap_hardware() {
     assert!(
         overlap.contains("first=0 second=1"),
         "overlap omits the touching triangle instances:\n{overlap}"
+    );
+    let unused = support::run_ok(
+        &registry,
+        &["unused", &capture_arg],
+        "ray tracing unused targets",
+    );
+    assert!(
+        unused.contains("targets=0"),
+        "top level instance references are not treated as reads:\n{unused}"
+    );
+    let audit = support::run_ok(&registry, &["audit", &capture_arg], "ray tracing audit");
+    assert!(
+        !audit.contains("category=unused-target")
+            && !audit.contains("category=frame-warning")
+            && !audit.contains("severity=error"),
+        "ray tracing audit reports false positives:\n{audit}"
     );
 }
 

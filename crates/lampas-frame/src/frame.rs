@@ -4,9 +4,10 @@ use lampas_core::{EventId, ObjectId};
 use lampas_image::{ImageAspect, PixelFormat};
 use lampas_model::vulkan::layout::aspect_flag;
 use lampas_model::vulkan::{
-    Attachment, AttachmentReference, BufferSlice, BuildGeometry, Command, DescriptorBindingContent,
-    DescriptorContent, DynamicKind, DynamicState, HostImageEvent, HostImageOp, Object, Rect,
-    RenderPassSubpass, SubresourceLayers, SubresourceRange, Viewport, pipeline_state,
+    AccelerationStructureBuild, Attachment, AttachmentReference, BufferSlice, BuildGeometry,
+    BuildRanges, Command, DescriptorBindingContent, DescriptorContent, DynamicKind, DynamicState,
+    HostImageEvent, HostImageOp, Object, Rect, RenderPassSubpass, SubresourceLayers,
+    SubresourceRange, Viewport, pipeline_state,
 };
 
 pub(crate) const GRAPHICS_BIND_POINT: u32 = 0;
@@ -2293,11 +2294,26 @@ struct Walker<'a> {
     warning_seen: std::collections::HashSet<String>,
     bda: crate::bda::BdaModel,
     heap: crate::heap::HeapModel,
+    acceleration_structures: BTreeMap<u64, ObjectId>,
     optical_flow_bindings: BTreeMap<ObjectId, [Option<(ObjectId, u32)>; 9]>,
 }
 
 impl<'a> Walker<'a> {
     fn new(capture: &'a Capture) -> Self {
+        let mut acceleration_structures = BTreeMap::new();
+        for entry in capture.objects.iter() {
+            let Object::AccelerationStructure(structure) = &entry.object else {
+                continue;
+            };
+            if structure.device_address != 0 {
+                acceleration_structures.insert(structure.device_address, entry.id);
+            }
+            if let Some(nv) = &structure.nv
+                && nv.handle != 0
+            {
+                acceleration_structures.insert(nv.handle, entry.id);
+            }
+        }
         Self {
             capture,
             events: Vec::new(),
@@ -2340,8 +2356,143 @@ impl<'a> Walker<'a> {
             warning_seen: std::collections::HashSet::new(),
             bda: crate::bda::BdaModel::build(capture),
             heap: crate::heap::HeapModel::new(capture),
+            acceleration_structures,
             optical_flow_bindings: BTreeMap::new(),
         }
+    }
+
+    fn build_range_parameters(
+        &self,
+        build: &AccelerationStructureBuild,
+        geometry_index: usize,
+    ) -> Option<(u32, u32)> {
+        match &build.ranges {
+            BuildRanges::Direct(ranges) => ranges
+                .get(geometry_index)
+                .map(|range| (range.primitive_count, range.primitive_offset)),
+            BuildRanges::Indirect {
+                indirect,
+                max_primitive_counts,
+            } => {
+                let maximum = max_primitive_counts.get(geometry_index).copied()?;
+                let content = self.heap.buffer_bytes(
+                    self.capture,
+                    self.capture_frame,
+                    self.submission,
+                    indirect.address.buffer,
+                )?;
+                let base = indirect.address.offset.checked_add(
+                    u64::try_from(geometry_index)
+                        .ok()?
+                        .checked_mul(u64::from(indirect.stride))?,
+                )?;
+                let count = read_le_u32(&content, base)?.min(maximum);
+                let offset = read_le_u32(&content, base.checked_add(4)?)?;
+                Some((count, offset))
+            }
+        }
+    }
+
+    fn buffer_content(&self, buffer: ObjectId) -> Option<std::rc::Rc<Vec<u8>>> {
+        if let Some(content) =
+            self.heap
+                .buffer_bytes(self.capture, self.capture_frame, self.submission, buffer)
+        {
+            return Some(content);
+        }
+        let snapshot = self
+            .capture
+            .resource_content(self.capture_frame, buffer)?
+            .preferred()?;
+        match &snapshot.content {
+            lampas_model::vulkan::Content::Buffer { data, .. } => {
+                Some(std::rc::Rc::new(data.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    fn instance_reference_buffer(
+        &self,
+        references: &mut BTreeSet<ObjectId>,
+        instances: &BufferSlice,
+        array_of_pointers: bool,
+        primitive_index: u64,
+    ) {
+        let Some(content) = self.buffer_content(instances.buffer) else {
+            return;
+        };
+        let reference = if array_of_pointers {
+            let Some(pointer_offset) = instances
+                .offset
+                .checked_add(primitive_index.saturating_mul(8))
+            else {
+                return;
+            };
+            let Some(pointer) = read_le_u64(&content, pointer_offset) else {
+                return;
+            };
+            let Some((buffer, offset)) = captured_buffer_range(self.capture, pointer, 64) else {
+                return;
+            };
+            let Some(target) = self.buffer_content(buffer) else {
+                return;
+            };
+            let Some(reference) = read_le_u64(&target, offset.saturating_add(56)) else {
+                return;
+            };
+            reference
+        } else {
+            let Some(offset) = instances
+                .offset
+                .checked_add(primitive_index.saturating_mul(64))
+                .and_then(|offset| offset.checked_add(56))
+            else {
+                return;
+            };
+            let Some(reference) = read_le_u64(&content, offset) else {
+                return;
+            };
+            reference
+        };
+        if let Some(&structure) = self.acceleration_structures.get(&reference) {
+            references.insert(structure);
+        }
+    }
+
+    fn acceleration_structure_references(
+        &self,
+        build: &AccelerationStructureBuild,
+    ) -> BTreeSet<ObjectId> {
+        let mut references = BTreeSet::new();
+        for (geometry_index, geometry) in build.geometries.iter().enumerate() {
+            let BuildGeometry::Instances {
+                instances,
+                array_of_pointers,
+                ..
+            } = geometry
+            else {
+                continue;
+            };
+            if instances.buffer.is_none() {
+                continue;
+            }
+            let Some((count, offset)) = self.build_range_parameters(build, geometry_index) else {
+                continue;
+            };
+            for index in 0..u64::from(count) {
+                let Some(primitive_index) = u64::from(offset).checked_add(index) else {
+                    break;
+                };
+                self.instance_reference_buffer(
+                    &mut references,
+                    instances,
+                    *array_of_pointers,
+                    primitive_index,
+                );
+            }
+        }
+        references
     }
 
     fn walk_operations(&mut self, frame: u32, inject_snapshots: bool) -> Result<(), crate::Error> {
@@ -4638,6 +4789,13 @@ impl<'a> Walker<'a> {
             Command::BuildAccelerationStructures { builds } => {
                 let mut edges = Vec::new();
                 for build in builds {
+                    let references = self.acceleration_structure_references(build);
+                    for reference in references {
+                        edges.push(
+                            ResourceEdge::read(reference)
+                                .detailed(crate::access::AS_BUILD_READ_DETAIL),
+                        );
+                    }
                     for geometry in &build.geometries {
                         for slice in geometry_buffers(geometry) {
                             edges.push(

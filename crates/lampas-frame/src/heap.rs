@@ -1787,6 +1787,9 @@ fn descriptor_detail(resource: &ResourceDescriptor, stages: u64) -> (ResourceAcc
         | ResourceDescriptor::AccelerationStructure {
             descriptor_type, ..
         }
+        | ResourceDescriptor::AccelerationStructureNv {
+            descriptor_type, ..
+        }
         | ResourceDescriptor::Tensor {
             descriptor_type, ..
         } => *descriptor_type,
@@ -1809,6 +1812,7 @@ fn descriptor_detail(resource: &ResourceDescriptor, stages: u64) -> (ResourceAcc
         ),
         Some(
             DescriptorKind::AccelerationStructure
+            | DescriptorKind::AccelerationStructureNv
             | DescriptorKind::PartitionedAccelerationStructure,
         ) => (
             ResourceAccess::Read,
@@ -1831,6 +1835,9 @@ fn descriptor_matches(kind: BindingKind, resource: &ResourceDescriptor) -> bool 
             descriptor_type, ..
         }
         | ResourceDescriptor::AccelerationStructure {
+            descriptor_type, ..
+        }
+        | ResourceDescriptor::AccelerationStructureNv {
             descriptor_type, ..
         }
         | ResourceDescriptor::Tensor {
@@ -1861,6 +1868,7 @@ fn descriptor_matches(kind: BindingKind, resource: &ResourceDescriptor) -> bool 
         BindingKind::AccelerationStructure => matches!(
             descriptor,
             DescriptorKind::AccelerationStructure
+                | DescriptorKind::AccelerationStructureNv
                 | DescriptorKind::PartitionedAccelerationStructure
         ),
     }
@@ -1895,7 +1903,8 @@ fn push_resource_descriptor(
             let span = crate::frame::image_span(capture, *image, Some(*subresource));
             edges.push(ResourceEdge::accessed_span(*image, access, span).detailed(detail));
         }
-        ResourceDescriptor::AccelerationStructure { structure, .. } => {
+        ResourceDescriptor::AccelerationStructure { structure, .. }
+        | ResourceDescriptor::AccelerationStructureNv { structure, .. } => {
             if structure.is_none() {
                 return Ok(());
             }

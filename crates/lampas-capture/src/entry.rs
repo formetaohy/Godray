@@ -1320,7 +1320,6 @@ pub unsafe extern "system" fn create_device(
     }
     let timeline_capable = timeline_capable && !injected_failed;
     let created = unsafe { *device };
-    crate::capability::audit_device_create(unsafe { &*original_info });
     let next = unsafe { crate::ffi::DeviceNext::load(next_get_device_proc_addr, created) };
     let next = std::sync::Arc::new(next);
     let ash = std::sync::Arc::new(unsafe {
