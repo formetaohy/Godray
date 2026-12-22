@@ -5,21 +5,9 @@ use lampas_image::PixelFormat;
 
 use crate::EventKind;
 use crate::pipeline::{
-    PipelineIssue, ShaderInput, VertexAttribute, VertexBuffer, dedupe_pipeline_issues,
-    draw_state_issues, unbound_binding_issues, vertex_input_issues,
+    PipelineIssue, VertexAttribute, VertexBuffer, dedupe_pipeline_issues, draw_state_issues,
+    unbound_binding_issues, vertex_input_issues,
 };
-use crate::view::GeometryStageColumnView;
-
-fn shader_inputs(inputs: &[GeometryStageColumnView]) -> Vec<ShaderInput> {
-    inputs
-        .iter()
-        .filter(|column| column.builtin.is_none())
-        .filter_map(|column| {
-            let semantic = column.semantic.as_deref()?;
-            Some(ShaderInput::new(semantic, column.name.clone()))
-        })
-        .collect()
-}
 
 fn vertex_issues(capture: &Capture, frame: u32, event: u32) -> Vec<PipelineIssue> {
     let Ok((state, _)) = super::report::d3d11_state(capture, frame, event) else {
@@ -31,7 +19,7 @@ fn vertex_issues(capture: &Capture, frame: u32, event: u32) -> Vec<PipelineIssue
     else {
         return Vec::new();
     };
-    let inputs = shader_inputs(&stage.inputs);
+    let inputs = crate::pipeline::semantic_shader_inputs(&stage.inputs);
     if inputs.is_empty() {
         return Vec::new();
     }

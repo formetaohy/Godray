@@ -215,29 +215,40 @@ impl CapturePlan {
         })
     }
 
-    pub fn frame(&self) -> u32 {
+    fn expand_memory(&self, live: BTreeSet<ObjectId>) -> BTreeSet<ObjectId> {
+        let mut expanded = live;
+        for entry in self.capture.objects.iter() {
+            if !expanded.contains(&entry.id) {
+                continue;
+            }
+            if let Some(memory) = entry.object.memory().and_then(|binding| binding.memory)
+                && !memory.is_none()
+            {
+                expanded.insert(memory);
+            }
+        }
+        expanded
+    }
+}
+
+impl crate::backend::Plan for CapturePlan {
+    fn frame(&self) -> u32 {
         self.frame
     }
 
-    pub fn kept_recordings(&self, roots: &BTreeSet<u32>) -> BTreeSet<u32> {
-        let mut kept = BTreeSet::new();
-        for root in roots {
-            kept.insert(*root);
-            if let Some(closure) = self.closures.get(root) {
-                kept.extend(closure.iter().copied());
-            }
-        }
-        kept
+    fn roots(&self) -> &[u32] {
+        &self.roots
     }
 
-    pub fn full(&self) -> Selection {
-        Selection {
-            roots: self.roots.iter().copied().collect(),
-            actions: self.units.iter().map(|unit| unit.key).collect(),
-        }
+    fn units(&self) -> &[Unit] {
+        &self.units
     }
 
-    pub fn selection_from_roots(&self, roots: &BTreeSet<u32>) -> Selection {
+    fn full(&self) -> Selection {
+        crate::backend::full(&self.roots, &self.units)
+    }
+
+    fn selection_from_roots(&self, roots: &BTreeSet<u32>) -> Selection {
         let recordings = self.kept_recordings(roots);
         Selection {
             roots: roots.clone(),
@@ -250,7 +261,22 @@ impl CapturePlan {
         }
     }
 
-    pub fn live_resources(&self, selection: &Selection) -> BTreeSet<ObjectId> {
+    fn kept_recordings(&self, roots: &BTreeSet<u32>) -> BTreeSet<u32> {
+        let mut kept = BTreeSet::new();
+        for root in roots {
+            kept.insert(*root);
+            if let Some(closure) = self.closures.get(root) {
+                kept.extend(closure.iter().copied());
+            }
+        }
+        kept
+    }
+
+    fn recording_closure(&self, root: u32) -> BTreeSet<u32> {
+        self.closures.get(&root).cloned().unwrap_or_default()
+    }
+
+    fn live_resources(&self, selection: &Selection) -> BTreeSet<ObjectId> {
         let mut live = self.structural.clone();
         live.extend(self.op_resources.iter().copied());
         for unit in &self.units {
@@ -271,55 +297,6 @@ impl CapturePlan {
             }
         }
         self.expand_memory(live)
-    }
-
-    fn expand_memory(&self, live: BTreeSet<ObjectId>) -> BTreeSet<ObjectId> {
-        let mut expanded = live;
-        for entry in self.capture.objects.iter() {
-            if !expanded.contains(&entry.id) {
-                continue;
-            }
-            if let Some(memory) = entry.object.memory().and_then(|binding| binding.memory)
-                && !memory.is_none()
-            {
-                expanded.insert(memory);
-            }
-        }
-        expanded
-    }
-}
-
-impl crate::backend::Plan for CapturePlan {
-    fn frame(&self) -> u32 {
-        CapturePlan::frame(self)
-    }
-
-    fn roots(&self) -> &[u32] {
-        &self.roots
-    }
-
-    fn units(&self) -> &[Unit] {
-        &self.units
-    }
-
-    fn full(&self) -> Selection {
-        CapturePlan::full(self)
-    }
-
-    fn selection_from_roots(&self, roots: &BTreeSet<u32>) -> Selection {
-        CapturePlan::selection_from_roots(self, roots)
-    }
-
-    fn kept_recordings(&self, roots: &BTreeSet<u32>) -> BTreeSet<u32> {
-        CapturePlan::kept_recordings(self, roots)
-    }
-
-    fn recording_closure(&self, root: u32) -> BTreeSet<u32> {
-        self.closures.get(&root).cloned().unwrap_or_default()
-    }
-
-    fn live_resources(&self, selection: &Selection) -> BTreeSet<ObjectId> {
-        CapturePlan::live_resources(self, selection)
     }
 
     fn rewrite(

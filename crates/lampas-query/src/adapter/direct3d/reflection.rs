@@ -2,6 +2,7 @@ use lampas_direct3d::file::Capture;
 use lampas_model::direct3d as md;
 use lampas_shader::BindingKind;
 use lampas_shader::dxbc::reflect::Reflection;
+use lampas_shader::dxil::reflect::stage_for_kind as function_stage;
 use lampas_shader::reflect::ShaderStage;
 
 use crate::adapter::debug::DebugSearch;
@@ -539,27 +540,6 @@ fn library_shader_reflection(
             issue: Some(error),
         },
     }
-}
-
-fn function_stage(kind: u32) -> Option<ShaderStage> {
-    Some(match kind {
-        0 => ShaderStage::Fragment,
-        1 => ShaderStage::Vertex,
-        2 => ShaderStage::Geometry,
-        3 => ShaderStage::TessellationControl,
-        4 => ShaderStage::TessellationEvaluation,
-        5 => ShaderStage::Compute,
-        7 => ShaderStage::RayGeneration,
-        8 => ShaderStage::Intersection,
-        9 => ShaderStage::AnyHit,
-        10 => ShaderStage::ClosestHit,
-        11 => ShaderStage::Miss,
-        12 => ShaderStage::Callable,
-        13 => ShaderStage::Mesh,
-        14 => ShaderStage::Task,
-        15 => ShaderStage::Node,
-        _ => return None,
-    })
 }
 
 fn function_stage_name(kind: u32) -> &'static str {

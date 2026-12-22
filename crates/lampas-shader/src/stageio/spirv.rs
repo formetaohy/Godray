@@ -1,11 +1,11 @@
 ﻿use std::collections::{HashMap, HashSet};
 
 use rspirv::dr::Operand;
-use rspirv::spirv::{BuiltIn, Decoration, ExecutionModel, Op, StorageClass};
+use rspirv::spirv::{BuiltIn, Decoration, Op, StorageClass};
 
 use super::{StageColumn, StageIo, stage_label, vector_format};
 use crate::error::{Error, Result};
-use crate::interface::{ScalarKind, ShapeSolver, TypeShape};
+use crate::interface::{ShapeSolver, TypeShape};
 use crate::reflect::ShaderStage;
 use crate::rewrite::{ConstantIndex, DecorationIndex, TypeIndex, TypeNode, load_analysis_module};
 
@@ -25,30 +25,10 @@ struct Context<'a> {
     member_names: &'a HashMap<(u32, u32), String>,
 }
 
-fn model_stage(model: ExecutionModel) -> ShaderStage {
-    match model {
-        ExecutionModel::Vertex => ShaderStage::Vertex,
-        ExecutionModel::TessellationControl => ShaderStage::TessellationControl,
-        ExecutionModel::TessellationEvaluation => ShaderStage::TessellationEvaluation,
-        ExecutionModel::Geometry => ShaderStage::Geometry,
-        ExecutionModel::Fragment => ShaderStage::Fragment,
-        ExecutionModel::GLCompute | ExecutionModel::Kernel => ShaderStage::Compute,
-        ExecutionModel::TaskNV | ExecutionModel::TaskEXT => ShaderStage::Task,
-        ExecutionModel::MeshNV | ExecutionModel::MeshEXT => ShaderStage::Mesh,
-        ExecutionModel::RayGenerationKHR => ShaderStage::RayGeneration,
-        ExecutionModel::IntersectionKHR => ShaderStage::Intersection,
-        ExecutionModel::AnyHitKHR => ShaderStage::AnyHit,
-        ExecutionModel::ClosestHitKHR => ShaderStage::ClosestHit,
-        ExecutionModel::MissKHR => ShaderStage::Miss,
-        ExecutionModel::CallableKHR => ShaderStage::Callable,
-    }
-}
-
 fn raw_builtin_name(builtin: BuiltIn) -> String {
     format!("{builtin:?}")
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_columns(
     columns: &mut Vec<StageColumn>,
     solver: &mut ShapeSolver<'_>,
@@ -179,7 +159,7 @@ fn emit_columns(
                 } => (
                     format!(
                         "{}{}x{}",
-                        scalar_label(scalar.kind, scalar.width),
+                        super::scalar_name(scalar.kind, scalar.width),
                         column_count,
                         row_count
                     ),
@@ -221,31 +201,6 @@ fn emit_columns(
     }
 }
 
-fn scalar_label(kind: ScalarKind, width: u32) -> &'static str {
-    match (kind, width) {
-        (ScalarKind::Float, 16) => "half",
-        (ScalarKind::Float, 64) => "double",
-        (ScalarKind::Float, _) => "float",
-        (ScalarKind::SignedInt, 8) => "int8",
-        (ScalarKind::SignedInt, 16) => "int16",
-        (ScalarKind::SignedInt, 64) => "int64",
-        (ScalarKind::SignedInt, _) => "int",
-        (ScalarKind::UnsignedInt, 8) => "uint8",
-        (ScalarKind::UnsignedInt, 16) => "uint16",
-        (ScalarKind::UnsignedInt, 64) => "uint64",
-        (ScalarKind::UnsignedInt, _) => "uint",
-        (ScalarKind::Bool, _) => "bool",
-        (ScalarKind::BFloat16, _) => "bfloat16",
-        (ScalarKind::Float8E4M3, _) => "float8_e4m3",
-        (ScalarKind::Float8E5M2, _) => "float8_e5m2",
-        (ScalarKind::Float6E2M3, _) => "float6_e2m3",
-        (ScalarKind::Float6E3M2, _) => "float6_e3m2",
-        (ScalarKind::Float4E2M1, _) => "float4_e2m1",
-        (ScalarKind::Float8E8M0, _) => "float8_e8m0",
-        (ScalarKind::MxInt8, _) => "mxint8",
-    }
-}
-
 pub fn spirv(words: &[u32], stage: ShaderStage, entry_point: Option<&str>) -> Result<StageIo> {
     let analysis = load_analysis_module(words)?;
     let types = analysis.type_index();
@@ -261,7 +216,7 @@ pub fn spirv(words: &[u32], stage: ShaderStage, entry_point: Option<&str>) -> Re
         else {
             continue;
         };
-        let entry_stage = model_stage(*model);
+        let entry_stage = ShaderStage::from_execution_model(*model);
         if entry_stage != stage {
             continue;
         }

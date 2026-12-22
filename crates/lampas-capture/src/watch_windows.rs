@@ -99,7 +99,7 @@ impl Block {
     }
 
     pub fn seal_pages(&self, pages: &[usize]) {
-        for (address, length) in runs(pages, self.size, self.app()) {
+        for (address, length) in super::runs(pages, self.size, self.app(), page_size()) {
             protect(address, length, PAGE_NOACCESS);
         }
     }
@@ -110,13 +110,13 @@ impl Block {
     }
 
     pub fn open_pages(&self, pages: &[usize]) {
-        for (address, length) in runs(pages, self.size, self.app()) {
+        for (address, length) in super::runs(pages, self.size, self.app(), page_size()) {
             protect(address, length, PAGE_READWRITE);
         }
     }
 
     pub fn discard_pages(&self, pages: &[usize]) {
-        for (address, length) in runs(pages, self.size, self.app()) {
+        for (address, length) in super::runs(pages, self.size, self.app(), page_size()) {
             unsafe {
                 VirtualAlloc(address.cast(), length, MEM_RESET, PAGE_READWRITE);
             }
@@ -186,7 +186,7 @@ impl LazyBlock {
     }
 
     pub fn commit_pages(&self, pages: &[usize]) {
-        for (address, length) in runs(pages, self.size, self.reservation) {
+        for (address, length) in super::runs(pages, self.size, self.reservation, page_size()) {
             unsafe {
                 VirtualAlloc(address.cast(), length, MEM_COMMIT, PAGE_READWRITE);
             }
@@ -194,7 +194,7 @@ impl LazyBlock {
     }
 
     pub fn release_pages(&self, pages: &[usize]) {
-        for (address, length) in runs(pages, self.size, self.reservation) {
+        for (address, length) in super::runs(pages, self.size, self.reservation, page_size()) {
             unsafe {
                 VirtualFree(address.cast(), length, MEM_DECOMMIT);
             }
@@ -214,27 +214,6 @@ impl Drop for LazyBlock {
 
 unsafe impl Send for LazyBlock {}
 unsafe impl Sync for LazyBlock {}
-
-fn runs(pages: &[usize], size: u64, base: *mut u8) -> Vec<(*mut u8, usize)> {
-    let mut spans = Vec::new();
-    let mut index = 0;
-    while index < pages.len() {
-        let first = pages[index];
-        let mut last = first;
-        while index + 1 < pages.len() && pages[index + 1] == last + 1 {
-            index += 1;
-            last = pages[index];
-        }
-        let start = first as u64 * page_size();
-        let end = ((last as u64 + 1) * page_size()).min(size);
-        spans.push((
-            unsafe { base.add(start as usize) },
-            usize::try_from(end - start).unwrap_or(0),
-        ));
-        index += 1;
-    }
-    spans
-}
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if info.is_null() {

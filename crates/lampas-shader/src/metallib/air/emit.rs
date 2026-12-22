@@ -9,7 +9,7 @@ use super::build::Code;
 use super::interface::EntryPoint;
 use super::ir::*;
 
-const MAX_BUFFER_INDEX: u32 = 30;
+pub(crate) const MAX_BUFFER_INDEX: u32 = 30;
 pub const ATOMIC_ADD: &str = "air.atomic.global.add.u.i32";
 pub const NEW_RESULT: u32 = 0x8000_0000;
 

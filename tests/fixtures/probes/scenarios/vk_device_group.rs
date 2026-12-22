@@ -1,5 +1,9 @@
-use crate::support::{Window, pump_messages, running};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use crate::support::{pump_messages, running};
+use crate::vk_support::{
+    Win32Context, choose_surface_extent, choose_surface_format, create_color_render_pass,
+    create_device, create_swapchain_framebuffers, create_swapchain_image_views, find_memory_type,
+    win32_context,
+};
 
 use ash::vk;
 struct Found {
@@ -85,74 +89,31 @@ fn pick_present_mode(
 }
 
 fn run() -> Result<(), String> {
-    let window = Window::create()?;
-    let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;
-    let application = vk::ApplicationInfo::default()
-        .application_name(c"lampas-vk-device-group-probe")
-        .application_version(1)
-        .api_version(vk::API_VERSION_1_2);
-    let instance_extensions = [
-        ash::khr::surface::NAME.as_ptr(),
-        ash::khr::win32_surface::NAME.as_ptr(),
-    ];
-    let instance_create = vk::InstanceCreateInfo::default()
-        .application_info(&application)
-        .enabled_extension_names(&instance_extensions);
-    let instance = unsafe { entry.create_instance(&instance_create, None) }
-        .map_err(|error| format!("vkCreateInstance: {error}"))?;
-    let surface_instance = ash::khr::surface::Instance::new(&entry, &instance);
-    let win32 = ash::khr::win32_surface::Instance::new(&entry, &instance);
-    let surface_create = vk::Win32SurfaceCreateInfoKHR::default()
-        .hinstance(unsafe { GetModuleHandleW(std::ptr::null()) } as _)
-        .hwnd(window.handle as _);
-    let surface = unsafe { win32.create_win32_surface(&surface_create, None) }
-        .map_err(|error| format!("vkCreateWin32SurfaceKHR: {error}"))?;
+    let Win32Context {
+        window: _window,
+        entry: _entry,
+        instance,
+        surface_instance,
+        surface,
+    } = win32_context(c"lampas-vk-device-group-probe", vk::API_VERSION_1_2)?;
     let found = find_group(&instance, &surface_instance, surface)?;
-    let priorities = [1.0f32];
-    let queue_create = [vk::DeviceQueueCreateInfo::default()
-        .queue_family_index(found.queue_family)
-        .queue_priorities(&priorities)];
     let mut device_group_create =
         vk::DeviceGroupDeviceCreateInfo::default().physical_devices(&found.group);
     let device_extensions = [ash::khr::swapchain::NAME.as_ptr()];
-    let device_create = vk::DeviceCreateInfo::default()
-        .queue_create_infos(&queue_create)
-        .enabled_extension_names(&device_extensions)
-        .push_next(&mut device_group_create);
-    let device = unsafe { instance.create_device(found.physical, &device_create, None) }
-        .map_err(|error| format!("vkCreateDevice with device group: {error}"))?;
-    let queue = unsafe { device.get_device_queue(found.queue_family, 0) };
+    let (device, queue) = create_device(
+        &instance,
+        found.physical,
+        found.queue_family,
+        vk::DeviceCreateInfo::default()
+            .enabled_extension_names(&device_extensions)
+            .push_next(&mut device_group_create),
+    )?;
     let swapchain_device = ash::khr::swapchain::Device::new(&instance, &device);
     let modes = unsafe { swapchain_device.get_device_group_surface_present_modes(surface) }
         .map_err(|error| format!("vkGetDeviceGroupSurfacePresentModesKHR: {error}"))?;
     let present_mode = pick_present_mode(modes)?;
-    let formats =
-        unsafe { surface_instance.get_physical_device_surface_formats(found.physical, surface) }
-            .map_err(|error| format!("surface formats: {error}"))?;
-    let format = formats.first().copied().unwrap_or(vk::SurfaceFormatKHR {
-        format: vk::Format::B8G8R8A8_UNORM,
-        color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
-    });
-    let capabilities = unsafe {
-        surface_instance.get_physical_device_surface_capabilities(found.physical, surface)
-    }
-    .map_err(|error| format!("surface capabilities: {error}"))?;
-    let extent = if capabilities.current_extent.width != u32::MAX
-        && capabilities.current_extent.height != u32::MAX
-    {
-        capabilities.current_extent
-    } else {
-        vk::Extent2D {
-            width: 64u32.clamp(
-                capabilities.min_image_extent.width,
-                capabilities.max_image_extent.width,
-            ),
-            height: 64u32.clamp(
-                capabilities.min_image_extent.height,
-                capabilities.max_image_extent.height,
-            ),
-        }
-    };
+    let format = choose_surface_format(&surface_instance, found.physical, surface)?;
+    let extent = choose_surface_extent(&surface_instance, found.physical, surface, 64, 64)?;
     let mut swapchain_group = vk::DeviceGroupSwapchainCreateInfoKHR::default().modes(present_mode);
     let swapchain_create = vk::SwapchainCreateInfoKHR::default()
         .surface(surface)
@@ -172,76 +133,9 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("vkCreateSwapchainKHR with device group modes: {error}"))?;
     let images = unsafe { swapchain_device.get_swapchain_images(swapchain) }
         .map_err(|error| format!("swapchain images: {error}"))?;
-    let mut views = Vec::new();
-    for image in &images {
-        let view_create = vk::ImageViewCreateInfo::default()
-            .image(*image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(format.format)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            });
-        views.push(
-            unsafe { device.create_image_view(&view_create, None) }
-                .map_err(|error| format!("image view: {error}"))?,
-        );
-    }
-    let attachment = vk::AttachmentDescription::default()
-        .format(format.format)
-        .samples(vk::SampleCountFlags::TYPE_1)
-        .load_op(vk::AttachmentLoadOp::CLEAR)
-        .store_op(vk::AttachmentStoreOp::STORE)
-        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-        .initial_layout(vk::ImageLayout::UNDEFINED)
-        .final_layout(vk::ImageLayout::PRESENT_SRC_KHR);
-    let color_reference = vk::AttachmentReference::default()
-        .attachment(0)
-        .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-    let subpass = vk::SubpassDescription::default()
-        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-        .color_attachments(std::slice::from_ref(&color_reference));
-    let dependency = vk::SubpassDependency::default()
-        .src_subpass(vk::SUBPASS_EXTERNAL)
-        .dst_subpass(0)
-        .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-        .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
-    let render_pass_create = vk::RenderPassCreateInfo::default()
-        .attachments(std::slice::from_ref(&attachment))
-        .subpasses(std::slice::from_ref(&subpass))
-        .dependencies(std::slice::from_ref(&dependency));
-    let render_pass = unsafe { device.create_render_pass(&render_pass_create, None) }
-        .map_err(|error| format!("render pass: {error}"))?;
-    let mut framebuffers = Vec::new();
-    for view in &views {
-        let framebuffer_create = vk::FramebufferCreateInfo::default()
-            .render_pass(render_pass)
-            .attachments(std::slice::from_ref(view))
-            .width(extent.width)
-            .height(extent.height)
-            .layers(1);
-        framebuffers.push(
-            unsafe { device.create_framebuffer(&framebuffer_create, None) }
-                .map_err(|error| format!("framebuffer: {error}"))?,
-        );
-    }
-    let memory_properties =
-        unsafe { instance.get_physical_device_memory_properties(found.physical) };
-    let find_memory = |requirements: &vk::MemoryRequirements, flags: vk::MemoryPropertyFlags| {
-        (0..memory_properties.memory_type_count)
-            .find(|index| {
-                requirements.memory_type_bits & (1 << index) != 0
-                    && memory_properties.memory_types[*index as usize]
-                        .property_flags
-                        .contains(flags)
-            })
-            .ok_or_else(|| format!("no memory type for flags {:#x}", flags.as_raw()))
-    };
+    let views = create_swapchain_image_views(&device, &images, format.format)?;
+    let render_pass = create_color_render_pass(&device, format.format)?;
+    let framebuffers = create_swapchain_framebuffers(&device, render_pass, &views, extent)?;
     let device_indices = [0u32];
     let buffer_create = vk::BufferCreateInfo::default()
         .size(256)
@@ -250,7 +144,9 @@ fn run() -> Result<(), String> {
     let buffer = unsafe { device.create_buffer(&buffer_create, None) }
         .map_err(|error| format!("buffer: {error}"))?;
     let buffer_requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-    let buffer_memory_type = find_memory(
+    let buffer_memory_type = find_memory_type(
+        &instance,
+        found.physical,
         &buffer_requirements,
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
     )?;
@@ -290,8 +186,12 @@ fn run() -> Result<(), String> {
     let image = unsafe { device.create_image(&image_create, None) }
         .map_err(|error| format!("image: {error}"))?;
     let image_requirements = unsafe { device.get_image_memory_requirements(image) };
-    let image_memory_type =
-        find_memory(&image_requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+    let image_memory_type = find_memory_type(
+        &instance,
+        found.physical,
+        &image_requirements,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
     let image_memory = unsafe {
         device.allocate_memory(
             &vk::MemoryAllocateInfo::default()

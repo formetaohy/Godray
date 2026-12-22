@@ -53,3 +53,12 @@ pub use replay::{
     QueryComparison, Report, ValidationReport, merge_validation, profile_frame, read_buffers,
     read_content, replay, replay_with_federation,
 };
+
+pub(crate) fn load_device_proc<T>(
+    instance: &ash::Instance,
+    device: &ash::Device,
+    name: &std::ffi::CStr,
+) -> Option<T> {
+    let pointer = unsafe { instance.get_device_proc_addr(device.handle(), name.as_ptr()) }?;
+    Some(unsafe { std::mem::transmute_copy::<ash::vk::PFN_vkVoidFunction, T>(&Some(pointer)) })
+}

@@ -32,9 +32,17 @@ pub mod reflect;
 pub mod rewrite;
 pub mod spirv_counts;
 pub mod spirv_overdraw;
+mod stage;
 pub mod stageio;
 pub mod trace;
 pub mod vsout;
+
+pub(crate) fn align_up(value: u32, alignment: u32) -> Result<u32> {
+    value
+        .div_ceil(alignment.max(1))
+        .checked_mul(alignment.max(1))
+        .ok_or(Error::LayoutOverflow)
+}
 
 pub use bda::BdaUse;
 pub use binding::{ArrayShape, Binding, BindingKind, BufferSize, WriteMode};

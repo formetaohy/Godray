@@ -5,6 +5,9 @@ mod query;
 mod references;
 mod video;
 
+pub(super) use crate::windows::com::{
+    raw_add_ref, raw_query_interface, raw_query_interface_object, raw_release,
+};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, c_void};
@@ -151,20 +154,6 @@ pub(crate) fn unwrap_capture_pointer(pointer: *mut c_void) -> *mut c_void {
 
 fn unwrap_object_pointer(pointer: *mut c_void) -> *mut c_void {
     unwrap_capture_pointer(pointer)
-}
-
-unsafe fn raw_add_ref(inner: *mut c_void) -> u32 {
-    let original = unsafe { *(inner as *const *const usize) };
-    let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
-        unsafe { std::mem::transmute(*original.add(1)) };
-    unsafe { add_ref(inner) }
-}
-
-unsafe fn raw_release(inner: *mut c_void) -> u32 {
-    let original = unsafe { *(inner as *const *const usize) };
-    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
-        unsafe { std::mem::transmute(*original.add(2)) };
-    unsafe { release(inner) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2868,29 +2857,6 @@ pub(super) fn record_present_failure(result: HRESULT) {
     let pending = finish_for_fault(&mut guard);
     drop(guard);
     publish_capture(pending);
-}
-
-unsafe fn raw_query_interface(inner: *mut c_void, iid: &GUID) -> bool {
-    let output = unsafe { raw_query_interface_object(inner, iid) };
-    if let Some(output) = output {
-        unsafe { raw_release(output) };
-        true
-    } else {
-        false
-    }
-}
-
-unsafe fn raw_query_interface_object(inner: *mut c_void, iid: &GUID) -> Option<*mut c_void> {
-    let original = unsafe { *(inner as *const *const usize) };
-    let query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT =
-        unsafe { std::mem::transmute(*original) };
-    let mut output: *mut c_void = std::ptr::null_mut();
-    let result = unsafe { query(inner, iid, &mut output) };
-    if result.0 < 0 || output.is_null() {
-        None
-    } else {
-        Some(output)
-    }
 }
 
 fn interface_candidates(kind: Kind) -> Vec<GUID> {
@@ -8945,7 +8911,10 @@ unsafe extern "system" fn resource_unmap(
                 });
             if let Some((swizzle, shadow_len, buffer_size)) = mapped {
                 if frame.is_none() {
-                    bump_content_generation(&mut guard, wrapper.object_id);
+                    crate::windows::com::bump_content_generation(
+                        &mut guard.content_generations,
+                        wrapper.object_id,
+                    );
                 }
                 if let Some(frame) = frame {
                     if swizzle.is_some() {
@@ -9034,7 +9003,7 @@ unsafe extern "system" fn resource_write_to_subresource(
     if guard.finished {
         return result;
     }
-    bump_content_generation(&mut guard, wrapper.object_id);
+    crate::windows::com::bump_content_generation(&mut guard.content_generations, wrapper.object_id);
     let Some(frame) = guard.active.as_ref().map(|active| active.frame) else {
         return result;
     };
@@ -15867,7 +15836,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         }
     }
     for id in mapped_changed {
-        bump_content_generation(guard, id);
+        crate::windows::com::bump_content_generation(&mut guard.content_generations, id);
     }
     if !mapped_fallback.is_empty() {
         ensure_start_resources(guard, &mapped_fallback)?;
@@ -15912,14 +15881,6 @@ fn submission_references(
     .collect()
 }
 
-fn bump_content_generation(guard: &mut State, resource: u32) {
-    if resource == 0 {
-        return;
-    }
-    let entry = guard.content_generations.entry(resource).or_insert(0);
-    *entry = entry.saturating_add(1);
-}
-
 fn mark_active_writes(guard: &mut State, resources: impl IntoIterator<Item = ObjectId>) {
     let mut written = Vec::new();
     for resource in resources {
@@ -15931,7 +15892,7 @@ fn mark_active_writes(guard: &mut State, resources: impl IntoIterator<Item = Obj
         active.writes.extend(written.iter().copied());
     }
     for resource in written {
-        bump_content_generation(guard, resource);
+        crate::windows::com::bump_content_generation(&mut guard.content_generations, resource);
     }
 }
 
@@ -15939,7 +15900,7 @@ fn mark_active_write(guard: &mut State, resource: u32) {
     if let Some(active) = guard.active.as_mut() {
         active.writes.insert(resource);
     }
-    bump_content_generation(guard, resource);
+    crate::windows::com::bump_content_generation(&mut guard.content_generations, resource);
 }
 
 fn push_content_reuse(

@@ -41,32 +41,6 @@ pub fn probe_frame(capture: &Capture, frame: u32) -> Result<BTreeMap<u32, Dynami
     )?)
 }
 
-fn role_access(role: lampas_shader::access::BindingAccess) -> Option<Access> {
-    match (role.read, role.write) {
-        (true, true) => Some(Access::ReadWrite),
-        (true, false) => Some(Access::Read),
-        (false, true) => Some(Access::Write),
-        (false, false) => None,
-    }
-}
-
-fn combine_access(existing: Access, incoming: Access) -> Access {
-    let read = matches!(existing, Access::Read | Access::ReadWrite)
-        || matches!(incoming, Access::Read | Access::ReadWrite);
-    let write = matches!(existing, Access::Write | Access::ReadWrite)
-        || matches!(incoming, Access::Write | Access::ReadWrite);
-    match (read, write) {
-        (true, true) => Access::ReadWrite,
-        (true, false) => Access::Read,
-        (false, true) => Access::Write,
-        (false, false) => Access::State,
-    }
-}
-
-fn merge_access(existing: Option<Access>, incoming: Access) -> Access {
-    existing.map_or(incoming, |existing| combine_access(existing, incoming))
-}
-
 pub(crate) struct EventDynamicAccess {
     pub stages: Vec<ShaderStage>,
     pub resources: BTreeMap<ObjectId, ResourceDynamicAccess>,
@@ -104,7 +78,7 @@ pub(crate) fn stage_by_name(name: &str) -> Option<ShaderStage> {
 }
 
 fn head_access(entry: &lampas_shader::access_trace::BindingElementAccess) -> Option<Access> {
-    role_access(entry.access)
+    Access::from_read_write(entry.access.read, entry.access.write)
 }
 
 fn bind_kind(class: BindingClass) -> Option<&'static str> {
@@ -130,7 +104,7 @@ fn push_dynamic_binding(
             elements: Vec::new(),
             ranges: Vec::new(),
         });
-    record.access = merge_access(Some(record.access), access);
+    record.access = record.access.merge(access);
     if !record.elements.contains(&element) {
         record.elements.push(element);
     }
@@ -205,7 +179,8 @@ pub(crate) fn map_state_object_access(
             }
         }
         for entry in &stage.heaps {
-            let Some(access) = role_access(entry.access) else {
+            let Some(access) = Access::from_read_write(entry.access.read, entry.access.write)
+            else {
                 continue;
             };
             let Some(resource) = heap_resource(state, heap, entry.index) else {
@@ -219,7 +194,7 @@ pub(crate) fn map_state_object_access(
                     elements: Vec::new(),
                     ranges: Vec::new(),
                 });
-            record.access = merge_access(Some(record.access), access);
+            record.access = record.access.merge(access);
         }
     }
     for record in resources.values_mut() {
@@ -289,7 +264,8 @@ pub(crate) fn map_event_access(
             let Some(resource) = binding.resource else {
                 continue;
             };
-            let Some(access) = role_access(entry.access) else {
+            let Some(access) = Access::from_read_write(entry.access.read, entry.access.write)
+            else {
                 continue;
             };
             let element = ElementAccess {
@@ -305,7 +281,8 @@ pub(crate) fn map_event_access(
             let Some(resource) = heap_resource(state, heap, entry.index) else {
                 continue;
             };
-            let Some(access) = role_access(entry.access) else {
+            let Some(access) = Access::from_read_write(entry.access.read, entry.access.write)
+            else {
                 continue;
             };
             let record = resources
@@ -316,7 +293,7 @@ pub(crate) fn map_event_access(
                     elements: Vec::new(),
                     ranges: Vec::new(),
                 });
-            record.access = merge_access(Some(record.access), access);
+            record.access = record.access.merge(access);
         }
     }
     for record in resources.values_mut() {

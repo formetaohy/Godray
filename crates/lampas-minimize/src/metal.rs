@@ -5,9 +5,8 @@ use lampas_core::{GraphicsApi, ObjectId};
 use lampas_format::{RawFile, SectionKind, Verification};
 use lampas_metal::file::Capture;
 use lampas_model::metal as md;
-use lampas_query::Access;
 
-use crate::backend::Plan;
+use crate::backend::{self, Plan};
 use crate::oracle::Error;
 use crate::records::{Spools, transform_contents_section, transform_section};
 use crate::scan::{Selection, Unit};
@@ -21,32 +20,6 @@ pub struct MetalPlan {
     all_resources: BTreeSet<ObjectId>,
     action_positions: Vec<usize>,
     command_count: usize,
-}
-
-fn split_accesses(
-    accesses: &[lampas_query::ResourceAccess],
-) -> (BTreeSet<ObjectId>, BTreeSet<ObjectId>) {
-    let mut reads = BTreeSet::new();
-    let mut writes = BTreeSet::new();
-    for entry in accesses {
-        if entry.resource.is_none() {
-            continue;
-        }
-        match entry.access {
-            Access::Read => {
-                reads.insert(entry.resource);
-            }
-            Access::Write => {
-                writes.insert(entry.resource);
-            }
-            Access::ReadWrite => {
-                reads.insert(entry.resource);
-                writes.insert(entry.resource);
-            }
-            Access::State => {}
-        }
-    }
-    (reads, writes)
 }
 
 pub fn load(path: &Path, frame: Option<u32>) -> Result<MetalPlan, Error> {
@@ -73,7 +46,7 @@ pub fn load(path: &Path, frame: Option<u32>) -> Result<MetalPlan, Error> {
     let mut action_positions = Vec::new();
     for (index, event) in query.events.iter().enumerate() {
         if event.kind.is_action() {
-            let (reads, writes) = split_accesses(&event.accesses);
+            let (reads, writes) = backend::split_accesses(&event.accesses);
             units.push(Unit {
                 key: (0, action_positions.len() as u32),
                 execution: event.id.saturating_sub(1),
@@ -102,26 +75,7 @@ pub fn load(path: &Path, frame: Option<u32>) -> Result<MetalPlan, Error> {
 }
 
 fn event_map(plan: &MetalPlan, selection: &Selection) -> BTreeMap<u32, u32> {
-    if !selection.roots.contains(&0) {
-        return BTreeMap::new();
-    }
-    let deletable: BTreeSet<usize> = plan.action_positions.iter().copied().collect();
-    let kept: BTreeSet<usize> = plan
-        .action_positions
-        .iter()
-        .enumerate()
-        .filter(|(ordinal, _)| selection.actions.contains(&(0, *ordinal as u32)))
-        .map(|(_, position)| *position)
-        .collect();
-    let mut map = BTreeMap::new();
-    let mut next = 0u32;
-    for index in 0..plan.command_count {
-        if !deletable.contains(&index) || kept.contains(&index) {
-            next = next.saturating_add(1);
-            map.insert(index as u32 + 1, next);
-        }
-    }
-    map
+    backend::single_root_event_map(&plan.action_positions, plan.command_count, selection)
 }
 
 fn filter_commands(
@@ -129,23 +83,7 @@ fn filter_commands(
     selection: &Selection,
     positions: &[usize],
 ) -> Vec<md::Command> {
-    if !selection.roots.contains(&0) {
-        return Vec::new();
-    }
-    let deletable: BTreeSet<usize> = positions.iter().copied().collect();
-    let kept: BTreeSet<usize> = positions
-        .iter()
-        .enumerate()
-        .filter(|(ordinal, _)| selection.actions.contains(&(0, *ordinal as u32)))
-        .map(|(_, position)| *position)
-        .collect();
-    commands
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, command)| {
-            (!deletable.contains(&index) || kept.contains(&index)).then_some(command)
-        })
-        .collect()
+    backend::single_root_filter_commands(commands, selection, positions)
 }
 
 impl Plan for MetalPlan {
@@ -162,22 +100,11 @@ impl Plan for MetalPlan {
     }
 
     fn full(&self) -> Selection {
-        Selection {
-            roots: self.roots.iter().copied().collect(),
-            actions: self.units.iter().map(|unit| unit.key).collect(),
-        }
+        backend::full(&self.roots, &self.units)
     }
 
     fn selection_from_roots(&self, roots: &BTreeSet<u32>) -> Selection {
-        Selection {
-            roots: roots.clone(),
-            actions: self
-                .units
-                .iter()
-                .filter(|unit| roots.contains(&unit.key.0))
-                .map(|unit| unit.key)
-                .collect(),
-        }
+        backend::selection_from_roots(&self.units, roots)
     }
 
     fn kept_recordings(&self, roots: &BTreeSet<u32>) -> BTreeSet<u32> {
@@ -185,20 +112,12 @@ impl Plan for MetalPlan {
     }
 
     fn live_resources(&self, selection: &Selection) -> BTreeSet<ObjectId> {
-        let mut live = self.structural.clone();
-        for unit in &self.units {
-            if !selection.actions.contains(&unit.key) {
-                continue;
-            }
-            match (&unit.reads, &unit.writes) {
-                (Some(reads), Some(writes)) => {
-                    live.extend(reads.iter().copied());
-                    live.extend(writes.iter().copied());
-                }
-                _ => return self.all_resources.clone(),
-            }
-        }
-        live
+        backend::live_resources(
+            &self.structural,
+            &self.all_resources,
+            &self.units,
+            selection,
+        )
     }
 
     fn rewrite(

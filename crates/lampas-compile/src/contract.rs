@@ -358,27 +358,6 @@ pub fn dxbc_contract(bytecode: &[u8], expected_stage: ShaderStage) -> Result<Con
     ))
 }
 
-fn shader_stage_of_kind(kind: u32) -> Option<ShaderStage> {
-    Some(match kind {
-        0 => ShaderStage::Fragment,
-        1 => ShaderStage::Vertex,
-        2 => ShaderStage::Geometry,
-        3 => ShaderStage::TessellationControl,
-        4 => ShaderStage::TessellationEvaluation,
-        5 => ShaderStage::Compute,
-        7 => ShaderStage::RayGeneration,
-        8 => ShaderStage::Intersection,
-        9 => ShaderStage::AnyHit,
-        10 => ShaderStage::ClosestHit,
-        11 => ShaderStage::Miss,
-        12 => ShaderStage::Callable,
-        13 => ShaderStage::Mesh,
-        14 => ShaderStage::Task,
-        15 => ShaderStage::Node,
-        _ => return None,
-    })
-}
-
 pub fn dxil_library_contract(bytecode: &[u8]) -> Result<LibraryContract, Error> {
     let library =
         dxil::reflect::library_reflection(bytecode, ShaderStage::Compute)?.ok_or_else(|| {
@@ -386,7 +365,7 @@ pub fn dxil_library_contract(bytecode: &[u8]) -> Result<LibraryContract, Error> 
         })?;
     let mut exports = std::collections::BTreeMap::new();
     for function in &library.functions {
-        let Some(stage) = shader_stage_of_kind(function.shader_kind) else {
+        let Some(stage) = dxil::reflect::stage_for_kind(function.shader_kind) else {
             continue;
         };
         let name = if function.unmangled_name.is_empty() {

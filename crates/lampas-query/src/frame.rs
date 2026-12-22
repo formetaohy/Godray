@@ -27,6 +27,28 @@ impl Access {
     pub const fn is_write(self) -> bool {
         matches!(self, Self::Write | Self::ReadWrite)
     }
+
+    pub const fn from_read_write(read: bool, write: bool) -> Option<Self> {
+        match (read, write) {
+            (true, true) => Some(Self::ReadWrite),
+            (true, false) => Some(Self::Read),
+            (false, true) => Some(Self::Write),
+            (false, false) => None,
+        }
+    }
+
+    pub const fn merge(self, other: Self) -> Self {
+        let read = matches!(self, Self::Read | Self::ReadWrite)
+            || matches!(other, Self::Read | Self::ReadWrite);
+        let write = matches!(self, Self::Write | Self::ReadWrite)
+            || matches!(other, Self::Write | Self::ReadWrite);
+        match (read, write) {
+            (true, true) => Self::ReadWrite,
+            (true, false) => Self::Read,
+            (false, true) => Self::Write,
+            (false, false) => Self::State,
+        }
+    }
 }
 
 impl Serialize for Access {

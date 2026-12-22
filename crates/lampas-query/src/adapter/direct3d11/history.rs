@@ -1,6 +1,7 @@
+use crate::adapter::io::d3d_error;
 use std::collections::BTreeMap;
 
-use crate::{HistoryRequest, HistoryTests, HistoryVariantResult, QueryError};
+use crate::{HistoryRequest, HistoryTests, HistoryVariantResult};
 use lampas_core::ObjectId;
 use lampas_direct3d::d3d11::Capture;
 use lampas_image::ImageAspect;
@@ -9,123 +10,11 @@ use lampas_model::direct3d11 as md;
 
 use crate::adapter::Error;
 use crate::adapter::direct3d11::sampling::{pixel_readings, resource_format, sample_pixel};
-use crate::adapter::history::{self, ProbePlan, ProbeTarget};
+use crate::adapter::history::{
+    self, ProbePlan, ProbeTarget, VULKAN_LOGIC_OP_CLEAR, VULKAN_LOGIC_OP_COPY,
+    VULKAN_LOGIC_OP_NO_OP, blend_channel_writable, blend_effect, logic_op_to_display,
+};
 use crate::adapter::selection::{AspectChoice, Selection};
-
-fn d3d_error(message: impl Into<String>) -> Error {
-    Error::Direct3D(lampas_direct3d::file::Error::Windows(message.into()))
-}
-
-fn map_history_error(
-    error: QueryError,
-    path: &std::path::Path,
-    resource: ObjectId,
-    aspect: ImageAspect,
-) -> Error {
-    match error {
-        QueryError::MissingResource(_) => Error::MissingResource {
-            path: path.to_path_buf(),
-            resource: resource.raw(),
-        },
-        QueryError::NotImage(_) => d3d_error(format!(
-            "Direct3D 11 resource {} is a buffer and has no pixels",
-            resource.raw()
-        )),
-        QueryError::UnreadableFormat { image, format } => d3d_error(format!(
-            "Direct3D 11 resource {} uses format {format}, which pixel history cannot read",
-            image.raw()
-        )),
-        QueryError::MissingSubresource { image, mip, layer } => Error::MissingSubresource {
-            id: image.raw(),
-            mip,
-            layer,
-        },
-        QueryError::PixelOutside {
-            extent, mip, x, y, ..
-        } => d3d_error(format!(
-            "pixel {x},{y} is outside {}x{} mip {mip}",
-            extent[0], extent[1]
-        )),
-        QueryError::MissingAspect { image, aspect: _ } => Error::MissingSubresourceAspect {
-            id: image.raw(),
-            mip: 0,
-            layer: 0,
-            aspect: aspect.name(),
-        },
-    }
-}
-
-const VULKAN_LOGIC_OP_CLEAR: u32 = 0;
-const VULKAN_LOGIC_OP_COPY: u32 = 3;
-const VULKAN_LOGIC_OP_NO_OP: u32 = 5;
-const BLEND_ZERO: u32 = 1;
-const BLEND_ONE: u32 = 2;
-const BLEND_OP_ADD: u32 = 1;
-const BLEND_OP_REV_SUBTRACT: u32 = 3;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BlendEffect {
-    SourceIdentity,
-    Composite,
-    KeepsDestination,
-}
-
-fn blend_effect(op: u32, source: u32, destination: u32) -> BlendEffect {
-    if op == BLEND_OP_ADD {
-        if source == BLEND_ZERO && destination == BLEND_ONE {
-            BlendEffect::KeepsDestination
-        } else if source == BLEND_ONE && destination == BLEND_ZERO {
-            BlendEffect::SourceIdentity
-        } else {
-            BlendEffect::Composite
-        }
-    } else if op == BLEND_OP_REV_SUBTRACT && source == BLEND_ZERO && destination == BLEND_ONE {
-        BlendEffect::KeepsDestination
-    } else {
-        BlendEffect::Composite
-    }
-}
-
-fn blend_channel_writable(color: BlendEffect, alpha: BlendEffect, write_mask: u32) -> u8 {
-    let mut channels = 0u8;
-    match color {
-        BlendEffect::SourceIdentity | BlendEffect::Composite => {
-            channels |= (write_mask & 0x7) as u8;
-        }
-        BlendEffect::KeepsDestination => {}
-    }
-    match alpha {
-        BlendEffect::SourceIdentity | BlendEffect::Composite => {
-            if write_mask & 0x8 != 0 {
-                channels |= 0x8;
-            }
-        }
-        BlendEffect::KeepsDestination => {}
-    }
-    channels
-}
-
-fn logic_op_to_display(raw: u32) -> u32 {
-    match raw {
-        0 => 0,
-        1 => 15,
-        2 => 3,
-        3 => 12,
-        4 => 5,
-        5 => 10,
-        6 => 1,
-        7 => 14,
-        8 => 7,
-        9 => 8,
-        10 => 6,
-        11 => 9,
-        12 => 2,
-        13 => 4,
-        14 => 11,
-        15 => 13,
-        _ => 5,
-    }
-}
 
 fn active_target(desc: &md::BlendDesc, slot: Option<u32>) -> Option<md::RenderTargetBlendDesc> {
     let index = if desc.independent_blend_enable {
@@ -179,69 +68,6 @@ fn topology_to_display(raw: u32) -> u32 {
         13 => 9,
         33..=64 => 10,
         _ => 0,
-    }
-}
-
-pub(super) fn default_depth_stencil_desc() -> md::DepthStencilDesc {
-    md::DepthStencilDesc {
-        depth_enable: true,
-        depth_write_mask: 1,
-        depth_func: 2,
-        stencil_enable: false,
-        stencil_read_mask: 0xff,
-        stencil_write_mask: 0xff,
-        front_face: md::StencilOpDesc {
-            stencil_fail_op: 1,
-            stencil_depth_fail_op: 1,
-            stencil_pass_op: 1,
-            stencil_func: 8,
-        },
-        back_face: md::StencilOpDesc {
-            stencil_fail_op: 1,
-            stencil_depth_fail_op: 1,
-            stencil_pass_op: 1,
-            stencil_func: 8,
-        },
-    }
-}
-
-pub(super) fn default_rasterizer_desc() -> md::RasterizerDesc {
-    md::RasterizerDesc {
-        fill_mode: 3,
-        cull_mode: 3,
-        front_counter_clockwise: false,
-        depth_bias: 0,
-        depth_bias_clamp: 0.0,
-        slope_scaled_depth_bias: 0.0,
-        depth_clip_enable: true,
-        scissor_enable: false,
-        multisample_enable: true,
-        antialiased_line_enable: false,
-        forced_sample_count: 0,
-        conservative_raster: 0,
-    }
-}
-
-fn default_target_blend() -> md::RenderTargetBlendDesc {
-    md::RenderTargetBlendDesc {
-        blend_enable: false,
-        src_blend: 2,
-        dest_blend: 1,
-        blend_op: 1,
-        src_blend_alpha: 2,
-        dest_blend_alpha: 1,
-        blend_op_alpha: 1,
-        render_target_write_mask: 0xf,
-        logic_op_enable: false,
-        logic_op: 0,
-    }
-}
-
-pub(super) fn default_blend_desc() -> md::BlendDesc {
-    md::BlendDesc {
-        alpha_to_coverage_enable: false,
-        independent_blend_enable: false,
-        render_targets: [default_target_blend(); 8],
     }
 }
 
@@ -410,7 +236,7 @@ fn depth_state_desc(capture: &Capture, state: &Bindings) -> md::DepthStencilDesc
         .and_then(|id| capture.states.get(&id))
     {
         Some(md::StateObject::DepthStencil(desc)) => *desc,
-        _ => default_depth_stencil_desc(),
+        _ => md::DepthStencilDesc::default(),
     }
 }
 
@@ -420,14 +246,14 @@ fn rasterizer_desc(capture: &Capture, state: &Bindings) -> md::RasterizerDesc {
         .and_then(|id| capture.states.get(&id))
     {
         Some(md::StateObject::Rasterizer(desc)) => *desc,
-        _ => default_rasterizer_desc(),
+        _ => md::RasterizerDesc::default(),
     }
 }
 
 fn blend_desc(capture: &Capture, state: &Bindings) -> md::BlendDesc {
     match state.blend_state.and_then(|id| capture.states.get(&id)) {
         Some(md::StateObject::Blend(desc)) => **desc,
-        _ => default_blend_desc(),
+        _ => md::BlendDesc::default(),
     }
 }
 
@@ -607,7 +433,6 @@ pub fn history_json(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn history_text_dynamic(
     capture: &Capture,
     frame: u32,
@@ -636,7 +461,6 @@ pub fn history_text_dynamic(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn history_json_dynamic(
     capture: &Capture,
     frame: u32,
@@ -665,7 +489,6 @@ pub fn history_json_dynamic(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn history_output(
     capture: &Capture,
     frame: u32,
@@ -706,8 +529,16 @@ fn history_output(
         array_layer: layer,
         aspect,
     };
-    let mut history = crate::history(&query, request, None, None)
-        .map_err(|error| map_history_error(error, &capture.path, resource, aspect))?;
+    let mut history = crate::history(&query, request, None, None).map_err(|error| {
+        history::map_query_error(
+            error,
+            &capture.path,
+            resource,
+            aspect,
+            "Direct3D 11",
+            d3d_error,
+        )
+    })?;
     let selection = Selection {
         mip_level: mip,
         array_layer: layer,

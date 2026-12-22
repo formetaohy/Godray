@@ -3287,7 +3287,6 @@ pub fn render_pass_desc(capturer: &mut Capturer, pointer: *mut AnyObject) -> md:
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn pass_attachments(
     capturer: &mut Capturer,
     array: &objc2_metal::MTLRenderPassColorAttachmentDescriptorArray,

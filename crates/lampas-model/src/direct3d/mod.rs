@@ -1143,3 +1143,12 @@ impl Record {
         Ok(record)
     }
 }
+
+pub(crate) fn get_rects(reader: &mut Reader<'_>) -> Result<Vec<Rect>> {
+    let count = reader.count()?;
+    let mut rects = Vec::with_capacity(count.min(1 << 16));
+    for _ in 0..count {
+        rects.push(Rect::decode(reader)?);
+    }
+    Ok(rects)
+}

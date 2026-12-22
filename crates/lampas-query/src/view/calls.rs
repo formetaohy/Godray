@@ -31,3 +31,19 @@ impl CallsView {
         });
     }
 }
+
+pub fn text(view: &CallsView) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("seq queue depth call\n");
+    for call in &view.calls {
+        let _ = writeln!(
+            out,
+            "{} {} {} {}",
+            call.sequence, call.queue, call.depth, call.call
+        );
+    }
+    if view.calls.is_empty() {
+        out.push_str("calls 0\n");
+    }
+    out
+}

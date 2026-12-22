@@ -8,6 +8,53 @@ use crate::error::{Error, Result};
 use crate::interface::FloatEncoding;
 use crate::raw::{self, RawIndex, RawInstruction, RawType};
 
+pub(crate) fn add_origins<T: Ord>(
+    origins: &mut HashMap<u32, std::collections::BTreeSet<T>>,
+    id: u32,
+    incoming: impl IntoIterator<Item = T>,
+) -> bool {
+    let entry = origins.entry(id).or_default();
+    let before = entry.len();
+    entry.extend(incoming);
+    entry.len() != before
+}
+
+pub(crate) fn peel_array(types: &TypeIndex, type_id: u32) -> Option<u32> {
+    let mut current = type_id;
+    for _ in 0..16 {
+        match types.node(current)? {
+            TypeNode::Array { element, .. } => current = *element,
+            _ => return Some(current),
+        }
+    }
+    None
+}
+
+pub(crate) fn value_types(module: &Module) -> HashMap<Word, Word> {
+    let mut types = HashMap::new();
+    let mut collect = |instruction: &Instruction| {
+        if let (Some(result_type), Some(result_id)) =
+            (instruction.result_type, instruction.result_id)
+        {
+            types.insert(result_id, result_type);
+        }
+    };
+    for instruction in &module.types_global_values {
+        collect(instruction);
+    }
+    for function in &module.functions {
+        for parameter in &function.parameters {
+            collect(parameter);
+        }
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                collect(instruction);
+            }
+        }
+    }
+    types
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TypeNode {
     Void,

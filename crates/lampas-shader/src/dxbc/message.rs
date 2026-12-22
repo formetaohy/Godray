@@ -233,13 +233,6 @@ fn parse_messages(
     Ok(messages)
 }
 
-fn uav_pointer(slot: u32, model: ResourceModel) -> Vec<u32> {
-    match model {
-        ResourceModel::Legacy => vec![0x0011_e000, slot],
-        ResourceModel::FiveOne => vec![0x0021_e000, 0, slot],
-    }
-}
-
 fn argument_source(operand: &Operand, words: &[u32]) -> Result<Vec<u32>> {
     if operand.register_type == OPERAND_TYPE_IMMEDIATE32 {
         let value = if operand.immediate_count > 0 {
@@ -322,7 +315,7 @@ fn emit_message(
         0,
         &[
             dest_temp(slot_temp, 1),
-            uav_pointer(uav_slot, model),
+            super::trace::uav_pointer_operand(uav_slot, model),
             immediate(0),
             immediate(1),
         ],

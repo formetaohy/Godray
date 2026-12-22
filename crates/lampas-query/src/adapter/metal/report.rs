@@ -1,29 +1,27 @@
+use crate::adapter::io::metal_error;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     Access, AttachmentReport, BlendStateReport, BlendTargetReport, DepthStencilStateReport,
     DrawParameters, Event, EventKind, Frame as QueryFrame, HistoryRequest, IndexStream,
-    PipelineInfo, PixelInfo, QueryError, RasterizerStateReport, ResourceAccess, ResourceInfo,
+    PipelineInfo, PixelInfo, RasterizerStateReport, ResourceAccess, ResourceInfo,
     ScissorStateReport, StencilFaceReport, SubmissionInfo, TimingCounter, TimingInfo, TimingSpan,
     VertexStream, ViewportStateReport,
 };
 use lampas_core::ObjectId;
 use lampas_image::{ImageAspect, PixelFormat};
-use lampas_metal::file::{Capture, Error as FileError};
+use lampas_metal::file::Capture;
 use lampas_metal::layout;
 use lampas_model::ContentStage;
 use lampas_model::metal as md;
 use lampas_model::profile::{GpuProfile, ProfileCommand, ProfileKind, ProfileSample, ProfileSpan};
 
 use crate::adapter::Error;
+use crate::adapter::push_access;
 use crate::adapter::selection::Selection;
 use crate::geometry::{GeometryIssue, analysis_issues, empty_draw, mesh_issues};
 use crate::texel::{TexelData, TexelRegion, TexelSample};
 use crate::view::{AttachmentView, EventsView, FrameView, FramesView, PassView, PassesView};
-
-fn metal_error(message: impl Into<String>) -> Error {
-    Error::Metal(FileError::Metal(message.into()))
-}
 
 fn function_label(capture: &Capture, id: ObjectId) -> String {
     capture.functions.get(&id).map_or_else(
@@ -490,7 +488,7 @@ pub fn query_frame_with_access(
                 kind: match &resource.resource.kind {
                     md::ResourceKind::Buffer(_) => "buffer".to_owned(),
                     md::ResourceKind::Texture(texture) => {
-                        texture_kind_name(texture.texture_type).to_owned()
+                        layout::texture_type_name(texture.texture_type).to_owned()
                     }
                     md::ResourceKind::IndirectCommandBuffer(_) => {
                         "indirect-command-buffer".to_owned()
@@ -531,7 +529,7 @@ pub fn query_frame_with_access(
             .map(|mapped| mapped.stages.as_slice())
             .unwrap_or(&[]);
         let mut accesses = command_accesses(capture, frame, command);
-        if command_consumes_arguments(command) {
+        if super::constants::is_draw_or_dispatch(command) {
             for resource in argument_table_indirect_command_buffers(
                 capture,
                 &state.argument_states,
@@ -656,21 +654,6 @@ pub fn query_frame_with_access(
         result.events.push(event);
     }
     result
-}
-
-fn texture_kind_name(texture_type: u32) -> &'static str {
-    match texture_type {
-        layout::TEXTURE_TYPE_1D => "texture1d",
-        layout::TEXTURE_TYPE_1D_ARRAY => "texture1d-array",
-        layout::TEXTURE_TYPE_2D => "texture2d",
-        layout::TEXTURE_TYPE_2D_ARRAY => "texture2d-array",
-        layout::TEXTURE_TYPE_2D_MULTISAMPLE => "texture2d-multisample",
-        layout::TEXTURE_TYPE_CUBE => "texturecube",
-        layout::TEXTURE_TYPE_CUBE_ARRAY => "texturecube-array",
-        layout::TEXTURE_TYPE_3D => "texture3d",
-        layout::TEXTURE_TYPE_2D_MULTISAMPLE_ARRAY => "texture2d-multisample-array",
-        _ => "texture",
-    }
 }
 
 fn direct_draw_parameters(command: &md::Command) -> Option<DrawParameters> {
@@ -801,54 +784,6 @@ fn argument_table_indirect_command_buffers(
 }
 
 const RENDER_ARGUMENT_STAGES: [&str; 5] = ["vertex", "fragment", "tile", "object", "mesh"];
-
-fn command_consumes_arguments(command: &md::Command) -> bool {
-    matches!(
-        command,
-        md::Command::DrawPrimitives(_)
-            | md::Command::DrawIndexedPrimitives(_)
-            | md::Command::DrawPatches(_)
-            | md::Command::DrawIndexedPatches(_)
-            | md::Command::DrawPrimitivesIndirect { .. }
-            | md::Command::DrawIndexedPrimitivesIndirect { .. }
-            | md::Command::DrawMeshThreadgroups { .. }
-            | md::Command::DrawMeshThreads { .. }
-            | md::Command::DrawMeshThreadgroupsIndirect { .. }
-            | md::Command::DispatchThreadgroups { .. }
-            | md::Command::DispatchThreads { .. }
-            | md::Command::DispatchThreadgroupsIndirect { .. }
-            | md::Command::DispatchThreadsIndirect { .. }
-            | md::Command::DispatchThreadsPerTile { .. }
-            | md::Command::ExecuteIndirect { .. }
-    )
-}
-
-fn push_access(out: &mut Vec<ResourceAccess>, resource: ObjectId, access: Access) {
-    if resource.is_none() {
-        return;
-    }
-    if let Some(existing) = out
-        .iter_mut()
-        .find(|candidate| candidate.resource == resource)
-    {
-        existing.access = combine_access(existing.access, access);
-    } else {
-        out.push(ResourceAccess { resource, access });
-    }
-}
-
-fn combine_access(left: Access, right: Access) -> Access {
-    let read = matches!(left, Access::Read | Access::ReadWrite)
-        || matches!(right, Access::Read | Access::ReadWrite);
-    let write = matches!(left, Access::Write | Access::ReadWrite)
-        || matches!(right, Access::Write | Access::ReadWrite);
-    match (read, write) {
-        (true, true) => Access::ReadWrite,
-        (true, false) => Access::Read,
-        (false, true) => Access::Write,
-        (false, false) => Access::State,
-    }
-}
 
 fn indirect_command_accesses(
     capture: &Capture,
@@ -2144,7 +2079,6 @@ pub fn history_json(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn history_text_dynamic(
     capture: &Capture,
     frame: u32,
@@ -2173,7 +2107,6 @@ pub fn history_text_dynamic(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn history_json_dynamic(
     capture: &Capture,
     frame: u32,
@@ -2202,7 +2135,6 @@ pub fn history_json_dynamic(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn history_output(
     capture: &Capture,
     frame: u32,
@@ -2243,8 +2175,16 @@ fn history_output(
         array_layer: layer,
         aspect,
     };
-    let mut history = crate::history(&query, request, None, None)
-        .map_err(|error| map_history_error(error, &capture.path, resource, aspect))?;
+    let mut history = crate::history(&query, request, None, None).map_err(|error| {
+        crate::adapter::history::map_query_error(
+            error,
+            &capture.path,
+            resource,
+            aspect,
+            "Metal",
+            metal_error,
+        )
+    })?;
     let selection = Selection {
         mip_level: mip,
         array_layer: layer,
@@ -2361,45 +2301,6 @@ fn history_output(
     Ok(out)
 }
 
-fn map_history_error(
-    error: QueryError,
-    path: &std::path::Path,
-    resource: ObjectId,
-    aspect: ImageAspect,
-) -> Error {
-    match error {
-        QueryError::MissingResource(_) => Error::MissingResource {
-            path: path.to_path_buf(),
-            resource: resource.raw(),
-        },
-        QueryError::NotImage(_) => metal_error(format!(
-            "Metal resource {} is a buffer and has no pixels",
-            resource.raw()
-        )),
-        QueryError::UnreadableFormat { image, format } => metal_error(format!(
-            "Metal texture {} uses format {format}, which pixel history cannot read",
-            image.raw()
-        )),
-        QueryError::MissingSubresource { image, mip, layer } => Error::MissingSubresource {
-            id: image.raw(),
-            mip,
-            layer,
-        },
-        QueryError::PixelOutside {
-            extent, mip, x, y, ..
-        } => metal_error(format!(
-            "pixel {x},{y} is outside {}x{} mip {mip}",
-            extent[0], extent[1]
-        )),
-        QueryError::MissingAspect { image, .. } => Error::MissingSubresourceAspect {
-            id: image.raw(),
-            mip: 0,
-            layer: 0,
-            aspect: aspect.name(),
-        },
-    }
-}
-
 pub fn sample_pixel(
     capture: &Capture,
     resource: ObjectId,
@@ -2505,7 +2406,6 @@ pub fn pixel_readings(
     Ok(readings)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn slice_reading(
     resource: ObjectId,
     format: PixelFormat,
@@ -3046,7 +2946,6 @@ fn export_obj_text(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn geometry_output(
     capture: &Capture,
     frame: u32,
@@ -3238,7 +3137,6 @@ fn geometry_output(
     Ok(text)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn geometry_json(
     capture: &Capture,
     frame: u32,
@@ -3258,7 +3156,6 @@ pub fn geometry_json(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn geometry_text(
     capture: &Capture,
     frame: u32,
@@ -4729,57 +4626,7 @@ pub fn profile_view(
     frame: u32,
     profile: &lampas_metal::Profile,
 ) -> crate::view::ProfileView {
-    let capabilities: Vec<crate::view::ReplayCapabilityView> = profile
-        .capabilities
-        .iter()
-        .map(crate::view::ReplayCapabilityView::from)
-        .collect();
-    let gpu = match &profile.samples {
-        Some(samples) => Some(
-            crate::view::GpuProfileView::new(
-                &profile_gpu(capture, frame, samples).with_diagnostics(profile.diagnostics.clone()),
-            )
-            .with_capabilities(capabilities.clone()),
-        ),
-        None if !profile.diagnostics.is_empty() || !profile.capabilities.is_empty() => Some(
-            crate::view::GpuProfileView::new(
-                &lampas_model::profile::GpuProfile::default()
-                    .with_diagnostics(profile.diagnostics.clone()),
-            )
-            .with_capabilities(capabilities),
-        ),
-        None => None,
-    };
-    crate::view::ProfileView::new(
-        profile.frame,
-        profile.phases.iter().map(|phase| (phase.name, phase.nanos)),
-        profile.total_nanos,
-        profile.commands,
-        profile.resources,
-        profile.submissions,
-        profile
-            .validation
-            .as_ref()
-            .map(|validation| crate::view::ValidationView {
-                errors: validation.errors,
-                messages: validation.messages.clone(),
-            }),
-        gpu,
-    )
-}
-
-pub fn profile_text(capture: &Capture, frame: u32, profile: &lampas_metal::Profile) -> String {
-    let gpu = match &profile.samples {
-        Some(samples) => {
-            Some(profile_gpu(capture, frame, samples).with_diagnostics(profile.diagnostics.clone()))
-        }
-        None if !profile.diagnostics.is_empty() => Some(
-            lampas_model::profile::GpuProfile::default()
-                .with_diagnostics(profile.diagnostics.clone()),
-        ),
-        None => None,
-    };
-    crate::adapter::query_report::replay_profile_text(
+    crate::adapter::query_report::replay_profile_view(
         profile.frame,
         profile.phases.iter().map(|phase| (phase.name, phase.nanos)),
         profile.total_nanos,
@@ -4790,6 +4637,31 @@ pub fn profile_text(capture: &Capture, frame: u32, profile: &lampas_metal::Profi
             .validation
             .as_ref()
             .map(|report| (report.errors, report.messages.as_slice())),
-        gpu.as_ref(),
+        profile.samples.as_deref(),
+        &profile.diagnostics,
+        profile
+            .capabilities
+            .iter()
+            .map(crate::view::ReplayCapabilityView::from)
+            .collect(),
+        |samples| profile_gpu(capture, frame, samples),
+    )
+}
+
+pub fn profile_text(capture: &Capture, frame: u32, profile: &lampas_metal::Profile) -> String {
+    crate::adapter::query_report::replay_profile_text_from(
+        profile.frame,
+        profile.phases.iter().map(|phase| (phase.name, phase.nanos)),
+        profile.total_nanos,
+        profile.commands,
+        profile.resources,
+        profile.submissions,
+        profile
+            .validation
+            .as_ref()
+            .map(|report| (report.errors, report.messages.as_slice())),
+        profile.samples.as_deref(),
+        &profile.diagnostics,
+        |samples| profile_gpu(capture, frame, samples),
     )
 }

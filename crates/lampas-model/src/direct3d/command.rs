@@ -641,15 +641,6 @@ fn put_rects(writer: &mut Writer, rects: &[Rect]) -> Result<()> {
     Ok(())
 }
 
-fn get_rects(reader: &mut Reader<'_>) -> Result<Vec<Rect>> {
-    let count = reader.count()?;
-    let mut rects = Vec::with_capacity(count.min(1 << 16));
-    for _ in 0..count {
-        rects.push(Rect::decode(reader)?);
-    }
-    Ok(rects)
-}
-
 fn put_descriptor_ref(writer: &mut Writer, value: DescriptorRef) {
     value.encode_ref(writer);
 }
@@ -995,7 +986,7 @@ impl DiscardRegion {
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            rects: get_rects(reader)?,
+            rects: super::get_rects(reader)?,
             first_subresource: reader.u32()?,
             num_subresources: reader.u32()?,
         })
@@ -2876,7 +2867,7 @@ impl Command {
                 Ok(Self::RSSetViewports { viewports })
             }
             20 => Ok(Self::RSSetScissorRects {
-                rects: get_rects(reader)?,
+                rects: super::get_rects(reader)?,
             }),
             21 => Ok(Self::OMSetBlendFactor {
                 factor: get_f32x4(reader)?,
@@ -2905,12 +2896,12 @@ impl Command {
                 flags: reader.u32()?,
                 depth: reader.f32()?,
                 stencil: reader.u8()?,
-                rects: get_rects(reader)?,
+                rects: super::get_rects(reader)?,
             }),
             25 => Ok(Self::ClearRenderTargetView {
                 view: get_descriptor_ref(reader)?,
                 color: get_f32x4(reader)?,
-                rects: get_rects(reader)?,
+                rects: super::get_rects(reader)?,
             }),
             26 => Ok(Self::DrawInstanced {
                 vertex_count_per_instance: reader.u32()?,
@@ -2935,14 +2926,14 @@ impl Command {
                 cpu_view: get_descriptor_ref(reader)?,
                 resource: ObjectId::from_raw(reader.u32()?),
                 values: [reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?],
-                rects: get_rects(reader)?,
+                rects: super::get_rects(reader)?,
             }),
             30 => Ok(Self::ClearUnorderedAccessViewFloat {
                 gpu_view: get_descriptor_ref(reader)?,
                 cpu_view: get_descriptor_ref(reader)?,
                 resource: ObjectId::from_raw(reader.u32()?),
                 values: get_f32x4(reader)?,
-                rects: get_rects(reader)?,
+                rects: super::get_rects(reader)?,
             }),
             31 => Ok(Self::ResolveSubresource {
                 destination: ObjectId::from_raw(reader.u32()?),

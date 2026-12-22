@@ -352,6 +352,51 @@ pub(crate) fn split_attributes(
     Ok((attributes, remaining))
 }
 
+pub(crate) fn statement_end(
+    source: &str,
+    tokens: &[Token],
+    start: usize,
+    end: usize,
+) -> Result<usize> {
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    for (index, token) in tokens.iter().enumerate().take(end).skip(start) {
+        match token.text(source) {
+            "(" => paren += 1,
+            ")" => paren -= 1,
+            "[" => bracket += 1,
+            "]" => bracket -= 1,
+            "{" => brace += 1,
+            "}" => {
+                if brace == 0 && paren == 0 && bracket == 0 {
+                    return Err(Error::MslMalformed("statement misses a semicolon"));
+                }
+                brace -= 1;
+            }
+            ";" if paren == 0 && bracket == 0 && brace == 0 => return Ok(index),
+            _ => {}
+        }
+    }
+    Err(Error::MslMalformed("statement misses a semicolon"))
+}
+
+pub(crate) fn condition_close(
+    source: &str,
+    tokens: &[Token],
+    start: usize,
+    end: usize,
+) -> Result<usize> {
+    let open = start + 1;
+    if open >= end || tokens[open].text(source) != "(" {
+        return Err(Error::MslMalformed(
+            "control statement misses its condition",
+        ));
+    }
+    find_matching(source, tokens, open, "(", ")")
+        .ok_or(Error::MslMalformed("unterminated control condition"))
+}
+
 pub(crate) fn find_matching(
     source: &str,
     tokens: &[Token],
@@ -1629,32 +1674,6 @@ impl<'a> Instrumenter<'a> {
         Ok(())
     }
 
-    fn statement_end(&self, start: usize, end: usize) -> Result<usize> {
-        let mut paren = 0i32;
-        let mut bracket = 0i32;
-        let mut brace = 0i32;
-        let mut index = start;
-        while index < end {
-            match self.text(index) {
-                "(" => paren += 1,
-                ")" => paren -= 1,
-                "[" => bracket += 1,
-                "]" => bracket -= 1,
-                "{" => brace += 1,
-                "}" => {
-                    if brace == 0 && paren == 0 && bracket == 0 {
-                        return Err(Error::MslMalformed("statement misses a semicolon"));
-                    }
-                    brace -= 1;
-                }
-                ";" if paren == 0 && bracket == 0 && brace == 0 => return Ok(index),
-                _ => {}
-            }
-            index += 1;
-        }
-        Err(Error::MslMalformed("statement misses a semicolon"))
-    }
-
     fn parse_statement(&mut self, start: usize, end: usize, trace_insert: bool) -> Result<usize> {
         if start >= end {
             return Ok(end);
@@ -1733,13 +1752,13 @@ impl<'a> Instrumenter<'a> {
             return Ok(cursor);
         }
         if text == "return" {
-            let semicolon = self.statement_end(start, end)?;
+            let semicolon = statement_end(self.source, self.tokens, start, end)?;
             if trace_insert {
                 self.analyze_return(start, semicolon);
             }
             return Ok(semicolon + 1);
         }
-        let semicolon = self.statement_end(start, end)?;
+        let semicolon = statement_end(self.source, self.tokens, start, end)?;
         let indices: Vec<usize> = (start..semicolon).collect();
         self.analyze_statement(&indices, semicolon, trace_insert)?;
         Ok(semicolon + 1)

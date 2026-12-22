@@ -28,17 +28,6 @@ fn device_index(device: vk::Device) -> u32 {
     state::device_index_of_handle(device.as_raw() as usize).unwrap_or(0)
 }
 
-fn warn_unmodeled_chain(subject: &str, next: *const std::ffi::c_void) {
-    if next.is_null() {
-        return;
-    }
-    let mut types = Vec::new();
-    unsafe { crate::ffi::chain_each(next, |structure_type| types.push(structure_type)) };
-    state::warning_now(format!(
-        "{subject} carries pNext structures {types:?}, which lampas does not model, so the replay ignores them"
-    ));
-}
-
 pub(crate) fn capture_device_clock_info(
     info: &lampas_model::vulkan::gpa::GpaDeviceGetClockInfoAmd,
 ) -> Result<GpaDeviceClockInfo, String> {
@@ -129,7 +118,7 @@ pub unsafe extern "system" fn create_gpa_session(
         return result;
     }
     let info = unsafe { &*create_info };
-    warn_unmodeled_chain("vkCreateGpaSessionAMD", info.p_next);
+    crate::ffi::warn_unmodeled_chain("vkCreateGpaSessionAMD", info.p_next);
     if info.s_type != STRUCTURE_TYPE_GPA_SESSION_CREATE_INFO_AMD {
         state::blocker_now(format!(
             "vkCreateGpaSessionAMD carried structure type {} instead of VkGpaSessionCreateInfoAMD, so the session cannot be replayed",
@@ -192,7 +181,7 @@ pub unsafe extern "system" fn set_gpa_device_clock_mode(
         return result;
     }
     let raw = unsafe { &*info };
-    warn_unmodeled_chain("vkSetGpaDeviceClockModeAMD", raw.p_next);
+    crate::ffi::warn_unmodeled_chain("vkSetGpaDeviceClockModeAMD", raw.p_next);
     if raw.s_type != STRUCTURE_TYPE_GPA_DEVICE_CLOCK_MODE_INFO_AMD {
         state::warning_now(format!(
             "vkSetGpaDeviceClockModeAMD carried structure type {} instead of VkGpaDeviceClockModeInfoAMD",
@@ -229,7 +218,7 @@ pub unsafe extern "system" fn get_gpa_device_clock_info(
         return result;
     }
     let raw = unsafe { &*info };
-    warn_unmodeled_chain("vkGetGpaDeviceClockInfoAMD", raw.p_next.cast_const());
+    crate::ffi::warn_unmodeled_chain("vkGetGpaDeviceClockInfoAMD", raw.p_next.cast_const());
     let captured = match capture_device_clock_info(raw) {
         Ok(captured) => captured,
         Err(message) => {
@@ -429,7 +418,7 @@ pub unsafe extern "system" fn cmd_begin_gpa_sample(
                 return result;
             };
             let raw = unsafe { &*info };
-            warn_unmodeled_chain("vkCmdBeginGpaSampleAMD", raw.p_next);
+            crate::ffi::warn_unmodeled_chain("vkCmdBeginGpaSampleAMD", raw.p_next);
             let captured = match capture_sample_begin(raw) {
                 Ok(captured) => captured,
                 Err(message) => {

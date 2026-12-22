@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use lampas_core::ObjectId;
 use lampas_frame::{Capture, Event as FrameEvent};
 use lampas_model::vulkan::Object;
-use lampas_shader::access::BindingAccess;
 use lampas_shader::access_trace::{DynamicAccess, StageAccess};
 
 use crate::{
@@ -22,32 +21,6 @@ pub(super) const SHADER_STAGE_MASK: u64 = lampas_frame::access::stage::VERTEX_SH
     | lampas_frame::access::stage::SUBPASS_SHADING
     | lampas_frame::access::stage::CLUSTER_CULLING
     | lampas_frame::access::stage::INVOCATION_MASK;
-
-fn role_access(role: BindingAccess) -> Option<Access> {
-    match (role.read, role.write) {
-        (true, true) => Some(Access::ReadWrite),
-        (true, false) => Some(Access::Read),
-        (false, true) => Some(Access::Write),
-        (false, false) => None,
-    }
-}
-
-fn combine_access(existing: Access, incoming: Access) -> Access {
-    let read = matches!(existing, Access::Read | Access::ReadWrite)
-        || matches!(incoming, Access::Read | Access::ReadWrite);
-    let write = matches!(existing, Access::Write | Access::ReadWrite)
-        || matches!(incoming, Access::Write | Access::ReadWrite);
-    match (read, write) {
-        (true, true) => Access::ReadWrite,
-        (true, false) => Access::Read,
-        (false, true) => Access::Write,
-        (false, false) => Access::State,
-    }
-}
-
-fn merge_access(existing: Option<Access>, incoming: Access) -> Access {
-    existing.map_or(incoming, |existing| combine_access(existing, incoming))
-}
 
 pub(crate) fn validated_stages<'a>(
     capture: &Capture,
@@ -125,7 +98,7 @@ fn merge_ranges(ranges: &mut Vec<AccessRange>, mut incoming: AccessRange) {
         if existing.offset < incoming_end && incoming.offset < existing_end {
             let start = existing.offset.min(incoming.offset);
             let end = existing_end.max(incoming_end);
-            let access = combine_access(existing.access, incoming.access);
+            let access = existing.access.merge(incoming.access);
             incoming = AccessRange {
                 offset: start,
                 size: if end == u64::MAX {
@@ -169,7 +142,8 @@ pub(crate) fn map_event_access(
     let descriptors = event.descriptors(capture);
     for stage in stages {
         for entry in &stage.bindings {
-            let Some(access) = role_access(entry.access) else {
+            let Some(access) = Access::from_read_write(entry.access.read, entry.access.write)
+            else {
                 continue;
             };
             let matching: Vec<_> = descriptors
@@ -192,7 +166,7 @@ pub(crate) fn map_event_access(
                         elements: Vec::new(),
                         ranges: Vec::new(),
                     });
-                record.access = merge_access(Some(record.access), access);
+                record.access = record.access.merge(access);
                 let element = ElementAccess {
                     stage: stage.stage.name(),
                     set: entry.binding.space,
@@ -206,7 +180,8 @@ pub(crate) fn map_event_access(
             }
         }
         for entry in &stage.addresses {
-            let Some(access) = role_access(entry.access) else {
+            let Some(access) = Access::from_read_write(entry.access.read, entry.access.write)
+            else {
                 continue;
             };
             let Some((resource, offset, size)) = buffer_at_address(capture, entry.address) else {
@@ -225,7 +200,7 @@ pub(crate) fn map_event_access(
                     elements: Vec::new(),
                     ranges: Vec::new(),
                 });
-            record.access = merge_access(Some(record.access), access);
+            record.access = record.access.merge(access);
             merge_ranges(
                 &mut record.ranges,
                 AccessRange {

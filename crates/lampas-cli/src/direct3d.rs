@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use lampas_core::{GraphicsApi, ObjectId};
 use lampas_direct3d::file::{self, Capture, Error as FileError};
 use lampas_format::Verification;
@@ -8,11 +6,6 @@ use lampas_model::direct3d as md;
 
 use crate::{Command, ContentStageArg, Error};
 use lampas_query::adapter::direct3d::{command_description, marker_detail};
-
-fn is_direct3d(path: &Path) -> Result<bool, Error> {
-    let file = lampas_format::RawFile::open(path)?;
-    Ok(file.api == GraphicsApi::Direct3D12)
-}
 
 fn direct3d_trace_stage(
     stage: crate::ShaderTraceArg,
@@ -51,7 +44,7 @@ pub(crate) fn dispatch(
 ) -> Result<Option<String>, Error> {
     match command {
         Command::Summary { capture, .. } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -72,16 +65,17 @@ pub(crate) fn dispatch(
             limit,
             ..
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(if *calls {
-                calls_text(&data, index)
+                lampas_query::view::calls_text(&calls_view(&data, index))
             } else {
                 let filter = filter.build()?;
-                events_text(&data, index, &filter, *draws, *limit)
+                let query = lampas_query::adapter::direct3d::query_frame(&data, index);
+                lampas_query::view::events_text(&query, &filter, *draws, *limit)
             }))
         }
         Command::Resources {
@@ -90,7 +84,7 @@ pub(crate) fn dispatch(
             event,
             ..
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -113,7 +107,7 @@ pub(crate) fn dispatch(
             validate,
             ..
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -166,7 +160,7 @@ pub(crate) fn dispatch(
                         "Direct3D 12 replay produced no content for resource {id} at event {event}"
                     )))
                 })?;
-                let aspect_choice = aspect.map(crate::direct3d_content::aspect_choice);
+                let aspect_choice = aspect.map(crate::content::AspectChoice::from);
                 if let Some(directory) = dir {
                     let exported = crate::direct3d_content::export_all_data(
                         &data,
@@ -218,27 +212,7 @@ pub(crate) fn dispatch(
                         "Direct3D 12 resource {id} is a buffer and has no subresources"
                     ))));
                 }
-                let aspect = aspect.map(|value| match value {
-                    crate::AspectArg::Color => {
-                        crate::content::AspectChoice::Aspect(lampas_image::ImageAspect::Color)
-                    }
-                    crate::AspectArg::Depth => {
-                        crate::content::AspectChoice::Aspect(lampas_image::ImageAspect::Depth)
-                    }
-                    crate::AspectArg::Stencil => {
-                        crate::content::AspectChoice::Aspect(lampas_image::ImageAspect::Stencil)
-                    }
-                    crate::AspectArg::Plane0 => {
-                        crate::content::AspectChoice::Aspect(lampas_image::ImageAspect::Plane0)
-                    }
-                    crate::AspectArg::Plane1 => {
-                        crate::content::AspectChoice::Aspect(lampas_image::ImageAspect::Plane1)
-                    }
-                    crate::AspectArg::Plane2 => {
-                        crate::content::AspectChoice::Aspect(lampas_image::ImageAspect::Plane2)
-                    }
-                    crate::AspectArg::Planes => crate::content::AspectChoice::Recombined,
-                });
+                let aspect = aspect.map(crate::content::AspectChoice::from);
                 let exported = crate::direct3d_content::export_all(
                     &data, resource, stage, index, aspect, directory, *force,
                 )?;
@@ -249,27 +223,7 @@ pub(crate) fn dispatch(
                 )))
             } else {
                 let out = out.as_ref().ok_or(Error::MissingDestination)?;
-                let aspect = aspect.map(|value| match value {
-                    crate::AspectArg::Color => {
-                        crate::content::AspectChoice::Aspect(lampas_image::ImageAspect::Color)
-                    }
-                    crate::AspectArg::Depth => {
-                        crate::content::AspectChoice::Aspect(lampas_image::ImageAspect::Depth)
-                    }
-                    crate::AspectArg::Stencil => {
-                        crate::content::AspectChoice::Aspect(lampas_image::ImageAspect::Stencil)
-                    }
-                    crate::AspectArg::Plane0 => {
-                        crate::content::AspectChoice::Aspect(lampas_image::ImageAspect::Plane0)
-                    }
-                    crate::AspectArg::Plane1 => {
-                        crate::content::AspectChoice::Aspect(lampas_image::ImageAspect::Plane1)
-                    }
-                    crate::AspectArg::Plane2 => {
-                        crate::content::AspectChoice::Aspect(lampas_image::ImageAspect::Plane2)
-                    }
-                    crate::AspectArg::Planes => crate::content::AspectChoice::Recombined,
-                });
+                let aspect = aspect.map(crate::content::AspectChoice::from);
                 let selection = crate::content::Selection {
                     mip_level: *mip,
                     array_layer: *layer,
@@ -307,7 +261,7 @@ pub(crate) fn dispatch(
             force,
             ..
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -325,9 +279,7 @@ pub(crate) fn dispatch(
                 mip_level: *mip,
                 array_layer: *layer,
                 sample: *sample,
-                aspect: aspect.map(|value| {
-                    crate::content::AspectChoice::Aspect(lampas_image::ImageAspect::from(value))
-                }),
+                aspect: aspect.map(Into::into),
                 depth_slice: *slice,
             };
             let statistics = if let Some(event) = event {
@@ -406,7 +358,7 @@ pub(crate) fn dispatch(
             image_compare,
             ..
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let image_compare_options = image_compare.resolved()?;
@@ -586,7 +538,6 @@ pub(crate) fn dispatch(
                     crate::replay_image::export_heatmaps(directory, &comparison.images, *force)?;
                 crate::note(format!("heatmaps {} files={written}", directory.display()));
             }
-            let unresolved = comparison.differing.saturating_sub(comparison.tolerated);
             let selection = crate::content::Selection::flat();
             let mut image_line = None;
             if let Some(target) = target
@@ -594,13 +545,12 @@ pub(crate) fn dispatch(
                 && let Some(summary) =
                     crate::direct3d_content::describe_data(data, target, bytes, selection)?
             {
-                image_line = Some(format!(
-                    "image {} {}x{} {} {}\n",
-                    target.raw(),
+                image_line = Some(crate::content::image_line(
+                    target,
                     summary.width,
                     summary.height,
-                    summary.format.name(),
-                    summary.aspect.name()
+                    summary.format,
+                    summary.aspect,
                 ));
             }
             if let (Some(path), Some(target)) = (out.as_ref(), target)
@@ -608,87 +558,37 @@ pub(crate) fn dispatch(
             {
                 crate::direct3d_content::export_data(data, target, bytes, selection, path, *force)?;
             }
-            let mut text = format!(
-                "replay {}\napi Direct3D 12\nframe {}\n",
-                capture.display(),
-                index
-            );
-            if let Some(event) = boundary {
-                text.push_str(&format!("boundary {event}\n"));
-            }
-            if let Some(line) = image_line {
-                text.push_str(&line);
-            }
-            text.push_str(&format!(
-                "resources {}\nbytes {}\n",
-                comparison.resources, comparison.bytes
-            ));
-            if boundary.is_some() {
-                text.push_str("compare notApplicable boundary\n");
-            } else if *no_compare {
-                text.push_str("compare skipped\n");
-            } else if !override_lines.is_empty() {
-                text.push_str("compare skipped\n");
-                text.push_str(
-                    "warning content comparison skipped because replay overrides replace captured data\n",
-                );
-            } else if unresolved > 0 {
-                text.push_str(&format!(
-                    "compare differs bytes={} resources={}\n",
-                    unresolved,
-                    comparison.differing_resources.len()
-                ));
-                for id in &comparison.differing_resources {
-                    text.push_str(&format!("compare resource #{id} differs\n"));
-                }
-                if comparison.tolerated > 0 {
-                    text.push_str(&format!("compare tolerated={}\n", comparison.tolerated));
-                }
-            } else if !comparison.proven {
-                text.push_str("compare unproven\n");
-            } else if comparison.identical {
-                text.push_str("compare identical\n");
-            } else {
-                text.push_str(&format!(
-                    "compare equivalent tolerated={} bytes={}\n",
-                    comparison.tolerated, comparison.bytes
-                ));
-            }
-            crate::replay_image::text(&mut text, &comparison.images);
-            for line in &override_lines {
-                text.push_str(line);
-            }
-            if let Some(path) = out {
-                text.push_str(&format!("output {}\n", path.display()));
-            }
-            let mut failure = None;
-            if let Some(validation) = &comparison.validation {
-                text.push_str(&format!("validation errors {}\n", validation.errors));
-                for message in &validation.messages {
-                    text.push_str(&format!("validation {message}\n"));
-                }
-                if validation.errors > 0 {
-                    failure = Some(Error::Direct3DValidation {
-                        count: validation.errors,
-                        messages: validation.messages.join("\n"),
-                    });
-                }
-            }
-            for warning in &comparison.warnings {
-                text.push_str(&format!("warning {warning}\n"));
-            }
-            if failure.is_none() && compare && !(comparison.proven && unresolved == 0) {
-                failure =
-                    crate::replay_compare::failure(unresolved, comparison.bytes, comparison.proven);
-            }
-            let text = text;
-            match failure {
-                Some(error) => Err(error.with_output(text)),
-                None => Ok(Some(text)),
-            }
+            let text = crate::replay_compare::render(crate::replay_compare::ReplayText {
+                api: crate::replay_compare::ReplayApi::Direct3D12,
+                capture,
+                frame: index,
+                boundary,
+                image: image_line,
+                no_compare: *no_compare,
+                out: out.as_deref(),
+                overrides: &override_lines,
+                comparison: crate::replay_compare::ComparisonSummary {
+                    resources: comparison.resources,
+                    bytes: comparison.bytes,
+                    differing: comparison.differing,
+                    tolerated: comparison.tolerated,
+                    differing_resources: &comparison.differing_resources,
+                    images: &comparison.images,
+                    identical: comparison.identical,
+                    proven: comparison.proven,
+                    warnings: &comparison.warnings,
+                    validation: comparison.validation.as_ref().map(|validation| {
+                        crate::replay_compare::ValidationSummary {
+                            errors: validation.errors,
+                            messages: &validation.messages,
+                        }
+                    }),
+                },
+            })?;
+            Ok(Some(text))
         }
         Command::Validate { capture, .. } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -708,7 +608,7 @@ pub(crate) fn dispatch(
             symbols,
             ..
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -749,7 +649,7 @@ pub(crate) fn dispatch(
             }
         }
         Command::Submissions { capture, .. } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -776,7 +676,7 @@ pub(crate) fn dispatch(
             validate,
             ..
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             if group.is_some() {
@@ -883,7 +783,7 @@ pub(crate) fn dispatch(
                 let dump = lampas_direct3d::dxdmp::parse_file(capture)?;
                 return Ok(Some(lampas_query::adapter::direct3d::dump_text(&dump)));
             }
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -892,7 +792,7 @@ pub(crate) fn dispatch(
             )))
         }
         Command::Timing { capture, .. } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -902,21 +802,21 @@ pub(crate) fn dispatch(
             )))
         }
         Command::Pipelines { capture, .. } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
             Ok(Some(lampas_query::adapter::direct3d::pipelines_text(&data)))
         }
         Command::Databases { capture, .. } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
             Ok(Some(lampas_query::adapter::direct3d::databases_text(&data)))
         }
         Command::Draw { capture, event, .. } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -928,7 +828,7 @@ pub(crate) fn dispatch(
         Command::Usage {
             capture, resource, ..
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -945,7 +845,7 @@ pub(crate) fn dispatch(
             counters,
             ..
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -977,7 +877,7 @@ pub(crate) fn dispatch(
             force,
             ..
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -1020,7 +920,7 @@ pub(crate) fn dispatch(
             force,
             ..
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             if group.is_some() {
@@ -1102,7 +1002,7 @@ pub(crate) fn dispatch(
             force,
             ..
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -1123,7 +1023,7 @@ pub(crate) fn dispatch(
             limit,
             ..
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -1138,7 +1038,7 @@ pub(crate) fn dispatch(
             limit,
             ..
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -1159,7 +1059,7 @@ pub(crate) fn dispatch(
             validate,
             ..
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -1188,7 +1088,7 @@ pub(crate) fn dispatch(
             validate,
             ..
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             if group.is_some() {
@@ -1239,7 +1139,7 @@ pub(crate) fn dispatch(
             stage,
             limit,
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -1264,7 +1164,7 @@ pub(crate) fn dispatch(
             shader,
             debug,
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -1281,7 +1181,7 @@ pub(crate) fn dispatch(
             debug,
             ..
         } => {
-            if !is_direct3d(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
@@ -1321,65 +1221,6 @@ pub(crate) fn dispatch(
         | Command::StateDiff { .. }
         | Command::Overdraw { .. } => Ok(None),
     }
-}
-
-fn is_draw(command: &md::Command) -> bool {
-    matches!(
-        command,
-        md::Command::DrawInstanced { .. }
-            | md::Command::DrawIndexedInstanced { .. }
-            | md::Command::Dispatch { .. }
-            | md::Command::DispatchMesh { .. }
-            | md::Command::DispatchRays { .. }
-            | md::Command::DispatchGraph { .. }
-            | md::Command::ExecuteIndirect { .. }
-    )
-}
-
-fn events_text(
-    capture: &Capture,
-    frame: u32,
-    filter: &lampas_query::EventFilter,
-    draws: bool,
-    limit: Option<usize>,
-) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    let allowed: Option<std::collections::BTreeSet<u32>> = (!filter.is_empty()).then(|| {
-        lampas_query::adapter::direct3d::query_frame(capture, frame)
-            .events
-            .iter()
-            .filter(|event| filter.matches(event))
-            .map(|event| event.id)
-            .collect()
-    });
-    let commands: Vec<&md::Command> = capture
-        .frames
-        .get(&frame)
-        .map(|entry| entry.commands().collect())
-        .unwrap_or_default();
-    let mut written = 0usize;
-    for (index, command) in commands.iter().enumerate() {
-        let event = index + 1;
-        if draws && !is_draw(command) {
-            continue;
-        }
-        if allowed
-            .as_ref()
-            .is_some_and(|allowed| !allowed.contains(&(event as u32)))
-        {
-            continue;
-        }
-        if limit.is_some_and(|limit| written >= limit) {
-            break;
-        }
-        written += 1;
-        let _ = writeln!(out, "event {event} {}", command_description(command));
-    }
-    if limit.is_none() || written < limit.unwrap_or(usize::MAX) {
-        out.push_str(&format!("events {written}\n"));
-    }
-    out
 }
 
 pub(crate) fn calls_view(capture: &Capture, frame: u32) -> lampas_query::view::CallsView {
@@ -1531,23 +1372,6 @@ pub(crate) fn calls_view(capture: &Capture, frame: u32) -> lampas_query::view::C
         }
     }
     view
-}
-
-fn calls_text(capture: &Capture, frame: u32) -> String {
-    use std::fmt::Write as _;
-    let view = calls_view(capture, frame);
-    let mut out = String::from("seq queue depth call\n");
-    for call in &view.calls {
-        let _ = writeln!(
-            out,
-            "{} {} {} {}",
-            call.sequence, call.queue, call.depth, call.call
-        );
-    }
-    if view.calls.is_empty() {
-        out.push_str("calls 0\n");
-    }
-    out
 }
 
 fn kind_matches(kind: Option<&str>, resource: &md::ResourceDesc) -> bool {

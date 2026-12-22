@@ -1,14 +1,7 @@
-use std::path::Path;
-
 use lampas_core::{GraphicsApi, ObjectId};
 
 use crate::session::Session;
 use crate::{Command, Error, select_frame};
-
-fn is_vulkan(path: &Path) -> Result<bool, Error> {
-    let file = lampas_format::RawFile::open(path)?;
-    Ok(file.api == GraphicsApi::Vulkan)
-}
 
 fn vulkan_trace_stage(
     stage: crate::ShaderTraceArg,
@@ -59,7 +52,7 @@ pub(crate) fn dispatch(
             validate,
             ..
         } => {
-            if !is_vulkan(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
             let Some(event) = event else {
@@ -103,7 +96,7 @@ pub(crate) fn dispatch(
                 image_compare: None,
             };
             let result = lampas_replay::read_content(&data, &options, resource_id)?;
-            let aspect_choice = aspect.map(crate::content::aspect_choice);
+            let aspect_choice = aspect.map(crate::content::AspectChoice::from);
             let text = if let Some(directory) = dir {
                 let exported = crate::content::export_all_snapshot(
                     &data,
@@ -146,7 +139,7 @@ pub(crate) fn dispatch(
             force,
             ..
         } => {
-            if !is_vulkan(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
             let Some(event) = event else {
@@ -194,7 +187,7 @@ pub(crate) fn dispatch(
                 mip_level: *mip,
                 array_layer: *layer,
                 sample: *sample,
-                aspect: aspect.map(|value| crate::content::AspectChoice::Aspect(value.into())),
+                aspect: aspect.map(Into::into),
                 depth_slice: *slice,
             };
             let statistics = crate::content::statistics_snapshot(
@@ -217,7 +210,7 @@ pub(crate) fn dispatch(
             symbols,
             ..
         } => {
-            if !is_vulkan(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
             let entry = session.load(capture)?;
@@ -263,7 +256,7 @@ pub(crate) fn dispatch(
             }
         }
         Command::Draw { capture, event, .. } => {
-            if !is_vulkan(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
             let entry = session.load(capture)?;
@@ -281,7 +274,7 @@ pub(crate) fn dispatch(
         Command::Usage {
             capture, resource, ..
         } => {
-            if !is_vulkan(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
             let entry = session.load(capture)?;
@@ -310,7 +303,7 @@ pub(crate) fn dispatch(
             force,
             ..
         } => {
-            if !is_vulkan(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
             let entry = session.load(capture)?;
@@ -349,7 +342,7 @@ pub(crate) fn dispatch(
             force,
             ..
         } => {
-            if !is_vulkan(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
             let entry = session.load(capture)?;
@@ -373,7 +366,7 @@ pub(crate) fn dispatch(
             limit,
             ..
         } => {
-            if !is_vulkan(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
             let entry = session.load(capture)?;
@@ -390,7 +383,7 @@ pub(crate) fn dispatch(
             limit,
             ..
         } => {
-            if !is_vulkan(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
             let entry = session.load(capture)?;
@@ -413,7 +406,7 @@ pub(crate) fn dispatch(
             validate,
             ..
         } => {
-            if !is_vulkan(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
             let entry = session.load(capture)?;
@@ -444,7 +437,7 @@ pub(crate) fn dispatch(
             stage,
             ..
         } => {
-            if !is_vulkan(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
             let entry = session.load(capture)?;
@@ -471,7 +464,7 @@ pub(crate) fn dispatch(
             validate,
             ..
         } => {
-            if !is_vulkan(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
             if export.is_some() {
@@ -550,7 +543,7 @@ pub(crate) fn dispatch(
             )?))
         }
         Command::Fault { capture, .. } => {
-            if !is_vulkan(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
             let entry = session.load(capture)?;
@@ -558,7 +551,7 @@ pub(crate) fn dispatch(
             Ok(Some(lampas_query::adapter::vulkan::fault_text(&data)))
         }
         Command::Timing { capture, .. } => {
-            if !is_vulkan(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
             let entry = session.load(capture)?;
@@ -571,7 +564,7 @@ pub(crate) fn dispatch(
             )))
         }
         Command::Pipelines { capture, .. } => {
-            if !is_vulkan(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
             let entry = session.load(capture)?;
@@ -596,7 +589,7 @@ pub(crate) fn dispatch(
             validate,
             ..
         } => {
-            if !is_vulkan(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
             match (event, stage) {
@@ -697,7 +690,7 @@ pub(crate) fn dispatch(
             }
         }
         Command::Submissions { capture, .. } => {
-            if !is_vulkan(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
             let entry = session.load(capture)?;

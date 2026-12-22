@@ -330,7 +330,6 @@ fn write_shadow_outputs(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn mirror_output_instructions(
     program: &Program,
     output: &OutputMirror,

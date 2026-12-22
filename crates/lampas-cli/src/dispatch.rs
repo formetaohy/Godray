@@ -310,9 +310,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     mip_level: mip,
                     array_layer: layer,
                     sample,
-                    aspect: aspect.map(|value| {
-                        content::AspectChoice::Aspect(lampas_image::ImageAspect::from(value))
-                    }),
+                    aspect: aspect.map(Into::into),
                     depth_slice: slice,
                 },
                 out.is_some(),

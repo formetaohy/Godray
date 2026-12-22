@@ -10,6 +10,88 @@ use lampas_model::profile::GpuProfile;
 
 use crate::adapter::format::{bytes, decimal, duration, flag, quote, short};
 
+pub(crate) fn replay_profile_gpu(
+    samples: Option<&[lampas_model::profile::ProfileSample]>,
+    diagnostics: &[String],
+    compute: impl FnOnce(&[lampas_model::profile::ProfileSample]) -> GpuProfile,
+) -> Option<GpuProfile> {
+    match samples {
+        Some(samples) => Some(compute(samples).with_diagnostics(diagnostics.to_vec())),
+        None if !diagnostics.is_empty() => {
+            Some(GpuProfile::default().with_diagnostics(diagnostics.to_vec()))
+        }
+        None => None,
+    }
+}
+
+pub(crate) fn replay_profile_text_from(
+    frame: u32,
+    phases: impl IntoIterator<Item = (&'static str, u64)>,
+    total_nanos: u64,
+    commands: usize,
+    resources: usize,
+    submissions: usize,
+    validation: Option<(usize, &[String])>,
+    samples: Option<&[lampas_model::profile::ProfileSample]>,
+    diagnostics: &[String],
+    compute: impl FnOnce(&[lampas_model::profile::ProfileSample]) -> GpuProfile,
+) -> String {
+    let gpu = replay_profile_gpu(samples, diagnostics, compute);
+    replay_profile_text(
+        frame,
+        phases,
+        total_nanos,
+        commands,
+        resources,
+        submissions,
+        validation,
+        gpu.as_ref(),
+    )
+}
+
+pub(crate) fn replay_profile_view(
+    frame: u32,
+    phases: impl IntoIterator<Item = (&'static str, u64)>,
+    total_nanos: u64,
+    commands: usize,
+    resources: usize,
+    submissions: usize,
+    validation: Option<(usize, &[String])>,
+    samples: Option<&[lampas_model::profile::ProfileSample]>,
+    diagnostics: &[String],
+    capabilities: Vec<crate::view::ReplayCapabilityView>,
+    compute: impl FnOnce(&[lampas_model::profile::ProfileSample]) -> GpuProfile,
+) -> crate::view::ProfileView {
+    let gpu = match samples {
+        Some(samples) => Some(
+            crate::view::GpuProfileView::new(
+                &compute(samples).with_diagnostics(diagnostics.to_vec()),
+            )
+            .with_capabilities(capabilities),
+        ),
+        None if !diagnostics.is_empty() || !capabilities.is_empty() => Some(
+            crate::view::GpuProfileView::new(
+                &GpuProfile::default().with_diagnostics(diagnostics.to_vec()),
+            )
+            .with_capabilities(capabilities),
+        ),
+        None => None,
+    };
+    crate::view::ProfileView::new(
+        frame,
+        phases,
+        total_nanos,
+        commands,
+        resources,
+        submissions,
+        validation.map(|(errors, messages)| crate::view::ValidationView {
+            errors,
+            messages: messages.to_vec(),
+        }),
+        gpu,
+    )
+}
+
 pub(crate) fn replay_profile_text(
     frame: u32,
     phases: impl IntoIterator<Item = (&'static str, u64)>,

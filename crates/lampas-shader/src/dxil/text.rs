@@ -881,6 +881,25 @@ impl ModuleText {
         Ok(())
     }
 
+    pub(crate) fn function_region(&self, symbol: &str) -> Result<(usize, usize)> {
+        let start_line = self
+            .body
+            .iter()
+            .position(|line| {
+                line.starts_with("define ")
+                    && function_definition_symbol(line).is_some_and(|name| name == symbol)
+            })
+            .ok_or_else(|| {
+                Error::DxilUnsupported(format!("entry function @{symbol} has no definition"))
+            })?;
+        let end_line = self.body[start_line + 1..]
+            .iter()
+            .position(|line| line.trim() == "}")
+            .map(|offset| start_line + 1 + offset)
+            .ok_or(Error::DxilMalformed("unterminated function definition"))?;
+        Ok((start_line, end_line))
+    }
+
     pub(crate) fn finish(mut self) -> String {
         let insert = self
             .body

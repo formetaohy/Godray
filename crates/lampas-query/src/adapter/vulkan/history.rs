@@ -211,7 +211,6 @@ pub fn history_json(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn history_output(
     capture: &mut Capture,
     path: &Path,

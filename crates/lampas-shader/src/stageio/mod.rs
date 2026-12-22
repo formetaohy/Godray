@@ -50,7 +50,7 @@ pub struct StageIo {
     pub outputs: Vec<StageColumn>,
 }
 
-fn scalar_name(kind: ScalarKind, width: u32) -> &'static str {
+pub(crate) fn scalar_name(kind: ScalarKind, width: u32) -> &'static str {
     match (kind, width) {
         (ScalarKind::Float, 16) => "half",
         (ScalarKind::Float, 64) => "double",

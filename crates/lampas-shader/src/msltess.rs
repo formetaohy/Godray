@@ -86,7 +86,7 @@ fn field_layout(
             .map(|(_, leaf)| leaf.kind.align().max(4))
             .max()
             .unwrap_or(4);
-        cursor = align_up(cursor, align)?;
+        cursor = crate::align_up(cursor, align)?;
         let slot_offset = cursor;
         let mut leaf_cursor = 0u32;
         let mut slot_leaves = Vec::new();
@@ -454,13 +454,6 @@ fn scalar_words(scalar: ScalarType) -> u32 {
     if scalar.width > 32 { 2 } else { 1 }
 }
 
-fn align_up(value: u32, alignment: u32) -> Result<u32> {
-    value
-        .div_ceil(alignment.max(1))
-        .checked_mul(alignment.max(1))
-        .ok_or(Error::LayoutOverflow)
-}
-
 fn collect_leaves(
     shape: &TessShape,
     path: &mut Vec<String>,
@@ -748,7 +741,7 @@ pub fn instrument_tess_output(
     let instance_offset = tesscoord_offset + tesscoord_components * 4;
     let start_cursor = instance_offset + 4;
     let (slots, field_writes, cursor) = field_layout(&fields, start_cursor, return_is_struct)?;
-    let stride = align_up(cursor, 16)?.max(16);
+    let stride = crate::align_up(cursor, 16)?.max(16);
 
     let body_open_byte = tokens[found.body_open].start;
     let body_close_byte = tokens[found.body_close].start;
@@ -808,12 +801,12 @@ pub fn instrument_tess_output(
         };
         let (cage_slots, cage_writes, control_cursor) =
             field_layout(&control_fields, 0, include_names)?;
-        let control_point_stride = align_up(control_cursor, 16)?.max(16);
+        let control_point_stride = crate::align_up(control_cursor, 16)?.max(16);
         let controls_bytes = spec
             .control_points
             .checked_mul(control_point_stride)
             .ok_or(Error::LayoutOverflow)?;
-        let patch_stride = align_up(
+        let patch_stride = crate::align_up(
             CAGE_HEADER_BYTES
                 .checked_add(controls_bytes)
                 .ok_or(Error::LayoutOverflow)?,

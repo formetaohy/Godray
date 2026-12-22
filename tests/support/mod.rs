@@ -136,7 +136,67 @@ pub fn launch_env(
     }
 }
 
+pub fn launch_or_skip(
+    registry: &Path,
+    api: &str,
+    name: &str,
+    probe: &str,
+    arguments: &[&str],
+    environment: &[(&str, &str)],
+) -> Option<Target> {
+    match launch_env(registry, api, name, probe, arguments, environment) {
+        Ok(target) => Some(target),
+        Err(LaunchFailure::Unsupported(reason)) => {
+            eprintln!("skipping {name} hardware test: {reason}");
+            None
+        }
+        Err(LaunchFailure::Failed(reason)) => panic!("{name} probe launch failed: {reason}"),
+    }
+}
+
+pub fn launch_required(
+    registry: &Path,
+    api: &str,
+    name: &str,
+    probe: &str,
+    arguments: &[&str],
+    environment: &[(&str, &str)],
+) -> Target {
+    match launch_env(registry, api, name, probe, arguments, environment) {
+        Ok(target) => target,
+        Err(LaunchFailure::Unsupported(reason)) => {
+            panic!("{probe} probe unexpectedly unsupported: {reason}")
+        }
+        Err(LaunchFailure::Failed(reason)) => panic!("{probe} probe launch failed: {reason}"),
+    }
+}
+
 impl Target {
+    pub fn capture_or_skip(&self, path: &Path, frames: u32, timeout: u32) -> bool {
+        match self.try_capture(path, frames, timeout) {
+            Ok(_) => true,
+            Err(LaunchFailure::Unsupported(reason)) => {
+                eprintln!("skipping {} capture: {reason}", self.name);
+                false
+            }
+            Err(LaunchFailure::Failed(message)) => {
+                panic!("{} capture failed: {message}", self.name)
+            }
+        }
+    }
+
+    pub fn capture_required(&self, path: &Path, frames: u32, timeout: u32) -> String {
+        self.try_capture(path, frames, timeout)
+            .unwrap_or_else(|failure| match failure {
+                LaunchFailure::Unsupported(reason) => {
+                    panic!("{} capture unexpectedly unsupported: {reason}", self.name)
+                }
+                LaunchFailure::Failed(message) => {
+                    panic!("{} capture failed: {message}", self.name)
+                }
+            })
+    }
+
     pub fn try_capture(
         &self,
         path: &Path,

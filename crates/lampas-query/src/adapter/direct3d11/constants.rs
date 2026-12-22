@@ -117,32 +117,6 @@ fn apply_command(capture: &Capture, state: &mut ConstantState, command: &md::Com
     }
 }
 
-fn is_draw_or_dispatch(command: &md::Command) -> bool {
-    matches!(
-        command,
-        md::Command::Draw { .. }
-            | md::Command::DrawIndexed { .. }
-            | md::Command::DrawInstanced { .. }
-            | md::Command::DrawIndexedInstanced { .. }
-            | md::Command::DrawAuto
-            | md::Command::DrawInstancedIndirect { .. }
-            | md::Command::DrawIndexedInstancedIndirect { .. }
-            | md::Command::Dispatch { .. }
-            | md::Command::DispatchIndirect { .. }
-    )
-}
-
-fn map_stage(stage: md::ShaderStage) -> ShaderStage {
-    match stage {
-        md::ShaderStage::Vertex => ShaderStage::Vertex,
-        md::ShaderStage::Pixel => ShaderStage::Fragment,
-        md::ShaderStage::Compute => ShaderStage::Compute,
-        md::ShaderStage::Geometry => ShaderStage::Geometry,
-        md::ShaderStage::Hull => ShaderStage::TessellationControl,
-        md::ShaderStage::Domain => ShaderStage::TessellationEvaluation,
-    }
-}
-
 fn buffer_width(capture: &Capture, resource: ObjectId) -> Option<u64> {
     match &capture.resources.get(&resource)?.resource.kind {
         md::ResourceKind::Buffer(buffer) => Some(u64::from(buffer.byte_width)),
@@ -151,19 +125,7 @@ fn buffer_width(capture: &Capture, resource: ObjectId) -> Option<u64> {
 }
 
 fn written_before(capture: &Capture, frame: u32, event: u32) -> BTreeSet<ObjectId> {
-    let query = super::query_frame(capture, frame);
-    let mut written = BTreeSet::new();
-    for candidate in &query.events {
-        if candidate.id >= event {
-            continue;
-        }
-        for access in &candidate.accesses {
-            if access.access.is_write() {
-                written.insert(access.resource);
-            }
-        }
-    }
-    written
+    crate::adapter::written_before(&super::query_frame(capture, frame).events, event)
 }
 
 pub fn constants_text(
@@ -218,7 +180,7 @@ pub fn constants_report_with_dynamic(
             path: capture.path.clone(),
             event,
         })?;
-    if !is_draw_or_dispatch(command) {
+    if !super::model::is_draw_command(command) {
         return Err(Error::UnsupportedQuery(format!(
             "event {event} is not a draw or dispatch"
         )));
@@ -241,7 +203,7 @@ pub fn constants_report_with_dynamic(
         md::ShaderStage::Hull,
         md::ShaderStage::Domain,
     ] {
-        let mapped = map_stage(stage);
+        let mapped = super::access::shader_stage(stage);
         if stage_filter.is_some_and(|requested| requested != mapped) {
             continue;
         }

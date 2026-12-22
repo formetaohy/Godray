@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use super::is_alloca_line;
 use crate::dxil::text::{
     EntryPoint, IrType, ModuleText, TraceResource, parse_tagged_u32, reference_id, split_top_level,
     tuple_operands,
@@ -31,13 +32,6 @@ const COMPONENT_TYPE_UNORM: u32 = 14;
 pub struct InstrumentedOutput {
     pub ir: String,
     pub output: OutputMirror,
-}
-
-fn align_up(value: u32, alignment: u32) -> Result<u32> {
-    value
-        .div_ceil(alignment.max(1))
-        .checked_mul(alignment.max(1))
-        .ok_or(Error::LayoutOverflow)
 }
 
 fn scalar_of(component_type: u32) -> Result<ScalarType> {
@@ -186,7 +180,7 @@ fn layout(slots: &mut [SignatureSlot]) -> Result<u32> {
             .checked_mul(component_count)
             .ok_or(Error::LayoutOverflow)?;
         let align = width.max(1);
-        slot.offset = align_up(cursor, align)?;
+        slot.offset = crate::align_up(cursor, align)?;
         cursor = slot
             .offset
             .checked_add(packed)
@@ -196,7 +190,7 @@ fn layout(slots: &mut [SignatureSlot]) -> Result<u32> {
             count: component_count,
         };
     }
-    align_up(cursor, 16)
+    crate::align_up(cursor, 16)
 }
 
 struct StoreOutput {
@@ -792,33 +786,6 @@ fn signature_lookup(slots: &[SignatureSlot]) -> BTreeMap<u32, &SignatureSlot> {
     lookup
 }
 
-fn is_alloca_line(trimmed: &str) -> bool {
-    trimmed.starts_with('%')
-        && trimmed
-            .split_once(" = ")
-            .is_some_and(|(_, rest)| rest.starts_with("alloca "))
-}
-
-fn entry_region(module: &ModuleText, symbol: &str) -> Result<(usize, usize)> {
-    let start_line = module
-        .body
-        .iter()
-        .position(|line| {
-            line.starts_with("define ")
-                && crate::dxil::text::function_definition_symbol(line)
-                    .is_some_and(|name| name == symbol)
-        })
-        .ok_or_else(|| {
-            Error::DxilUnsupported(format!("entry function @{symbol} has no definition"))
-        })?;
-    let end_line = module.body[start_line + 1..]
-        .iter()
-        .position(|line| line.trim() == "}")
-        .map(|offset| start_line + 1 + offset)
-        .ok_or(Error::DxilMalformed("unterminated function definition"))?;
-    Ok((start_line, end_line))
-}
-
 fn mirror_store_line<F>(
     trimmed: &str,
     lookup: &BTreeMap<u32, &SignatureSlot>,
@@ -1035,7 +1002,7 @@ fn instrument_control_output_for(
     ));
     prefix.push("  %mo.slot = add i32 %mo.pbase, %mo.cpid".to_owned());
     prefix.push(format!("  %mo.base = mul i32 %mo.slot, {stride}"));
-    let (start_line, end_line) = entry_region(&module, &entry.symbol)?;
+    let (start_line, end_line) = module.function_region(&entry.symbol)?;
     let original: Vec<String> = module.body[start_line + 1..end_line].to_vec();
     let lookup = signature_lookup(&slots);
     let mut output = Vec::new();
@@ -1189,7 +1156,7 @@ fn instrument_geometry_output_for(
         info.max_vertex_count
     ));
     prefix.push("  store i32 0, i32* %mo.emit, align 4".to_owned());
-    let (start_line, end_line) = entry_region(&module, &entry.symbol)?;
+    let (start_line, end_line) = module.function_region(&entry.symbol)?;
     let original: Vec<String> = module.body[start_line + 1..end_line].to_vec();
     let lookup = signature_lookup(&slots);
     let mut output = Vec::new();
@@ -1452,7 +1419,7 @@ fn instrument_domain_output_for(
         )?;
     }
     let lookup = signature_lookup(&slots);
-    let (start_line, end_line) = entry_region(&module, &entry.symbol)?;
+    let (start_line, end_line) = module.function_region(&entry.symbol)?;
     let original: Vec<String> = module.body[start_line + 1..end_line].to_vec();
     let mut output = Vec::new();
     let mut store_index = 0u32;

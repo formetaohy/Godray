@@ -1,3 +1,5 @@
+use crate::error::{Error, Result};
+
 mod access;
 pub mod access_trace;
 pub mod bitcode;
@@ -20,6 +22,26 @@ pub mod text;
 pub mod trace;
 
 pub(crate) use access::access;
+
+pub(crate) fn module_start(lines: &[&str]) -> Result<usize> {
+    lines
+        .iter()
+        .position(|line| line.starts_with("target datalayout"))
+        .or_else(|| {
+            lines
+                .iter()
+                .position(|line| line.starts_with("target triple"))
+        })
+        .ok_or(Error::DxilMalformed("missing LLVM IR target section"))
+}
+
+pub(crate) fn is_alloca_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with('%')
+        && trimmed
+            .split_once(" = ")
+            .is_some_and(|(_, rest)| rest.starts_with("alloca "))
+}
 
 pub fn is_dxil_container(code: &[u8]) -> bool {
     if code.len() < 32 || &code[..4] != b"DXBC" {
@@ -45,15 +67,7 @@ pub fn is_dxil_container(code: &[u8]) -> bool {
 
 pub fn debug_info(ir: &str) -> crate::debug::ShaderDebugInfo {
     let lines: Vec<&str> = ir.lines().collect();
-    let start = lines
-        .iter()
-        .position(|line| line.starts_with("target datalayout"))
-        .or_else(|| {
-            lines
-                .iter()
-                .position(|line| line.starts_with("target triple"))
-        })
-        .unwrap_or(0);
+    let start = module_start(&lines).unwrap_or(0);
     let Ok(module) = text::ModuleText::parse(&lines[start..]) else {
         return crate::debug::ShaderDebugInfo::default();
     };

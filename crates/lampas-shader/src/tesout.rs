@@ -9,8 +9,12 @@ use crate::error::{Error, Result};
 use crate::interface::ShapeSolver;
 use crate::meshout::collect_leaves;
 use crate::rewrite::{
-    ConstantIndex, DecorationIndex, EditModule, Insertions, TypeIndex, TypeNode, apply_insertions,
+    ConstantIndex, DecorationIndex, EditModule, Insertions, TypeIndex, apply_insertions,
     emit_address_spec_constant, inst, prepare_physical_module, resolve_instrument_spec_id,
+};
+use crate::stage::{
+    Emitter, acquire_forwarded_input, acquire_input, emit_bool_mirror, leaf_type_of,
+    mirror_leaf_type,
 };
 use crate::vsout::VertexSlot;
 
@@ -58,243 +62,6 @@ fn entries_of(edit: &EditModule) -> Vec<Word> {
             (*model == ExecutionModel::TessellationEvaluation).then_some(*function)
         })
         .collect()
-}
-
-struct Emitter<'a> {
-    edit: &'a mut EditModule,
-}
-
-impl<'a> Emitter<'a> {
-    fn id(&mut self) -> Word {
-        self.edit.fresh_id()
-    }
-
-    fn append(
-        &mut self,
-        out: &mut Vec<Instruction>,
-        opcode: Op,
-        result_type: Word,
-        operands: Vec<Operand>,
-    ) -> Word {
-        let id = self.id();
-        out.push(inst(opcode, Some(result_type), Some(id), operands));
-        id
-    }
-
-    fn c32(&mut self, value: u32) -> Word {
-        self.edit.constant_u32(value)
-    }
-
-    fn c64(&mut self, value: u64) -> Word {
-        self.edit.constant_u64(value)
-    }
-
-    fn uint(&mut self) -> Word {
-        self.edit.type_int(32, false)
-    }
-
-    fn ulong(&mut self) -> Word {
-        self.edit.type_int(64, false)
-    }
-
-    fn boolean(&mut self) -> Word {
-        self.edit.type_bool()
-    }
-
-    fn float(&mut self) -> Word {
-        self.edit.type_float(32)
-    }
-
-    fn iadd_u64(&mut self, out: &mut Vec<Instruction>, a: Word, b: Word) -> Word {
-        let ulong = self.ulong();
-        self.append(
-            out,
-            Op::IAdd,
-            ulong,
-            vec![Operand::IdRef(a), Operand::IdRef(b)],
-        )
-    }
-
-    fn store_u32(&mut self, out: &mut Vec<Instruction>, address: Word, value: Word) {
-        let uint = self.uint();
-        let pointer_type = self
-            .edit
-            .type_pointer(StorageClass::PhysicalStorageBuffer, uint);
-        let pointer = self.append(
-            out,
-            Op::ConvertUToPtr,
-            pointer_type,
-            vec![Operand::IdRef(address)],
-        );
-        out.push(inst(
-            Op::Store,
-            None,
-            None,
-            vec![
-                Operand::IdRef(pointer),
-                Operand::IdRef(value),
-                Operand::MemoryAccess(MemoryAccess::ALIGNED),
-                Operand::LiteralBit32(4),
-            ],
-        ));
-    }
-
-    fn load_u32_ptr(&mut self, out: &mut Vec<Instruction>, address: Word) -> Word {
-        let uint = self.uint();
-        let pointer_type = self
-            .edit
-            .type_pointer(StorageClass::PhysicalStorageBuffer, uint);
-        let pointer = self.append(
-            out,
-            Op::ConvertUToPtr,
-            pointer_type,
-            vec![Operand::IdRef(address)],
-        );
-        self.append(
-            out,
-            Op::Load,
-            uint,
-            vec![
-                Operand::IdRef(pointer),
-                Operand::MemoryAccess(MemoryAccess::ALIGNED),
-                Operand::LiteralBit32(4),
-            ],
-        )
-    }
-}
-
-fn acquire_input(
-    edit: &mut EditModule,
-    types: &TypeIndex,
-    decorations: &DecorationIndex,
-    built_in: BuiltIn,
-    entries: &[Word],
-    pointee: Word,
-) -> (Word, Word) {
-    let existing = types
-        .variables
-        .iter()
-        .filter(|(_, (_, storage))| *storage == StorageClass::Input)
-        .map(|(variable, _)| *variable)
-        .find(|variable| decorations.built_in(*variable) == Some(built_in));
-    let (variable, pointee) = match existing {
-        Some(variable) => (
-            variable,
-            types.variable_pointee(variable).unwrap_or(pointee),
-        ),
-        None => {
-            let pointer = edit.type_pointer(StorageClass::Input, pointee);
-            let variable = edit.add_global_variable(pointer, StorageClass::Input);
-            edit.add_decoration(
-                variable,
-                Decoration::BuiltIn,
-                vec![Operand::BuiltIn(built_in)],
-            );
-            (variable, pointee)
-        }
-    };
-    for entry in entries {
-        edit.append_entry_point_interface(*entry, variable);
-    }
-    (variable, pointee)
-}
-
-fn mirror_leaf_type(emitter: &mut Emitter, types: &TypeIndex, type_id: Word) -> Result<Word> {
-    match types.node(type_id) {
-        Some(TypeNode::Bool) => Ok(emitter.uint()),
-        Some(TypeNode::Vector { component, count }) => {
-            let mirror = match types.node(*component) {
-                Some(TypeNode::Bool) => emitter.uint(),
-                Some(TypeNode::Int { .. }) | Some(TypeNode::Float { .. }) => *component,
-                _ => return Err(Error::UnmirrorableType { type_id }),
-            };
-            Ok(emitter.edit.type_vector(mirror, *count))
-        }
-        Some(TypeNode::Int { .. }) | Some(TypeNode::Float { .. }) => Ok(type_id),
-        _ => Err(Error::UnmirrorableType { type_id }),
-    }
-}
-
-fn emit_bool_mirror(
-    emitter: &mut Emitter,
-    out: &mut Vec<Instruction>,
-    types: &TypeIndex,
-    type_id: Word,
-    value: Word,
-) -> Result<Word> {
-    let uint = emitter.uint();
-    match types.node(type_id) {
-        Some(TypeNode::Bool) => {
-            let one = emitter.c32(1);
-            let zero = emitter.c32(0);
-            Ok(emitter.append(
-                out,
-                Op::Select,
-                uint,
-                vec![
-                    Operand::IdRef(value),
-                    Operand::IdRef(one),
-                    Operand::IdRef(zero),
-                ],
-            ))
-        }
-        Some(TypeNode::Vector { count, .. }) => {
-            let boolean = emitter.boolean();
-            let one = emitter.c32(1);
-            let zero = emitter.c32(0);
-            let mut components = Vec::new();
-            for index in 0..*count {
-                let component = emitter.append(
-                    out,
-                    Op::CompositeExtract,
-                    boolean,
-                    vec![Operand::IdRef(value), Operand::LiteralBit32(index)],
-                );
-                let mirrored = emitter.append(
-                    out,
-                    Op::Select,
-                    uint,
-                    vec![
-                        Operand::IdRef(component),
-                        Operand::IdRef(one),
-                        Operand::IdRef(zero),
-                    ],
-                );
-                components.push(mirrored);
-            }
-            let vector = emitter.edit.type_vector(uint, *count);
-            Ok(emitter.append(
-                out,
-                Op::CompositeConstruct,
-                vector,
-                components.iter().map(|id| Operand::IdRef(*id)).collect(),
-            ))
-        }
-        _ => Ok(value),
-    }
-}
-
-fn align_up(value: u32, alignment: u32) -> Result<u32> {
-    value
-        .div_ceil(alignment.max(1))
-        .checked_mul(alignment.max(1))
-        .ok_or(Error::LayoutOverflow)
-}
-
-fn leaf_type_of(types: &TypeIndex, root: Word, path: &[u32]) -> Result<Word> {
-    let mut current = root;
-    for index in path {
-        current = match types.node(current) {
-            Some(TypeNode::Struct { members }) => members
-                .get(*index as usize)
-                .copied()
-                .ok_or(Error::UnmirrorableType { type_id: root })?,
-            Some(TypeNode::Array { element, .. }) => *element,
-            Some(TypeNode::Matrix { column, .. }) => *column,
-            _ => return Err(Error::UnmirrorableType { type_id: root }),
-        };
-    }
-    Ok(current)
 }
 
 pub fn instrument_evaluation(
@@ -348,7 +115,7 @@ pub fn instrument_evaluation(
             .map(|leaf| leaf.kind.align())
             .max()
             .unwrap_or(1);
-        slot.offset = align_up(cursor, align)?;
+        slot.offset = crate::align_up(cursor, align)?;
         cursor = slot.offset;
         for leaf in &slot.leaf {
             cursor = cursor.max(
@@ -359,8 +126,8 @@ pub fn instrument_evaluation(
             );
         }
     }
-    let stride = align_up(cursor, 16)?.max(16);
-    let record_bytes = align_up(
+    let stride = crate::align_up(cursor, 16)?.max(16);
+    let record_bytes = crate::align_up(
         VERTEX_DATA_OFFSET
             .checked_add(stride)
             .ok_or(Error::LayoutOverflow)?,
@@ -444,33 +211,6 @@ pub fn instrument_evaluation(
     })
 }
 
-fn acquire_forwarded_input(
-    edit: &mut EditModule,
-    types: &TypeIndex,
-    decorations: &DecorationIndex,
-    constants: &ConstantIndex,
-    entries: &[Word],
-    location: u32,
-) -> Result<Word> {
-    let uint = edit.type_int(32, false);
-    let length =
-        crate::interface::per_vertex_input_length(types, decorations, constants).unwrap_or(32);
-    let length_constant = edit.constant_u32(length);
-    let array = edit.type_array(uint, length_constant);
-    let pointer = edit.type_pointer(StorageClass::Input, array);
-    let variable = edit.add_global_variable(pointer, StorageClass::Input);
-    edit.add_decoration(
-        variable,
-        Decoration::Location,
-        vec![Operand::LiteralBit32(location)],
-    );
-    for entry in entries {
-        edit.append_entry_point_interface(*entry, variable);
-    }
-    Ok(variable)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn emit_evaluation_epilogue(
     edit: &mut EditModule,
     types: &TypeIndex,
@@ -484,7 +224,7 @@ fn emit_evaluation_epilogue(
     config: &EvaluationConfig,
     record_bytes: u32,
 ) -> Result<Vec<Instruction>> {
-    let mut emitter = Emitter { edit };
+    let mut emitter = Emitter::new(edit);
     let mut out = Vec::new();
     let uint = emitter.uint();
     let ulong = emitter.ulong();

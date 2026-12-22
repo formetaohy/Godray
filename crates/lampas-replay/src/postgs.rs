@@ -7,7 +7,7 @@ use lampas_shader::gsout::{CAPACITY_OFFSET, InputPrimitive, RECORD_BASE_OFFSET};
 
 use crate::error::Error;
 use crate::instrument::{Instrumentation, InstrumentedModule};
-use crate::replay::{Boundary, Options, ValidationReport, merge_validation};
+use crate::replay::{ValidationReport, merge_validation};
 
 const STAGE_GEOMETRY: u32 = lampas_shader::ShaderStage::Geometry.vulkan_flag();
 const STAGE_MESH_EXT: u32 = lampas_shader::ShaderStage::Mesh.vulkan_flag();
@@ -168,27 +168,6 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<GeometryPlan, Error
     })
 }
 
-fn options_of(event: u32, depth: u32, frame: u32, validate: bool) -> Options {
-    Options {
-        compare: false,
-        validate,
-        profile: false,
-        profile_counters: false,
-        boundary: Some(Boundary {
-            event,
-            depth,
-            resource: None,
-            probe: None,
-        }),
-        target: None,
-        frame: Some(frame),
-        variant: None,
-        overrides: Default::default(),
-        state: Default::default(),
-        image_compare: None,
-    }
-}
-
 fn primitives_in_run(topology: u32, elements: u32) -> u64 {
     match topology {
         0 => u64::from(elements),
@@ -287,7 +266,7 @@ pub fn extract_geometry(
             size: object.size,
         });
     }
-    let options = || options_of(event, depth, frame, validate);
+    let options = || crate::replay::extraction_options(event, depth, frame, validate);
     let mut contents: BTreeMap<ObjectId, Vec<u8>> = BTreeMap::new();
     let mut validation = None;
     if !ranges.is_empty() {

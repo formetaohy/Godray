@@ -126,7 +126,7 @@ impl Block {
     }
 
     pub fn seal_pages(&self, pages: &[usize]) {
-        for (address, length) in runs(pages, self.size, self.app) {
+        for (address, length) in super::runs(pages, self.size, self.app, page_size()) {
             self.set(address, length, libc::PROT_NONE);
         }
     }
@@ -137,13 +137,13 @@ impl Block {
     }
 
     pub fn open_pages(&self, pages: &[usize]) {
-        for (address, length) in runs(pages, self.size, self.app) {
+        for (address, length) in super::runs(pages, self.size, self.app, page_size()) {
             self.set(address, length, libc::PROT_READ | libc::PROT_WRITE);
         }
     }
 
     pub fn discard_pages(&self, pages: &[usize]) {
-        for (address, length) in runs(pages, self.size, self.app) {
+        for (address, length) in super::runs(pages, self.size, self.app, page_size()) {
             unsafe {
                 libc::madvise(address.cast(), length, libc::MADV_DONTNEED);
             }
@@ -202,7 +202,7 @@ impl LazyBlock {
     pub fn commit_pages(&self, _pages: &[usize]) {}
 
     pub fn release_pages(&self, pages: &[usize]) {
-        for (address, length) in runs(pages, self.size, self.ops) {
+        for (address, length) in super::runs(pages, self.size, self.ops, page_size()) {
             unsafe {
                 libc::madvise(address.cast(), length, libc::MADV_DONTNEED);
             }
@@ -222,27 +222,6 @@ impl Drop for LazyBlock {
 
 unsafe impl Send for LazyBlock {}
 unsafe impl Sync for LazyBlock {}
-
-fn runs(pages: &[usize], size: u64, base: *mut u8) -> Vec<(*mut u8, usize)> {
-    let mut spans = Vec::new();
-    let mut index = 0;
-    while index < pages.len() {
-        let first = pages[index];
-        let mut last = first;
-        while index + 1 < pages.len() && pages[index + 1] == last + 1 {
-            index += 1;
-            last = pages[index];
-        }
-        let start = first as u64 * page_size();
-        let end = ((last as u64 + 1) * page_size()).min(size);
-        spans.push((
-            unsafe { base.add(start as usize) },
-            usize::try_from(end - start).unwrap_or(0),
-        ));
-        index += 1;
-    }
-    spans
-}
 
 fn previous() -> &'static std::sync::Mutex<Option<libc::sigaction>> {
     static PREVIOUS: OnceLock<std::sync::Mutex<Option<libc::sigaction>>> = OnceLock::new();

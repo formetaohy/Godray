@@ -7,9 +7,10 @@ use crate::error::{Error, Result};
 use crate::interface::{ShapeSolver, collect_output_variables};
 use crate::meshout::{OutputLeaf, collect_leaves};
 use crate::rewrite::{
-    ConstantIndex, DecorationIndex, EditModule, Insertions, TypeIndex, TypeNode, apply_insertions,
+    ConstantIndex, DecorationIndex, EditModule, Insertions, TypeIndex, apply_insertions,
     emit_address_spec_constant, inst, prepare_physical_module, resolve_instrument_spec_id,
 };
+use crate::stage::{Emitter, acquire_uint_input, emit_bool_mirror, leaf_type_of, mirror_leaf_type};
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct VertexSlot {
@@ -49,13 +50,6 @@ pub struct InstrumentedVertex {
     pub output: VertexOutput,
 }
 
-fn align_up(value: u32, alignment: u32) -> Result<u32> {
-    value
-        .div_ceil(alignment.max(1))
-        .checked_mul(alignment.max(1))
-        .ok_or(Error::LayoutOverflow)
-}
-
 fn vertex_entries(edit: &EditModule) -> Vec<Word> {
     edit.module
         .entry_points
@@ -80,163 +74,6 @@ fn vertex_entries(edit: &EditModule) -> Vec<Word> {
 
 struct VertexLeafType {
     type_id: Word,
-}
-
-fn leaf_type_id(types: &TypeIndex, root: Word, path: &[u32]) -> Result<Word> {
-    let mut current = root;
-    for index in path {
-        current = match types.node(current) {
-            Some(TypeNode::Struct { members }) => members
-                .get(*index as usize)
-                .copied()
-                .ok_or(Error::UnmirrorableType { type_id: root })?,
-            Some(TypeNode::Array { element, .. }) => *element,
-            Some(TypeNode::Matrix { column, .. }) => *column,
-            _ => return Err(Error::UnmirrorableType { type_id: root }),
-        };
-    }
-    Ok(current)
-}
-
-struct Emitter<'a> {
-    edit: &'a mut EditModule,
-}
-
-impl<'a> Emitter<'a> {
-    fn id(&mut self) -> Word {
-        self.edit.fresh_id()
-    }
-
-    fn c64(&mut self, value: u64) -> Word {
-        self.edit.constant_u64(value)
-    }
-
-    fn ulong(&mut self) -> Word {
-        self.edit.type_int(64, false)
-    }
-
-    fn append(
-        &mut self,
-        out: &mut Vec<Instruction>,
-        opcode: Op,
-        result_type: Word,
-        operands: Vec<Operand>,
-    ) -> Word {
-        let id = self.id();
-        out.push(inst(opcode, Some(result_type), Some(id), operands));
-        id
-    }
-}
-
-fn acquire_builtin_input(
-    emitter: &mut Emitter,
-    decorations: &DecorationIndex,
-    built_in: BuiltIn,
-    entries: &[Word],
-) -> Word {
-    let existing = emitter
-        .edit
-        .module
-        .types_global_values
-        .iter()
-        .filter(|instruction| instruction.class.opcode == Op::Variable)
-        .filter_map(|instruction| instruction.result_id)
-        .find(|variable| decorations.built_in(*variable) == Some(built_in));
-    let variable = match existing {
-        Some(variable) => variable,
-        None => {
-            let uint = emitter.edit.type_int(32, false);
-            let pointer = emitter.edit.type_pointer(StorageClass::Input, uint);
-            let variable = emitter
-                .edit
-                .add_global_variable(pointer, StorageClass::Input);
-            emitter.edit.add_decoration(
-                variable,
-                Decoration::BuiltIn,
-                vec![Operand::BuiltIn(built_in)],
-            );
-            variable
-        }
-    };
-    for entry in entries {
-        emitter.edit.append_entry_point_interface(*entry, variable);
-    }
-    variable
-}
-
-fn mirror_leaf_type(emitter: &mut Emitter, types: &TypeIndex, type_id: Word) -> Result<Word> {
-    match types.node(type_id) {
-        Some(TypeNode::Bool) => Ok(emitter.edit.type_int(32, false)),
-        Some(TypeNode::Vector { component, count }) => {
-            let component_mirror = match types.node(*component) {
-                Some(TypeNode::Bool) => emitter.edit.type_int(32, false),
-                Some(TypeNode::Int { .. }) | Some(TypeNode::Float { .. }) => *component,
-                _ => return Err(Error::UnmirrorableType { type_id }),
-            };
-            Ok(emitter.edit.type_vector(component_mirror, *count))
-        }
-        Some(TypeNode::Int { .. }) | Some(TypeNode::Float { .. }) => Ok(type_id),
-        _ => Err(Error::UnmirrorableType { type_id }),
-    }
-}
-
-fn emit_bool_mirror(
-    emitter: &mut Emitter,
-    out: &mut Vec<Instruction>,
-    types: &TypeIndex,
-    type_id: Word,
-    value: Word,
-) -> Result<Word> {
-    let uint = emitter.edit.type_int(32, false);
-    match types.node(type_id) {
-        Some(TypeNode::Bool) => {
-            let one = emitter.edit.constant_u32(1);
-            let zero = emitter.edit.constant_u32(0);
-            Ok(emitter.append(
-                out,
-                Op::Select,
-                uint,
-                vec![
-                    Operand::IdRef(value),
-                    Operand::IdRef(one),
-                    Operand::IdRef(zero),
-                ],
-            ))
-        }
-        Some(TypeNode::Vector { count, .. }) => {
-            let mut components = Vec::new();
-            let boolean = emitter.edit.type_bool();
-            let one = emitter.edit.constant_u32(1);
-            let zero = emitter.edit.constant_u32(0);
-            for index in 0..*count {
-                let component = emitter.append(
-                    out,
-                    Op::CompositeExtract,
-                    boolean,
-                    vec![Operand::IdRef(value), Operand::LiteralBit32(index)],
-                );
-                let mirrored = emitter.append(
-                    out,
-                    Op::Select,
-                    uint,
-                    vec![
-                        Operand::IdRef(component),
-                        Operand::IdRef(one),
-                        Operand::IdRef(zero),
-                    ],
-                );
-                components.push(mirrored);
-            }
-            let vector = emitter.edit.type_vector(uint, *count);
-            Ok(emitter.append(
-                out,
-                Op::CompositeConstruct,
-                vector,
-                components.iter().map(|id| Operand::IdRef(*id)).collect(),
-            ))
-        }
-        _ => Ok(value),
-    }
 }
 
 pub fn instrument_vertex(
@@ -288,7 +125,7 @@ pub fn instrument_vertex(
             .map(|leaf| leaf.kind.align())
             .max()
             .unwrap_or(1);
-        entry.offset = align_up(cursor, align)?;
+        entry.offset = crate::align_up(cursor, align)?;
         cursor = entry.offset;
         for leaf in &entry.leaf {
             cursor = cursor.max(
@@ -300,7 +137,7 @@ pub fn instrument_vertex(
             );
         }
     }
-    let stride = align_up(cursor, 16)?.max(16);
+    let stride = crate::align_up(cursor, 16)?.max(16);
     prepare_physical_module(&mut edit);
     let resolved_spec = resolve_instrument_spec_id(&edit, spec_id)?;
     let base_addr = emit_address_spec_constant(&mut edit, resolved_spec);
@@ -309,24 +146,15 @@ pub fn instrument_vertex(
         let mut map = HashMap::new();
         for (entry, pointee) in &slot {
             for (leaf_index, leaf) in entry.leaf.iter().enumerate() {
-                let type_id = leaf_type_id(&types, *pointee, &leaf.path)?;
+                let type_id = leaf_type_of(&types, *pointee, &leaf.path)?;
                 map.insert((entry.variable, leaf_index), VertexLeafType { type_id });
             }
         }
         map
     };
-    let vertex_index = acquire_builtin_input(
-        &mut Emitter { edit: &mut edit },
-        &decorations,
-        BuiltIn::VertexIndex,
-        &entries,
-    );
-    let instance_index = acquire_builtin_input(
-        &mut Emitter { edit: &mut edit },
-        &decorations,
-        BuiltIn::InstanceIndex,
-        &entries,
-    );
+    let vertex_index = acquire_uint_input(&mut edit, &decorations, BuiltIn::VertexIndex, &entries);
+    let instance_index =
+        acquire_uint_input(&mut edit, &decorations, BuiltIn::InstanceIndex, &entries);
     let output = VertexOutput {
         stride,
         slot: slots.clone(),
@@ -370,7 +198,6 @@ pub fn instrument_vertex(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_epilogue(
     edit: &mut EditModule,
     types: &TypeIndex,
@@ -382,7 +209,7 @@ fn emit_epilogue(
     slots: &[VertexSlot],
     leaf_types: &HashMap<(Word, usize), VertexLeafType>,
 ) -> Result<Vec<Instruction>> {
-    let mut emitter = Emitter { edit };
+    let mut emitter = Emitter::new(edit);
     let mut out = Vec::new();
     let uint = emitter.edit.type_int(32, false);
     let ulong = emitter.ulong();

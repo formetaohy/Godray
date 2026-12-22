@@ -2,7 +2,7 @@ use std::path::Path;
 
 use lampas_core::ObjectId;
 use lampas_direct3d::file::{self, Capture};
-use lampas_image::{ImageAspect, ImageView, PixelFormat, Ycbcr, encode_exr, encode_png, recombine};
+use lampas_image::{ImageAspect, ImageView, Ycbcr, recombine};
 use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
 
@@ -11,56 +11,8 @@ use crate::content::{AspectChoice, Exported, ExportedSet, Selection};
 use lampas_query::adapter::direct3d::sampling::{TextureSlice, select_slice, texture_slices};
 use lampas_query::statistics::{Statistics, StatisticsData, buffer_statistics};
 
-pub(crate) fn aspect_choice(value: crate::AspectArg) -> AspectChoice {
-    match value {
-        crate::AspectArg::Color => AspectChoice::Aspect(ImageAspect::Color),
-        crate::AspectArg::Depth => AspectChoice::Aspect(ImageAspect::Depth),
-        crate::AspectArg::Stencil => AspectChoice::Aspect(ImageAspect::Stencil),
-        crate::AspectArg::Plane0 => AspectChoice::Aspect(ImageAspect::Plane0),
-        crate::AspectArg::Plane1 => AspectChoice::Aspect(ImageAspect::Plane1),
-        crate::AspectArg::Plane2 => AspectChoice::Aspect(ImageAspect::Plane2),
-        crate::AspectArg::Planes => AspectChoice::Recombined,
-    }
-}
-
 fn d3d_error(message: impl Into<String>) -> Error {
     Error::Direct3D(file::Error::Windows(message.into()))
-}
-
-enum Extension {
-    Raw,
-    Png,
-    Exr,
-    Dds,
-}
-
-impl Extension {
-    fn parse(out: &Path) -> Result<Self, Error> {
-        let extension = out
-            .extension()
-            .and_then(|value| value.to_str())
-            .ok_or_else(|| Error::MissingExtension {
-                path: out.to_path_buf(),
-            })?
-            .to_lowercase();
-        match extension.as_str() {
-            "raw" => Ok(Self::Raw),
-            "png" => Ok(Self::Png),
-            "exr" => Ok(Self::Exr),
-            "dds" => Ok(Self::Dds),
-            _ => Err(Error::UnsupportedExtension {
-                path: out.to_path_buf(),
-                extension,
-            }),
-        }
-    }
-}
-
-pub(crate) struct ImageSummary {
-    pub width: u32,
-    pub height: u32,
-    pub format: PixelFormat,
-    pub aspect: ImageAspect,
 }
 
 pub(crate) fn describe_data(
@@ -68,14 +20,14 @@ pub(crate) fn describe_data(
     resource: ObjectId,
     data: &[u8],
     selection: Selection,
-) -> Result<Option<ImageSummary>, Error> {
+) -> Result<Option<crate::content::ImageSummary>, Error> {
     let entry = capture.resource(resource)?;
     if entry.resource.is_buffer() || selection.aspect == Some(AspectChoice::Recombined) {
         return Ok(None);
     }
     let slices = texture_slices(&entry.resource, data)?;
     let selected = select_slice(&slices, resource.raw(), selection)?;
-    Ok(Some(ImageSummary {
+    Ok(Some(crate::content::ImageSummary {
         width: selected.extent[0],
         height: selected.extent[1],
         format: selected.format,
@@ -92,7 +44,7 @@ pub(crate) fn export_data(
     force: bool,
 ) -> Result<Exported, Error> {
     let entry = capture.resource(resource)?;
-    let extension = Extension::parse(out)?;
+    let extension = crate::content::ExportExtension::parse(out)?;
     if entry.resource.is_buffer() {
         if selection.mip_level != 0
             || selection.array_layer != 0
@@ -105,7 +57,7 @@ pub(crate) fn export_data(
                 resource.raw()
             )));
         }
-        if !matches!(extension, Extension::Raw) {
+        if !matches!(extension, crate::content::ExportExtension::Raw) {
             return Err(Error::UnsupportedExtension {
                 path: out.to_path_buf(),
                 extension: out
@@ -264,7 +216,7 @@ fn export_recombined(
     desc: &md::ResourceDesc,
     slices: &[TextureSlice<'_>],
     selection: Selection,
-    extension: Extension,
+    extension: crate::content::ExportExtension,
     out: &Path,
     force: bool,
 ) -> Result<Exported, Error> {
@@ -323,52 +275,12 @@ fn export_recombined(
         None => plane(ImageAspect::Plane1, "plane 1")?,
     };
     let converted = recombine(&luma, &blue, &red, Ycbcr::default())?;
-    match extension {
-        Extension::Raw => {
-            let bytes = rgba8(&converted);
-            crate::content::write_file(out, &bytes, force)?;
-            Ok(Exported {
-                bytes: bytes.len() as u64,
-                format: "image",
-            })
-        }
-        Extension::Png => {
-            let encoded = encode_png(converted.width, converted.height, &rgba8(&converted))?;
-            crate::content::write_file(out, &encoded, force)?;
-            Ok(Exported {
-                bytes: encoded.len() as u64,
-                format: "png",
-            })
-        }
-        Extension::Exr => {
-            let encoded = encode_exr(converted.width, converted.height, &converted.pixels)?;
-            crate::content::write_file(out, &encoded, force)?;
-            Ok(Exported {
-                bytes: encoded.len() as u64,
-                format: "exr",
-            })
-        }
-        Extension::Dds => crate::content::write_dds_rgba8(
-            converted.width,
-            converted.height,
-            &rgba8(&converted),
-            out,
-            force,
-        ),
-    }
-}
-
-fn rgba8(image: &lampas_image::FloatImage) -> Vec<u8> {
-    image
-        .pixels
-        .iter()
-        .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
-        .collect()
+    crate::content::write_recombined_image(&converted, extension, out, force)
 }
 
 fn write_slice(
     slice: &TextureSlice<'_>,
-    extension: Extension,
+    extension: crate::content::ExportExtension,
     depth_slice: Option<u32>,
     out: &Path,
     force: bool,
@@ -382,53 +294,20 @@ fn write_slice(
         Some(index) => view.plane(index)?,
         None => view,
     };
-    match extension {
-        Extension::Raw => {
-            let bytes = selected.tight_bytes();
-            crate::content::write_file(out, &bytes, force)?;
-            Ok(Exported {
-                bytes: bytes.len() as u64,
-                format: "image",
-            })
-        }
-        Extension::Png => {
-            if depth_slice.is_none() && depth > 1 {
-                return Err(Error::MultiSlice {
-                    id: 0,
-                    slices: depth,
-                    path: out.to_path_buf(),
-                });
-            }
-            let image = selected
-                .to_rgba8()
-                .map_err(|error| d3d_error(format!("Direct3D 12 PNG decode failed: {error}")))?;
-            let encoded = encode_png(image.width, image.height, &image.pixels)?;
-            crate::content::write_file(out, &encoded, force)?;
-            Ok(Exported {
-                bytes: encoded.len() as u64,
-                format: "png",
-            })
-        }
-        Extension::Exr => {
-            if depth_slice.is_none() && depth > 1 {
-                return Err(Error::MultiSlice {
-                    id: 0,
-                    slices: depth,
-                    path: out.to_path_buf(),
-                });
-            }
-            let image = selected
-                .to_rgba32f()
-                .map_err(|error| d3d_error(format!("Direct3D 12 EXR decode failed: {error}")))?;
-            let encoded = encode_exr(image.width, image.height, &image.pixels)?;
-            crate::content::write_file(out, &encoded, force)?;
-            Ok(Exported {
-                bytes: encoded.len() as u64,
-                format: "exr",
-            })
-        }
-        Extension::Dds => crate::content::write_dds_view(&selected, out, force),
+    if depth_slice.is_none()
+        && depth > 1
+        && !matches!(
+            extension,
+            crate::content::ExportExtension::Raw | crate::content::ExportExtension::Dds
+        )
+    {
+        return Err(Error::MultiSlice {
+            id: 0,
+            slices: depth,
+            path: out.to_path_buf(),
+        });
     }
+    crate::content::write_view(&selected, extension, out, force)
 }
 
 pub(crate) fn export_all(

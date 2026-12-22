@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::{HistoryRequest, HistoryTests, HistoryVariantResult, QueryError};
+use crate::{HistoryRequest, HistoryTests, HistoryVariantResult};
 use lampas_core::ObjectId;
 use lampas_direct3d::file::Capture;
 use lampas_image::{ImageAspect, PixelFormat};
@@ -11,123 +11,14 @@ use crate::adapter::Error;
 use crate::adapter::direct3d::sampling::{pixel_readings, sample_pixel};
 use crate::adapter::direct3d::state::D3d12State;
 use crate::adapter::direct3d::stateobject::resolve_generic_program;
-use crate::adapter::history::{self, ProbePlan, ProbeTarget};
+use crate::adapter::history::{
+    self, ProbePlan, ProbeTarget, VULKAN_LOGIC_OP_CLEAR, VULKAN_LOGIC_OP_COPY,
+    VULKAN_LOGIC_OP_NO_OP, blend_channel_writable, blend_effect, logic_op_to_display,
+};
 use crate::adapter::selection::{AspectChoice, Selection};
-
-fn map_history_error(
-    error: QueryError,
-    path: &std::path::Path,
-    resource: ObjectId,
-    aspect: ImageAspect,
-) -> Error {
-    match error {
-        QueryError::MissingResource(_) => Error::MissingResource {
-            path: path.to_path_buf(),
-            resource: resource.raw(),
-        },
-        QueryError::NotImage(_) => Error::Direct3D(lampas_direct3d::file::Error::Windows(format!(
-            "Direct3D 12 resource {} is a buffer and has no pixels",
-            resource.raw()
-        ))),
-        QueryError::UnreadableFormat { image, format } => {
-            Error::Direct3D(lampas_direct3d::file::Error::Windows(format!(
-                "Direct3D 12 resource {} uses format {format}, which pixel history cannot read",
-                image.raw()
-            )))
-        }
-        QueryError::MissingSubresource { image, mip, layer } => Error::MissingSubresource {
-            id: image.raw(),
-            mip,
-            layer,
-        },
-        QueryError::PixelOutside {
-            extent, mip, x, y, ..
-        } => Error::Direct3D(lampas_direct3d::file::Error::Windows(format!(
-            "pixel {x},{y} is outside {}x{} mip {mip}",
-            extent[0], extent[1]
-        ))),
-        QueryError::MissingAspect { image, aspect: _ } => Error::MissingSubresourceAspect {
-            id: image.raw(),
-            mip: 0,
-            layer: 0,
-            aspect: aspect.name(),
-        },
-    }
-}
 
 const D3D12_COMPARE_SHIFT: u32 = 1;
 const D3D12_CULL_SHIFT: u32 = 1;
-const VULKAN_LOGIC_OP_CLEAR: u32 = 0;
-const VULKAN_LOGIC_OP_COPY: u32 = 3;
-const VULKAN_LOGIC_OP_NO_OP: u32 = 5;
-const BLEND_ZERO: u32 = 1;
-const BLEND_ONE: u32 = 2;
-const BLEND_OP_ADD: u32 = 1;
-const BLEND_OP_REV_SUBTRACT: u32 = 3;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BlendEffect {
-    SourceIdentity,
-    Composite,
-    KeepsDestination,
-}
-
-fn blend_effect(op: u32, source: u32, destination: u32) -> BlendEffect {
-    if op == BLEND_OP_ADD {
-        if source == BLEND_ZERO && destination == BLEND_ONE {
-            BlendEffect::KeepsDestination
-        } else if source == BLEND_ONE && destination == BLEND_ZERO {
-            BlendEffect::SourceIdentity
-        } else {
-            BlendEffect::Composite
-        }
-    } else if op == BLEND_OP_REV_SUBTRACT && source == BLEND_ZERO && destination == BLEND_ONE {
-        BlendEffect::KeepsDestination
-    } else {
-        BlendEffect::Composite
-    }
-}
-
-fn blend_channel_writable(color: BlendEffect, alpha: BlendEffect, write_mask: u32) -> u8 {
-    let mut channels = 0u8;
-    match color {
-        BlendEffect::SourceIdentity | BlendEffect::Composite => {
-            channels |= (write_mask & 0x7) as u8;
-        }
-        BlendEffect::KeepsDestination => {}
-    }
-    match alpha {
-        BlendEffect::SourceIdentity | BlendEffect::Composite => {
-            if write_mask & 0x8 != 0 {
-                channels |= 0x8;
-            }
-        }
-        BlendEffect::KeepsDestination => {}
-    }
-    channels
-}
-
-fn logic_op_to_display(raw: u32) -> u32 {
-    match raw {
-        0 => 0,
-        1 => 15,
-        2 => 3,
-        3 => 12,
-        4 => 5,
-        5 => 10,
-        6 => 1,
-        7 => 14,
-        8 => 7,
-        9 => 8,
-        10 => 6,
-        11 => 9,
-        12 => 2,
-        13 => 4,
-        14 => 11,
-        15 => 13,
-        _ => 5,
-    }
-}
 
 fn active_target(desc: &md::BlendDesc, slot: Option<u32>) -> Option<md::RenderTargetBlend> {
     let index = if desc.independent_blend_enable {
@@ -546,7 +437,6 @@ pub fn history_json(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn history_text_dynamic(
     capture: &Capture,
     frame: u32,
@@ -575,7 +465,6 @@ pub fn history_text_dynamic(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn history_json_dynamic(
     capture: &Capture,
     frame: u32,
@@ -604,7 +493,6 @@ pub fn history_json_dynamic(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn history_output(
     capture: &Capture,
     frame: u32,
@@ -645,8 +533,16 @@ fn history_output(
         array_layer: layer,
         aspect,
     };
-    let mut history = crate::history(&query, request, None, None)
-        .map_err(|error| map_history_error(error, &capture.path, resource, aspect))?;
+    let mut history = crate::history(&query, request, None, None).map_err(|error| {
+        history::map_query_error(
+            error,
+            &capture.path,
+            resource,
+            aspect,
+            "Direct3D 12",
+            |message| Error::Direct3D(lampas_direct3d::file::Error::Windows(message)),
+        )
+    })?;
     let selection = Selection {
         mip_level: mip,
         array_layer: layer,

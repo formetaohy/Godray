@@ -1,7 +1,10 @@
 use crate::spirv;
-use crate::support::{Window, pump_messages, running};
+use crate::support::{pump_messages, running};
+use crate::vk_support::{
+    Win32Context, choose_surface_extent, choose_surface_format, create_color_render_pass,
+    create_device, create_swapchain_framebuffers, create_swapchain_image_views, win32_context,
+};
 use std::ffi::{CStr, CString, c_void};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 use ash::vk;
 const COMPUTE_OCCUPANCY_FEATURES_NV: i32 = 1_000_645_001;
@@ -244,28 +247,13 @@ fn read_shader() -> Result<Vec<u32>, String> {
 
 fn run() -> Result<(), String> {
     let shader = read_shader()?;
-    let window = Window::create()?;
-    let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;
-    let application = vk::ApplicationInfo::default()
-        .application_name(c"lampas-vk-presentation-probe")
-        .application_version(1)
-        .api_version(vk::API_VERSION_1_2);
-    let instance_extensions = [
-        ash::khr::surface::NAME.as_ptr(),
-        ash::khr::win32_surface::NAME.as_ptr(),
-    ];
-    let instance_create = vk::InstanceCreateInfo::default()
-        .application_info(&application)
-        .enabled_extension_names(&instance_extensions);
-    let instance = unsafe { entry.create_instance(&instance_create, None) }
-        .map_err(|error| format!("vkCreateInstance: {error}"))?;
-    let surface_instance = ash::khr::surface::Instance::new(&entry, &instance);
-    let win32 = ash::khr::win32_surface::Instance::new(&entry, &instance);
-    let surface_create = vk::Win32SurfaceCreateInfoKHR::default()
-        .hinstance(unsafe { GetModuleHandleW(std::ptr::null()) } as _)
-        .hwnd(window.handle as _);
-    let surface = unsafe { win32.create_win32_surface(&surface_create, None) }
-        .map_err(|error| format!("vkCreateWin32SurfaceKHR: {error}"))?;
+    let Win32Context {
+        window: _window,
+        entry: _entry,
+        instance,
+        surface_instance,
+        surface,
+    } = win32_context(c"lampas-vk-presentation-probe", vk::API_VERSION_1_2)?;
     let found = find_physical(&instance, &surface_instance, surface)?;
     let mut device_extensions = Vec::new();
     device_extensions.push(ash::khr::swapchain::NAME.to_owned());
@@ -277,10 +265,6 @@ fn run() -> Result<(), String> {
     if found.present_id {
         device_extensions.push(CString::new("VK_KHR_present_id").unwrap());
     }
-    let priorities = [1.0f32];
-    let queue_create = [vk::DeviceQueueCreateInfo::default()
-        .queue_family_index(found.queue_family)
-        .queue_priorities(&priorities)];
     let mut occupancy = ComputeOccupancyFeatures {
         s_type: COMPUTE_OCCUPANCY_FEATURES_NV,
         p_next: std::ptr::null_mut(),
@@ -313,13 +297,11 @@ fn run() -> Result<(), String> {
         p_next: (&mut occupancy as *mut ComputeOccupancyFeatures).cast(),
         ..Default::default()
     };
-    let mut device_create = vk::DeviceCreateInfo::default()
-        .queue_create_infos(&queue_create)
-        .enabled_extension_names(&extension_pointers);
+    let mut device_create =
+        vk::DeviceCreateInfo::default().enabled_extension_names(&extension_pointers);
     device_create.p_next = (&mut features2 as *mut vk::PhysicalDeviceFeatures2<'_>).cast();
-    let device = unsafe { instance.create_device(found.physical, &device_create, None) }
-        .map_err(|error| format!("vkCreateDevice: {error}"))?;
-    let queue = unsafe { device.get_device_queue(found.queue_family, 0) };
+    let (device, queue) =
+        create_device(&instance, found.physical, found.queue_family, device_create)?;
     let swapchain_device = ash::khr::swapchain::Device::new(&instance, &device);
     let set_latency_sleep_mode: SetLatencySleepModeFn =
         load(&instance, device.handle(), c"vkSetLatencySleepModeNV")?;
@@ -334,33 +316,9 @@ fn run() -> Result<(), String> {
         device.handle(),
         c"vkCmdSetComputeOccupancyPriorityNV",
     )?;
-    let formats =
-        unsafe { surface_instance.get_physical_device_surface_formats(found.physical, surface) }
-            .map_err(|error| format!("surface formats: {error}"))?;
-    let format = formats.first().copied().unwrap_or(vk::SurfaceFormatKHR {
-        format: vk::Format::B8G8R8A8_UNORM,
-        color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
-    });
-    let surface_capabilities = unsafe {
-        surface_instance.get_physical_device_surface_capabilities(found.physical, surface)
-    }
-    .map_err(|error| format!("surface capabilities: {error}"))?;
-    let swapchain_extent = if surface_capabilities.current_extent.width != u32::MAX
-        && surface_capabilities.current_extent.height != u32::MAX
-    {
-        surface_capabilities.current_extent
-    } else {
-        vk::Extent2D {
-            width: 64u32.clamp(
-                surface_capabilities.min_image_extent.width,
-                surface_capabilities.max_image_extent.width,
-            ),
-            height: 64u32.clamp(
-                surface_capabilities.min_image_extent.height,
-                surface_capabilities.max_image_extent.height,
-            ),
-        }
-    };
+    let format = choose_surface_format(&surface_instance, found.physical, surface)?;
+    let swapchain_extent =
+        choose_surface_extent(&surface_instance, found.physical, surface, 64, 64)?;
     let mut latency_create = SwapchainLatencyCreateInfo {
         s_type: SWAPCHAIN_LATENCY_CREATE_INFO_NV,
         p_next: std::ptr::null(),
@@ -384,64 +342,10 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("vkCreateSwapchainKHR: {error}"))?;
     let swapchain_images = unsafe { swapchain_device.get_swapchain_images(swapchain) }
         .map_err(|error| format!("swapchain images: {error}"))?;
-    let mut views = Vec::new();
-    for image in &swapchain_images {
-        let view_create = vk::ImageViewCreateInfo::default()
-            .image(*image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(format.format)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            });
-        views.push(
-            unsafe { device.create_image_view(&view_create, None) }
-                .map_err(|error| format!("image view: {error}"))?,
-        );
-    }
-    let attachment = vk::AttachmentDescription::default()
-        .format(format.format)
-        .samples(vk::SampleCountFlags::TYPE_1)
-        .load_op(vk::AttachmentLoadOp::CLEAR)
-        .store_op(vk::AttachmentStoreOp::STORE)
-        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-        .initial_layout(vk::ImageLayout::UNDEFINED)
-        .final_layout(vk::ImageLayout::PRESENT_SRC_KHR);
-    let color_reference = vk::AttachmentReference::default()
-        .attachment(0)
-        .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-    let subpass = vk::SubpassDescription::default()
-        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-        .color_attachments(std::slice::from_ref(&color_reference));
-    let dependency = vk::SubpassDependency::default()
-        .src_subpass(vk::SUBPASS_EXTERNAL)
-        .dst_subpass(0)
-        .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-        .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
-    let render_pass_create = vk::RenderPassCreateInfo::default()
-        .attachments(std::slice::from_ref(&attachment))
-        .subpasses(std::slice::from_ref(&subpass))
-        .dependencies(std::slice::from_ref(&dependency));
-    let render_pass = unsafe { device.create_render_pass(&render_pass_create, None) }
-        .map_err(|error| format!("render pass: {error}"))?;
-    let mut framebuffers = Vec::new();
-    for view in &views {
-        let framebuffer_create = vk::FramebufferCreateInfo::default()
-            .render_pass(render_pass)
-            .attachments(std::slice::from_ref(view))
-            .width(swapchain_extent.width)
-            .height(swapchain_extent.height)
-            .layers(1);
-        framebuffers.push(
-            unsafe { device.create_framebuffer(&framebuffer_create, None) }
-                .map_err(|error| format!("framebuffer: {error}"))?,
-        );
-    }
+    let views = create_swapchain_image_views(&device, &swapchain_images, format.format)?;
+    let render_pass = create_color_render_pass(&device, format.format)?;
+    let framebuffers =
+        create_swapchain_framebuffers(&device, render_pass, &views, swapchain_extent)?;
     let shader_module = unsafe {
         let create = vk::ShaderModuleCreateInfo::default().code(&shader);
         device

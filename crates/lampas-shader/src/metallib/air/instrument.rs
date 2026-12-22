@@ -9,16 +9,13 @@ use crate::trace::{
 };
 
 use super::build::{BodyEditor, Code};
+use super::emit::{
+    ATOMIC_ADD, MAX_BUFFER_INDEX, constant_id, ensure_i32_constants, i32_id, i64_id, metal,
+    resolve_inserted, validate_stage,
+};
 use super::interface::{self, Access, EntryPoint};
 use super::ir::*;
-
-const MAX_BUFFER_INDEX: u32 = 30;
-const ATOMIC_ADD: &str = "air.atomic.global.add.u.i32";
-const NEW_RESULT: u32 = 0x8000_0000;
-
-fn metal(message: impl Into<String>) -> Error {
-    Error::MetallibUnsupported(message.into())
-}
+use super::pointer_address_space;
 
 struct Types {
     i1: u32,
@@ -52,57 +49,9 @@ fn prepare_types(module: &mut Module) -> Types {
     }
 }
 
-fn ensure_i32_constants(module: &mut Module, values: &[i64]) -> Result<()> {
-    let ty = module.ensure_type(Type::Integer(32));
-    let mut missing = Vec::new();
-    for value in values {
-        let constant = Constant::Integer {
-            value: *value,
-            width: 32,
-        };
-        if !module
-            .constants
-            .iter()
-            .any(|entry| entry.ty == ty && entry.constant == constant)
-            && !missing
-                .iter()
-                .any(|entry: &ConstantEntry| entry.ty == ty && entry.constant == constant)
-        {
-            missing.push(ConstantEntry { ty, constant });
-        }
-    }
-    if !missing.is_empty() {
-        module.append_constants(missing)?;
-    }
-    Ok(())
-}
-
 fn ensure_constant(module: &mut Module, ty: u32, constant: Constant) -> Result<()> {
     module.add_module_constant(ty, constant)?;
     Ok(())
-}
-
-fn constant_id(module: &Module, ty: u32, constant: &Constant) -> Result<u32> {
-    module
-        .constants
-        .iter()
-        .position(|entry| entry.ty == ty && &entry.constant == constant)
-        .map(|index| (module.globals.len() + index) as u32)
-        .ok_or_else(|| metal("instrumentation constant is missing"))
-}
-
-fn i32_id(module: &Module, value: i64) -> Result<u32> {
-    let ty = module
-        .type_index(&Type::Integer(32))
-        .ok_or_else(|| metal("i32 type is missing"))?;
-    constant_id(module, ty, &Constant::Integer { value, width: 32 })
-}
-
-fn i64_id(module: &Module, value: i64) -> Result<u32> {
-    let ty = module
-        .type_index(&Type::Integer(64))
-        .ok_or_else(|| metal("i64 type is missing"))?;
-    constant_id(module, ty, &Constant::Integer { value, width: 64 })
 }
 
 fn float_id(module: &Module, value: f32) -> Result<u32> {
@@ -205,25 +154,6 @@ fn append_argument_metadata(
     Ok(())
 }
 
-fn validate_stage(stage: TraceStage, label: &str) -> Result<()> {
-    if matches!(
-        stage,
-        TraceStage::Vertex
-            | TraceStage::Fragment
-            | TraceStage::Compute
-            | TraceStage::Object
-            | TraceStage::Mesh
-            | TraceStage::Tile
-    ) {
-        Ok(())
-    } else {
-        Err(metal(format!(
-            "Metal shader {label} does not support {} shaders",
-            stage.name()
-        )))
-    }
-}
-
 fn expect_scope(stage: TraceStage, scope: TraceScope) -> Result<()> {
     let valid = match scope {
         TraceScope::Invocation(invocation) => matches!(
@@ -322,15 +252,6 @@ fn constant_integer(module: &Module, body: &FunctionBody, id: u32) -> Option<i64
         return Some(*value);
     }
     None
-}
-
-fn pointer_address_space(module: &Module, body: &FunctionBody, id: u32) -> Option<u32> {
-    let ty = module.value_type(Some(body), id)?;
-    match module.types.get(ty as usize)? {
-        Type::Pointer { address_space } => Some(*address_space),
-        Type::TypedPointer { address_space, .. } => Some(*address_space),
-        _ => None,
-    }
 }
 
 fn air_barrier_signature(
@@ -462,14 +383,6 @@ fn traceable_type(module: &Module, ty: u32) -> Option<(ScalarKind, u32, u32)> {
         }
         _ => None,
     }
-}
-
-fn resolve_inserted(results: &[u32], marker: u32) -> Result<u32> {
-    let ordinal = (marker & !NEW_RESULT) as usize;
-    results
-        .get(ordinal)
-        .copied()
-        .ok_or_else(|| metal("instrumentation value marker is out of range"))
 }
 
 fn declare_atomic_add(module: &mut Module, types: &Types) -> Result<(u32, u32)> {

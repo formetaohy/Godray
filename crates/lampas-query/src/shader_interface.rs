@@ -207,6 +207,20 @@ pub fn interface_findings(event: u32, stages: &[GeometryStageView]) -> Vec<Inter
     findings
 }
 
+pub fn query_interfaces(
+    query: &crate::Frame,
+    stages: impl Fn(u32) -> Vec<crate::view::GeometryStageView>,
+) -> Vec<InterfaceFinding> {
+    dedupe_interface_findings(
+        query
+            .events
+            .iter()
+            .filter(|event| event.kind == crate::EventKind::Draw)
+            .flat_map(|event| interface_findings(event.id, &stages(event.id)))
+            .collect(),
+    )
+}
+
 pub fn dedupe_interface_findings(findings: Vec<InterfaceFinding>) -> Vec<InterfaceFinding> {
     let mut seen = BTreeSet::new();
     let mut result = Vec::new();

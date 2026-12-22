@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use lampas_core::ObjectId;
 use lampas_metal::file::Capture;
-use lampas_shader::access::BindingAccess;
 use lampas_shader::access_trace::{DynamicAccess, StageAccess};
 use lampas_shader::reflect::ShaderStage;
 
@@ -54,32 +53,6 @@ fn stage_index(stage: ShaderStage) -> usize {
     }
 }
 
-fn role_access(role: BindingAccess) -> Option<Access> {
-    match (role.read, role.write) {
-        (true, true) => Some(Access::ReadWrite),
-        (true, false) => Some(Access::Read),
-        (false, true) => Some(Access::Write),
-        (false, false) => None,
-    }
-}
-
-fn combine_access(existing: Access, incoming: Access) -> Access {
-    let read = matches!(existing, Access::Read | Access::ReadWrite)
-        || matches!(incoming, Access::Read | Access::ReadWrite);
-    let write = matches!(existing, Access::Write | Access::ReadWrite)
-        || matches!(incoming, Access::Write | Access::ReadWrite);
-    match (read, write) {
-        (true, true) => Access::ReadWrite,
-        (true, false) => Access::Read,
-        (false, true) => Access::Write,
-        (false, false) => Access::State,
-    }
-}
-
-fn merge_access(existing: Option<Access>, incoming: Access) -> Access {
-    existing.map_or(incoming, |existing| combine_access(existing, incoming))
-}
-
 pub(crate) struct EventDynamicAccess {
     pub stages: Vec<ShaderStage>,
     pub resources: BTreeMap<ObjectId, ResourceDynamicAccess>,
@@ -109,7 +82,8 @@ pub(crate) fn map_event_access(
         stages.push(stage_kind);
         let index = stage_index(stage_kind);
         for entry in &stage_access.bindings {
-            let Some(access) = role_access(entry.access) else {
+            let Some(access) = Access::from_read_write(entry.access.read, entry.access.write)
+            else {
                 continue;
             };
             let Some(slot) = entry.binding.binding.checked_add(entry.element) else {
@@ -135,7 +109,7 @@ pub(crate) fn map_event_access(
                     elements: Vec::new(),
                     ranges: Vec::new(),
                 });
-            record.access = merge_access(Some(record.access), access);
+            record.access = record.access.merge(access);
             let element = ElementAccess {
                 stage: stage_kind.name(),
                 set: entry.binding.space,

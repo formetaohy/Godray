@@ -21,6 +21,7 @@ mod database;
 mod video;
 use crate::windows::agility::{self, BuiltSessionDesc1};
 use crate::windows::barrier as barrier_state;
+use crate::windows::com::validate_access_stage;
 use crate::windows::multisample::{
     self, ExtractSrvSet, MsaaPlan, Multisampler, layout_sync_access,
 };
@@ -11635,33 +11636,6 @@ fn merge_stage_access(
     target
         .addresses
         .sort_by_key(|entry| (entry.address, entry.size));
-}
-
-fn validate_access_stage(
-    stage: &mut lampas_shader::access_trace::StageAccess,
-    static_access: Option<&lampas_shader::access::AccessSet>,
-) {
-    if stage.unresolved {
-        return;
-    }
-    let Some(access) = static_access.filter(|access| access.complete) else {
-        stage.unresolved = true;
-        return;
-    };
-    for entry in &stage.bindings {
-        let Some(register) = entry.binding.binding.checked_add(entry.element) else {
-            stage.unresolved = true;
-            return;
-        };
-        let Some(role) = access.access(entry.binding.class, entry.binding.space, register) else {
-            stage.unresolved = true;
-            return;
-        };
-        if (entry.access.read && !role.read) || (entry.access.write && !role.write) {
-            stage.unresolved = true;
-            return;
-        }
-    }
 }
 
 pub fn dynamic_access(

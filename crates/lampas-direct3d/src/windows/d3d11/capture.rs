@@ -1,3 +1,6 @@
+use crate::windows::com::{
+    raw_add_ref, raw_query_interface, raw_query_interface_object, raw_release,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, c_void};
 use std::mem::ManuallyDrop;
@@ -107,43 +110,6 @@ pub(crate) fn unwrap_pointer(pointer: *mut c_void) -> Option<*mut c_void> {
 
 fn unwrap_object_pointer(pointer: *mut c_void) -> *mut c_void {
     unwrap_pointer(pointer).unwrap_or(pointer)
-}
-
-unsafe fn raw_add_ref(inner: *mut c_void) -> u32 {
-    let original = unsafe { *(inner as *const *const usize) };
-    let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
-        unsafe { std::mem::transmute(*original.add(1)) };
-    unsafe { add_ref(inner) }
-}
-
-unsafe fn raw_release(inner: *mut c_void) -> u32 {
-    let original = unsafe { *(inner as *const *const usize) };
-    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
-        unsafe { std::mem::transmute(*original.add(2)) };
-    unsafe { release(inner) }
-}
-
-unsafe fn raw_query_interface(inner: *mut c_void, iid: &GUID) -> bool {
-    let output = unsafe { raw_query_interface_object(inner, iid) };
-    if let Some(output) = output {
-        unsafe { raw_release(output) };
-        true
-    } else {
-        false
-    }
-}
-
-unsafe fn raw_query_interface_object(inner: *mut c_void, iid: &GUID) -> Option<*mut c_void> {
-    let original = unsafe { *(inner as *const *const usize) };
-    let query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT =
-        unsafe { std::mem::transmute(*original) };
-    let mut output: *mut c_void = std::ptr::null_mut();
-    let result = unsafe { query(inner, iid, &mut output) };
-    if result.0 < 0 || output.is_null() {
-        None
-    } else {
-        Some(output)
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -423,14 +389,6 @@ fn resolve_resource_ids(guard: &State, ids: &[ObjectId]) -> Vec<u32> {
         }
     }
     resources
-}
-
-fn bump_content_generation(guard: &mut State, resource: u32) {
-    if resource == 0 {
-        return;
-    }
-    let entry = guard.content_generations.entry(resource).or_insert(0);
-    *entry = entry.saturating_add(1);
 }
 
 fn push_content_reuse(
@@ -6557,7 +6515,7 @@ fn refresh_mapped_shadows(guard: &mut State) -> Result<(), String> {
         }
     }
     for resource in changed {
-        bump_content_generation(guard, resource);
+        crate::windows::com::bump_content_generation(&mut guard.content_generations, resource);
     }
     Ok(())
 }
@@ -6578,7 +6536,7 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
         &guard.view_resources,
     ));
     for &id in &writes {
-        bump_content_generation(guard, id);
+        crate::windows::com::bump_content_generation(&mut guard.content_generations, id);
     }
     drain_diagnostics(guard, Some(frame), None);
     let device =
@@ -11010,7 +10968,10 @@ unsafe extern "system" fn context_unmap(
         None => None,
     };
     if data.is_some() {
-        bump_content_generation(&mut guard, mapped.resource);
+        crate::windows::com::bump_content_generation(
+            &mut guard.content_generations,
+            mapped.resource,
+        );
     }
     unsafe { (vtable.Unmap)(wrapper.inner, inner, subresource) };
     drop(guard);
@@ -12966,7 +12927,7 @@ unsafe extern "system" fn device_write_to_subresource(
     {
         let mut guard = state();
         if !guard.finished {
-            bump_content_generation(&mut guard, id);
+            crate::windows::com::bump_content_generation(&mut guard.content_generations, id);
         }
     }
     append_active_command(md::Command::WriteSubresource {

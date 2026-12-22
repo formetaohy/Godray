@@ -20,7 +20,7 @@ pub use acceleration::{
     AccelerationInstanceView, AccelerationKeyView, AccelerationMotionView, AccelerationOmmView,
     AccelerationSliceView, AccelerationStrideView, AccelerationStructureView, AccelerationView,
 };
-pub use calls::{CallView, CallsView};
+pub use calls::{CallView, CallsView, text as calls_text};
 pub use database::{
     DatabaseApplicationView, DatabaseCaptureView, DatabaseGroupView, DatabaseOperationView,
     DatabasePipelineView, DatabaseStateObjectView, DatabaseView, DatabasesView,
@@ -152,6 +152,34 @@ pub fn is_dispatch(kind: EventKind) -> bool {
             | EventKind::DispatchRays
             | EventKind::DispatchGraph
     )
+}
+
+pub fn events_text(
+    frame: &Frame,
+    filter: &crate::EventFilter,
+    only_draws: bool,
+    limit: Option<usize>,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let mut written = 0usize;
+    for event in &frame.events {
+        if only_draws && !is_draw(event.kind) {
+            continue;
+        }
+        if !filter.matches(event) {
+            continue;
+        }
+        if limit.is_some_and(|limit| written >= limit) {
+            break;
+        }
+        written += 1;
+        let _ = writeln!(out, "event {} {}", event.id, event.label);
+    }
+    if limit.is_none_or(|limit| written < limit) {
+        out.push_str(&format!("events {written}\n"));
+    }
+    out
 }
 
 pub fn events_view(

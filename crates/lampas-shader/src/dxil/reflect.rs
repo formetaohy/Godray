@@ -41,7 +41,7 @@ fn program_kind(code: &[u8]) -> Option<u32> {
     (kind < 16).then_some(kind)
 }
 
-fn stage_for_kind(kind: u32) -> Option<ShaderStage> {
+pub fn stage_for_kind(kind: u32) -> Option<ShaderStage> {
     Some(match kind {
         0 => ShaderStage::Fragment,
         1 => ShaderStage::Vertex,

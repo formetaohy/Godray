@@ -594,7 +594,6 @@ impl Plan {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_image_layer(
     plan: &mut Plan,
     chunk: &mut Chunk,

@@ -59,7 +59,9 @@ pub use pass_graph::{
     pass_graph_dot, pass_graph_text, unused_targets, unused_text,
 };
 pub use pipeline::{PipelineIssue, dedupe_pipeline_issues};
-pub use shader_interface::{InterfaceFinding, dedupe_interface_findings, interface_findings};
+pub use shader_interface::{
+    InterfaceFinding, dedupe_interface_findings, interface_findings, query_interfaces,
+};
 pub use state_diff::{
     StateDiffCategory, StateDiffCounts, StateDiffOptions, StateDiffReport, StateDifference,
     state_diff, state_diff_text, state_diff_with,

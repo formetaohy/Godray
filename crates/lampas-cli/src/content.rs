@@ -23,6 +23,13 @@ pub struct ExportedSet {
     pub bytes: u64,
 }
 
+pub(crate) struct ImageSummary {
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub aspect: ImageAspect,
+}
+
 pub(crate) fn written_path(path: &Path, bytes: u64, format: &str) -> String {
     format!(
         "wrote {} {} {format}\n",
@@ -39,16 +46,19 @@ pub(crate) fn written_directory(path: &Path, files: usize, bytes: u64) -> String
     )
 }
 
-pub(crate) fn aspect_choice(value: crate::AspectArg) -> AspectChoice {
-    match value {
-        crate::AspectArg::Color => AspectChoice::Aspect(ImageAspect::Color),
-        crate::AspectArg::Depth => AspectChoice::Aspect(ImageAspect::Depth),
-        crate::AspectArg::Stencil => AspectChoice::Aspect(ImageAspect::Stencil),
-        crate::AspectArg::Plane0 => AspectChoice::Aspect(ImageAspect::Plane0),
-        crate::AspectArg::Plane1 => AspectChoice::Aspect(ImageAspect::Plane1),
-        crate::AspectArg::Plane2 => AspectChoice::Aspect(ImageAspect::Plane2),
-        crate::AspectArg::Planes => AspectChoice::Recombined,
-    }
+pub(crate) fn image_line(
+    resource: ObjectId,
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    aspect: ImageAspect,
+) -> String {
+    format!(
+        "image {} {width}x{height} {} {}\n",
+        resource.raw(),
+        format.name(),
+        aspect.name()
+    )
 }
 
 pub fn target(
@@ -384,7 +394,7 @@ pub fn write_image(
     })?;
     let extent = [width, height, depth];
     let view = ImageView::new(format, aspect, extent, layout.row_bytes(extent), data)?;
-    write_view(&view, Extension::parse(out)?, out, force)
+    write_view(&view, ExportExtension::parse(out)?, out, force)
 }
 
 pub fn write_dds_view(view: &ImageView<'_>, out: &Path, force: bool) -> Result<Exported, Error> {
@@ -421,7 +431,7 @@ fn write_content(
     out: &Path,
     force: bool,
 ) -> Result<Exported, Error> {
-    let extension = Extension::parse(out)?;
+    let extension = ExportExtension::parse(out)?;
     match content {
         Content::Buffer { data, .. } => {
             if selection.depth_slice.is_some() {
@@ -464,7 +474,7 @@ fn write_content(
             let subresource = Subresource::select(content, *image, *format, *extent, selection)?;
             match Placement::new(subresource.depth(), selection.depth_slice, extension)? {
                 Placement::Volume => match extension {
-                    Extension::Dds => write_view(&subresource.view()?, extension, out, force),
+                    ExportExtension::Dds => write_view(&subresource.view()?, extension, out, force),
                     _ => write_raw(out, &subresource.layer.data, force),
                 },
                 Placement::Plane => write_view(&subresource.view()?, extension, out, force),
@@ -494,7 +504,7 @@ fn write_recombined(
     format: PixelFormat,
     extent: [u32; 3],
     selection: Selection,
-    extension: Extension,
+    extension: ExportExtension,
     out: &Path,
     force: bool,
 ) -> Result<Exported, Error> {
@@ -547,32 +557,7 @@ fn write_recombined(
         Err(_) => blue,
     };
     let converted = lampas_image::recombine(&luma, &blue, &red, ycbcr_of(capture, image, format))?;
-    match extension {
-        Extension::Raw => write_raw(out, &to_rgba8(&converted), force),
-        Extension::Png => {
-            let encoded = encode_png(converted.width, converted.height, &to_rgba8(&converted))?;
-            write_file(out, &encoded, force)?;
-            Ok(Exported {
-                bytes: encoded.len() as u64,
-                format: "png",
-            })
-        }
-        Extension::Exr => {
-            let encoded = encode_exr(converted.width, converted.height, &converted.pixels)?;
-            write_file(out, &encoded, force)?;
-            Ok(Exported {
-                bytes: encoded.len() as u64,
-                format: "exr",
-            })
-        }
-        Extension::Dds => write_dds_rgba8(
-            converted.width,
-            converted.height,
-            &to_rgba8(&converted),
-            out,
-            force,
-        ),
-    }
+    write_recombined_image(&converted, extension, out, force)
 }
 
 fn plane_view<'a>(
@@ -642,13 +627,13 @@ fn to_rgba8(image: &lampas_image::FloatImage) -> Vec<u8> {
 }
 
 pub fn require_raw_extension(out: &Path) -> Result<(), Error> {
-    let extension = Extension::parse(out)?;
+    let extension = ExportExtension::parse(out)?;
     require_raw(out, extension)
 }
 
-fn require_raw(out: &Path, extension: Extension) -> Result<(), Error> {
+fn require_raw(out: &Path, extension: ExportExtension) -> Result<(), Error> {
     match extension {
-        Extension::Raw => Ok(()),
+        ExportExtension::Raw => Ok(()),
         extension => Err(Error::UnsupportedExtension {
             path: out.to_path_buf(),
             extension: extension.name().to_owned(),
@@ -656,15 +641,45 @@ fn require_raw(out: &Path, extension: Extension) -> Result<(), Error> {
     }
 }
 
-fn write_view(
-    view: &ImageView<'_>,
-    extension: Extension,
+pub(crate) fn write_recombined_image(
+    image: &lampas_image::FloatImage,
+    extension: ExportExtension,
     out: &Path,
     force: bool,
 ) -> Result<Exported, Error> {
     match extension {
-        Extension::Raw => write_raw(out, &view.tight_bytes(), force),
-        Extension::Png => {
+        ExportExtension::Raw => write_raw(out, &to_rgba8(image), force),
+        ExportExtension::Png => {
+            let encoded = encode_png(image.width, image.height, &to_rgba8(image))?;
+            write_file(out, &encoded, force)?;
+            Ok(Exported {
+                bytes: encoded.len() as u64,
+                format: "png",
+            })
+        }
+        ExportExtension::Exr => {
+            let encoded = encode_exr(image.width, image.height, &image.pixels)?;
+            write_file(out, &encoded, force)?;
+            Ok(Exported {
+                bytes: encoded.len() as u64,
+                format: "exr",
+            })
+        }
+        ExportExtension::Dds => {
+            write_dds_rgba8(image.width, image.height, &to_rgba8(image), out, force)
+        }
+    }
+}
+
+pub(crate) fn write_view(
+    view: &ImageView<'_>,
+    extension: ExportExtension,
+    out: &Path,
+    force: bool,
+) -> Result<Exported, Error> {
+    match extension {
+        ExportExtension::Raw => write_raw(out, &view.tight_bytes(), force),
+        ExportExtension::Png => {
             let image = view.to_rgba8()?;
             let encoded = encode_png(image.width, image.height, &image.pixels)?;
             write_file(out, &encoded, force)?;
@@ -673,7 +688,7 @@ fn write_view(
                 format: "png",
             })
         }
-        Extension::Exr => {
+        ExportExtension::Exr => {
             let image = view.to_rgba32f()?;
             let encoded = encode_exr(image.width, image.height, &image.pixels)?;
             write_file(out, &encoded, force)?;
@@ -682,7 +697,7 @@ fn write_view(
                 format: "exr",
             })
         }
-        Extension::Dds => write_dds_view(view, out, force),
+        ExportExtension::Dds => write_dds_view(view, out, force),
     }
 }
 
@@ -716,15 +731,15 @@ pub(crate) fn write_file(out: &Path, data: &[u8], force: bool) -> Result<(), Err
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Extension {
+pub(crate) enum ExportExtension {
     Raw,
     Png,
     Exr,
     Dds,
 }
 
-impl Extension {
-    fn parse(out: &Path) -> Result<Self, Error> {
+impl ExportExtension {
+    pub(crate) fn parse(out: &Path) -> Result<Self, Error> {
         let extension = out
             .extension()
             .and_then(|value| value.to_str())
@@ -744,7 +759,7 @@ impl Extension {
         }
     }
 
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Raw => "raw",
             Self::Png => "png",
@@ -763,12 +778,18 @@ enum Placement {
 }
 
 impl Placement {
-    fn new(depth: u32, depth_slice: Option<u32>, extension: Extension) -> Result<Self, Error> {
+    fn new(
+        depth: u32,
+        depth_slice: Option<u32>,
+        extension: ExportExtension,
+    ) -> Result<Self, Error> {
         match depth_slice {
             Some(_) if depth < 2 => Err(Error::NotVolumetric { depth }),
             Some(index) => Ok(Self::One(index)),
             None if depth < 2 => Ok(Self::Plane),
-            None if matches!(extension, Extension::Raw | Extension::Dds) => Ok(Self::Volume),
+            None if matches!(extension, ExportExtension::Raw | ExportExtension::Dds) => {
+                Ok(Self::Volume)
+            }
             None => Ok(Self::Rejected(depth)),
         }
     }

@@ -227,7 +227,7 @@ fn sampled_view<'a>(
                     "Direct3D 11 recombined planes cannot be sampled as a single pixel",
                 ));
             }
-            None => default_aspect(format),
+            None => format.default_aspect(),
         };
         let slice = layout
             .slices
@@ -284,7 +284,7 @@ fn sampled_view<'a>(
                     "Direct3D 11 recombined planes cannot be sampled as a single pixel",
                 ));
             }
-            None => default_aspect(format),
+            None => format.default_aspect(),
         };
         let slice = layout
             .slices
@@ -341,7 +341,7 @@ fn sampled_view<'a>(
                 "Direct3D 11 recombined planes cannot be sampled as a single pixel",
             ));
         }
-        None => default_aspect(format),
+        None => format.default_aspect(),
     };
     let layout = format.aspect_layout(aspect).ok_or_else(|| {
         d3d_error(format!(
@@ -428,14 +428,4 @@ fn sampled_view<'a>(
         value_offset,
         value_bytes,
     })
-}
-
-fn default_aspect(format: PixelFormat) -> ImageAspect {
-    if format.is_multiplanar() {
-        ImageAspect::Plane0
-    } else if format.is_depth() {
-        ImageAspect::Depth
-    } else {
-        ImageAspect::Color
-    }
 }

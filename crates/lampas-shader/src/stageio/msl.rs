@@ -329,7 +329,6 @@ fn parameter_columns(source: &str, tokens: &[Token], param: &Param) -> Vec<Stage
     }]
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_io(
     source: &str,
     tokens: &[Token],

@@ -473,18 +473,6 @@ unsafe fn chain_check(p_next: *const c_void, allowed: &[i32], subject: &str) -> 
     true
 }
 
-unsafe fn chain_find<T>(p_next: *const c_void, s_type: i32) -> Option<*const T> {
-    let mut node = p_next.cast::<ChainHeader>();
-    while !node.is_null() {
-        let header = unsafe { &*node };
-        if header.s_type == s_type {
-            return Some(node.cast::<T>());
-        }
-        node = header.p_next.cast::<ChainHeader>();
-    }
-    None
-}
-
 fn plain<T: Copy>(pointer: *const T) -> Option<StdBlob> {
     if pointer.is_null() {
         return None;
@@ -1418,7 +1406,10 @@ unsafe fn capture_profile(
         return None;
     }
     let codec = if let Some(profile) = unsafe {
-        chain_find::<vk::VideoDecodeH264ProfileInfoKHR>(chain, ST_VIDEO_DECODE_H264_PROFILE_INFO)
+        crate::ffi::chain_find::<vk::VideoDecodeH264ProfileInfoKHR>(
+            chain,
+            ST_VIDEO_DECODE_H264_PROFILE_INFO,
+        )
     } {
         let profile = unsafe { &*profile };
         VideoCodecProfile::DecodeH264 {
@@ -1426,14 +1417,20 @@ unsafe fn capture_profile(
             picture_layout: profile.picture_layout.as_raw(),
         }
     } else if let Some(profile) = unsafe {
-        chain_find::<vk::VideoDecodeH265ProfileInfoKHR>(chain, ST_VIDEO_DECODE_H265_PROFILE_INFO)
+        crate::ffi::chain_find::<vk::VideoDecodeH265ProfileInfoKHR>(
+            chain,
+            ST_VIDEO_DECODE_H265_PROFILE_INFO,
+        )
     } {
         let profile = unsafe { &*profile };
         VideoCodecProfile::DecodeH265 {
             profile_idc: profile.std_profile_idc,
         }
     } else if let Some(profile) = unsafe {
-        chain_find::<vk::VideoDecodeAV1ProfileInfoKHR>(chain, ST_VIDEO_DECODE_AV1_PROFILE_INFO)
+        crate::ffi::chain_find::<vk::VideoDecodeAV1ProfileInfoKHR>(
+            chain,
+            ST_VIDEO_DECODE_AV1_PROFILE_INFO,
+        )
     } {
         let profile = unsafe { &*profile };
         VideoCodecProfile::DecodeAv1 {
@@ -1441,28 +1438,37 @@ unsafe fn capture_profile(
             film_grain_support: profile.film_grain_support != 0,
         }
     } else if let Some(profile) = unsafe {
-        chain_find::<VideoDecodeVp9ProfileInfoKhr>(chain, ST_VIDEO_DECODE_VP9_PROFILE_INFO_KHR)
+        crate::ffi::chain_find::<VideoDecodeVp9ProfileInfoKhr>(
+            chain,
+            ST_VIDEO_DECODE_VP9_PROFILE_INFO_KHR,
+        )
     } {
         let profile = unsafe { &*profile };
         VideoCodecProfile::DecodeVp9 {
             profile: profile.std_profile as u32,
         }
     } else if let Some(profile) = unsafe {
-        chain_find::<vk::VideoEncodeH264ProfileInfoKHR>(chain, ST_VIDEO_ENCODE_H264_PROFILE_INFO)
+        crate::ffi::chain_find::<vk::VideoEncodeH264ProfileInfoKHR>(
+            chain,
+            ST_VIDEO_ENCODE_H264_PROFILE_INFO,
+        )
     } {
         let profile = unsafe { &*profile };
         VideoCodecProfile::EncodeH264 {
             profile_idc: profile.std_profile_idc,
         }
     } else if let Some(profile) = unsafe {
-        chain_find::<vk::VideoEncodeH265ProfileInfoKHR>(chain, ST_VIDEO_ENCODE_H265_PROFILE_INFO)
+        crate::ffi::chain_find::<vk::VideoEncodeH265ProfileInfoKHR>(
+            chain,
+            ST_VIDEO_ENCODE_H265_PROFILE_INFO,
+        )
     } {
         let profile = unsafe { &*profile };
         VideoCodecProfile::EncodeH265 {
             profile_idc: profile.std_profile_idc,
         }
     } else if let Some(profile) = unsafe {
-        chain_find::<VideoEncodeAv1ProfileInfoKhr>(
+        crate::ffi::chain_find::<VideoEncodeAv1ProfileInfoKhr>(
             chain,
             STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR,
         )
@@ -1478,16 +1484,16 @@ unsafe fn capture_profile(
         ));
         return None;
     };
-    let usage = if let Some(usage) =
-        unsafe { chain_find::<vk::VideoDecodeUsageInfoKHR>(chain, ST_VIDEO_DECODE_USAGE) }
-    {
+    let usage = if let Some(usage) = unsafe {
+        crate::ffi::chain_find::<vk::VideoDecodeUsageInfoKHR>(chain, ST_VIDEO_DECODE_USAGE)
+    } {
         let usage = unsafe { &*usage };
         Some(VideoProfileUsage::Decode {
             usage_hints: usage.video_usage_hints.as_raw(),
         })
-    } else if let Some(usage) =
-        unsafe { chain_find::<vk::VideoEncodeUsageInfoKHR>(chain, ST_VIDEO_ENCODE_USAGE) }
-    {
+    } else if let Some(usage) = unsafe {
+        crate::ffi::chain_find::<vk::VideoEncodeUsageInfoKHR>(chain, ST_VIDEO_ENCODE_USAGE)
+    } {
         let usage = unsafe { &*usage };
         Some(VideoProfileUsage::Encode {
             usage_hints: usage.video_usage_hints.as_raw(),
@@ -1498,7 +1504,7 @@ unsafe fn capture_profile(
         None
     };
     let rgb_conversion = unsafe {
-        chain_find::<VideoEncodeProfileRgbConversionInfoValve>(
+        crate::ffi::chain_find::<VideoEncodeProfileRgbConversionInfoValve>(
             chain,
             ST_VIDEO_ENCODE_PROFILE_RGB_CONVERSION,
         )
@@ -1519,7 +1525,10 @@ pub(crate) unsafe fn capture_video_profile_list(
     p_next: *const c_void,
 ) -> Option<Vec<VideoProfile>> {
     let Some(pointer) = (unsafe {
-        chain_find::<vk::VideoProfileListInfoKHR<'static>>(p_next, ST_VIDEO_PROFILE_LIST_INFO)
+        crate::ffi::chain_find::<vk::VideoProfileListInfoKHR<'static>>(
+            p_next,
+            ST_VIDEO_PROFILE_LIST_INFO,
+        )
     }) else {
         return Some(Vec::new());
     };
@@ -1565,9 +1574,9 @@ pub unsafe fn capture_video_encode_feedback_query_pool(
     if !unsafe { chain_check(info.p_next, &allowed, "VkQueryPoolCreateInfo") } {
         return None;
     }
-    let Some(profile_pointer) =
-        (unsafe { chain_find::<vk::VideoProfileInfoKHR>(info.p_next, ST_VIDEO_PROFILE_INFO) })
-    else {
+    let Some(profile_pointer) = (unsafe {
+        crate::ffi::chain_find::<vk::VideoProfileInfoKHR>(info.p_next, ST_VIDEO_PROFILE_INFO)
+    }) else {
         state::blocker_now(
             "vk video encode feedback query pool carried no VkVideoProfileInfoKHR".to_owned(),
         );
@@ -1585,7 +1594,7 @@ pub unsafe fn capture_video_encode_feedback_query_pool(
         )
     }?;
     let Some(feedback_pointer) = (unsafe {
-        chain_find::<vk::QueryPoolVideoEncodeFeedbackCreateInfoKHR>(
+        crate::ffi::chain_find::<vk::QueryPoolVideoEncodeFeedbackCreateInfoKHR>(
             info.p_next,
             ST_QUERY_POOL_VIDEO_ENCODE_FEEDBACK_CREATE_INFO,
         )
@@ -1597,7 +1606,7 @@ pub unsafe fn capture_video_encode_feedback_query_pool(
     };
     let feedback = unsafe { &*feedback_pointer };
     let per_partition = unsafe {
-        chain_find::<QueryPoolVideoEncodePerPartitionFeedbackCreateInfoKhr>(
+        crate::ffi::chain_find::<QueryPoolVideoEncodePerPartitionFeedbackCreateInfoKhr>(
             info.p_next,
             ST_QUERY_POOL_VIDEO_ENCODE_PER_PARTITION_FEEDBACK_CREATE_INFO,
         )
@@ -1656,7 +1665,7 @@ pub unsafe fn capture_session(info: &vk::VideoSessionCreateInfoKHR<'_>) -> Optio
         })
     };
     let encode_h264 = unsafe {
-        chain_find::<vk::VideoEncodeH264SessionCreateInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoEncodeH264SessionCreateInfoKHR>(
             info.p_next,
             ST_VIDEO_ENCODE_H264_SESSION_CREATE,
         )
@@ -1669,7 +1678,7 @@ pub unsafe fn capture_session(info: &vk::VideoSessionCreateInfoKHR<'_>) -> Optio
         }
     });
     let encode_h265 = unsafe {
-        chain_find::<vk::VideoEncodeH265SessionCreateInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoEncodeH265SessionCreateInfoKHR>(
             info.p_next,
             ST_VIDEO_ENCODE_H265_SESSION_CREATE,
         )
@@ -1682,7 +1691,7 @@ pub unsafe fn capture_session(info: &vk::VideoSessionCreateInfoKHR<'_>) -> Optio
         }
     });
     let encode_av1 = unsafe {
-        chain_find::<VideoEncodeAv1SessionCreateInfoKhr>(
+        crate::ffi::chain_find::<VideoEncodeAv1SessionCreateInfoKhr>(
             info.p_next,
             STRUCTURE_TYPE_VIDEO_ENCODE_AV1_SESSION_CREATE_INFO_KHR,
         )
@@ -1695,14 +1704,14 @@ pub unsafe fn capture_session(info: &vk::VideoSessionCreateInfoKHR<'_>) -> Optio
         }
     });
     let intra_refresh_mode = unsafe {
-        chain_find::<VideoEncodeSessionIntraRefreshCreateInfoKhr>(
+        crate::ffi::chain_find::<VideoEncodeSessionIntraRefreshCreateInfoKhr>(
             info.p_next,
             ST_VIDEO_ENCODE_SESSION_INTRA_REFRESH_CREATE,
         )
     }
     .map(|info| unsafe { (*info).intra_refresh_mode as u32 });
     let rgb_conversion = unsafe {
-        chain_find::<VideoEncodeSessionRgbConversionCreateInfoValve>(
+        crate::ffi::chain_find::<VideoEncodeSessionRgbConversionCreateInfoValve>(
             info.p_next,
             ST_VIDEO_ENCODE_SESSION_RGB_CONVERSION_CREATE,
         )
@@ -1717,7 +1726,7 @@ pub unsafe fn capture_session(info: &vk::VideoSessionCreateInfoKHR<'_>) -> Optio
         }
     });
     let downsample_factors = unsafe {
-        chain_find::<VideoEncodeDownsampledPicturesSessionCreateInfoNv>(
+        crate::ffi::chain_find::<VideoEncodeDownsampledPicturesSessionCreateInfoNv>(
             info.p_next,
             STRUCTURE_TYPE_VIDEO_ENCODE_DOWNSAMPLED_PICTURES_SESSION_CREATE_INFO_NV,
         )
@@ -1969,7 +1978,7 @@ pub unsafe fn capture_session_parameters(
         })
     }
     let decode_h264 = unsafe {
-        chain_find::<vk::VideoDecodeH264SessionParametersCreateInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoDecodeH264SessionParametersCreateInfoKHR>(
             info.p_next,
             ST_VIDEO_DECODE_H264_SESSION_PARAMETERS_CREATE,
         )
@@ -1977,7 +1986,7 @@ pub unsafe fn capture_session_parameters(
     .map(|pointer| unsafe { h264_create(pointer) })
     .transpose_option()?;
     let decode_h265 = unsafe {
-        chain_find::<vk::VideoDecodeH265SessionParametersCreateInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoDecodeH265SessionParametersCreateInfoKHR>(
             info.p_next,
             ST_VIDEO_DECODE_H265_SESSION_PARAMETERS_CREATE,
         )
@@ -1985,7 +1994,7 @@ pub unsafe fn capture_session_parameters(
     .map(|pointer| unsafe { h265_create(pointer) })
     .transpose_option()?;
     let decode_av1 = unsafe {
-        chain_find::<vk::VideoDecodeAV1SessionParametersCreateInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoDecodeAV1SessionParametersCreateInfoKHR>(
             info.p_next,
             ST_VIDEO_DECODE_AV1_SESSION_PARAMETERS_CREATE,
         )
@@ -2006,7 +2015,7 @@ pub unsafe fn capture_session_parameters(
     })
     .transpose_option()?;
     let encode_h264 = unsafe {
-        chain_find::<vk::VideoEncodeH264SessionParametersCreateInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoEncodeH264SessionParametersCreateInfoKHR>(
             info.p_next,
             ST_VIDEO_ENCODE_H264_SESSION_PARAMETERS_CREATE,
         )
@@ -2014,7 +2023,7 @@ pub unsafe fn capture_session_parameters(
     .map(|pointer| unsafe { h264_encode_create(pointer) })
     .transpose_option()?;
     let encode_h265 = unsafe {
-        chain_find::<vk::VideoEncodeH265SessionParametersCreateInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoEncodeH265SessionParametersCreateInfoKHR>(
             info.p_next,
             ST_VIDEO_ENCODE_H265_SESSION_PARAMETERS_CREATE,
         )
@@ -2022,7 +2031,7 @@ pub unsafe fn capture_session_parameters(
     .map(|pointer| unsafe { h265_encode_create(pointer) })
     .transpose_option()?;
     let encode_av1 = unsafe {
-        chain_find::<VideoEncodeAv1SessionParametersCreateInfoKhr>(
+        crate::ffi::chain_find::<VideoEncodeAv1SessionParametersCreateInfoKhr>(
             info.p_next,
             STRUCTURE_TYPE_VIDEO_ENCODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR,
         )
@@ -2043,14 +2052,14 @@ pub unsafe fn capture_session_parameters(
     })
     .transpose_option()?;
     let quality_level = unsafe {
-        chain_find::<vk::VideoEncodeQualityLevelInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoEncodeQualityLevelInfoKHR>(
             info.p_next,
             ST_VIDEO_ENCODE_QUALITY_LEVEL_INFO,
         )
     }
     .map(|info| unsafe { (*info).quality_level });
     let quantization_map_texel_size = unsafe {
-        chain_find::<VideoEncodeQuantizationMapSessionParametersCreateInfoKhr>(
+        crate::ffi::chain_find::<VideoEncodeQuantizationMapSessionParametersCreateInfoKhr>(
             info.p_next,
             ST_VIDEO_ENCODE_QUANTIZATION_MAP_SESSION_PARAMETERS_CREATE,
         )
@@ -2109,7 +2118,7 @@ pub unsafe fn capture_session_parameters_update(
         return None;
     }
     let decode_h264 = unsafe {
-        chain_find::<vk::VideoDecodeH264SessionParametersAddInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoDecodeH264SessionParametersAddInfoKHR>(
             info.p_next,
             ST_VIDEO_DECODE_H264_SESSION_PARAMETERS_ADD,
         )
@@ -2117,7 +2126,7 @@ pub unsafe fn capture_session_parameters_update(
     .map(|pointer| unsafe { capture_h264_add(pointer) })
     .transpose_option()?;
     let decode_h265 = unsafe {
-        chain_find::<vk::VideoDecodeH265SessionParametersAddInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoDecodeH265SessionParametersAddInfoKHR>(
             info.p_next,
             ST_VIDEO_DECODE_H265_SESSION_PARAMETERS_ADD,
         )
@@ -2125,7 +2134,7 @@ pub unsafe fn capture_session_parameters_update(
     .map(|pointer| unsafe { capture_h265_add(pointer) })
     .transpose_option()?;
     let encode_h264 = unsafe {
-        chain_find::<vk::VideoEncodeH264SessionParametersAddInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoEncodeH264SessionParametersAddInfoKHR>(
             info.p_next,
             ST_VIDEO_ENCODE_H264_SESSION_PARAMETERS_ADD,
         )
@@ -2133,7 +2142,7 @@ pub unsafe fn capture_session_parameters_update(
     .map(|pointer| unsafe { capture_h264_encode_add(pointer) })
     .transpose_option()?;
     let encode_h265 = unsafe {
-        chain_find::<vk::VideoEncodeH265SessionParametersAddInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoEncodeH265SessionParametersAddInfoKHR>(
             info.p_next,
             ST_VIDEO_ENCODE_H265_SESSION_PARAMETERS_ADD,
         )
@@ -2169,7 +2178,10 @@ unsafe fn capture_dpb_slot(
         return None;
     }
     if let Some(info) = unsafe {
-        chain_find::<vk::VideoDecodeH264DpbSlotInfoKHR>(p_next, ST_VIDEO_DECODE_H264_DPB_SLOT_INFO)
+        crate::ffi::chain_find::<vk::VideoDecodeH264DpbSlotInfoKHR>(
+            p_next,
+            ST_VIDEO_DECODE_H264_DPB_SLOT_INFO,
+        )
     } {
         let info = unsafe { &*info };
         return Some(Some(VideoDpbSlot::DecodeH264(unsafe {
@@ -2177,7 +2189,10 @@ unsafe fn capture_dpb_slot(
         })));
     }
     if let Some(info) = unsafe {
-        chain_find::<vk::VideoDecodeH265DpbSlotInfoKHR>(p_next, ST_VIDEO_DECODE_H265_DPB_SLOT_INFO)
+        crate::ffi::chain_find::<vk::VideoDecodeH265DpbSlotInfoKHR>(
+            p_next,
+            ST_VIDEO_DECODE_H265_DPB_SLOT_INFO,
+        )
     } {
         let info = unsafe { &*info };
         return Some(Some(VideoDpbSlot::DecodeH265(unsafe {
@@ -2185,7 +2200,10 @@ unsafe fn capture_dpb_slot(
         })));
     }
     if let Some(info) = unsafe {
-        chain_find::<vk::VideoDecodeAV1DpbSlotInfoKHR>(p_next, ST_VIDEO_DECODE_AV1_DPB_SLOT_INFO)
+        crate::ffi::chain_find::<vk::VideoDecodeAV1DpbSlotInfoKHR>(
+            p_next,
+            ST_VIDEO_DECODE_AV1_DPB_SLOT_INFO,
+        )
     } {
         let info = unsafe { &*info };
         return Some(Some(VideoDpbSlot::DecodeAv1(unsafe {
@@ -2193,7 +2211,10 @@ unsafe fn capture_dpb_slot(
         })));
     }
     if let Some(info) = unsafe {
-        chain_find::<vk::VideoEncodeH264DpbSlotInfoKHR>(p_next, ST_VIDEO_ENCODE_H264_DPB_SLOT_INFO)
+        crate::ffi::chain_find::<vk::VideoEncodeH264DpbSlotInfoKHR>(
+            p_next,
+            ST_VIDEO_ENCODE_H264_DPB_SLOT_INFO,
+        )
     } {
         let info = unsafe { &*info };
         return Some(Some(VideoDpbSlot::EncodeH264(unsafe {
@@ -2201,7 +2222,10 @@ unsafe fn capture_dpb_slot(
         })));
     }
     if let Some(info) = unsafe {
-        chain_find::<vk::VideoEncodeH265DpbSlotInfoKHR>(p_next, ST_VIDEO_ENCODE_H265_DPB_SLOT_INFO)
+        crate::ffi::chain_find::<vk::VideoEncodeH265DpbSlotInfoKHR>(
+            p_next,
+            ST_VIDEO_ENCODE_H265_DPB_SLOT_INFO,
+        )
     } {
         let info = unsafe { &*info };
         return Some(Some(VideoDpbSlot::EncodeH265(unsafe {
@@ -2209,7 +2233,7 @@ unsafe fn capture_dpb_slot(
         })));
     }
     if let Some(info) = unsafe {
-        chain_find::<VideoEncodeAv1DpbSlotInfoKhr>(
+        crate::ffi::chain_find::<VideoEncodeAv1DpbSlotInfoKhr>(
             p_next,
             STRUCTURE_TYPE_VIDEO_ENCODE_AV1_DPB_SLOT_INFO_KHR,
         )
@@ -2243,7 +2267,7 @@ unsafe fn capture_reference_slot(
     };
     let codec = unsafe { capture_dpb_slot(slot.p_next, &allowed, subject) }?;
     let dirty_intra_refresh_regions = unsafe {
-        chain_find::<VideoReferenceIntraRefreshInfoKhr>(
+        crate::ffi::chain_find::<VideoReferenceIntraRefreshInfoKhr>(
             slot.p_next,
             STRUCTURE_TYPE_VIDEO_REFERENCE_INTRA_REFRESH_INFO_KHR,
         )
@@ -2331,7 +2355,7 @@ unsafe fn capture_rate_control_layer(
         return None;
     }
     let codec = if let Some(info) = unsafe {
-        chain_find::<vk::VideoEncodeH264RateControlLayerInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoEncodeH264RateControlLayerInfoKHR>(
             layer.p_next,
             ST_VIDEO_ENCODE_H264_RATE_CONTROL_LAYER_INFO,
         )
@@ -2354,7 +2378,7 @@ unsafe fn capture_rate_control_layer(
             )
         }))
     } else if let Some(info) = unsafe {
-        chain_find::<vk::VideoEncodeH265RateControlLayerInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoEncodeH265RateControlLayerInfoKHR>(
             layer.p_next,
             ST_VIDEO_ENCODE_H265_RATE_CONTROL_LAYER_INFO,
         )
@@ -2377,7 +2401,7 @@ unsafe fn capture_rate_control_layer(
             )
         }))
     } else if let Some(info) = unsafe {
-        chain_find::<VideoEncodeAv1RateControlLayerInfoKhr>(
+        crate::ffi::chain_find::<VideoEncodeAv1RateControlLayerInfoKhr>(
             layer.p_next,
             STRUCTURE_TYPE_VIDEO_ENCODE_AV1_RATE_CONTROL_LAYER_INFO_KHR,
         )
@@ -2445,12 +2469,15 @@ unsafe fn capture_rate_control_state(
 ) -> Option<VideoRateControlState> {
     let mut state = VideoRateControlState::default();
     if let Some(info) = unsafe {
-        chain_find::<vk::VideoEncodeRateControlInfoKHR>(p_next, ST_VIDEO_ENCODE_RATE_CONTROL)
+        crate::ffi::chain_find::<vk::VideoEncodeRateControlInfoKHR>(
+            p_next,
+            ST_VIDEO_ENCODE_RATE_CONTROL,
+        )
     } {
         state.rate_control = Some(unsafe { capture_rate_control_info(&*info) }?);
     }
     if let Some(info) = unsafe {
-        chain_find::<vk::VideoEncodeH264RateControlInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoEncodeH264RateControlInfoKHR>(
             p_next,
             ST_VIDEO_ENCODE_H264_RATE_CONTROL_INFO,
         )
@@ -2465,7 +2492,7 @@ unsafe fn capture_rate_control_state(
         });
     }
     if let Some(info) = unsafe {
-        chain_find::<vk::VideoEncodeH265RateControlInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoEncodeH265RateControlInfoKHR>(
             p_next,
             ST_VIDEO_ENCODE_H265_RATE_CONTROL_INFO,
         )
@@ -2480,7 +2507,7 @@ unsafe fn capture_rate_control_state(
         });
     }
     if let Some(info) = unsafe {
-        chain_find::<VideoEncodeAv1RateControlInfoKhr>(
+        crate::ffi::chain_find::<VideoEncodeAv1RateControlInfoKhr>(
             p_next,
             STRUCTURE_TYPE_VIDEO_ENCODE_AV1_RATE_CONTROL_INFO_KHR,
         )
@@ -2542,7 +2569,7 @@ pub unsafe fn capture_begin(info: &vk::VideoBeginCodingInfoKHR<'_>) -> Option<Vi
     let rate_control =
         unsafe { capture_rate_control_state(info.p_next, "VkVideoBeginCodingInfoKHR") }?;
     let gop_remaining = if let Some(remaining) = unsafe {
-        chain_find::<vk::VideoEncodeH264GopRemainingFrameInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoEncodeH264GopRemainingFrameInfoKHR>(
             info.p_next,
             ST_VIDEO_ENCODE_H264_GOP_REMAINING,
         )
@@ -2555,7 +2582,7 @@ pub unsafe fn capture_begin(info: &vk::VideoBeginCodingInfoKHR<'_>) -> Option<Vi
             b: remaining.gop_remaining_b,
         })
     } else if let Some(remaining) = unsafe {
-        chain_find::<vk::VideoEncodeH265GopRemainingFrameInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoEncodeH265GopRemainingFrameInfoKHR>(
             info.p_next,
             ST_VIDEO_ENCODE_H265_GOP_REMAINING,
         )
@@ -2568,7 +2595,7 @@ pub unsafe fn capture_begin(info: &vk::VideoBeginCodingInfoKHR<'_>) -> Option<Vi
             b: remaining.gop_remaining_b,
         })
     } else if let Some(remaining) = unsafe {
-        chain_find::<VideoEncodeAv1GopRemainingFrameInfoKhr>(
+        crate::ffi::chain_find::<VideoEncodeAv1GopRemainingFrameInfoKhr>(
             info.p_next,
             STRUCTURE_TYPE_VIDEO_ENCODE_AV1_GOP_REMAINING_FRAME_INFO_KHR,
         )
@@ -2607,7 +2634,7 @@ pub unsafe fn capture_control(
         return None;
     }
     let quality_level = unsafe {
-        chain_find::<vk::VideoEncodeQualityLevelInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoEncodeQualityLevelInfoKHR>(
             info.p_next,
             ST_VIDEO_ENCODE_QUALITY_LEVEL_INFO,
         )
@@ -2657,7 +2684,7 @@ pub unsafe fn capture_decode(info: &vk::VideoDecodeInfoKHR<'_>) -> Option<VideoD
         )
     }?;
     let picture = if let Some(picture_info) = unsafe {
-        chain_find::<vk::VideoDecodeH264PictureInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoDecodeH264PictureInfoKHR>(
             info.p_next,
             ST_VIDEO_DECODE_H264_PICTURE_INFO,
         )
@@ -2686,7 +2713,7 @@ pub unsafe fn capture_decode(info: &vk::VideoDecodeInfoKHR<'_>) -> Option<VideoD
             slice_offsets,
         })
     } else if let Some(picture_info) = unsafe {
-        chain_find::<vk::VideoDecodeH265PictureInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoDecodeH265PictureInfoKHR>(
             info.p_next,
             ST_VIDEO_DECODE_H265_PICTURE_INFO,
         )
@@ -2715,7 +2742,7 @@ pub unsafe fn capture_decode(info: &vk::VideoDecodeInfoKHR<'_>) -> Option<VideoD
             slice_segment_offsets,
         })
     } else if let Some(picture_info) = unsafe {
-        chain_find::<vk::VideoDecodeAV1PictureInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoDecodeAV1PictureInfoKHR>(
             info.p_next,
             ST_VIDEO_DECODE_AV1_PICTURE_INFO,
         )
@@ -2758,7 +2785,7 @@ pub unsafe fn capture_decode(info: &vk::VideoDecodeInfoKHR<'_>) -> Option<VideoD
             tile_sizes,
         })
     } else if let Some(picture_info) = unsafe {
-        chain_find::<VideoDecodeVp9PictureInfoKhr>(
+        crate::ffi::chain_find::<VideoDecodeVp9PictureInfoKhr>(
             info.p_next,
             STRUCTURE_TYPE_VIDEO_DECODE_VP9_PICTURE_INFO_KHR,
         )
@@ -2779,7 +2806,10 @@ pub unsafe fn capture_decode(info: &vk::VideoDecodeInfoKHR<'_>) -> Option<VideoD
         return None;
     };
     let inline_query = unsafe {
-        chain_find::<vk::VideoInlineQueryInfoKHR>(info.p_next, ST_VIDEO_INLINE_QUERY_INFO)
+        crate::ffi::chain_find::<vk::VideoInlineQueryInfoKHR>(
+            info.p_next,
+            ST_VIDEO_INLINE_QUERY_INFO,
+        )
     }
     .map(|query| {
         let query = unsafe { &*query };
@@ -2794,7 +2824,7 @@ pub unsafe fn capture_decode(info: &vk::VideoDecodeInfoKHR<'_>) -> Option<VideoD
         }
     });
     let inline_parameters = if let Some(parameters) = unsafe {
-        chain_find::<VideoDecodeH264InlineSessionParametersInfoKhr>(
+        crate::ffi::chain_find::<VideoDecodeH264InlineSessionParametersInfoKhr>(
             info.p_next,
             STRUCTURE_TYPE_VIDEO_DECODE_H264_INLINE_SESSION_PARAMETERS_INFO_KHR,
         )
@@ -2805,7 +2835,7 @@ pub unsafe fn capture_decode(info: &vk::VideoDecodeInfoKHR<'_>) -> Option<VideoD
             pps: unsafe { optional_child(parameters.p_std_pps, |p| h264_pps_array(p, 1)) },
         })
     } else if let Some(parameters) = unsafe {
-        chain_find::<VideoDecodeH265InlineSessionParametersInfoKhr>(
+        crate::ffi::chain_find::<VideoDecodeH265InlineSessionParametersInfoKhr>(
             info.p_next,
             STRUCTURE_TYPE_VIDEO_DECODE_H265_INLINE_SESSION_PARAMETERS_INFO_KHR,
         )
@@ -2817,7 +2847,7 @@ pub unsafe fn capture_decode(info: &vk::VideoDecodeInfoKHR<'_>) -> Option<VideoD
             pps: unsafe { optional_child(parameters.p_std_pps, |p| h265_pps_array(p, 1)) },
         })
     } else if let Some(parameters) = unsafe {
-        chain_find::<VideoDecodeAv1InlineSessionParametersInfoKhr>(
+        crate::ffi::chain_find::<VideoDecodeAv1InlineSessionParametersInfoKhr>(
             info.p_next,
             STRUCTURE_TYPE_VIDEO_DECODE_AV1_INLINE_SESSION_PARAMETERS_INFO_KHR,
         )
@@ -2882,7 +2912,7 @@ pub unsafe fn capture_encode(info: &vk::VideoEncodeInfoKHR<'_>) -> Option<VideoE
         )
     }?;
     let picture = if let Some(picture_info) = unsafe {
-        chain_find::<vk::VideoEncodeH264PictureInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoEncodeH264PictureInfoKHR>(
             info.p_next,
             ST_VIDEO_ENCODE_H264_PICTURE_INFO,
         )
@@ -2919,7 +2949,7 @@ pub unsafe fn capture_encode(info: &vk::VideoEncodeInfoKHR<'_>) -> Option<VideoE
             slices,
         })
     } else if let Some(picture_info) = unsafe {
-        chain_find::<vk::VideoEncodeH265PictureInfoKHR>(
+        crate::ffi::chain_find::<vk::VideoEncodeH265PictureInfoKHR>(
             info.p_next,
             ST_VIDEO_ENCODE_H265_PICTURE_INFO,
         )
@@ -2957,7 +2987,7 @@ pub unsafe fn capture_encode(info: &vk::VideoEncodeInfoKHR<'_>) -> Option<VideoE
             slices,
         })
     } else if let Some(picture_info) = unsafe {
-        chain_find::<VideoEncodeAv1PictureInfoKhr>(
+        crate::ffi::chain_find::<VideoEncodeAv1PictureInfoKhr>(
             info.p_next,
             STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PICTURE_INFO_KHR,
         )
@@ -2980,7 +3010,10 @@ pub unsafe fn capture_encode(info: &vk::VideoEncodeInfoKHR<'_>) -> Option<VideoE
         return None;
     };
     let inline_query = unsafe {
-        chain_find::<vk::VideoInlineQueryInfoKHR>(info.p_next, ST_VIDEO_INLINE_QUERY_INFO)
+        crate::ffi::chain_find::<vk::VideoInlineQueryInfoKHR>(
+            info.p_next,
+            ST_VIDEO_INLINE_QUERY_INFO,
+        )
     }
     .map(|query| {
         let query = unsafe { &*query };
@@ -2995,7 +3028,7 @@ pub unsafe fn capture_encode(info: &vk::VideoEncodeInfoKHR<'_>) -> Option<VideoE
         }
     });
     let intra_refresh = unsafe {
-        chain_find::<VideoEncodeIntraRefreshInfoKhr>(
+        crate::ffi::chain_find::<VideoEncodeIntraRefreshInfoKhr>(
             info.p_next,
             STRUCTURE_TYPE_VIDEO_ENCODE_INTRA_REFRESH_INFO_KHR,
         )
@@ -3008,7 +3041,7 @@ pub unsafe fn capture_encode(info: &vk::VideoEncodeInfoKHR<'_>) -> Option<VideoE
         ]
     });
     let quantization_map = unsafe {
-        chain_find::<VideoEncodeQuantizationMapInfoKhr>(
+        crate::ffi::chain_find::<VideoEncodeQuantizationMapInfoKhr>(
             info.p_next,
             STRUCTURE_TYPE_VIDEO_ENCODE_QUANTIZATION_MAP_INFO_KHR,
         )
@@ -3024,14 +3057,14 @@ pub unsafe fn capture_encode(info: &vk::VideoEncodeInfoKHR<'_>) -> Option<VideoE
         }
     });
     let rate_limited_quantization_map = unsafe {
-        chain_find::<VideoEncodeRateLimitedQuantizationMapInfoNv>(
+        crate::ffi::chain_find::<VideoEncodeRateLimitedQuantizationMapInfoNv>(
             info.p_next,
             STRUCTURE_TYPE_VIDEO_ENCODE_RATE_LIMITED_QUANTIZATION_MAP_INFO_NV,
         )
     }
     .map(|info| unsafe { (*info).rate_limited != 0 });
     let downsampled = if let Some(downsampled) = unsafe {
-        chain_find::<VideoEncodeDownsampledPicturesInfoNv>(
+        crate::ffi::chain_find::<VideoEncodeDownsampledPicturesInfoNv>(
             info.p_next,
             STRUCTURE_TYPE_VIDEO_ENCODE_DOWNSAMPLED_PICTURES_INFO_NV,
         )

@@ -1,8 +1,10 @@
+use crate::d3d12_support::{
+    barrier, create_command_queue, create_device, create_factory, create_render_target_views,
+    create_swapchain, swapchain_targets,
+};
 use crate::support::{Window, pump_messages, running};
 use std::ffi::c_void;
-use std::mem::ManuallyDrop;
 use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -82,25 +84,6 @@ fn texture_desc() -> D3D12_RESOURCE_DESC {
     }
 }
 
-fn barrier(
-    resource: &ID3D12Resource,
-    before: D3D12_RESOURCE_STATES,
-    after: D3D12_RESOURCE_STATES,
-) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                pResource: ManuallyDrop::new(Some(resource.clone())),
-                StateBefore: before,
-                StateAfter: after,
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            }),
-        },
-    }
-}
-
 fn pattern(frame: u32) -> Vec<u8> {
     let mut data = Vec::with_capacity(CANONICAL_BYTES);
     for y in 0..HEIGHT {
@@ -118,12 +101,8 @@ fn pattern(frame: u32) -> Vec<u8> {
 
 fn run() -> Result<(), String> {
     let window = Window::create()?;
-    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
-        .map_err(|error| format!("dxgi factory: {error}"))?;
-    let mut device_out: Option<ID3D12Device> = None;
-    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device_out) }
-        .map_err(|error| format!("device: {error}"))?;
-    let device = device_out.ok_or_else(|| "D3D12CreateDevice returned no device".to_owned())?;
+    let factory = create_factory()?;
+    let device = create_device()?;
     {
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
         unsafe {
@@ -141,55 +120,10 @@ fn run() -> Result<(), String> {
             );
         }
     }
-    let queue: ID3D12CommandQueue =
-        unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }
-            .map_err(|error| format!("queue: {error}"))?;
-    let swapchain_desc = DXGI_SWAP_CHAIN_DESC1 {
-        Width: WIDTH,
-        Height: HEIGHT,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        Stereo: windows::core::BOOL(0),
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: FRAMES as u32,
-        Scaling: DXGI_SCALING_NONE,
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-        Flags: 0,
-    };
-    let swapchain: IDXGISwapChain1 = unsafe {
-        factory.CreateSwapChainForHwnd(&queue, window.windows_handle(), &swapchain_desc, None, None)
-    }
-    .map_err(|error| format!("swapchain: {error}"))?;
-    let swapchain3: IDXGISwapChain3 = swapchain
-        .cast()
-        .map_err(|error| format!("swapchain3: {error}"))?;
-    let mut targets = Vec::new();
-    for index in 0..FRAMES as u32 {
-        let target: ID3D12Resource = unsafe { swapchain3.GetBuffer(index) }
-            .map_err(|error| format!("back buffer: {error}"))?;
-        targets.push(target);
-    }
-    let rtv_heap: ID3D12DescriptorHeap = unsafe {
-        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-            NumDescriptors: FRAMES as u32,
-            ..Default::default()
-        })
-    }
-    .map_err(|error| format!("rtv heap: {error}"))?;
-    let rtv_size =
-        unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize;
-    let mut rtvs = Vec::new();
-    for (index, target) in targets.iter().enumerate() {
-        let mut handle = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
-        handle.ptr += index * rtv_size;
-        unsafe { device.CreateRenderTargetView(target, None, handle) };
-        rtvs.push(handle);
-    }
+    let queue = create_command_queue(&device)?;
+    let swapchain3 = create_swapchain(&factory, &queue, &window, WIDTH, HEIGHT, FRAMES as u32)?;
+    let targets = swapchain_targets(&swapchain3, FRAMES as u32)?;
+    let (_rtv_heap, rtvs) = create_render_target_views(&device, &targets)?;
 
     let default_heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,

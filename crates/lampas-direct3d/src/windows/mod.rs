@@ -6,6 +6,7 @@ mod backend;
 mod barrier;
 #[cfg(windows)]
 mod capture;
+mod com;
 #[cfg(windows)]
 mod d3d11;
 #[cfg(windows)]
@@ -18,6 +19,7 @@ mod inject;
 mod mesh;
 #[cfg(windows)]
 mod multisample;
+mod native_buffers;
 #[cfg(windows)]
 mod reflection;
 #[cfg(windows)]

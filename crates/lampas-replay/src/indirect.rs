@@ -1,4 +1,4 @@
-use std::ffi::{CStr, c_void};
+use std::ffi::c_void;
 
 use ash::vk;
 use lampas_model::vulkan::indirect::{
@@ -62,31 +62,62 @@ pub struct Device {
 impl Device {
     pub fn load(instance: &ash::Instance, device: &ash::Device) -> Self {
         Self {
-            create_layout: load(instance, device, c"vkCreateIndirectCommandsLayoutEXT"),
-            destroy_layout: load(instance, device, c"vkDestroyIndirectCommandsLayoutEXT"),
-            create_layout_nv: load(instance, device, c"vkCreateIndirectCommandsLayoutNV"),
-            destroy_layout_nv: load(instance, device, c"vkDestroyIndirectCommandsLayoutNV"),
-            create_execution_set: load(instance, device, c"vkCreateIndirectExecutionSetEXT"),
-            destroy_execution_set: load(instance, device, c"vkDestroyIndirectExecutionSetEXT"),
-            update_execution_set_pipeline: load(
+            create_layout: crate::load_device_proc(
+                instance,
+                device,
+                c"vkCreateIndirectCommandsLayoutEXT",
+            ),
+            destroy_layout: crate::load_device_proc(
+                instance,
+                device,
+                c"vkDestroyIndirectCommandsLayoutEXT",
+            ),
+            create_layout_nv: crate::load_device_proc(
+                instance,
+                device,
+                c"vkCreateIndirectCommandsLayoutNV",
+            ),
+            destroy_layout_nv: crate::load_device_proc(
+                instance,
+                device,
+                c"vkDestroyIndirectCommandsLayoutNV",
+            ),
+            create_execution_set: crate::load_device_proc(
+                instance,
+                device,
+                c"vkCreateIndirectExecutionSetEXT",
+            ),
+            destroy_execution_set: crate::load_device_proc(
+                instance,
+                device,
+                c"vkDestroyIndirectExecutionSetEXT",
+            ),
+            update_execution_set_pipeline: crate::load_device_proc(
                 instance,
                 device,
                 c"vkUpdateIndirectExecutionSetPipelineEXT",
             ),
-            update_execution_set_shader: load(
+            update_execution_set_shader: crate::load_device_proc(
                 instance,
                 device,
                 c"vkUpdateIndirectExecutionSetShaderEXT",
             ),
-            execute: load(instance, device, c"vkCmdExecuteGeneratedCommandsEXT"),
-            execute_nv: load(instance, device, c"vkCmdExecuteGeneratedCommandsNV"),
-            preprocess: load(instance, device, c"vkCmdPreprocessGeneratedCommandsEXT"),
-            preprocess_nv: load(instance, device, c"vkCmdPreprocessGeneratedCommandsNV"),
+            execute: crate::load_device_proc(instance, device, c"vkCmdExecuteGeneratedCommandsEXT"),
+            execute_nv: crate::load_device_proc(
+                instance,
+                device,
+                c"vkCmdExecuteGeneratedCommandsNV",
+            ),
+            preprocess: crate::load_device_proc(
+                instance,
+                device,
+                c"vkCmdPreprocessGeneratedCommandsEXT",
+            ),
+            preprocess_nv: crate::load_device_proc(
+                instance,
+                device,
+                c"vkCmdPreprocessGeneratedCommandsNV",
+            ),
         }
     }
-}
-
-fn load<T>(instance: &ash::Instance, device: &ash::Device, name: &CStr) -> Option<T> {
-    let pointer = unsafe { instance.get_device_proc_addr(device.handle(), name.as_ptr()) }?;
-    Some(unsafe { std::mem::transmute_copy::<vk::PFN_vkVoidFunction, T>(&Some(pointer)) })
 }

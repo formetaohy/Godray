@@ -452,7 +452,7 @@ impl RenderTargetBlendDesc {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct BlendDesc {
     pub alpha_to_coverage_enable: bool,
     pub independent_blend_enable: bool,
@@ -589,6 +589,68 @@ impl StateObject {
                 kind: "direct3d11 state object",
                 value: u32::from(value),
             }),
+        }
+    }
+}
+
+impl Default for StencilOpDesc {
+    fn default() -> Self {
+        Self {
+            stencil_fail_op: 1,
+            stencil_depth_fail_op: 1,
+            stencil_pass_op: 1,
+            stencil_func: 8,
+        }
+    }
+}
+
+impl Default for DepthStencilDesc {
+    fn default() -> Self {
+        Self {
+            depth_enable: true,
+            depth_write_mask: 1,
+            depth_func: 2,
+            stencil_enable: false,
+            stencil_read_mask: 0xff,
+            stencil_write_mask: 0xff,
+            front_face: StencilOpDesc::default(),
+            back_face: StencilOpDesc::default(),
+        }
+    }
+}
+
+impl Default for RenderTargetBlendDesc {
+    fn default() -> Self {
+        Self {
+            blend_enable: false,
+            src_blend: 2,
+            dest_blend: 1,
+            blend_op: 1,
+            src_blend_alpha: 2,
+            dest_blend_alpha: 1,
+            blend_op_alpha: 1,
+            render_target_write_mask: 0xf,
+            logic_op_enable: false,
+            logic_op: 0,
+        }
+    }
+}
+
+impl Default for RasterizerDesc {
+    fn default() -> Self {
+        Self {
+            fill_mode: 3,
+            cull_mode: 3,
+            front_counter_clockwise: false,
+            depth_bias: 0,
+            depth_bias_clamp: 0.0,
+            slope_scaled_depth_bias: 0.0,
+            depth_clip_enable: true,
+            scissor_enable: false,
+            multisample_enable: true,
+            antialiased_line_enable: false,
+            forced_sample_count: 0,
+            conservative_raster: 0,
         }
     }
 }

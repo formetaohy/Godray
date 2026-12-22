@@ -9,8 +9,8 @@ use crate::message::{
 use crate::trace::{ScalarKind, TraceStage};
 
 use super::{
-    Token, TokenKind, choose_buffer_index, collect_structs, find_function, find_matching,
-    fragment_position, lex, param_has, parse_builtin_components,
+    Token, TokenKind, choose_buffer_index, collect_structs, condition_close, find_function,
+    find_matching, fragment_position, lex, param_has, parse_builtin_components, statement_end,
 };
 
 const METHOD_NAMES: [&str; 6] = [
@@ -65,41 +65,6 @@ impl<'a> StatementWalker<'a> {
         self.tokens[index].text(self.source)
     }
 
-    fn statement_end(&self, start: usize, end: usize) -> Result<usize> {
-        let mut paren = 0i32;
-        let mut bracket = 0i32;
-        let mut brace = 0i32;
-        for index in start..end {
-            match self.text(index) {
-                "(" => paren += 1,
-                ")" => paren -= 1,
-                "[" => bracket += 1,
-                "]" => bracket -= 1,
-                "{" => brace += 1,
-                "}" => {
-                    if brace == 0 && paren == 0 && bracket == 0 {
-                        return Err(Error::MslMalformed("statement misses a semicolon"));
-                    }
-                    brace -= 1;
-                }
-                ";" if paren == 0 && bracket == 0 && brace == 0 => return Ok(index),
-                _ => {}
-            }
-        }
-        Err(Error::MslMalformed("statement misses a semicolon"))
-    }
-
-    fn condition_close(&self, start: usize, end: usize) -> Result<usize> {
-        let open = start + 1;
-        if open >= end || self.text(open) != "(" {
-            return Err(Error::MslMalformed(
-                "control statement misses its condition",
-            ));
-        }
-        find_matching(self.source, self.tokens, open, "(", ")")
-            .ok_or(Error::MslMalformed("unterminated control condition"))
-    }
-
     fn parse_substatement(&mut self, start: usize, end: usize) -> Result<usize> {
         if start >= end {
             return Ok(end);
@@ -129,7 +94,7 @@ impl<'a> StatementWalker<'a> {
             return Ok(start + 1);
         }
         if text == "if" {
-            let close = self.condition_close(start, end)?;
+            let close = condition_close(self.source, self.tokens, start, end)?;
             let mut next = self.parse_substatement(close + 1, end)?;
             if next < end && self.text(next) == "else" {
                 next = self.parse_substatement(next + 1, end)?;
@@ -137,11 +102,11 @@ impl<'a> StatementWalker<'a> {
             return Ok(next);
         }
         if text == "while" || text == "switch" {
-            let close = self.condition_close(start, end)?;
+            let close = condition_close(self.source, self.tokens, start, end)?;
             return self.parse_substatement(close + 1, end);
         }
         if text == "for" {
-            let close = self.condition_close(start, end)?;
+            let close = condition_close(self.source, self.tokens, start, end)?;
             return self.parse_substatement(close + 1, end);
         }
         if text == "do" {
@@ -149,14 +114,14 @@ impl<'a> StatementWalker<'a> {
             if next >= end || self.text(next) != "while" {
                 return Err(Error::MslMalformed("do statement misses while"));
             }
-            let close = self.condition_close(next, end)?;
+            let close = condition_close(self.source, self.tokens, next, end)?;
             let mut cursor = close + 1;
             if cursor < end && self.text(cursor) == ";" {
                 cursor += 1;
             }
             return Ok(cursor);
         }
-        let semicolon = self.statement_end(start, end)?;
+        let semicolon = statement_end(self.source, self.tokens, start, end)?;
         self.statements.push((start, semicolon));
         Ok(semicolon + 1)
     }

@@ -1,3 +1,4 @@
+use super::module_start;
 use crate::dxil::text::{
     EntryPoint, IrType, ModuleText, function_definition_symbol, parse_type, split_top_level,
 };
@@ -26,18 +27,6 @@ pub struct Instrumented {
 pub struct LibraryExport {
     pub name: String,
     pub stage: TraceStage,
-}
-
-fn module_start(lines: &[&str]) -> Result<usize> {
-    lines
-        .iter()
-        .position(|line| line.starts_with("target datalayout"))
-        .or_else(|| {
-            lines
-                .iter()
-                .position(|line| line.starts_with("target triple"))
-        })
-        .ok_or(Error::DxilMalformed("missing LLVM IR target section"))
 }
 
 pub fn library_exports(ir: &str) -> Result<Vec<LibraryExport>> {

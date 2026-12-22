@@ -1,3 +1,4 @@
+use crate::emit::{subresource_layers, subresource_range};
 use crate::state::{self, tables};
 use ash::vk::{self, Handle};
 use lampas_core::ObjectId;
@@ -5,25 +6,6 @@ use lampas_core::ObjectKind;
 use lampas_model::vulkan::{HostImageEvent, HostImageOp, ImageCopyRegion, ImageWrite};
 fn handle_of<H: Handle>(handle: H) -> usize {
     handle.as_raw() as usize
-}
-fn subresource_range(range: &vk::ImageSubresourceRange) -> lampas_model::vulkan::SubresourceRange {
-    lampas_model::vulkan::SubresourceRange {
-        aspect: range.aspect_mask.as_raw(),
-        base_mip_level: range.base_mip_level,
-        level_count: range.level_count,
-        base_array_layer: range.base_array_layer,
-        layer_count: range.layer_count,
-    }
-}
-fn subresource_layers(
-    layers: &vk::ImageSubresourceLayers,
-) -> lampas_model::vulkan::SubresourceLayers {
-    lampas_model::vulkan::SubresourceLayers {
-        aspect: layers.aspect_mask.as_raw(),
-        mip_level: layers.mip_level,
-        base_array_layer: layers.base_array_layer,
-        layer_count: layers.layer_count,
-    }
 }
 fn format_of(image: ObjectId) -> Option<lampas_image::PixelFormat> {
     match tables().resources_read().get(&image) {

@@ -2,8 +2,8 @@ use std::path::Path;
 
 use lampas_core::GraphicsApi;
 
-use super::query::{capture_api, query_frame};
-use crate::{Error, select_frame};
+use super::query::query_frame;
+use crate::{Error, capture_api, select_frame};
 
 pub(crate) enum DynamicApi {
     Vulkan,
@@ -185,7 +185,6 @@ pub(crate) fn dynamic_constants(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn dynamic_history(
     capture: &Path,
     frame: Option<u32>,

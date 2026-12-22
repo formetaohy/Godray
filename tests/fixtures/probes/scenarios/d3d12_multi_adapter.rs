@@ -1,3 +1,7 @@
+use crate::d3d12_support::{
+    barrier, create_command_queue, create_factory, create_swapchain, swapchain_targets,
+    upload_buffer_unnamed, wait_gpu,
+};
 use crate::support::{Window, pump_messages, running};
 use std::mem::ManuallyDrop;
 use windows::Win32::Foundation::{
@@ -71,40 +75,6 @@ fn select_adapters(
     Ok((producer, producer_luid, presenter, presenter_luid))
 }
 
-fn barrier(
-    resource: &ID3D12Resource,
-    before: D3D12_RESOURCE_STATES,
-    after: D3D12_RESOURCE_STATES,
-) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                pResource: ManuallyDrop::new(Some(resource.clone())),
-                StateBefore: before,
-                StateAfter: after,
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            }),
-        },
-    }
-}
-
-fn wait_queue(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
-    unsafe {
-        if let Ok(fence) = device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
-            && let Ok(event) = CreateEventW(None, false, false, None)
-        {
-            let _ = queue.Signal(&fence, 1);
-            if fence.GetCompletedValue() < 1 {
-                let _ = fence.SetEventOnCompletion(1, event);
-                WaitForSingleObject(event, 10_000);
-            }
-            let _ = CloseHandle(event);
-        }
-    }
-}
-
 fn shared_resource(device: &ID3D12Device) -> Result<ID3D12Resource, String> {
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -150,50 +120,6 @@ fn placed_shared_buffer_desc() -> D3D12_RESOURCE_DESC {
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
     }
-}
-
-fn upload_buffer(device: &ID3D12Device, data: &[u8]) -> Result<ID3D12Resource, String> {
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_UPLOAD,
-        ..Default::default()
-    };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Alignment: 0,
-        Width: data.len() as u64,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        Format: DXGI_FORMAT_UNKNOWN,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: D3D12_RESOURCE_FLAG_NONE,
-    };
-    let mut resource: Option<ID3D12Resource> = None;
-    unsafe {
-        device.CreateCommittedResource(
-            &heap,
-            D3D12_HEAP_FLAG_NONE,
-            &desc,
-            D3D12_RESOURCE_STATE_GENERIC_READ,
-            None,
-            &mut resource,
-        )
-    }
-    .map_err(|error| format!("upload buffer: {error}"))?;
-    let resource = resource.ok_or_else(|| "upload buffer missing".to_owned())?;
-    let mut pointer: *mut std::ffi::c_void = std::ptr::null_mut();
-    unsafe {
-        resource
-            .Map(0, None, Some(&mut pointer))
-            .map_err(|error| format!("map upload buffer: {error}"))?;
-        std::ptr::copy_nonoverlapping(data.as_ptr(), pointer.cast::<u8>(), data.len());
-        resource.Unmap(0, None);
-    }
-    Ok(resource)
 }
 
 fn shared_heap_buffer(
@@ -296,8 +222,7 @@ fn open_external_shared_texture(
 
 fn run() -> Result<(), String> {
     let _window = Window::create()?;
-    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
-        .map_err(|error| format!("dxgi factory: {error}"))?;
+    let factory = create_factory()?;
     let (producer_adapter, producer_luid, presenter_adapter, presenter_luid) =
         select_adapters(&factory)?;
     println!("producer adapter luid {producer_luid:#018x}");
@@ -307,50 +232,14 @@ fn run() -> Result<(), String> {
     let presenter = create_device(&presenter_adapter)
         .map_err(|error| format!("adapter: presenter device: {error}"))?;
 
-    let queue_desc = D3D12_COMMAND_QUEUE_DESC {
-        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-        ..Default::default()
-    };
-    let producer_queue: ID3D12CommandQueue = unsafe { producer.CreateCommandQueue(&queue_desc) }
-        .map_err(|error| format!("producer queue: {error}"))?;
-    let presenter_queue: ID3D12CommandQueue = unsafe { presenter.CreateCommandQueue(&queue_desc) }
-        .map_err(|error| format!("presenter queue: {error}"))?;
+    let producer_queue =
+        create_command_queue(&producer).map_err(|error| format!("producer {error}"))?;
+    let presenter_queue =
+        create_command_queue(&presenter).map_err(|error| format!("presenter {error}"))?;
 
-    let swapchain_desc = DXGI_SWAP_CHAIN_DESC1 {
-        Width: WIDTH,
-        Height: HEIGHT,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        Stereo: windows::core::BOOL(0),
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: FRAMES,
-        Scaling: DXGI_SCALING_NONE,
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-        Flags: 0,
-    };
-    let swapchain: IDXGISwapChain1 = unsafe {
-        factory.CreateSwapChainForHwnd(
-            &presenter_queue,
-            _window.windows_handle(),
-            &swapchain_desc,
-            None,
-            None,
-        )
-    }
-    .map_err(|error| format!("adapter: presenter swapchain: {error}"))?;
-    let swapchain3: IDXGISwapChain3 = swapchain
-        .cast()
-        .map_err(|error| format!("swapchain3: {error}"))?;
-    let mut targets: Vec<ID3D12Resource> = Vec::new();
-    for index in 0..FRAMES {
-        let target: ID3D12Resource = unsafe { swapchain3.GetBuffer(index) }
-            .map_err(|error| format!("back buffer: {error}"))?;
-        targets.push(target);
-    }
+    let swapchain3 = create_swapchain(&factory, &presenter_queue, &_window, WIDTH, HEIGHT, FRAMES)
+        .map_err(|error| format!("adapter: presenter {error}"))?;
+    let targets = swapchain_targets(&swapchain3, FRAMES)?;
 
     let local_heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -405,7 +294,7 @@ fn run() -> Result<(), String> {
             placed_pixels[offset..offset + 4].copy_from_slice(&[32, 160, 64, 255]);
         }
     }
-    let placed_upload = upload_buffer(&producer, &placed_pixels)?;
+    let placed_upload = upload_buffer_unnamed(&producer, &placed_pixels)?;
 
     let external_presenter = open_external_shared_texture(&producer, &presenter)?;
     let mut external_source_desc = texture_desc();
@@ -692,8 +581,8 @@ fn run() -> Result<(), String> {
             break;
         }
     }
-    wait_queue(&producer, &producer_queue);
-    wait_queue(&presenter, &presenter_queue);
+    wait_gpu(&producer, &producer_queue);
+    wait_gpu(&presenter, &presenter_queue);
     unsafe {
         let _ = CloseHandle(fence_event);
     }

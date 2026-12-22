@@ -1,3 +1,4 @@
+use crate::vk_support::{create_device, has_extension_property};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -128,17 +129,12 @@ fn run() -> Result<(), String> {
     let found = find_physical(&instance)?;
     let properties = unsafe { instance.enumerate_device_extension_properties(found.physical) }
         .map_err(|error| format!("device extensions: {error}"))?;
-    let has_extension = |name: &std::ffi::CStr| {
-        properties
-            .iter()
-            .any(|property| property.extension_name_as_c_str() == Ok(name))
-    };
     for extension in [
         c"VK_KHR_device_fault",
         c"VK_KHR_shader_abort",
         c"VK_KHR_shader_constant_data",
     ] {
-        if !has_extension(extension) {
+        if !has_extension_property(&properties, extension) {
             return Err(format!(
                 "trace unsupported: missing {}",
                 extension.to_string_lossy()
@@ -180,10 +176,6 @@ fn run() -> Result<(), String> {
     fault.p_next = std::ptr::null_mut();
     constant_data.p_next = (&raw mut fault).cast();
     shader_abort.p_next = (&raw mut constant_data).cast();
-    let priorities = [1.0f32];
-    let queue_create = [vk::DeviceQueueCreateInfo::default()
-        .queue_family_index(found.queue_family)
-        .queue_priorities(&priorities)];
     let extensions = [
         c"VK_KHR_device_fault".as_ptr(),
         c"VK_KHR_shader_abort".as_ptr(),
@@ -193,11 +185,9 @@ fn run() -> Result<(), String> {
         p_next: (&raw mut shader_abort).cast(),
         ..Default::default()
     }
-    .queue_create_infos(&queue_create)
     .enabled_extension_names(&extensions);
-    let device = unsafe { instance.create_device(found.physical, &device_create, None) }
-        .map_err(|error| format!("vkCreateDevice: {error}"))?;
-    let queue = unsafe { device.get_device_queue(found.queue_family, 0) };
+    let (device, queue) =
+        create_device(&instance, found.physical, found.queue_family, device_create)?;
     let shader_words = crate::vk_raw::shader_abort();
     let shader_module = unsafe {
         device.create_shader_module(

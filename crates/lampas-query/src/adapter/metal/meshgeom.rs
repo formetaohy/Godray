@@ -1,13 +1,10 @@
+use crate::adapter::io::metal_error;
 use std::path::Path;
 
 use lampas_metal::file::Capture;
 
 use crate::adapter::Error;
 use crate::adapter::format::short;
-
-fn metal_error(message: impl Into<String>) -> Error {
-    Error::Metal(lampas_metal::file::Error::Metal(message.into()))
-}
 
 pub fn meshstage_meshlets_report(
     capture: &Capture,

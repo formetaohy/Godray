@@ -1,5 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 
+use super::is_alloca_line;
+use super::module_start;
 use crate::access::{BindingAccess, BindingClass};
 use crate::access_trace::{
     HEADER_BYTES, KIND_BINDING, KIND_HEAP, MAX_CAPACITY, RECORD_BYTES, access_flags, class_code,
@@ -43,18 +45,6 @@ enum Origin {
     Heap {
         index: IndexExpr,
     },
-}
-
-fn module_start(lines: &[&str]) -> Result<usize> {
-    lines
-        .iter()
-        .position(|line| line.starts_with("target datalayout"))
-        .or_else(|| {
-            lines
-                .iter()
-                .position(|line| line.starts_with("target triple"))
-        })
-        .ok_or(Error::DxilMalformed("missing LLVM IR target section"))
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -594,14 +584,6 @@ fn collect_sites(
     }
     *unresolved = writer.unresolved;
     (insertions, writer.site)
-}
-
-fn is_alloca_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    trimmed.starts_with('%')
-        && trimmed
-            .split_once(" = ")
-            .is_some_and(|(_, rest)| rest.starts_with("alloca "))
 }
 
 fn instrument_entry(

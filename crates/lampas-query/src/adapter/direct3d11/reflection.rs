@@ -1,6 +1,5 @@
 use lampas_direct3d::d3d11::Capture;
-use lampas_model::direct3d11 as md;
-use lampas_shader::{BindingKind, ShaderStage};
+use lampas_shader::BindingKind;
 
 use crate::adapter::debug::DebugSearch;
 use crate::reflection::{BindingReflection, EntryReflection, ShaderReflection};
@@ -14,23 +13,12 @@ pub fn reflection_text(
     crate::reflection::reflection_text(&shaders)
 }
 
-fn stage(stage: md::ShaderStage) -> ShaderStage {
-    match stage {
-        md::ShaderStage::Vertex => ShaderStage::Vertex,
-        md::ShaderStage::Pixel => ShaderStage::Fragment,
-        md::ShaderStage::Compute => ShaderStage::Compute,
-        md::ShaderStage::Geometry => ShaderStage::Geometry,
-        md::ShaderStage::Hull => ShaderStage::TessellationControl,
-        md::ShaderStage::Domain => ShaderStage::TessellationEvaluation,
-    }
-}
-
 pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<ShaderReflection> {
     let search = DebugSearch::new(&capture.path, &capture.debug_files, pdb_dirs);
     let mut shaders = Vec::new();
     for (id, shader) in &capture.shaders {
         let label = format!("shader:{}", id.raw());
-        let mapped = stage(shader.stage);
+        let mapped = super::access::shader_stage(shader.stage);
         let stage = mapped.name().to_owned();
         match search.reflect(&shader.bytecode, mapped) {
             Ok(Some(reflection)) => {

@@ -1,3 +1,4 @@
+use crate::adapter::io::d3d_error;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
@@ -9,9 +10,7 @@ use crate::{
 };
 use lampas_core::ObjectId;
 use lampas_direct3d::d3d11::Capture;
-use lampas_direct3d::file::Error as FileError;
 use lampas_image::PixelFormat;
-use lampas_model::ContentStage;
 use lampas_model::direct3d11 as md;
 use lampas_model::profile::{GpuProfile, ProfileSample, ProfileSpan};
 use lampas_shader::BindingKind;
@@ -22,7 +21,9 @@ use crate::adapter::Error;
 use crate::adapter::debug::DebugSearch;
 use crate::adapter::direct3d11::command_description;
 use crate::adapter::direct3d11::sampling::resource_format;
+use crate::adapter::geometry_contents::{EventBuffers, geometry_contents};
 use crate::adapter::names;
+use crate::adapter::push_access;
 use crate::geometry::{GeometryIssue, analysis_issues, empty_draw};
 use crate::view::{AttachmentView, EventsView, FrameView, FramesView, PassView, PassesView};
 
@@ -61,10 +62,6 @@ pub fn shader_instrumentation_view(
         &report.layout,
         &report.counters,
     )
-}
-
-fn d3d_error(message: impl Into<String>) -> Error {
-    Error::Direct3D(FileError::Windows(message.into()))
 }
 
 fn mip_count(width: u32, height: u32, depth: u32) -> u32 {
@@ -345,20 +342,6 @@ pub(crate) fn view_target(capture: &Capture, id: ObjectId) -> (Option<ObjectId>,
     }
 }
 
-fn push_access(out: &mut Vec<ResourceAccess>, resource: ObjectId, access: Access) {
-    if resource.is_none() {
-        return;
-    }
-    if let Some(existing) = out
-        .iter_mut()
-        .find(|candidate| candidate.resource == resource)
-    {
-        existing.access = combine_access(existing.access, access);
-    } else {
-        out.push(ResourceAccess { resource, access });
-    }
-}
-
 fn push_view(capture: &Capture, out: &mut Vec<ResourceAccess>, id: ObjectId, access: Access) {
     let (resource, _) = view_target(capture, id);
     if let Some(resource) = resource {
@@ -530,7 +513,7 @@ fn command_accesses(
                         .iter_mut()
                         .find(|candidate| candidate.resource == access.resource)
                     {
-                        existing.access = combine_access(existing.access, access.access);
+                        existing.access = existing.access.merge(access.access);
                     } else {
                         out.push(access);
                     }
@@ -838,19 +821,6 @@ fn is_dispatch_command(command: &md::Command) -> bool {
         command,
         md::Command::Dispatch { .. } | md::Command::DispatchIndirect { .. }
     )
-}
-
-fn combine_access(left: Access, right: Access) -> Access {
-    let read = matches!(left, Access::Read | Access::ReadWrite)
-        || matches!(right, Access::Read | Access::ReadWrite);
-    let write = matches!(left, Access::Write | Access::ReadWrite)
-        || matches!(right, Access::Write | Access::ReadWrite);
-    match (read, write) {
-        (true, true) => Access::ReadWrite,
-        (true, false) => Access::Read,
-        (false, true) => Access::Write,
-        (false, false) => Access::State,
-    }
 }
 
 pub fn usage_text(capture: &Capture, frame: u32, resource: ObjectId) -> Result<String, Error> {
@@ -1565,14 +1535,14 @@ fn d3d11_rasterizer_desc(capture: &Capture, state: &D3d11DrawState) -> md::Raste
         .and_then(|id| capture.states.get(&id))
     {
         Some(md::StateObject::Rasterizer(desc)) => *desc,
-        _ => super::history::default_rasterizer_desc(),
+        _ => md::RasterizerDesc::default(),
     }
 }
 
 fn d3d11_blend_desc(capture: &Capture, state: &D3d11DrawState) -> md::BlendDesc {
     match state.blend_state.and_then(|id| capture.states.get(&id)) {
         Some(md::StateObject::Blend(desc)) => **desc,
-        _ => super::history::default_blend_desc(),
+        _ => md::BlendDesc::default(),
     }
 }
 
@@ -1582,7 +1552,7 @@ fn d3d11_depth_stencil_desc(capture: &Capture, state: &D3d11DrawState) -> md::De
         .and_then(|id| capture.states.get(&id))
     {
         Some(md::StateObject::DepthStencil(desc)) => *desc,
-        _ => super::history::default_depth_stencil_desc(),
+        _ => md::DepthStencilDesc::default(),
     }
 }
 
@@ -1642,7 +1612,6 @@ fn d3d11_cbuffer_binding(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn d3d11_view_binding(
     capture: &Capture,
     stage: &'static str,
@@ -1736,17 +1705,6 @@ fn d3d11_sampler_binding(
         detail,
         access: None,
     });
-}
-
-fn query_shader_stage(stage: md::ShaderStage) -> QueryShaderStage {
-    match stage {
-        md::ShaderStage::Vertex => QueryShaderStage::Vertex,
-        md::ShaderStage::Pixel => QueryShaderStage::Fragment,
-        md::ShaderStage::Compute => QueryShaderStage::Compute,
-        md::ShaderStage::Geometry => QueryShaderStage::Geometry,
-        md::ShaderStage::Hull => QueryShaderStage::TessellationControl,
-        md::ShaderStage::Domain => QueryShaderStage::TessellationEvaluation,
-    }
 }
 
 fn d3d11_add_reflection_bindings(
@@ -2006,7 +1964,8 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
         let Some(shader) = capture.shaders.get(&shader_id) else {
             continue;
         };
-        let Ok(Some(reflection)) = search.reflect(&shader.bytecode, query_shader_stage(*stage))
+        let Ok(Some(reflection)) =
+            search.reflect(&shader.bytecode, super::access::shader_stage(*stage))
         else {
             continue;
         };
@@ -2171,7 +2130,6 @@ fn geometry_stages(
     views
 }
 
-#[allow(clippy::too_many_arguments)]
 fn geometry_output(
     capture: &Capture,
     frame: u32,
@@ -2283,7 +2241,6 @@ pub fn geometry_json(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn geometry_text(
     capture: &Capture,
     frame: u32,
@@ -2345,107 +2302,6 @@ pub fn geometry_issues(capture: &Capture, frame: u32) -> Result<Vec<GeometryIssu
         }
     }
     Ok(issues)
-}
-
-struct EventBuffers<'a> {
-    capture: &'a Capture,
-    frame: u32,
-    event: u32,
-    written: BTreeSet<ObjectId>,
-    contents: BTreeMap<ObjectId, Vec<u8>>,
-}
-
-impl<'a> EventBuffers<'a> {
-    fn new(capture: &'a Capture, frame: u32, event: u32) -> Self {
-        let query = query_frame(capture, frame);
-        let mut written = BTreeSet::new();
-        for candidate in &query.events {
-            if candidate.id >= event {
-                continue;
-            }
-            for access in &candidate.accesses {
-                if access.access.is_write() {
-                    written.insert(access.resource);
-                }
-            }
-        }
-        Self {
-            capture,
-            frame,
-            event,
-            written,
-            contents: BTreeMap::new(),
-        }
-    }
-
-    fn ensure(&mut self, buffers: &[ObjectId]) -> Result<(), Error> {
-        let mut replayed = Vec::new();
-        for &buffer in buffers {
-            if self.contents.contains_key(&buffer) || replayed.contains(&buffer) {
-                continue;
-            }
-            if self.written.contains(&buffer) {
-                replayed.push(buffer);
-            } else {
-                let data = self
-                    .capture
-                    .content(self.frame, buffer, ContentStage::Start)
-                    .ok_or(Error::GeometryQuery(
-                        crate::geometry::Error::MissingBufferContent { buffer },
-                    ))?;
-                self.contents.insert(buffer, data.to_vec());
-            }
-        }
-        if replayed.is_empty() {
-            return Ok(());
-        }
-        let outcome = lampas_direct3d::windows::replay_d3d11(
-            self.capture,
-            self.frame,
-            &lampas_direct3d::windows::ReplayOptions {
-                compare: false,
-                validate: false,
-                boundary: Some(self.event.saturating_sub(1)),
-                readback: replayed.clone(),
-                variant: None,
-                state: Default::default(),
-                image_compare: None,
-            },
-        )?;
-        for (buffer, data) in outcome.readback {
-            self.contents.insert(buffer, data);
-        }
-        for buffer in replayed {
-            if !self.contents.contains_key(&buffer) {
-                return Err(Error::GeometryQuery(
-                    crate::geometry::Error::MissingBufferContent { buffer },
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn data(&self, buffer: ObjectId) -> Result<&[u8], Error> {
-        self.contents
-            .get(&buffer)
-            .map(Vec::as_slice)
-            .ok_or(Error::GeometryQuery(
-                crate::geometry::Error::MissingBufferContent { buffer },
-            ))
-    }
-}
-
-fn geometry_contents(
-    buffers: &mut EventBuffers<'_>,
-    input: &crate::geometry::Input,
-) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
-    let ranges = input.ranges();
-    buffers.ensure(&ranges)?;
-    let mut contents = BTreeMap::new();
-    for buffer in ranges {
-        contents.insert(buffer, buffers.data(buffer)?.to_vec());
-    }
-    Ok(contents)
 }
 
 fn draw_state_parts(
@@ -3129,50 +2985,7 @@ pub fn profile_view(
     frame: u32,
     profile: &lampas_direct3d::windows::Profile,
 ) -> crate::view::ProfileView {
-    let gpu = match &profile.samples {
-        Some(samples) => Some(crate::view::GpuProfileView::new(
-            &profile_gpu(capture, frame, samples).with_diagnostics(profile.diagnostics.clone()),
-        )),
-        None if !profile.diagnostics.is_empty() => Some(crate::view::GpuProfileView::new(
-            &lampas_model::profile::GpuProfile::default()
-                .with_diagnostics(profile.diagnostics.clone()),
-        )),
-        None => None,
-    };
-    crate::view::ProfileView::new(
-        profile.frame,
-        profile.phases.iter().map(|phase| (phase.name, phase.nanos)),
-        profile.total_nanos,
-        profile.commands,
-        profile.resources,
-        profile.submissions,
-        profile
-            .validation
-            .as_ref()
-            .map(|validation| crate::view::ValidationView {
-                errors: validation.errors,
-                messages: validation.messages.clone(),
-            }),
-        gpu,
-    )
-}
-
-pub fn profile_text(
-    capture: &Capture,
-    frame: u32,
-    profile: &lampas_direct3d::windows::Profile,
-) -> String {
-    let gpu = match &profile.samples {
-        Some(samples) => {
-            Some(profile_gpu(capture, frame, samples).with_diagnostics(profile.diagnostics.clone()))
-        }
-        None if !profile.diagnostics.is_empty() => Some(
-            lampas_model::profile::GpuProfile::default()
-                .with_diagnostics(profile.diagnostics.clone()),
-        ),
-        None => None,
-    };
-    crate::adapter::query_report::replay_profile_text(
+    crate::adapter::query_report::replay_profile_view(
         profile.frame,
         profile.phases.iter().map(|phase| (phase.name, phase.nanos)),
         profile.total_nanos,
@@ -3183,6 +2996,31 @@ pub fn profile_text(
             .validation
             .as_ref()
             .map(|report| (report.errors, report.messages.as_slice())),
-        gpu.as_ref(),
+        profile.samples.as_deref(),
+        &profile.diagnostics,
+        Vec::new(),
+        |samples| profile_gpu(capture, frame, samples),
+    )
+}
+
+pub fn profile_text(
+    capture: &Capture,
+    frame: u32,
+    profile: &lampas_direct3d::windows::Profile,
+) -> String {
+    crate::adapter::query_report::replay_profile_text_from(
+        profile.frame,
+        profile.phases.iter().map(|phase| (phase.name, phase.nanos)),
+        profile.total_nanos,
+        profile.commands,
+        profile.resources,
+        profile.submissions,
+        profile
+            .validation
+            .as_ref()
+            .map(|report| (report.errors, report.messages.as_slice())),
+        profile.samples.as_deref(),
+        &profile.diagnostics,
+        |samples| profile_gpu(capture, frame, samples),
     )
 }

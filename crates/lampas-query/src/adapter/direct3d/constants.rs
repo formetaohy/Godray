@@ -121,7 +121,7 @@ fn shader_reflection(
     super::reflect_bytecode(bytecode, stage, search)
 }
 
-fn buffer_size(capture: &Capture, resource: ObjectId) -> Option<u64> {
+pub(crate) fn buffer_size(capture: &Capture, resource: ObjectId) -> Option<u64> {
     match &capture.resources.get(&resource)?.resource.kind {
         md::ResourceKind::Buffer { size } => Some(*size),
         md::ResourceKind::Texture(_) => None,
@@ -129,19 +129,7 @@ fn buffer_size(capture: &Capture, resource: ObjectId) -> Option<u64> {
 }
 
 fn written_before(capture: &Capture, frame: u32, event: u32) -> BTreeSet<ObjectId> {
-    let query = super::query_frame(capture, frame);
-    let mut written = BTreeSet::new();
-    for candidate in &query.events {
-        if candidate.id >= event {
-            continue;
-        }
-        for access in &candidate.accesses {
-            if access.access.is_write() {
-                written.insert(access.resource);
-            }
-        }
-    }
-    written
+    crate::adapter::written_before(&super::query_frame(capture, frame).events, event)
 }
 
 struct BoundBuffer {
@@ -953,7 +941,6 @@ fn load_resource_contents(
     Ok(contents)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resolve_bound_buffers(
     capture: &Capture,
     frame: u32,

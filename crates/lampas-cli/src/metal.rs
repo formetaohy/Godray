@@ -2,20 +2,15 @@ use std::path::Path;
 
 use lampas_core::{GraphicsApi, ObjectId};
 use lampas_format::Verification;
-use lampas_image::{ImageAspect, ImageView};
+use lampas_image::ImageView;
 use lampas_metal::file::{self, Capture, Error as FileError};
 use lampas_metal::layout;
 use lampas_model::ContentStage;
 use lampas_model::metal as md;
 
-use crate::content::{AspectChoice, Exported, Selection};
+use crate::content::{AspectChoice, Selection};
 use crate::{Command, ContentStageArg, Error};
 use lampas_query::adapter::metal::command_description;
-
-fn is_metal(path: &Path) -> Result<bool, Error> {
-    let file = lampas_format::RawFile::open(path)?;
-    Ok(file.api == GraphicsApi::Metal)
-}
 
 fn metal_error(message: impl Into<String>) -> Error {
     Error::Metal(FileError::Metal(message.into()))
@@ -57,21 +52,6 @@ fn metal_trace_stage(
     })
 }
 
-pub(crate) fn texture_type_name(texture_type: u32) -> &'static str {
-    match texture_type {
-        layout::TEXTURE_TYPE_1D => "texture1d",
-        layout::TEXTURE_TYPE_1D_ARRAY => "texture1d-array",
-        layout::TEXTURE_TYPE_2D => "texture2d",
-        layout::TEXTURE_TYPE_2D_ARRAY => "texture2d-array",
-        layout::TEXTURE_TYPE_2D_MULTISAMPLE => "texture2d-multisample",
-        layout::TEXTURE_TYPE_CUBE => "texturecube",
-        layout::TEXTURE_TYPE_CUBE_ARRAY => "texturecube-array",
-        layout::TEXTURE_TYPE_3D => "texture3d",
-        layout::TEXTURE_TYPE_2D_MULTISAMPLE_ARRAY => "texture2d-multisample-array",
-        _ => "texture",
-    }
-}
-
 pub(crate) fn dispatch(
     command: &Command,
     frame: Option<u32>,
@@ -79,7 +59,7 @@ pub(crate) fn dispatch(
 ) -> Result<Option<String>, Error> {
     match command {
         Command::Summary { capture, .. } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -100,16 +80,17 @@ pub(crate) fn dispatch(
             limit,
             ..
         } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(if *calls {
-                calls_text(&data, index)
+                lampas_query::view::calls_text(&calls_view(&data, index))
             } else {
                 let filter = filter.build()?;
-                events_text(&data, index, &filter, *draws, *limit)
+                let query = lampas_query::adapter::metal::query_frame(&data, index);
+                lampas_query::view::events_text(&query, &filter, *draws, *limit)
             }))
         }
         Command::Resources {
@@ -118,7 +99,7 @@ pub(crate) fn dispatch(
             event,
             ..
         } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -132,7 +113,7 @@ pub(crate) fn dispatch(
             symbols,
             ..
         } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -188,7 +169,7 @@ pub(crate) fn dispatch(
             validate,
             ..
         } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -203,7 +184,7 @@ pub(crate) fn dispatch(
                 ContentStageArg::Start => ContentStage::Start,
                 ContentStageArg::End => ContentStage::End,
             };
-            let aspect_choice = aspect.map(metal_aspect_choice);
+            let aspect_choice = aspect.map(AspectChoice::from);
             data.resource(resource)?;
             let replayed;
             let content = match event {
@@ -254,7 +235,7 @@ pub(crate) fn dispatch(
             force,
             ..
         } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -270,8 +251,7 @@ pub(crate) fn dispatch(
                 mip_level: *mip,
                 array_layer: *layer,
                 sample: *sample,
-                aspect: aspect
-                    .map(|value| AspectChoice::Aspect(lampas_image::ImageAspect::from(value))),
+                aspect: aspect.map(Into::into),
                 depth_slice: *slice,
             };
             data.resource(resource)?;
@@ -324,7 +304,7 @@ pub(crate) fn dispatch(
             image_compare,
             ..
         } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let image_compare_options = image_compare.resolved()?;
@@ -524,91 +504,47 @@ pub(crate) fn dispatch(
                     crate::replay_image::export_heatmaps(directory, &comparison.images, *force)?;
                 crate::note(format!("heatmaps {} files={written}", directory.display()));
             }
-            let unresolved = comparison.differing.saturating_sub(comparison.tolerated);
-            let mut text = format!("replay {}\napi Metal\nframe {index}\n", capture.display());
-            if let Some(event) = boundary {
-                text.push_str(&format!("boundary {event}\n"));
-            }
-            if let (Some(image), Some(target)) = (&output.image, output.target) {
-                text.push_str(&format!(
-                    "image {} {}x{} {} {}\n",
-                    target.raw(),
+            let image_line = match (&output.image, output.target) {
+                (Some(image), Some(target)) => Some(crate::content::image_line(
+                    target,
                     image.width,
                     image.height,
-                    image.format.name(),
-                    image.aspect.name()
-                ));
-            }
-            text.push_str(&format!(
-                "resources {}\nbytes {}\n",
-                comparison.resources, comparison.bytes
-            ));
-            if boundary.is_some() {
-                text.push_str("compare notApplicable boundary\n");
-            } else if *no_compare {
-                text.push_str("compare skipped\n");
-            } else if !override_lines.is_empty() {
-                text.push_str("compare skipped\n");
-                text.push_str(
-                    "warning content comparison skipped because replay overrides replace captured data\n",
-                );
-            } else if unresolved > 0 {
-                text.push_str(&format!(
-                    "compare differs bytes={} resources={}\n",
-                    unresolved,
-                    comparison.differing_resources.len()
-                ));
-                for id in &comparison.differing_resources {
-                    text.push_str(&format!("compare resource #{id} differs\n"));
-                }
-                if comparison.tolerated > 0 {
-                    text.push_str(&format!("compare tolerated={}\n", comparison.tolerated));
-                }
-            } else if !comparison.proven {
-                text.push_str("compare unproven\n");
-            } else if comparison.identical {
-                text.push_str("compare identical\n");
-            } else {
-                text.push_str(&format!(
-                    "compare equivalent tolerated={} bytes={}\n",
-                    comparison.tolerated, comparison.bytes
-                ));
-            }
-            crate::replay_image::text(&mut text, &comparison.images);
-            for line in &override_lines {
-                text.push_str(line);
-            }
-            if let Some(path) = out {
-                text.push_str(&format!("output {}\n", path.display()));
-            }
-            for warning in &comparison.warnings {
-                text.push_str(&format!("warning {warning}\n"));
-            }
-            let mut failure = None;
-            if let Some(validation) = &comparison.validation {
-                text.push_str(&format!("validation errors {}\n", validation.errors));
-                for message in &validation.messages {
-                    text.push_str(&format!("validation {message}\n"));
-                }
-                if validation.errors > 0 {
-                    failure = Some(Error::MetalValidation {
-                        count: validation.errors,
-                        messages: validation.messages.join("\n"),
-                    });
-                }
-            }
-            if failure.is_none() && compare && !(comparison.proven && unresolved == 0) {
-                failure =
-                    crate::replay_compare::failure(unresolved, comparison.bytes, comparison.proven);
-            }
-            let text = text;
-            match failure {
-                Some(error) => Err(error.with_output(text)),
-                None => Ok(Some(text)),
-            }
+                    image.format,
+                    image.aspect,
+                )),
+                _ => None,
+            };
+            let text = crate::replay_compare::render(crate::replay_compare::ReplayText {
+                api: crate::replay_compare::ReplayApi::Metal,
+                capture,
+                frame: index,
+                boundary,
+                image: image_line,
+                no_compare: *no_compare,
+                out: out.as_deref(),
+                overrides: &override_lines,
+                comparison: crate::replay_compare::ComparisonSummary {
+                    resources: comparison.resources,
+                    bytes: comparison.bytes,
+                    differing: comparison.differing,
+                    tolerated: comparison.tolerated,
+                    differing_resources: &comparison.differing_resources,
+                    images: &comparison.images,
+                    identical: comparison.identical,
+                    proven: comparison.proven,
+                    warnings: &comparison.warnings,
+                    validation: comparison.validation.as_ref().map(|validation| {
+                        crate::replay_compare::ValidationSummary {
+                            errors: validation.errors,
+                            messages: &validation.messages,
+                        }
+                    }),
+                },
+            })?;
+            Ok(Some(text))
         }
         Command::Validate { capture, .. } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -630,7 +566,7 @@ pub(crate) fn dispatch(
             stage,
             limit,
         } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -657,7 +593,7 @@ pub(crate) fn dispatch(
             shader,
             debug: _,
         } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -672,7 +608,7 @@ pub(crate) fn dispatch(
             stage,
             ..
         } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -686,7 +622,7 @@ pub(crate) fn dispatch(
             Ok(Some(lampas_query::constants::constants_text(&report)))
         }
         Command::Draw { capture, event, .. } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -698,7 +634,7 @@ pub(crate) fn dispatch(
         Command::Usage {
             capture, resource, ..
         } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -723,7 +659,7 @@ pub(crate) fn dispatch(
             validate,
             ..
         } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -757,7 +693,7 @@ pub(crate) fn dispatch(
             validate,
             ..
         } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -777,7 +713,7 @@ pub(crate) fn dispatch(
             Ok(Some(output))
         }
         Command::Pipelines { capture, .. } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -801,7 +737,7 @@ pub(crate) fn dispatch(
             validate,
             ..
         } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             if group.is_some() {
@@ -910,7 +846,7 @@ pub(crate) fn dispatch(
             }
         }
         Command::Submissions { capture, .. } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -920,14 +856,14 @@ pub(crate) fn dispatch(
             )))
         }
         Command::Fault { capture, .. } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let _ = session.metal(capture)?;
             Ok(Some("faults 0\n".to_owned()))
         }
         Command::Timing { capture, .. } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -942,7 +878,7 @@ pub(crate) fn dispatch(
             counters,
             ..
         } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -981,7 +917,7 @@ pub(crate) fn dispatch(
             force,
             ..
         } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             if group.is_some() {
@@ -1059,7 +995,7 @@ pub(crate) fn dispatch(
             force,
             ..
         } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -1080,7 +1016,7 @@ pub(crate) fn dispatch(
             limit,
             ..
         } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
@@ -1090,7 +1026,7 @@ pub(crate) fn dispatch(
             )?))
         }
         Command::Sbt { capture, .. } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             Err(Error::UnsupportedCommand {
@@ -1108,7 +1044,7 @@ pub(crate) fn dispatch(
             validate,
             ..
         } => {
-            if !is_metal(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             if group.is_some() {
@@ -1342,18 +1278,6 @@ fn disassemble_libraries(capture: &Capture, directory: &Path, force: bool) -> Re
         ));
     }
     Ok(written)
-}
-
-fn metal_aspect_choice(value: crate::AspectArg) -> AspectChoice {
-    match value {
-        crate::AspectArg::Color => AspectChoice::Aspect(ImageAspect::Color),
-        crate::AspectArg::Depth => AspectChoice::Aspect(ImageAspect::Depth),
-        crate::AspectArg::Stencil => AspectChoice::Aspect(ImageAspect::Stencil),
-        crate::AspectArg::Plane0 => AspectChoice::Aspect(ImageAspect::Plane0),
-        crate::AspectArg::Plane1 => AspectChoice::Aspect(ImageAspect::Plane1),
-        crate::AspectArg::Plane2 => AspectChoice::Aspect(ImageAspect::Plane2),
-        crate::AspectArg::Planes => AspectChoice::Recombined,
-    }
 }
 
 fn metal_check_resource_content(capture: &Capture, resource: ObjectId) -> Result<(), Error> {
@@ -1605,7 +1529,7 @@ fn export_content(
                         )));
                     }
                     let plane = &data[offset..offset + plane_bytes];
-                    let exported = write_texture_image(
+                    let exported = crate::content::write_image(
                         selected.width,
                         selected.height,
                         1,
@@ -1631,7 +1555,7 @@ fn export_content(
                         Ok(crate::content::written_path(
                             out,
                             data.len() as u64,
-                            texture_type_name(texture.texture_type),
+                            layout::texture_type_name(texture.texture_type),
                         ))
                     } else {
                         if selected.slices > 1 && extension != "dds" {
@@ -1641,7 +1565,7 @@ fn export_content(
                                 path: out.to_path_buf(),
                             });
                         }
-                        let exported = write_texture_image(
+                        let exported = crate::content::write_image(
                             selected.width,
                             selected.height,
                             selected.depth,
@@ -1716,40 +1640,12 @@ fn statistics_data(
 ) -> Result<lampas_query::statistics::Statistics, Error> {
     use lampas_query::statistics::{Statistics, StatisticsData, buffer_statistics};
     let entry = capture.resource(resource)?;
-    match &entry.resource.kind {
-        md::ResourceKind::IndirectCommandBuffer(_) => {
-            return Err(metal_error(format!(
-                "Metal resource {resource} is an indirect command buffer and has no content"
-            )));
-        }
-        md::ResourceKind::AccelerationStructure(_) => {
-            return Err(metal_error(format!(
-                "Metal resource {resource} is an acceleration structure and has no content"
-            )));
-        }
-        md::ResourceKind::VisibleFunctionTable(_)
-        | md::ResourceKind::IntersectionFunctionTable(_) => {
-            return Err(metal_error(format!(
-                "Metal resource {resource} is a function table and has no content"
-            )));
-        }
-        md::ResourceKind::Heap(_) => {
-            return Err(metal_error(format!(
-                "Metal resource {resource} is a heap and has no content"
-            )));
-        }
-        md::ResourceKind::Fence | md::ResourceKind::Event(_) => {
-            return Err(metal_error(format!(
-                "Metal resource {resource} is a synchronization object and has no content"
-            )));
-        }
-        _ => {}
-    }
+    metal_check_resource_content(capture, resource)?;
     let (kind, name) = match &entry.resource.kind {
         md::ResourceKind::Buffer(_) => ("buffer".to_owned(), entry.resource.name.clone()),
         md::ResourceKind::Tensor(_) => ("tensor".to_owned(), entry.resource.name.clone()),
         md::ResourceKind::Texture(texture) => (
-            texture_type_name(texture.texture_type).to_owned(),
+            layout::texture_type_name(texture.texture_type).to_owned(),
             entry.resource.name.clone(),
         ),
         _ => unreachable!("checked resource kinds have no statistics"),
@@ -1922,85 +1818,6 @@ fn data_content(
         .ok_or(Error::MissingContent(resource.raw(), stage))
 }
 
-fn write_texture_image(
-    width: u32,
-    height: u32,
-    depth: u32,
-    format: lampas_image::PixelFormat,
-    aspect: ImageAspect,
-    data: &[u8],
-    out: &Path,
-    force: bool,
-) -> Result<Exported, Error> {
-    crate::content::write_image(width, height, depth, format, aspect, data, out, force)
-}
-
-fn is_draw(command: &md::Command) -> bool {
-    matches!(
-        command,
-        md::Command::DrawPrimitives(_)
-            | md::Command::DrawIndexedPrimitives(_)
-            | md::Command::DrawPrimitivesIndirect { .. }
-            | md::Command::DrawIndexedPrimitivesIndirect { .. }
-            | md::Command::DrawMeshThreadgroups { .. }
-            | md::Command::DrawMeshThreads { .. }
-            | md::Command::DrawMeshThreadgroupsIndirect { .. }
-            | md::Command::ExecuteIndirect { .. }
-            | md::Command::DispatchThreadgroups { .. }
-            | md::Command::DispatchThreadgroupsIndirect { .. }
-            | md::Command::DispatchThreads { .. }
-            | md::Command::DispatchThreadsIndirect { .. }
-            | md::Command::DispatchThreadsPerTile { .. }
-            | md::Command::DispatchNetwork { .. }
-    )
-}
-
-fn events_text(
-    capture: &Capture,
-    frame: u32,
-    filter: &lampas_query::EventFilter,
-    draws: bool,
-    limit: Option<usize>,
-) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    let allowed: Option<std::collections::BTreeSet<u32>> = (!filter.is_empty()).then(|| {
-        lampas_query::adapter::metal::query_frame(capture, frame)
-            .events
-            .iter()
-            .filter(|event| filter.matches(event))
-            .map(|event| event.id)
-            .collect()
-    });
-    let commands: Vec<&md::Command> = capture
-        .frames
-        .get(&frame)
-        .map(|entry| entry.commands.iter().collect())
-        .unwrap_or_default();
-    let mut written = 0usize;
-    for (index, command) in commands.iter().enumerate() {
-        let event = index + 1;
-        if draws && !is_draw(command) {
-            continue;
-        }
-        if allowed
-            .as_ref()
-            .is_some_and(|allowed| !allowed.contains(&(event as u32)))
-        {
-            continue;
-        }
-        if limit.is_some_and(|limit| written >= limit) {
-            break;
-        }
-        written += 1;
-        let _ = writeln!(out, "event {event} {}", command_description(command));
-    }
-    if limit.is_none() || written < limit.unwrap_or(usize::MAX) {
-        out.push_str(&format!("events {written}\n"));
-    }
-    out
-}
-
 pub(crate) fn calls_view(capture: &Capture, frame: u32) -> lampas_query::view::CallsView {
     let mut view = lampas_query::view::CallsView::new(frame);
     if let Some(entry) = capture.frames.get(&frame) {
@@ -2011,27 +1828,13 @@ pub(crate) fn calls_view(capture: &Capture, frame: u32) -> lampas_query::view::C
     view
 }
 
-fn calls_text(capture: &Capture, frame: u32) -> String {
-    use std::fmt::Write as _;
-    let view = calls_view(capture, frame);
-    let mut out = String::from("seq queue depth call\n");
-    for call in &view.calls {
-        let _ = writeln!(
-            out,
-            "{} {} {} {}",
-            call.sequence, call.queue, call.depth, call.call
-        );
-    }
-    out
-}
-
 fn kind_matches(kind: Option<&str>, resource: &md::ResourceDesc) -> bool {
     match kind {
         None => true,
         Some(kind) => match &resource.kind {
             md::ResourceKind::Buffer(_) => kind == "buffer",
             md::ResourceKind::Texture(texture) => {
-                kind == "texture" || kind == texture_type_name(texture.texture_type)
+                kind == "texture" || kind == layout::texture_type_name(texture.texture_type)
             }
             md::ResourceKind::IndirectCommandBuffer(_) => {
                 kind == "indirect-command-buffer" || kind == "icb"
@@ -2114,7 +1917,7 @@ fn resources_text(
                     out,
                     "resource {} kind {} extent {extent} array {} mips {} samples {} format {} ({:#x}) usage {:#x} options {:#x}{name}",
                     resource.id.raw(),
-                    texture_type_name(texture.texture_type),
+                    layout::texture_type_name(texture.texture_type),
                     texture.array_length,
                     texture.mipmap_level_count,
                     texture.sample_count,

@@ -3,14 +3,14 @@ use std::collections::{HashMap, HashSet};
 use rspirv::dr::{Instruction, Module};
 use rspirv::spirv::{BuiltIn, Op, StorageClass};
 
+use crate::access::{commutative_atomic, is_atomic_opcode};
 use crate::binding::{BindingKind, WriteMode};
 use crate::cooperative;
 use crate::layout::LayoutType;
 use crate::raw;
 use crate::reflect::LayoutBuilder;
-use crate::rewrite::{ConstantIndex, DecorationIndex, TypeIndex, TypeNode, id_ref};
+use crate::rewrite::{ConstantIndex, DecorationIndex, TypeIndex, TypeNode, id_ref, peel_array};
 
-const MAX_TYPE_DEPTH: u32 = 16;
 const MAX_FIXPOINT_ROUNDS: u32 = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -1080,17 +1080,6 @@ fn kind_key_of_type(types: &TypeIndex, type_id: u32) -> Option<KindKey> {
     }
 }
 
-fn peel_array(types: &TypeIndex, type_id: u32) -> Option<u32> {
-    let mut current = type_id;
-    for _ in 0..MAX_TYPE_DEPTH {
-        match types.node(current)? {
-            TypeNode::Array { element, .. } => current = *element,
-            _ => return Some(current),
-        }
-    }
-    None
-}
-
 fn apply_indexes(
     types: &TypeIndex,
     constants: &ConstantIndex,
@@ -1117,35 +1106,4 @@ fn apply_indexes(
         }
     }
     Some(current)
-}
-
-fn commutative_atomic(opcode: Op) -> bool {
-    matches!(
-        opcode,
-        Op::AtomicIAdd
-            | Op::AtomicIIncrement
-            | Op::AtomicSMin
-            | Op::AtomicUMin
-            | Op::AtomicSMax
-            | Op::AtomicUMax
-            | Op::AtomicAnd
-            | Op::AtomicOr
-            | Op::AtomicXor
-    )
-}
-
-fn is_atomic_opcode(opcode: Op) -> bool {
-    commutative_atomic(opcode)
-        || matches!(
-            opcode,
-            Op::AtomicLoad
-                | Op::AtomicStore
-                | Op::AtomicExchange
-                | Op::AtomicCompareExchange
-                | Op::AtomicCompareExchangeWeak
-                | Op::AtomicIDecrement
-                | Op::AtomicISub
-                | Op::AtomicFlagTestAndSet
-                | Op::AtomicFlagClear
-        )
 }

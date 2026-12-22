@@ -230,7 +230,6 @@ fn restore_image(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn record_image(
     scene: &mut Scene,
     context: &Context,
@@ -346,7 +345,6 @@ fn record_image(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn record_color_pass(
     device: &ash::Device,
     command_buffer: vk::CommandBuffer,
@@ -554,7 +552,6 @@ fn allocate_set(
     Ok(sets[0])
 }
 
-#[allow(clippy::too_many_arguments)]
 fn record_depth_pass(
     device: &ash::Device,
     command_buffer: vk::CommandBuffer,
@@ -650,7 +647,6 @@ fn write_aspect_mask(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn record_stencil_passes(
     device: &ash::Device,
     command_buffer: vk::CommandBuffer,

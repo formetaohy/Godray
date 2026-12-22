@@ -3,13 +3,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use rspirv::dr::{Block, Function, Instruction, Operand};
 use rspirv::spirv::{Decoration, MemoryAccess, MemorySemantics, Op, Scope, StorageClass, Word};
 
-use crate::access::{Binding, BindingAccess, BindingClass};
+use crate::access::{
+    Binding, BindingAccess, BindingClass, is_atomic_opcode as shared_is_atomic_opcode,
+    ray_tracing_acceleration_operand,
+};
 use crate::cooperative;
 use crate::error::{Error, Result};
 use crate::reflect::ShaderStage;
 use crate::rewrite::{
-    ConstantIndex, DecorationIndex, EditModule, TypeIndex, TypeNode, emit_address_spec_constant,
-    inst, prepare_physical_module, resolve_instrument_spec_id,
+    ConstantIndex, DecorationIndex, EditModule, TypeIndex, TypeNode, add_origins,
+    emit_address_spec_constant, inst, prepare_physical_module, resolve_instrument_spec_id,
+    value_types,
 };
 
 pub const HEADER_BYTES: u32 = 16;
@@ -263,31 +267,6 @@ fn index_value_kind(types: &TypeIndex, value_types: &HashMap<Word, Word>, id: Wo
     }
 }
 
-fn collect_value_types(module: &rspirv::dr::Module) -> HashMap<Word, Word> {
-    let mut types = HashMap::new();
-    let mut collect = |instruction: &Instruction| {
-        if let (Some(result_type), Some(result_id)) =
-            (instruction.result_type, instruction.result_id)
-        {
-            types.insert(result_id, result_type);
-        }
-    };
-    for instruction in &module.types_global_values {
-        collect(instruction);
-    }
-    for function in &module.functions {
-        for parameter in &function.parameters {
-            collect(parameter);
-        }
-        for block in &function.blocks {
-            for instruction in &block.instructions {
-                collect(instruction);
-            }
-        }
-    }
-    types
-}
-
 fn descriptor_variables(
     types: &TypeIndex,
     decorations: &DecorationIndex,
@@ -339,17 +318,6 @@ fn descriptor_variables(
         );
     }
     descriptors
-}
-
-fn add_origins(
-    origins: &mut HashMap<Word, BTreeSet<Origin>>,
-    id: Word,
-    incoming: impl IntoIterator<Item = Origin>,
-) -> bool {
-    let entry = origins.entry(id).or_default();
-    let before = entry.len();
-    entry.extend(incoming);
-    entry.len() != before
 }
 
 fn origins_of(origins: &HashMap<Word, BTreeSet<Origin>>, id: Word) -> Vec<Origin> {
@@ -669,50 +637,17 @@ fn compute_origins(
     origins
 }
 
+fn is_atomic_opcode(opcode: Op) -> bool {
+    shared_is_atomic_opcode(opcode)
+        || matches!(
+            opcode,
+            Op::AtomicFAddEXT | Op::AtomicFMinEXT | Op::AtomicFMaxEXT
+        )
+}
+
 fn id_ref(operand: &Operand) -> Option<Word> {
     match operand {
         Operand::IdRef(id) => Some(*id),
-        _ => None,
-    }
-}
-
-fn is_atomic_opcode(opcode: Op) -> bool {
-    matches!(
-        opcode,
-        Op::AtomicLoad
-            | Op::AtomicStore
-            | Op::AtomicExchange
-            | Op::AtomicCompareExchange
-            | Op::AtomicCompareExchangeWeak
-            | Op::AtomicIIncrement
-            | Op::AtomicIDecrement
-            | Op::AtomicIAdd
-            | Op::AtomicISub
-            | Op::AtomicSMin
-            | Op::AtomicUMin
-            | Op::AtomicSMax
-            | Op::AtomicUMax
-            | Op::AtomicAnd
-            | Op::AtomicOr
-            | Op::AtomicXor
-            | Op::AtomicFlagTestAndSet
-            | Op::AtomicFlagClear
-            | Op::AtomicFAddEXT
-            | Op::AtomicFMinEXT
-            | Op::AtomicFMaxEXT
-    )
-}
-
-fn ray_tracing_acceleration_operand(opcode: Op) -> Option<usize> {
-    match opcode {
-        Op::TraceRayKHR | Op::TraceNV | Op::TraceMotionNV | Op::TraceRayMotionNV => Some(0),
-        Op::RayQueryInitializeKHR => Some(1),
-        Op::HitObjectTraceRayEXT
-        | Op::HitObjectTraceRayMotionEXT
-        | Op::HitObjectTraceReorderExecuteEXT
-        | Op::HitObjectTraceMotionReorderExecuteEXT
-        | Op::HitObjectTraceRayNV
-        | Op::HitObjectTraceRayMotionNV => Some(1),
         _ => None,
     }
 }
@@ -1480,7 +1415,7 @@ pub fn instrument(
     let types = edit.type_index();
     let decorations = DecorationIndex::collect(&edit.module);
     let constants = ConstantIndex::collect(&edit.module, &decorations);
-    let values = collect_value_types(&edit.module);
+    let values = value_types(&edit.module);
     let descriptors = descriptor_variables(&types, &decorations);
     let origins = compute_origins(
         &edit.module,

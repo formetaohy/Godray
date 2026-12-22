@@ -377,7 +377,6 @@ pub fn position_column(output: &VertexOutput) -> Option<usize> {
         .or_else(|| attribute_column(output, &["position", "pos"]))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn decode_export_mesh(
     output: &VertexOutput,
     bytes: &[u8],
@@ -494,7 +493,6 @@ pub fn columns_of(output: &VertexOutput) -> Vec<VertexColumn> {
     output.slot.iter().map(column_of).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn decode_export_cage(
     stride: u32,
     slots: &[lampas_shader::vsout::VertexSlot],

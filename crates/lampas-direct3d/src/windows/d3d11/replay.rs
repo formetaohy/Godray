@@ -413,65 +413,6 @@ fn create_state_handle(
     }
 }
 
-fn default_depth_stencil_desc() -> md::DepthStencilDesc {
-    md::DepthStencilDesc {
-        depth_enable: true,
-        depth_write_mask: 1,
-        depth_func: 2,
-        stencil_enable: false,
-        stencil_read_mask: 0xff,
-        stencil_write_mask: 0xff,
-        front_face: md::StencilOpDesc {
-            stencil_fail_op: 1,
-            stencil_depth_fail_op: 1,
-            stencil_pass_op: 1,
-            stencil_func: 8,
-        },
-        back_face: md::StencilOpDesc {
-            stencil_fail_op: 1,
-            stencil_depth_fail_op: 1,
-            stencil_pass_op: 1,
-            stencil_func: 8,
-        },
-    }
-}
-
-fn default_rasterizer_desc() -> md::RasterizerDesc {
-    md::RasterizerDesc {
-        fill_mode: 3,
-        cull_mode: 3,
-        front_counter_clockwise: false,
-        depth_bias: 0,
-        depth_bias_clamp: 0.0,
-        slope_scaled_depth_bias: 0.0,
-        depth_clip_enable: true,
-        scissor_enable: false,
-        multisample_enable: true,
-        antialiased_line_enable: false,
-        forced_sample_count: 0,
-        conservative_raster: 0,
-    }
-}
-
-fn default_blend_desc() -> md::BlendDesc {
-    md::BlendDesc {
-        alpha_to_coverage_enable: false,
-        independent_blend_enable: false,
-        render_targets: [md::RenderTargetBlendDesc {
-            blend_enable: false,
-            src_blend: 2,
-            dest_blend: 1,
-            blend_op: 1,
-            src_blend_alpha: 2,
-            dest_blend_alpha: 1,
-            blend_op_alpha: 1,
-            render_target_write_mask: 0xf,
-            logic_op_enable: false,
-            logic_op: 0,
-        }; 8],
-    }
-}
-
 #[derive(Clone)]
 struct BoundState {
     depth_stencil: Option<ObjectId>,
@@ -1502,7 +1443,7 @@ impl Scene {
             self.states.insert(id, handle);
         }
         if state.has_rasterizer_override() {
-            let mut desc = default_rasterizer_desc();
+            let mut desc = md::RasterizerDesc::default();
             desc.apply_state_override(state);
             self.override_rasterizer = Some(
                 create_state_handle(&self.device, &md::StateObject::Rasterizer(desc)).map_err(
@@ -1515,7 +1456,7 @@ impl Scene {
             );
         }
         if state.has_depth_override() {
-            let mut desc = default_depth_stencil_desc();
+            let mut desc = md::DepthStencilDesc::default();
             desc.apply_state_override(state);
             self.override_depth_stencil = Some(
                 create_state_handle(&self.device, &md::StateObject::DepthStencil(desc)).map_err(
@@ -1528,7 +1469,7 @@ impl Scene {
             );
         }
         if state.has_blend_override() {
-            let mut desc = default_blend_desc();
+            let mut desc = md::BlendDesc::default();
             desc.apply_state_override(state);
             self.override_blend = Some(
                 create_state_handle(&self.device, &md::StateObject::Blend(Box::new(desc)))
@@ -3959,9 +3900,9 @@ impl Scene {
                         Some(md::StateObject::DepthStencil(desc)) => {
                             (*desc, self.depth_stencil_state_raw(id)?)
                         }
-                        _ => (default_depth_stencil_desc(), std::ptr::null_mut()),
+                        _ => (md::DepthStencilDesc::default(), std::ptr::null_mut()),
                     },
-                    None => (default_depth_stencil_desc(), std::ptr::null_mut()),
+                    None => (md::DepthStencilDesc::default(), std::ptr::null_mut()),
                 };
                 if kind == ReplayVariantKind::DepthTestDisabled {
                     desc.depth_enable = false;
@@ -3989,9 +3930,9 @@ impl Scene {
                         Some(md::StateObject::Rasterizer(desc)) => {
                             (*desc, self.rasterizer_raw(id)?)
                         }
-                        _ => (default_rasterizer_desc(), std::ptr::null_mut()),
+                        _ => (md::RasterizerDesc::default(), std::ptr::null_mut()),
                     },
-                    None => (default_rasterizer_desc(), std::ptr::null_mut()),
+                    None => (md::RasterizerDesc::default(), std::ptr::null_mut()),
                 };
                 desc.cull_mode = 1;
                 let handle = create_state_handle(&self.device, &md::StateObject::Rasterizer(desc))
@@ -4009,9 +3950,9 @@ impl Scene {
                 let (mut desc, original) = match self.bound.blend {
                     Some(id) => match capture.states.get(&id) {
                         Some(md::StateObject::Blend(desc)) => (**desc, self.blend_raw(id)?),
-                        _ => (default_blend_desc(), std::ptr::null_mut()),
+                        _ => (md::BlendDesc::default(), std::ptr::null_mut()),
                     },
-                    None => (default_blend_desc(), std::ptr::null_mut()),
+                    None => (md::BlendDesc::default(), std::ptr::null_mut()),
                 };
                 let index = if desc.independent_blend_enable {
                     slot as usize

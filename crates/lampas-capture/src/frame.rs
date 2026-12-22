@@ -12,9 +12,9 @@ use lampas_model::vulkan::layout::{
 use lampas_model::vulkan::{
     ContentStage, HostEvent, ImageLayout, Object, Present, Recording, RecordingBegin,
     RecordingInheritance, RenderingInheritance, SemaphoreSignal, Submission, SubmissionKind,
-    SubresourceRange,
 };
 
+pub use crate::emit::view_range_shared;
 use crate::readback::{BufferRequest, CaptureJob, ImageRequest, Snapshot};
 use crate::state::{ColorState, CommandBufferData, Layer, RecordingBuffer, ResourceEntry, tables};
 
@@ -2508,23 +2508,6 @@ fn resource_content_bytes(entry: &ResourceEntry) -> Option<u64> {
             }
             Some(bytes.saturating_mul(u64::from((*samples).max(1))))
         }
-        _ => None,
-    }
-}
-
-pub fn view_range_shared(view: ObjectId) -> Option<(ObjectId, SubresourceRange)> {
-    let pending = tables().pending_read();
-    match pending.get(&view).map(|entry| &entry.object) {
-        Some(Object::ImageView(image_view)) => Some((
-            image_view.image,
-            SubresourceRange {
-                aspect: image_view.aspects,
-                base_mip_level: image_view.base_mip_level,
-                level_count: image_view.level_count,
-                base_array_layer: image_view.base_array_layer,
-                layer_count: image_view.layer_count,
-            },
-        )),
         _ => None,
     }
 }

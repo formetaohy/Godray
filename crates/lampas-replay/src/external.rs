@@ -12,8 +12,8 @@ pub struct Api {
 impl Api {
     pub fn load(instance: &ash::Instance, device: &ash::Device) -> Self {
         Self {
-            win32: load(instance, device, c"vkGetMemoryWin32HandleKHR"),
-            fd: load(instance, device, c"vkGetMemoryFdKHR"),
+            win32: crate::load_device_proc(instance, device, c"vkGetMemoryWin32HandleKHR"),
+            fd: crate::load_device_proc(instance, device, c"vkGetMemoryFdKHR"),
         }
     }
 
@@ -25,11 +25,6 @@ impl Api {
             ExternalHandleKind::AndroidHardwareBuffer => false,
         }
     }
-}
-
-fn load<T>(instance: &ash::Instance, device: &ash::Device, name: &std::ffi::CStr) -> Option<T> {
-    let pointer = unsafe { instance.get_device_proc_addr(device.handle(), name.as_ptr()) }?;
-    Some(unsafe { std::mem::transmute_copy::<vk::PFN_vkVoidFunction, T>(&Some(pointer)) })
 }
 
 pub enum OwnedHandle {

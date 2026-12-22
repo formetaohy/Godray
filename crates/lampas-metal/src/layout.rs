@@ -12,6 +12,21 @@ pub const TEXTURE_TYPE_CUBE_ARRAY: u32 = 6;
 pub const TEXTURE_TYPE_3D: u32 = 7;
 pub const TEXTURE_TYPE_2D_MULTISAMPLE_ARRAY: u32 = 8;
 
+pub fn texture_type_name(texture_type: u32) -> &'static str {
+    match texture_type {
+        TEXTURE_TYPE_1D => "texture1d",
+        TEXTURE_TYPE_1D_ARRAY => "texture1d-array",
+        TEXTURE_TYPE_2D => "texture2d",
+        TEXTURE_TYPE_2D_ARRAY => "texture2d-array",
+        TEXTURE_TYPE_2D_MULTISAMPLE => "texture2d-multisample",
+        TEXTURE_TYPE_CUBE => "texturecube",
+        TEXTURE_TYPE_CUBE_ARRAY => "texturecube-array",
+        TEXTURE_TYPE_3D => "texture3d",
+        TEXTURE_TYPE_2D_MULTISAMPLE_ARRAY => "texture2d-multisample-array",
+        _ => "texture",
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SubresourceLayout {
     pub mip: u32,

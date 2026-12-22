@@ -589,7 +589,6 @@ struct CapturePass {
     overflowed: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_pass(
     scene: &mut Scene,
     target: &md::Command,
@@ -761,7 +760,6 @@ fn run_pass(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn capture_hull_cage(
     capture: &Capture,
     frame: u32,

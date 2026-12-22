@@ -88,13 +88,6 @@ pub struct InstrumentedTask {
     pub range_id: u32,
 }
 
-fn align_up(value: u32, alignment: u32) -> Result<u32> {
-    value
-        .div_ceil(alignment.max(1))
-        .checked_mul(alignment.max(1))
-        .ok_or(Error::LayoutOverflow)
-}
-
 fn parse_ms_state(module: &ModuleText, entry_node: u32) -> Result<MeshState> {
     let fields = module.entry_fields(entry_node)?;
     let properties =
@@ -247,7 +240,7 @@ fn layout_slots(slots: &mut [SignatureSlot]) -> Result<u32> {
         let packed = width
             .checked_mul(component_count)
             .ok_or(Error::LayoutOverflow)?;
-        slot.offset = align_up(cursor, width.max(1))?;
+        slot.offset = crate::align_up(cursor, width.max(1))?;
         cursor = slot
             .offset
             .checked_add(packed)
@@ -257,7 +250,7 @@ fn layout_slots(slots: &mut [SignatureSlot]) -> Result<u32> {
             count: component_count,
         };
     }
-    align_up(cursor, 16)
+    crate::align_up(cursor, 16)
 }
 
 struct IndexedStore {
@@ -413,26 +406,6 @@ fn store_lines(handle: &str, address: &str, words: &[String], tag: &str) -> Vec<
     lines
 }
 
-fn locate_entry(module: &ModuleText, symbol: &str) -> Result<(usize, usize)> {
-    let start_line = module
-        .body
-        .iter()
-        .position(|line| {
-            line.starts_with("define ")
-                && crate::dxil::text::function_definition_symbol(line)
-                    .is_some_and(|name| name == symbol)
-        })
-        .ok_or_else(|| {
-            Error::DxilUnsupported(format!("entry function @{symbol} has no definition"))
-        })?;
-    let end_line = module.body[start_line + 1..]
-        .iter()
-        .position(|line| line.trim() == "}")
-        .map(|offset| start_line + 1 + offset)
-        .ok_or(Error::DxilMalformed("unterminated function definition"))?;
-    Ok((start_line, end_line))
-}
-
 fn mesh_base_lines(
     addressing: MeshAddressing,
     meshlet_stride: u32,
@@ -526,7 +499,7 @@ pub fn instrument_mesh(
         layout_slots(&mut primitive_slot)?
     };
     let indices_per_primitive = state.topology.indices_per_primitive();
-    let indices_bytes = align_up(
+    let indices_bytes = crate::align_up(
         state
             .max_primitives
             .checked_mul(indices_per_primitive)
@@ -535,7 +508,7 @@ pub fn instrument_mesh(
         16,
     )?;
     let indices_offset = MESH_HEADER_BYTES;
-    let vertex_data_offset = align_up(
+    let vertex_data_offset = crate::align_up(
         MESH_HEADER_BYTES
             .checked_add(indices_bytes)
             .ok_or(Error::LayoutOverflow)?,
@@ -544,7 +517,7 @@ pub fn instrument_mesh(
     let vertex_bytes = vertex_stride
         .checked_mul(state.max_vertices)
         .ok_or(Error::LayoutOverflow)?;
-    let primitive_data_offset = align_up(
+    let primitive_data_offset = crate::align_up(
         vertex_data_offset
             .checked_add(vertex_bytes)
             .ok_or(Error::LayoutOverflow)?,
@@ -553,7 +526,7 @@ pub fn instrument_mesh(
     let primitive_bytes = primitive_stride
         .checked_mul(state.max_primitives)
         .ok_or(Error::LayoutOverflow)?;
-    let meshlet_stride = align_up(
+    let meshlet_stride = crate::align_up(
         primitive_data_offset
             .checked_add(primitive_bytes)
             .ok_or(Error::LayoutOverflow)?,
@@ -623,7 +596,7 @@ pub fn instrument_mesh(
     let mut prefix = handle;
     prefix.extend(mesh_base_lines(addressing, meshlet_stride, thread_count));
 
-    let (start_line, end_line) = locate_entry(&module, &entry.symbol)?;
+    let (start_line, end_line) = module.function_region(&entry.symbol)?;
     let original: Vec<String> = module.body[start_line + 1..end_line].to_vec();
     let mut vertex_lookup: BTreeMap<u32, SignatureSlot> = BTreeMap::new();
     for slot in &layout.vertex_slot {
@@ -907,7 +880,7 @@ pub fn instrument_task(
     prefix.push(format!("  %ts.base = mul i32 %ts.sid, {TASK_SLOT_STRIDE}"));
     prefix.push(format!("  %ts.off = add i32 %ts.base, {TICKET_BYTES}"));
 
-    let (start_line, end_line) = locate_entry(&module, &entry.symbol)?;
+    let (start_line, end_line) = module.function_region(&entry.symbol)?;
     let original: Vec<String> = module.body[start_line + 1..end_line].to_vec();
     let mut output = Vec::new();
     let mut mirrored = 0u32;

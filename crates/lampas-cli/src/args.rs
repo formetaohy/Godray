@@ -360,6 +360,12 @@ impl From<AspectArg> for content::AspectChoice {
     }
 }
 
+impl From<ImageAspectArg> for content::AspectChoice {
+    fn from(value: ImageAspectArg) -> Self {
+        Self::Aspect(value.into())
+    }
+}
+
 #[derive(Args)]
 pub(crate) struct CaptureOptions {
     #[arg(long, help = "Capture file to write")]

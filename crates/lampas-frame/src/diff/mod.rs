@@ -815,7 +815,6 @@ struct SegmentComparison {
     image_error: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compare_segment(
     left_source: &dyn ContentSource,
     left_id: ObjectId,

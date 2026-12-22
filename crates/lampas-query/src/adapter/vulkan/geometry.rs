@@ -1473,7 +1473,6 @@ fn stage_missing(event: u32, stage: lampas_shader::ShaderStage) -> Error {
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn export_obj_text(
     capture: &mut Capture,
     path: &Path,
@@ -1746,7 +1745,6 @@ fn export_obj_text(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn geometry_output(
     capture: &mut Capture,
     path: &Path,
@@ -1943,7 +1941,6 @@ fn geometry_output(
     Ok(lampas_replay::ProbeResult { value, validation })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn geometry_json(
     capture: &mut Capture,
     path: &Path,
@@ -1979,7 +1976,6 @@ pub fn geometry_json(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn geometry_text(
     capture: &mut Capture,
     path: &Path,

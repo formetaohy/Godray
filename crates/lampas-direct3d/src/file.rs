@@ -4156,63 +4156,13 @@ pub fn frame_resources(capture: &Capture, frame: u32) -> Vec<ObjectId> {
 }
 
 pub fn content_end_resources(capture: &Capture, frame: u32) -> BTreeSet<ObjectId> {
-    let mut ids: BTreeSet<ObjectId> = capture
-        .contents
-        .keys()
-        .filter_map(|&(candidate, resource, stage)| {
-            (candidate == frame && stage == ContentStage::End).then_some(resource)
-        })
-        .collect();
-    ids.extend(
-        capture
-            .content_reuses
-            .iter()
-            .filter_map(|(&(candidate, resource, stage), _)| {
-                (candidate == frame && stage == ContentStage::End).then_some(resource)
-            }),
-    );
-    ids
+    lampas_model::content_end_resources(&capture.contents, &capture.content_reuses, frame)
 }
 
 pub fn content_capture_stats(capture: &Capture) -> ContentCaptureStats {
-    if !capture.content_stats.is_empty() {
-        let mut stats = ContentCaptureStats::default();
-        for entry in capture.content_stats.values() {
-            stats.merge(entry);
-        }
-        return stats;
-    }
-    let mut resources: BTreeSet<(u32, ObjectId)> = capture
-        .contents
-        .keys()
-        .map(|&(frame, resource, _)| (frame, resource))
-        .collect();
-    resources.extend(
-        capture
-            .content_reuses
-            .keys()
-            .map(|&(frame, resource, _)| (frame, resource)),
-    );
-    let mut stats = ContentCaptureStats {
-        captured: u32::try_from(resources.len()).unwrap_or(u32::MAX),
-        ..ContentCaptureStats::default()
-    };
-    for (frame, resource) in resources {
-        let bytes = capture
-            .content(frame, resource, ContentStage::End)
-            .or_else(|| capture.content(frame, resource, ContentStage::Start))
-            .map_or(0, |data| data.len() as u64);
-        stats.captured_bytes = stats.captured_bytes.saturating_add(bytes);
-        let reused = capture
-            .content_reuses
-            .contains_key(&(frame, resource, ContentStage::Start))
-            || capture
-                .content_reuses
-                .contains_key(&(frame, resource, ContentStage::End));
-        if reused {
-            stats.reused = stats.reused.saturating_add(1);
-            stats.reused_bytes = stats.reused_bytes.saturating_add(bytes);
-        }
-    }
-    stats
+    lampas_model::content_capture_stats(
+        &capture.content_stats,
+        &capture.contents,
+        &capture.content_reuses,
+    )
 }

@@ -12,7 +12,8 @@ use lampas_model::vulkan::{
 };
 
 use crate::emit::{
-    emit_command, framebuffer_views_shared, handle_of, stencil_range, view_range_shared,
+    emit_command, framebuffer_views_shared, handle_of, stencil_range, view_pixel_format,
+    view_range_shared,
 };
 use crate::state::{self, ColorState, RecordingState, RecordingUpdate, tables};
 
@@ -30,13 +31,6 @@ fn uint_clear(value: &vk::ClearColorValue) -> ClearValue {
 
 fn sint_clear(value: &vk::ClearColorValue) -> ClearValue {
     ClearValue::Sint(unsafe { value.int32 })
-}
-
-fn view_pixel_format(view: ObjectId) -> Option<lampas_image::PixelFormat> {
-    if let Some(Object::ImageView(image_view)) = state::object_clone_of(view) {
-        return lampas_image::PixelFormat::from_vulkan_raw(image_view.format);
-    }
-    state::pixel_format_of_view(view)
 }
 
 fn typed_color_clear(

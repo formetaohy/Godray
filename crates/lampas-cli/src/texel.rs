@@ -38,11 +38,6 @@ fn d3d_error(message: impl Into<String>) -> Error {
     Error::Direct3D(lampas_direct3d::file::Error::Windows(message.into()))
 }
 
-fn d3d11_error(message: impl Into<String>) -> Error {
-    Error::Direct3D(lampas_direct3d::file::Error::Windows(message.into()))
-}
-
-#[allow(clippy::too_many_arguments)]
 fn vulkan(
     capture: &Path,
     frame: Option<u32>,
@@ -143,7 +138,6 @@ fn vulkan(
     crate::finish_probe(text, validation)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn direct3d(
     capture: &Path,
     frame: Option<u32>,
@@ -229,7 +223,6 @@ fn direct3d(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn direct3d11(
     capture: &Path,
     frame: Option<u32>,
@@ -296,7 +289,7 @@ fn direct3d11(
                 });
             }
             outcome.readback.get(&resource).cloned().ok_or_else(|| {
-                d3d11_error(format!(
+                d3d_error(format!(
                     "Direct3D 11 replay produced no content for resource {} at event {event_id}",
                     resource.raw()
                 ))
@@ -315,7 +308,6 @@ fn direct3d11(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn metal(
     capture: &Path,
     frame: Option<u32>,
@@ -338,7 +330,7 @@ fn metal(
     let entry = data.resource(resource)?;
     let kind = match &entry.resource.kind {
         lampas_model::metal::ResourceKind::Texture(texture) => {
-            crate::metal::texture_type_name(texture.texture_type).to_owned()
+            lampas_metal::layout::texture_type_name(texture.texture_type).to_owned()
         }
         other => other.kind_name().to_owned(),
     };
@@ -399,7 +391,6 @@ fn metal(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch(
     command: &Command,
     frame: Option<u32>,
@@ -429,9 +420,7 @@ pub(crate) fn dispatch(
         mip_level: *mip,
         array_layer: *layer,
         sample: *sample,
-        aspect: aspect.map(|value| {
-            crate::content::AspectChoice::Aspect(lampas_image::ImageAspect::from(value))
-        }),
+        aspect: aspect.map(Into::into),
         depth_slice: *slice,
     };
     let region = region(*x, *y, rect.as_deref())?;

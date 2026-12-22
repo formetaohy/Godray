@@ -1,3 +1,4 @@
+use super::module_start;
 use crate::counts::Plan;
 use crate::error::{Error, Result};
 use crate::trace::TraceStage;
@@ -10,18 +11,6 @@ pub struct Instrumented {
     pub plan: Plan,
     pub uav_slot: u32,
     pub buffer_bytes: u64,
-}
-
-fn module_start(lines: &[&str]) -> Result<usize> {
-    lines
-        .iter()
-        .position(|line| line.starts_with("target datalayout"))
-        .or_else(|| {
-            lines
-                .iter()
-                .position(|line| line.starts_with("target triple"))
-        })
-        .ok_or(Error::DxilMalformed("missing LLVM IR target section"))
 }
 
 pub fn instrument(ir: &str, reserved_uav_slots: u32) -> Result<Instrumented> {

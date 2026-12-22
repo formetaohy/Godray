@@ -1,9 +1,12 @@
+use crate::d3d12_support::{
+    barrier, create_buffer, create_command_queue, create_device, create_factory,
+    create_render_target_views, create_swapchain, serialize_root_signature, swapchain_targets,
+    uav_barrier, upload_buffer, wait_gpu,
+};
 use crate::shader;
 use crate::support::{Window, pump_messages, running, wide};
-use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use windows::Win32::Foundation::{CloseHandle, RECT};
-use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -14,125 +17,6 @@ const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;
 const FRAMES: u32 = 2;
 const IDENTIFIER_BYTES: usize = 32;
-
-fn set_name(resource: &ID3D12Resource, name: &str) {
-    let name = wide(name);
-    let _ = unsafe { resource.SetName(PCWSTR(name.as_ptr())) };
-}
-
-fn create_buffer(
-    device: &ID3D12Device,
-    heap_type: D3D12_HEAP_TYPE,
-    size: u64,
-    flags: D3D12_RESOURCE_FLAGS,
-    initial_state: D3D12_RESOURCE_STATES,
-    name: &str,
-) -> Result<ID3D12Resource, String> {
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: heap_type,
-        ..Default::default()
-    };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Alignment: 0,
-        Width: size.max(16),
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        Format: DXGI_FORMAT_UNKNOWN,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: flags,
-    };
-    let mut buffer: Option<ID3D12Resource> = None;
-    unsafe {
-        device.CreateCommittedResource(
-            &heap,
-            D3D12_HEAP_FLAG_NONE,
-            &desc,
-            initial_state,
-            None,
-            &mut buffer,
-        )
-    }
-    .map_err(|error| format!("{name} buffer: {error}"))?;
-    let buffer = buffer.ok_or_else(|| format!("{name} buffer missing"))?;
-    set_name(&buffer, name);
-    Ok(buffer)
-}
-
-fn upload_buffer(
-    device: &ID3D12Device,
-    bytes: &[u8],
-    name: &str,
-) -> Result<ID3D12Resource, String> {
-    let buffer = create_buffer(
-        device,
-        D3D12_HEAP_TYPE_UPLOAD,
-        bytes.len() as u64,
-        D3D12_RESOURCE_FLAG_NONE,
-        D3D12_RESOURCE_STATE_GENERIC_READ,
-        name,
-    )?;
-    let mut mapped: *mut c_void = std::ptr::null_mut();
-    unsafe {
-        buffer
-            .Map(0, None, Some(&mut mapped))
-            .map_err(|error| format!("map {name}: {error}"))?;
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len());
-        buffer.Unmap(0, None);
-    }
-    Ok(buffer)
-}
-
-fn wait_gpu(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
-    unsafe {
-        if let Ok(fence) = device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
-            && let Ok(event) = CreateEventW(None, false, false, None)
-        {
-            let _ = queue.Signal(&fence, 1);
-            if fence.GetCompletedValue() < 1 {
-                let _ = fence.SetEventOnCompletion(1, event);
-                WaitForSingleObject(event, 10_000);
-            }
-            let _ = CloseHandle(event);
-        }
-    }
-}
-
-fn barrier(
-    resource: &ID3D12Resource,
-    before: D3D12_RESOURCE_STATES,
-    after: D3D12_RESOURCE_STATES,
-) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                pResource: ManuallyDrop::new(Some(resource.clone())),
-                StateBefore: before,
-                StateAfter: after,
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            }),
-        },
-    }
-}
-
-fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: ManuallyDrop::new(Some(resource.clone())),
-            }),
-        },
-    }
-}
 
 fn read_debug_messages(device: &ID3D12Device) {
     match device.cast::<ID3D12InfoQueue>() {
@@ -192,23 +76,7 @@ fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, S
         pStaticSamplers: std::ptr::null(),
         Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
     };
-    let mut blob: Option<ID3DBlob> = None;
-    let mut error_blob: Option<ID3DBlob> = None;
-    unsafe {
-        D3D12SerializeRootSignature(
-            &desc,
-            D3D_ROOT_SIGNATURE_VERSION_1,
-            &mut blob,
-            Some(&mut error_blob),
-        )
-    }
-    .map_err(|error| format!("root signature serialize: {error}"))?;
-    let blob = blob.ok_or_else(|| "root signature blob missing".to_owned())?;
-    let bytes = unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
-    };
-    unsafe { device.CreateRootSignature(0, bytes) }
-        .map_err(|error| format!("root signature: {error}"))
+    serialize_root_signature(device, &desc)
 }
 
 struct State {
@@ -461,12 +329,8 @@ fn run() -> Result<(), String> {
             Err(error) => eprintln!("probe debug layer unavailable: {error}"),
         }
     }
-    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
-        .map_err(|error| format!("dxgi factory: {error}"))?;
-    let mut device_out: Option<ID3D12Device> = None;
-    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device_out) }
-        .map_err(|error| format!("device: {error}"))?;
-    let device = device_out.ok_or_else(|| "D3D12CreateDevice returned no device".to_owned())?;
+    let factory = create_factory()?;
+    let device = create_device()?;
     let device5: ID3D12Device5 = device
         .cast()
         .map_err(|error| format!("device5 unsupported: {error}"))?;
@@ -482,54 +346,10 @@ fn run() -> Result<(), String> {
     if options5.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_0.0 {
         return Err("ray tracing unsupported: device reports raytracing tier below 1.0".to_owned());
     }
-    let queue_desc = D3D12_COMMAND_QUEUE_DESC {
-        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-        ..Default::default()
-    };
-    let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&queue_desc) }
-        .map_err(|error| format!("queue: {error}"))?;
-    let swapchain_desc = DXGI_SWAP_CHAIN_DESC1 {
-        Width: WIDTH,
-        Height: HEIGHT,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        Stereo: windows::core::BOOL(0),
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: FRAMES,
-        Scaling: DXGI_SCALING_NONE,
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-        Flags: 0,
-    };
-    let swapchain: IDXGISwapChain1 = unsafe {
-        factory.CreateSwapChainForHwnd(&queue, window.windows_handle(), &swapchain_desc, None, None)
-    }
-    .map_err(|error| format!("swapchain: {error}"))?;
-    let swapchain3: IDXGISwapChain3 = swapchain
-        .cast()
-        .map_err(|error| format!("swapchain3: {error}"))?;
-    let rtv_increment =
-        unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) };
-    let rtv_heap: ID3D12DescriptorHeap = unsafe {
-        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-            NumDescriptors: FRAMES,
-            ..Default::default()
-        })
-    }
-    .map_err(|error| format!("rtv heap: {error}"))?;
-    let mut targets = Vec::new();
-    for index in 0..FRAMES {
-        let target: ID3D12Resource = unsafe { swapchain3.GetBuffer(index) }
-            .map_err(|error| format!("back buffer: {error}"))?;
-        let mut handle = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
-        handle.ptr += index as usize * rtv_increment as usize;
-        unsafe { device.CreateRenderTargetView(&target, None, handle) };
-        targets.push(target);
-    }
+    let queue = create_command_queue(&device)?;
+    let swapchain3 = create_swapchain(&factory, &queue, &window, WIDTH, HEIGHT, FRAMES)?;
+    let targets = swapchain_targets(&swapchain3, FRAMES)?;
+    let (_rtv_heap, rtvs) = create_render_target_views(&device, &targets)?;
     let root = create_root_signature(&device)?;
     let acceleration = create_acceleration(&device)?;
     let state = create_state_object(&device, &root, &library)?;
@@ -668,8 +488,7 @@ fn run() -> Result<(), String> {
             );
             unsafe {
                 list.ResourceBarrier(&[to_render]);
-                let mut handle = rtv_heap.GetCPUDescriptorHandleForHeapStart();
-                handle.ptr += index as usize * rtv_increment as usize;
+                let handle = rtvs[index as usize];
                 list.OMSetRenderTargets(1, Some(&handle), false, None);
                 let color = [0.25f32, 0.5, 0.75, 1.0];
                 list.ClearRenderTargetView(handle, &color, Some(&[]));

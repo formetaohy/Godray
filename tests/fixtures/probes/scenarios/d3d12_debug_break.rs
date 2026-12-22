@@ -1,118 +1,22 @@
+use crate::d3d12_support::{
+    barrier, create_command_queue, create_factory, create_named_compute_pipeline,
+    create_render_target_views, create_runtime_device, create_swapchain, serialize_root_signature,
+    set_name, swapchain_targets,
+};
 use crate::shader;
-use crate::support::{Window, pump_messages, running, wide};
-use std::ffi::{CString, c_char, c_void};
-use std::mem::ManuallyDrop;
+use crate::support::{Window, pump_messages, running};
 use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::{GUID, HRESULT, Interface, PCWSTR};
+use windows::core::Interface;
 
 const WIDTH: u32 = 32;
 const HEIGHT: u32 = 32;
 const FRAMES: usize = 2;
-const D3D12_SDK_VERSION: u32 = 621;
 const D3D12_FEATURE_DEBUG_BREAK: D3D12_FEATURE = D3D12_FEATURE(74);
 const DEBUG_BREAK_FORCE_NOP: D3D12_PIPELINE_STATE_FLAGS = D3D12_PIPELINE_STATE_FLAGS(0x40);
-const CLSID_SDK_CONFIGURATION: GUID = GUID::from_u128(0x7cda_6aca_a03e_49c8_9458_0334_d20e_07ce);
-const IID_SDK_CONFIGURATION1: GUID = GUID::from_u128(0x8aaf_9303_ad25_48b9_9a57_d9c3_7e00_9d9f);
-const IID_DEVICE_FACTORY: GUID = GUID::from_u128(0x61f3_07d3_d34e_4e7c_8374_3ba4_de23_cccb);
-
-#[link(name = "d3d12")]
-unsafe extern "system" {
-    fn D3D12GetInterface(
-        rclsid: *const GUID,
-        riid: *const GUID,
-        output: *mut *mut c_void,
-    ) -> HRESULT;
-}
-
-unsafe fn object_slot(pointer: *mut c_void, slot: usize) -> usize {
-    let table = unsafe { *(pointer as *const *const usize) };
-    unsafe { *table.add(slot) }
-}
-
-unsafe fn release(pointer: *mut c_void) {
-    let function: unsafe extern "system" fn(*mut c_void) -> u32 =
-        unsafe { std::mem::transmute(object_slot(pointer, 2)) };
-    unsafe { function(pointer) };
-}
-
-fn create_runtime_device() -> Result<ID3D12Device, String> {
-    let directory = crate::support::d3d12_runtime_directory()?;
-    let path = CString::new(directory.clone())
-        .map_err(|_| "D3D12 runtime path contains a null byte".to_owned())?;
-    let mut config: *mut c_void = std::ptr::null_mut();
-    let result = unsafe {
-        D3D12GetInterface(
-            &CLSID_SDK_CONFIGURATION,
-            &IID_SDK_CONFIGURATION1,
-            &mut config,
-        )
-    };
-    if result.0 < 0 || config.is_null() {
-        return Err(format!(
-            "D3D12GetInterface for ID3D12SDKConfiguration1 failed: 0x{:08x}",
-            result.0
-        ));
-    }
-    let create_factory: unsafe extern "system" fn(
-        *mut c_void,
-        u32,
-        *const c_char,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT = unsafe { std::mem::transmute(object_slot(config, 4)) };
-    let mut factory: *mut c_void = std::ptr::null_mut();
-    let result = unsafe {
-        create_factory(
-            config,
-            D3D12_SDK_VERSION,
-            path.as_ptr(),
-            &IID_DEVICE_FACTORY,
-            &mut factory,
-        )
-    };
-    unsafe { release(config) };
-    if result.0 < 0 || factory.is_null() {
-        return Err(format!(
-            "CreateDeviceFactory for Direct3D 12 SDK version {D3D12_SDK_VERSION} at {directory:?} failed: 0x{:08x}",
-            result.0
-        ));
-    }
-    let create_device: unsafe extern "system" fn(
-        *mut c_void,
-        *mut c_void,
-        i32,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT = unsafe { std::mem::transmute(object_slot(factory, 9)) };
-    let mut raw: *mut c_void = std::ptr::null_mut();
-    let result = unsafe {
-        create_device(
-            factory,
-            std::ptr::null_mut(),
-            D3D_FEATURE_LEVEL_11_0.0,
-            &ID3D12Device::IID,
-            &mut raw,
-        )
-    };
-    unsafe { release(factory) };
-    if result.0 < 0 || raw.is_null() {
-        return Err(format!(
-            "ID3D12DeviceFactory::CreateDevice failed: 0x{:08x}",
-            result.0
-        ));
-    }
-    Ok(unsafe { ID3D12Device::from_raw(raw) })
-}
-
-fn set_name(resource: &ID3D12Resource, name: &str) {
-    let name = wide(name);
-    let _ = unsafe { resource.SetName(PCWSTR(name.as_ptr())) };
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -158,48 +62,7 @@ fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> 
         pStaticSamplers: std::ptr::null(),
         Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
     };
-    let mut blob: Option<ID3DBlob> = None;
-    let mut error_blob: Option<ID3DBlob> = None;
-    unsafe {
-        D3D12SerializeRootSignature(
-            &desc,
-            D3D_ROOT_SIGNATURE_VERSION_1,
-            &mut blob,
-            Some(&mut error_blob),
-        )
-    }
-    .map_err(|error| format!("root signature serialize: {error}"))?;
-    let blob = blob.ok_or_else(|| "root signature blob missing".to_owned())?;
-    let bytes = unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
-    };
-    unsafe { device.CreateRootSignature(0, bytes) }
-        .map_err(|error| format!("root signature: {error}"))
-}
-
-fn create_pipeline(
-    device: &ID3D12Device,
-    root: &ID3D12RootSignature,
-    bytecode: &[u8],
-    flags: D3D12_PIPELINE_STATE_FLAGS,
-    name: &str,
-) -> Result<ID3D12PipelineState, String> {
-    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-        pRootSignature: ManuallyDrop::new(Some(root.clone())),
-        CS: D3D12_SHADER_BYTECODE {
-            pShaderBytecode: bytecode.as_ptr().cast(),
-            BytecodeLength: bytecode.len(),
-        },
-        NodeMask: 0,
-        CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
-        Flags: flags,
-    };
-    let pipeline: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&desc) }
-        .map_err(|error| format!("{name} compute pipeline: {error}"))?;
-    let name = wide(name);
-    let object: ID3D12Object = pipeline.cast().expect("pipeline is an object");
-    let _ = unsafe { object.SetName(PCWSTR(name.as_ptr())) };
-    Ok(pipeline)
+    serialize_root_signature(device, &desc)
 }
 
 fn output_buffer(device: &ID3D12Device, name: &str) -> Result<ID3D12Resource, String> {
@@ -239,29 +102,9 @@ fn output_buffer(device: &ID3D12Device, name: &str) -> Result<ID3D12Resource, St
     Ok(resource)
 }
 
-fn barrier(
-    resource: &ID3D12Resource,
-    before: D3D12_RESOURCE_STATES,
-    after: D3D12_RESOURCE_STATES,
-) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                pResource: ManuallyDrop::new(Some(resource.clone())),
-                StateBefore: before,
-                StateAfter: after,
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            }),
-        },
-    }
-}
-
 fn run() -> Result<(), String> {
     let window = Window::create()?;
-    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
-        .map_err(|error| format!("dxgi factory: {error}"))?;
+    let factory = create_factory()?;
     let device = create_runtime_device()?;
     let support = debug_break_support(&device)?;
     println!(
@@ -270,7 +113,7 @@ fn run() -> Result<(), String> {
     );
     let shader = shader::bytecode("d3d12_debug_break")?;
     let root = root_signature(&device)?;
-    let default_pipeline = create_pipeline(
+    let default_pipeline = create_named_compute_pipeline(
         &device,
         &root,
         &shader,
@@ -278,7 +121,7 @@ fn run() -> Result<(), String> {
         "debug-break-default",
     )
     .map_err(|error| format!("debug break pipeline unsupported: {error}"))?;
-    let force_nop_pipeline = create_pipeline(
+    let force_nop_pipeline = create_named_compute_pipeline(
         &device,
         &root,
         &shader,
@@ -289,53 +132,10 @@ fn run() -> Result<(), String> {
     let default_output = output_buffer(&device, "debug-default-output")?;
     let force_nop_output = output_buffer(&device, "debug-force-nop-output")?;
 
-    let queue: ID3D12CommandQueue =
-        unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }
-            .map_err(|error| format!("queue: {error}"))?;
-    let swapchain_desc = DXGI_SWAP_CHAIN_DESC1 {
-        Width: WIDTH,
-        Height: HEIGHT,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        Stereo: windows::core::BOOL(0),
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: FRAMES as u32,
-        Scaling: DXGI_SCALING_NONE,
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-        Flags: 0,
-    };
-    let swapchain: IDXGISwapChain1 = unsafe {
-        factory.CreateSwapChainForHwnd(&queue, window.windows_handle(), &swapchain_desc, None, None)
-    }
-    .map_err(|error| format!("swapchain: {error}"))?;
-    let swapchain3: IDXGISwapChain3 = swapchain
-        .cast()
-        .map_err(|error| format!("swapchain3: {error}"))?;
-    let rtv_heap: ID3D12DescriptorHeap = unsafe {
-        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-            NumDescriptors: FRAMES as u32,
-            ..Default::default()
-        })
-    }
-    .map_err(|error| format!("rtv heap: {error}"))?;
-    let rtv_size =
-        unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize;
-    let mut targets = Vec::new();
-    let mut rtvs = Vec::new();
-    for index in 0..FRAMES as u32 {
-        let target: ID3D12Resource = unsafe { swapchain3.GetBuffer(index) }
-            .map_err(|error| format!("back buffer: {error}"))?;
-        let mut handle = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
-        handle.ptr += index as usize * rtv_size;
-        unsafe { device.CreateRenderTargetView(&target, None, handle) };
-        targets.push(target);
-        rtvs.push(handle);
-    }
+    let queue = create_command_queue(&device)?;
+    let swapchain3 = create_swapchain(&factory, &queue, &window, WIDTH, HEIGHT, FRAMES as u32)?;
+    let targets = swapchain_targets(&swapchain3, FRAMES as u32)?;
+    let (_rtv_heap, rtvs) = create_render_target_views(&device, &targets)?;
 
     let allocators: Vec<ID3D12CommandAllocator> = (0..FRAMES)
         .map(|_| {

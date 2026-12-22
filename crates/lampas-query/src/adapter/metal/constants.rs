@@ -136,7 +136,7 @@ impl MetalConstantState {
     }
 }
 
-fn is_draw_or_dispatch(command: &md::Command) -> bool {
+pub(crate) fn is_draw_or_dispatch(command: &md::Command) -> bool {
     matches!(
         command,
         md::Command::DrawPrimitives(_)
@@ -165,19 +165,7 @@ fn buffer_length(capture: &Capture, resource: ObjectId) -> Option<u64> {
 }
 
 fn written_before(capture: &Capture, frame: u32, event: u32) -> BTreeSet<ObjectId> {
-    let query = super::query_frame(capture, frame);
-    let mut written = BTreeSet::new();
-    for candidate in &query.events {
-        if candidate.id >= event {
-            continue;
-        }
-        for access in &candidate.accesses {
-            if access.access.is_write() {
-                written.insert(access.resource);
-            }
-        }
-    }
-    written
+    crate::adapter::written_before(&super::query_frame(capture, frame).events, event)
 }
 
 struct StageBuffers<'a> {

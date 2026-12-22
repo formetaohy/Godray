@@ -11,7 +11,7 @@ use crate::printf;
 use crate::reflect::ShaderStage;
 use crate::rewrite::{
     DecorationIndex, EditModule, TypeIndex, TypeNode, emit_address_spec_constant, inst,
-    prepare_physical_module, resolve_instrument_spec_id,
+    prepare_physical_module, resolve_instrument_spec_id, value_types,
 };
 use crate::trace::{ScalarKind, ScalarValue};
 
@@ -318,31 +318,6 @@ fn argument_encoding(types: &TypeIndex, type_id: Word) -> Option<ArgumentEncodin
         return Some(ArgumentEncoding::Pointer);
     }
     scalar_info(types, type_id).map(ArgumentEncoding::Scalar)
-}
-
-fn value_types(module: &Module) -> HashMap<Word, Word> {
-    let mut types = HashMap::new();
-    let mut collect = |instruction: &Instruction| {
-        if let (Some(result_type), Some(result_id)) =
-            (instruction.result_type, instruction.result_id)
-        {
-            types.insert(result_id, result_type);
-        }
-    };
-    for instruction in &module.types_global_values {
-        collect(instruction);
-    }
-    for function in &module.functions {
-        for parameter in &function.parameters {
-            collect(parameter);
-        }
-        for block in &function.blocks {
-            for instruction in &block.instructions {
-                collect(instruction);
-            }
-        }
-    }
-    types
 }
 
 fn collect_sites(

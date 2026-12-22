@@ -1,4 +1,8 @@
 use crate::support::{Window, pump_messages, running};
+use crate::vk_support::{
+    align_up, create_device, create_swapchain_framebuffers, create_swapchain_image_views,
+    find_memory_type,
+};
 use std::ffi::c_void;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
@@ -536,27 +540,6 @@ fn find_physical(
     )
 }
 
-fn align_up(value: u64, alignment: u64) -> u64 {
-    value.div_ceil(alignment.max(1)) * alignment.max(1)
-}
-
-fn find_memory_type(
-    instance: &ash::Instance,
-    physical: vk::PhysicalDevice,
-    requirements: &vk::MemoryRequirements,
-    flags: vk::MemoryPropertyFlags,
-) -> Result<u32, String> {
-    let properties = unsafe { instance.get_physical_device_memory_properties(physical) };
-    (0..properties.memory_type_count)
-        .find(|index| {
-            requirements.memory_type_bits & (1 << index) != 0
-                && properties.memory_types[*index as usize]
-                    .property_flags
-                    .contains(flags)
-        })
-        .ok_or_else(|| format!("no memory type for flags {:#x}", flags.as_raw()))
-}
-
 fn allocate_buffer(
     device: &ash::Device,
     instance: &ash::Instance,
@@ -713,10 +696,6 @@ fn run() -> Result<(), String> {
         }
     };
     let found = find_physical(&instance, &surface_instance, surface)?;
-    let priorities = [1.0f32];
-    let queue_create = [vk::DeviceQueueCreateInfo::default()
-        .queue_family_index(found.queue_family)
-        .queue_priorities(&priorities)];
     let mut robustness2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default().null_descriptor(true);
     let mut image_view_min_lod =
         vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default().min_lod(found.image_view_min_lod);
@@ -763,13 +742,11 @@ fn run() -> Result<(), String> {
     if found.image_view_min_lod {
         device_extensions.push(IMAGE_VIEW_MIN_LOD_EXTENSION.as_ptr());
     }
-    let mut device_create = vk::DeviceCreateInfo::default()
-        .queue_create_infos(&queue_create)
-        .enabled_extension_names(&device_extensions);
+    let mut device_create =
+        vk::DeviceCreateInfo::default().enabled_extension_names(&device_extensions);
     device_create.p_next = (&descriptor_heap as *const DescriptorHeapFeaturesRaw).cast();
-    let device = unsafe { instance.create_device(found.physical, &device_create, None) }
-        .map_err(|error| format!("vkCreateDevice: {error}"))?;
-    let queue = unsafe { device.get_device_queue(found.queue_family, 0) };
+    let (device, queue) =
+        create_device(&instance, found.physical, found.queue_family, device_create)?;
     let swapchain_device = ash::khr::swapchain::Device::new(&instance, &device);
     let formats =
         unsafe { surface_instance.get_physical_device_surface_formats(found.physical, surface) }
@@ -798,24 +775,7 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("vkCreateSwapchainKHR: {error}"))?;
     let images = unsafe { swapchain_device.get_swapchain_images(swapchain) }
         .map_err(|error| format!("swapchain images: {error}"))?;
-    let mut views = Vec::new();
-    for image in &images {
-        let view_create = vk::ImageViewCreateInfo::default()
-            .image(*image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(format.format)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            });
-        views.push(
-            unsafe { device.create_image_view(&view_create, None) }
-                .map_err(|error| format!("image view: {error}"))?,
-        );
-    }
+    let views = create_swapchain_image_views(&device, &images, format.format)?;
 
     let attachment = vk::AttachmentDescription::default()
         .format(format.format)
@@ -840,20 +800,11 @@ fn run() -> Result<(), String> {
         .subpasses(&subpasses);
     let render_pass = unsafe { device.create_render_pass(&pass_create, None) }
         .map_err(|error| format!("render pass: {error}"))?;
-    let mut framebuffers = Vec::new();
-    for view in &views {
-        let view_attachments = [*view];
-        let framebuffer_create = vk::FramebufferCreateInfo::default()
-            .render_pass(render_pass)
-            .attachments(&view_attachments)
-            .width(64)
-            .height(64)
-            .layers(1);
-        framebuffers.push(
-            unsafe { device.create_framebuffer(&framebuffer_create, None) }
-                .map_err(|error| format!("framebuffer: {error}"))?,
-        );
-    }
+    let extent = vk::Extent2D {
+        width: 64,
+        height: 64,
+    };
+    let framebuffers = create_swapchain_framebuffers(&device, render_pass, &views, extent)?;
 
     let properties = &found.properties;
     let heap_usage = vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS

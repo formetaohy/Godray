@@ -9,9 +9,10 @@ use crate::error::{Error, Result};
 use crate::interface::ShapeSolver;
 use crate::meshout::collect_leaves;
 use crate::rewrite::{
-    ConstantIndex, DecorationIndex, EditModule, Insertions, TypeIndex, TypeNode, apply_insertions,
+    ConstantIndex, DecorationIndex, EditModule, Insertions, TypeIndex, apply_insertions,
     emit_address_spec_constant, inst, prepare_physical_module, resolve_instrument_spec_id,
 };
+use crate::stage::{Emitter, acquire_uint_input, emit_bool_mirror, leaf_type_of, mirror_leaf_type};
 use crate::vsout::VertexSlot;
 
 pub const CURSOR_OFFSET: u64 = 0;
@@ -175,224 +176,6 @@ pub fn geometry_modes(words: &[u32]) -> Result<GeometryModes> {
     })
 }
 
-fn align_up(value: u32, alignment: u32) -> Result<u32> {
-    value
-        .div_ceil(alignment.max(1))
-        .checked_mul(alignment.max(1))
-        .ok_or(Error::LayoutOverflow)
-}
-
-struct Emitter<'a> {
-    edit: &'a mut EditModule,
-}
-
-impl<'a> Emitter<'a> {
-    fn id(&mut self) -> Word {
-        self.edit.fresh_id()
-    }
-
-    fn append(
-        &mut self,
-        out: &mut Vec<Instruction>,
-        opcode: Op,
-        result_type: Word,
-        operands: Vec<Operand>,
-    ) -> Word {
-        let id = self.id();
-        out.push(inst(opcode, Some(result_type), Some(id), operands));
-        id
-    }
-
-    fn c32(&mut self, value: u32) -> Word {
-        self.edit.constant_u32(value)
-    }
-
-    fn c64(&mut self, value: u64) -> Word {
-        self.edit.constant_u64(value)
-    }
-
-    fn uint(&mut self) -> Word {
-        self.edit.type_int(32, false)
-    }
-
-    fn ulong(&mut self) -> Word {
-        self.edit.type_int(64, false)
-    }
-
-    fn boolean(&mut self) -> Word {
-        self.edit.type_bool()
-    }
-
-    fn store_raw(
-        &mut self,
-        out: &mut Vec<Instruction>,
-        type_id: Word,
-        address: Word,
-        value: Word,
-        align: u32,
-    ) {
-        let pointer_type = self
-            .edit
-            .type_pointer(StorageClass::PhysicalStorageBuffer, type_id);
-        let pointer = self.append(
-            out,
-            Op::ConvertUToPtr,
-            pointer_type,
-            vec![Operand::IdRef(address)],
-        );
-        out.push(inst(
-            Op::Store,
-            None,
-            None,
-            vec![
-                Operand::IdRef(pointer),
-                Operand::IdRef(value),
-                Operand::MemoryAccess(MemoryAccess::ALIGNED),
-                Operand::LiteralBit32(align),
-            ],
-        ));
-    }
-
-    fn store_u32(&mut self, out: &mut Vec<Instruction>, address: Word, value: Word) {
-        let uint = self.uint();
-        self.store_raw(out, uint, address, value, 4);
-    }
-
-    fn iadd_u64(&mut self, out: &mut Vec<Instruction>, a: Word, b: Word) -> Word {
-        let ulong = self.ulong();
-        self.append(
-            out,
-            Op::IAdd,
-            ulong,
-            vec![Operand::IdRef(a), Operand::IdRef(b)],
-        )
-    }
-}
-
-fn acquire_input(
-    edit: &mut EditModule,
-    types: &TypeIndex,
-    decorations: &DecorationIndex,
-    built_in: BuiltIn,
-    entries: &[Word],
-) -> Word {
-    let existing = types
-        .variables
-        .iter()
-        .filter(|(_, (_, storage))| *storage == StorageClass::Input)
-        .map(|(variable, _)| *variable)
-        .find(|variable| decorations.built_in(*variable) == Some(built_in));
-    let variable = match existing {
-        Some(variable) => variable,
-        None => {
-            let uint = edit.type_int(32, false);
-            let pointer = edit.type_pointer(StorageClass::Input, uint);
-            let variable = edit.add_global_variable(pointer, StorageClass::Input);
-            edit.add_decoration(
-                variable,
-                Decoration::BuiltIn,
-                vec![Operand::BuiltIn(built_in)],
-            );
-            variable
-        }
-    };
-    for entry in entries {
-        edit.append_entry_point_interface(*entry, variable);
-    }
-    variable
-}
-
-fn mirror_leaf_type(emitter: &mut Emitter, types: &TypeIndex, type_id: Word) -> Result<Word> {
-    match types.node(type_id) {
-        Some(TypeNode::Bool) => Ok(emitter.uint()),
-        Some(TypeNode::Vector { component, count }) => {
-            let mirror = match types.node(*component) {
-                Some(TypeNode::Bool) => emitter.uint(),
-                Some(TypeNode::Int { .. }) | Some(TypeNode::Float { .. }) => *component,
-                _ => return Err(Error::UnmirrorableType { type_id }),
-            };
-            Ok(emitter.edit.type_vector(mirror, *count))
-        }
-        Some(TypeNode::Int { .. }) | Some(TypeNode::Float { .. }) => Ok(type_id),
-        _ => Err(Error::UnmirrorableType { type_id }),
-    }
-}
-
-fn emit_bool_mirror(
-    emitter: &mut Emitter,
-    out: &mut Vec<Instruction>,
-    types: &TypeIndex,
-    type_id: Word,
-    value: Word,
-) -> Result<Word> {
-    let uint = emitter.uint();
-    match types.node(type_id) {
-        Some(TypeNode::Bool) => {
-            let one = emitter.c32(1);
-            let zero = emitter.c32(0);
-            Ok(emitter.append(
-                out,
-                Op::Select,
-                uint,
-                vec![
-                    Operand::IdRef(value),
-                    Operand::IdRef(one),
-                    Operand::IdRef(zero),
-                ],
-            ))
-        }
-        Some(TypeNode::Vector { count, .. }) => {
-            let boolean = emitter.edit.type_bool();
-            let one = emitter.c32(1);
-            let zero = emitter.c32(0);
-            let mut components = Vec::new();
-            for index in 0..*count {
-                let component = emitter.append(
-                    out,
-                    Op::CompositeExtract,
-                    boolean,
-                    vec![Operand::IdRef(value), Operand::LiteralBit32(index)],
-                );
-                let mirrored = emitter.append(
-                    out,
-                    Op::Select,
-                    uint,
-                    vec![
-                        Operand::IdRef(component),
-                        Operand::IdRef(one),
-                        Operand::IdRef(zero),
-                    ],
-                );
-                components.push(mirrored);
-            }
-            let vector = emitter.edit.type_vector(uint, *count);
-            Ok(emitter.append(
-                out,
-                Op::CompositeConstruct,
-                vector,
-                components.iter().map(|id| Operand::IdRef(*id)).collect(),
-            ))
-        }
-        _ => Ok(value),
-    }
-}
-
-fn leaf_type_of(types: &TypeIndex, root: Word, path: &[u32]) -> Result<Word> {
-    let mut current = root;
-    for index in path {
-        current = match types.node(current) {
-            Some(TypeNode::Struct { members }) => members
-                .get(*index as usize)
-                .copied()
-                .ok_or(Error::UnmirrorableType { type_id: root })?,
-            Some(TypeNode::Array { element, .. }) => *element,
-            Some(TypeNode::Matrix { column, .. }) => *column,
-            _ => return Err(Error::UnmirrorableType { type_id: root }),
-        };
-    }
-    Ok(current)
-}
-
 fn used_output_locations(edit: &EditModule, decorations: &DecorationIndex) -> Vec<u32> {
     let mut locations = Vec::new();
     for instruction in &edit.module.types_global_values {
@@ -456,13 +239,8 @@ pub fn forward_instance(words: &[u32], instance_base: u32) -> Result<Option<Forw
     for entry in &entries {
         edit.append_entry_point_interface(*entry, forward_output);
     }
-    let instance_input = acquire_input(
-        &mut edit,
-        &types,
-        &decorations,
-        BuiltIn::InstanceIndex,
-        &entries,
-    );
+    let instance_input =
+        acquire_uint_input(&mut edit, &decorations, BuiltIn::InstanceIndex, &entries);
     let mut positions = Vec::new();
     for (function_index, function) in edit.module.functions.iter().enumerate() {
         let Some(function_id) = function.def_id() else {
@@ -481,7 +259,7 @@ pub fn forward_instance(words: &[u32], instance_base: u32) -> Result<Option<Forw
     }
     let mut insertions = Insertions::default();
     for (function_index, block_index, instruction_index) in positions {
-        let mut emitter = Emitter { edit: &mut edit };
+        let mut emitter = Emitter::new(&mut edit);
         let mut out = Vec::new();
         let uint = emitter.uint();
         let value = crate::rewrite::load_uint_builtin(
@@ -588,7 +366,6 @@ fn counter_increment(emitter: &mut Emitter, out: &mut Vec<Instruction>, counter:
     value
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_record_write(
     emitter: &mut Emitter,
     types: &TypeIndex,
@@ -843,7 +620,7 @@ pub fn instrument_geometry(
             .map(|leaf| leaf.kind.align())
             .max()
             .unwrap_or(1);
-        slot.offset = align_up(cursor, align)?;
+        slot.offset = crate::align_up(cursor, align)?;
         cursor = slot.offset;
         for leaf in &slot.leaf {
             cursor = cursor.max(
@@ -854,8 +631,8 @@ pub fn instrument_geometry(
             );
         }
     }
-    let stride = align_up(cursor, 16)?.max(16);
-    let record_bytes = align_up(
+    let stride = crate::align_up(cursor, 16)?.max(16);
+    let record_bytes = crate::align_up(
         RECORD_DATA_OFFSET
             .checked_add(stride)
             .ok_or(Error::LayoutOverflow)?,
@@ -916,20 +693,10 @@ pub fn instrument_geometry(
     let resolved = resolve_instrument_spec_id(&edit, spec_id)?;
     let base_addr = emit_address_spec_constant(&mut edit, resolved);
     let types = edit.type_index();
-    let primitive_input = acquire_input(
-        &mut edit,
-        &types,
-        &decorations,
-        BuiltIn::PrimitiveId,
-        &entries,
-    );
-    let invocation_input = acquire_input(
-        &mut edit,
-        &types,
-        &decorations,
-        BuiltIn::InvocationId,
-        &entries,
-    );
+    let primitive_input =
+        acquire_uint_input(&mut edit, &decorations, BuiltIn::PrimitiveId, &entries);
+    let invocation_input =
+        acquire_uint_input(&mut edit, &decorations, BuiltIn::InvocationId, &entries);
     let forward_variable = instance_location
         .map(|location| forward_array_input(&mut edit, &entries, mode.input.vertices(), location));
     let uint = edit.type_int(32, false);
@@ -972,7 +739,7 @@ pub fn instrument_geometry(
     let mut insertions = Insertions::default();
     for site in end_sites {
         let (function, block_index, instruction) = shift(site);
-        let mut emitter = Emitter { edit: &mut edit };
+        let mut emitter = Emitter::new(&mut edit);
         let mut prefix = Vec::new();
         let uint = emitter.uint();
         let instance_value = load_instance(&mut emitter, &mut prefix, forward_variable, uint);
@@ -995,7 +762,7 @@ pub fn instrument_geometry(
     }
     for site in return_sites {
         let (function, block_index, instruction) = shift(site);
-        let mut emitter = Emitter { edit: &mut edit };
+        let mut emitter = Emitter::new(&mut edit);
         let mut prefix = Vec::new();
         let uint = emitter.uint();
         let instance_value = load_instance(&mut emitter, &mut prefix, forward_variable, uint);
@@ -1018,7 +785,7 @@ pub fn instrument_geometry(
     }
     for site in emit_sites {
         let (function, block_index, instruction) = shift(site);
-        let mut emitter = Emitter { edit: &mut edit };
+        let mut emitter = Emitter::new(&mut edit);
         let mut prefix = Vec::new();
         let uint = emitter.uint();
         let instance_value = load_instance(&mut emitter, &mut prefix, forward_variable, uint);

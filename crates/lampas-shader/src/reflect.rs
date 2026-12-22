@@ -4,6 +4,7 @@ use rspirv::binary::Disassemble;
 use rspirv::dr::{Instruction, Module, Operand};
 use rspirv::spirv::{Decoration, ExecutionMode, ExecutionModel, Op, StorageClass};
 
+use crate::access::commutative_atomic;
 use crate::binding::{ArrayShape, Binding, BindingKind, WriteMode};
 use crate::cooperative;
 use crate::error::{Error, Result};
@@ -12,7 +13,7 @@ use crate::interface::{ScalarKind, ScalarType};
 use crate::layout::{LayoutMember, LayoutType};
 use crate::rewrite::{
     ConstantIndex, DecorationIndex, PreservedEdits, TypeIndex, TypeNode, id_ref,
-    load_analysis_module,
+    load_analysis_module, peel_array,
 };
 
 const MAX_TYPE_DEPTH: u32 = 16;
@@ -104,7 +105,7 @@ impl ShaderStage {
         })
     }
 
-    fn from_execution_model(model: ExecutionModel) -> Self {
+    pub(crate) fn from_execution_model(model: ExecutionModel) -> Self {
         match model {
             ExecutionModel::Vertex => ShaderStage::Vertex,
             ExecutionModel::TessellationControl => ShaderStage::TessellationControl,
@@ -1287,21 +1288,6 @@ fn collect_commutative_atomics(module: &Module, types: &TypeIndex) -> HashSet<u3
         .collect()
 }
 
-fn commutative_atomic(opcode: Op) -> bool {
-    matches!(
-        opcode,
-        Op::AtomicIAdd
-            | Op::AtomicIIncrement
-            | Op::AtomicSMin
-            | Op::AtomicUMin
-            | Op::AtomicSMax
-            | Op::AtomicUMax
-            | Op::AtomicAnd
-            | Op::AtomicOr
-            | Op::AtomicXor
-    )
-}
-
 fn atomic_write(opcode: Op) -> bool {
     matches!(
         opcode,
@@ -1518,17 +1504,6 @@ fn image_kind(
     }
 }
 
-fn peel_array(types: &TypeIndex, type_id: u32) -> Option<u32> {
-    let mut current = type_id;
-    for _ in 0..MAX_TYPE_DEPTH {
-        match types.node(current)? {
-            TypeNode::Array { element, .. } => current = *element,
-            _ => return Some(current),
-        }
-    }
-    None
-}
-
 fn is_read_only(
     decorations: &DecorationIndex,
     types: &TypeIndex,
@@ -1550,6 +1525,35 @@ fn is_read_only(
     !members.is_empty()
         && members.iter().enumerate().all(|(index, _)| {
             decorations.member_has(layout_type, index as u32, Decoration::NonWritable)
+        })
+}
+
+fn array_stride(
+    decorations: &DecorationIndex,
+    constants: &ConstantIndex,
+    type_id: u32,
+) -> Option<u32> {
+    decorations
+        .lit(type_id, Decoration::ArrayStride)
+        .or_else(|| {
+            decorations
+                .id_lit(type_id, Decoration::ArrayStrideIdEXT)
+                .and_then(|id| constants.u32(id))
+        })
+}
+
+fn member_offset(
+    decorations: &DecorationIndex,
+    constants: &ConstantIndex,
+    structure: u32,
+    member: u32,
+) -> Option<u32> {
+    decorations
+        .member_lit(structure, member, Decoration::Offset)
+        .or_else(|| {
+            decorations
+                .member_id_lit(structure, member, Decoration::OffsetIdEXT)
+                .and_then(|id| constants.u32(id))
         })
 }
 
@@ -1614,7 +1618,7 @@ impl<'a> LayoutSolver<'a> {
                     return Some(0);
                 }
                 let element_size = self.size(element)?;
-                let declared_stride = self.array_stride(type_id);
+                let declared_stride = array_stride(self.decorations, self.constants, type_id);
                 let stride = match declared_stride {
                     Some(stride) => stride,
                     None => round_up(element_size, self.alignment(element)?)?,
@@ -1629,7 +1633,12 @@ impl<'a> LayoutSolver<'a> {
                 let mut alignment = 1;
                 for (index, member) in members.iter().enumerate() {
                     let member_alignment = self.alignment(*member)?;
-                    let offset = match self.member_offset(type_id, index as u32) {
+                    let offset = match member_offset(
+                        self.decorations,
+                        self.constants,
+                        type_id,
+                        index as u32,
+                    ) {
                         Some(offset) => offset,
                         None => round_up(end, member_alignment)?,
                     };
@@ -1711,26 +1720,6 @@ impl<'a> LayoutSolver<'a> {
 
     fn scalar_bytes(&self, type_id: u32) -> Option<u32> {
         self.scalar_bits(type_id).map(|bits| bits.div_ceil(8))
-    }
-
-    fn array_stride(&self, type_id: u32) -> Option<u32> {
-        self.decorations
-            .lit(type_id, Decoration::ArrayStride)
-            .or_else(|| {
-                self.decorations
-                    .id_lit(type_id, Decoration::ArrayStrideIdEXT)
-                    .and_then(|id| self.constants.u32(id))
-            })
-    }
-
-    fn member_offset(&self, structure: u32, member: u32) -> Option<u32> {
-        self.decorations
-            .member_lit(structure, member, Decoration::Offset)
-            .or_else(|| {
-                self.decorations
-                    .member_id_lit(structure, member, Decoration::OffsetIdEXT)
-                    .and_then(|id| self.constants.u32(id))
-            })
     }
 }
 
@@ -1846,26 +1835,6 @@ impl<'a> LayoutBuilder<'a> {
         }
     }
 
-    fn array_stride(&self, type_id: u32) -> Option<u32> {
-        self.decorations
-            .lit(type_id, Decoration::ArrayStride)
-            .or_else(|| {
-                self.decorations
-                    .id_lit(type_id, Decoration::ArrayStrideIdEXT)
-                    .and_then(|id| self.constants.u32(id))
-            })
-    }
-
-    fn member_offset(&self, structure: u32, member: u32) -> Option<u32> {
-        self.decorations
-            .member_lit(structure, member, Decoration::Offset)
-            .or_else(|| {
-                self.decorations
-                    .member_id_lit(structure, member, Decoration::OffsetIdEXT)
-                    .and_then(|id| self.constants.u32(id))
-            })
-    }
-
     fn build(&mut self, type_id: u32, matrix: MatrixDecor) -> Option<LayoutType> {
         if self.depth >= MAX_TYPE_DEPTH || !self.visiting.insert(type_id) {
             return None;
@@ -1918,8 +1887,7 @@ impl<'a> LayoutBuilder<'a> {
             }
             TypeNode::Array { element, length } => {
                 let element_layout = self.build(element, matrix)?;
-                let stride = self
-                    .array_stride(type_id)
+                let stride = array_stride(self.decorations, self.constants, type_id)
                     .or_else(|| round_up(element_layout.size(), element_layout.align()))?;
                 let length = self.constants.u32(length);
                 Some(LayoutType::Array {
@@ -1930,8 +1898,7 @@ impl<'a> LayoutBuilder<'a> {
             }
             TypeNode::RuntimeArray { element } => {
                 let element_layout = self.build(element, matrix)?;
-                let stride = self
-                    .array_stride(type_id)
+                let stride = array_stride(self.decorations, self.constants, type_id)
                     .or_else(|| round_up(element_layout.size(), element_layout.align()))?;
                 Some(LayoutType::Array {
                     element: Box::new(element_layout),
@@ -1968,7 +1935,12 @@ impl<'a> LayoutBuilder<'a> {
                         },
                     };
                     let ty = self.build(*member_type, member_matrix)?;
-                    let offset = match self.member_offset(type_id, member_index) {
+                    let offset = match member_offset(
+                        self.decorations,
+                        self.constants,
+                        type_id,
+                        member_index,
+                    ) {
                         Some(offset) => offset,
                         None => round_up(cursor, ty.align())?,
                     };

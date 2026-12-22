@@ -1,7 +1,6 @@
 use lampas_core::ObjectId;
 use lampas_model::direct3d11 as md;
 use lampas_shader::message::{HEADER_BYTES, MAX_CAPACITY, RECORD_BYTES, decode_records};
-use lampas_shader::reflect::ShaderStage;
 
 use crate::file::Error;
 use crate::windows::ShaderMessages;
@@ -12,17 +11,6 @@ use super::shader::{
     create_instrumented_shader, create_probe_buffer, read_probe_buffer,
     resolve_on_demand_stage_shader,
 };
-
-fn message_stage(stage: md::ShaderStage) -> ShaderStage {
-    match stage {
-        md::ShaderStage::Vertex => ShaderStage::Vertex,
-        md::ShaderStage::Pixel => ShaderStage::Fragment,
-        md::ShaderStage::Compute => ShaderStage::Compute,
-        md::ShaderStage::Geometry => ShaderStage::Geometry,
-        md::ShaderStage::Hull => ShaderStage::TessellationControl,
-        md::ShaderStage::Domain => ShaderStage::TessellationEvaluation,
-    }
-}
 
 fn is_dispatch_command(command: &md::Command) -> bool {
     matches!(
@@ -95,7 +83,7 @@ pub fn messages(
         else {
             continue;
         };
-        let stage_kind = message_stage(stage);
+        let stage_kind = super::access::shader_stage(stage);
         let lines =
             crate::debug::shader_lines(&capture.path, &capture.debug_files, &shader.bytecode);
         let Some(instrumented) = lampas_shader::dxbc::message::instrument_reserved_with_lines(

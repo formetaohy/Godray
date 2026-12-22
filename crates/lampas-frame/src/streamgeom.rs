@@ -111,7 +111,6 @@ fn instance_block(
     Ok((per_instance * u64::from(instance), per_instance))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn decode_stream_mesh(
     output: &VertexOutput,
     bytes: &[u8],

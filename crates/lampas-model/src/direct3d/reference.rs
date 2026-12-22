@@ -84,7 +84,7 @@ impl CommandReferences {
     }
 }
 
-fn copy_location_resource(location: &md::TextureCopyLocation) -> ObjectId {
+pub fn copy_location_resource(location: &md::TextureCopyLocation) -> ObjectId {
     match location {
         md::TextureCopyLocation::Resource { resource, .. }
         | md::TextureCopyLocation::PlacedFootprint { resource, .. } => *resource,

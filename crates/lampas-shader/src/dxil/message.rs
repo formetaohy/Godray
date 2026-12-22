@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::is_alloca_line;
+use super::module_start;
 use crate::error::{Error, Result};
 use crate::message::{
     HEADER_BYTES, MAX_CAPACITY, MessageArgument, MessageSite, PREFIX_WORDS, RECORD_BYTES,
@@ -22,18 +24,6 @@ pub struct Instrumented {
     pub uav_slot: u32,
     pub capacity: u32,
     pub buffer_bytes: u64,
-}
-
-fn module_start(lines: &[&str]) -> Result<usize> {
-    lines
-        .iter()
-        .position(|line| line.starts_with("target datalayout"))
-        .or_else(|| {
-            lines
-                .iter()
-                .position(|line| line.starts_with("target triple"))
-        })
-        .ok_or(Error::DxilMalformed("missing LLVM IR target section"))
 }
 
 fn parse_format(format: &str) -> Result<Vec<MessageArgument>> {
@@ -328,14 +318,6 @@ fn collect_sites(
         index = insert_after + 1;
     }
     Ok(sites)
-}
-
-fn is_alloca_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    trimmed.starts_with('%')
-        && trimmed
-            .split_once(" = ")
-            .is_some_and(|(_, rest)| rest.starts_with("alloca "))
 }
 
 fn ensure_i32_declaration(module: &mut ModuleText, prototype: &str, attributes: &str) {

@@ -279,6 +279,19 @@ pub fn dedupe_pipeline_issues(issues: Vec<PipelineIssue>) -> Vec<PipelineIssue> 
     result
 }
 
+pub(crate) fn semantic_shader_inputs(
+    inputs: &[crate::view::GeometryStageColumnView],
+) -> Vec<ShaderInput> {
+    inputs
+        .iter()
+        .filter(|column| column.builtin.is_none())
+        .filter_map(|column| {
+            let semantic = column.semantic.as_deref()?;
+            Some(ShaderInput::new(semantic, column.name.clone()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

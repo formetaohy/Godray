@@ -17,8 +17,8 @@ pub use crate::stage::{
     ContentCaptureStats, ContentContents, ContentFragment, ContentFragmentError,
     ContentFragmentSource, ContentPartReuse, ContentPartReuseMap, ContentRange, ContentReuse,
     ContentReuseMap, ContentSource, ContentSpan, ContentStage, ResourceAccess,
-    content_ranges_cover, diff_content_spans, resolve_content, resolve_content_fragments,
-    validate_content_reuse,
+    content_capture_stats, content_end_resources, content_ranges_cover, diff_content_spans,
+    resolve_content, resolve_content_fragments, validate_content_reuse,
 };
 pub use annotation::{Annotation, AnnotationRecord, AnnotationTarget, Annotations};
 pub use diagnostic::{DiagnosticMessage, DiagnosticSeverity, d3d_category_name};

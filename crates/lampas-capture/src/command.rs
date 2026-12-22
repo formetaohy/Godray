@@ -303,17 +303,6 @@ fn unsupported_rendering_attachment(next: *const std::ffi::c_void) {
     }
 }
 
-pub(crate) fn warn_unmodeled_chain(subject: &str, next: *const std::ffi::c_void) {
-    if next.is_null() {
-        return;
-    }
-    let mut types = Vec::new();
-    unsafe { crate::ffi::chain_each(next, |structure_type| types.push(structure_type)) };
-    state::warning_now(format!(
-        "{subject} carries pNext structures {types:?}, which lampas does not model, so the replay ignores them"
-    ));
-}
-
 pub unsafe extern "system" fn end_rendering(command_buffer: vk::CommandBuffer) {
     state::with_command_buffer(
         command_buffer,
@@ -2299,7 +2288,7 @@ pub unsafe extern "system" fn copy_buffer2(
                 return;
             }
             let info = unsafe { &*info };
-            warn_unmodeled_chain(
+            crate::ffi::warn_unmodeled_chain(
                 "vkCmdCopyBuffer2",
                 if info.p_regions.is_null() || info.region_count == 0 {
                     std::ptr::null()
@@ -2365,7 +2354,7 @@ pub unsafe extern "system" fn copy_image2(
                 return;
             }
             let info = unsafe { &*info };
-            warn_unmodeled_chain(
+            crate::ffi::warn_unmodeled_chain(
                 "vkCmdCopyImage2",
                 if info.p_regions.is_null() || info.region_count == 0 {
                     std::ptr::null()
@@ -2434,7 +2423,7 @@ pub unsafe extern "system" fn blit_image2(
                 return;
             }
             let info = unsafe { &*info };
-            warn_unmodeled_chain(
+            crate::ffi::warn_unmodeled_chain(
                 "vkCmdBlitImage2",
                 if info.p_regions.is_null() || info.region_count == 0 {
                     std::ptr::null()
@@ -2501,7 +2490,7 @@ pub unsafe extern "system" fn resolve_image2(
                 return;
             }
             let info = unsafe { &*info };
-            warn_unmodeled_chain(
+            crate::ffi::warn_unmodeled_chain(
                 "vkCmdResolveImage2",
                 if info.p_regions.is_null() || info.region_count == 0 {
                     std::ptr::null()
@@ -2834,7 +2823,7 @@ pub unsafe extern "system" fn copy_memory_indirect_khr(
             let Some(info) = (unsafe { info.as_ref() }) else {
                 return;
             };
-            warn_unmodeled_chain("vkCmdCopyMemoryIndirectKHR", info.p_next);
+            crate::ffi::warn_unmodeled_chain("vkCmdCopyMemoryIndirectKHR", info.p_next);
             if info.copy_count == 0 {
                 return;
             }
@@ -2922,7 +2911,7 @@ pub unsafe extern "system" fn copy_memory_to_image_indirect_khr(
             let Some(info) = (unsafe { info.as_ref() }) else {
                 return;
             };
-            warn_unmodeled_chain("vkCmdCopyMemoryToImageIndirectKHR", info.p_next);
+            crate::ffi::warn_unmodeled_chain("vkCmdCopyMemoryToImageIndirectKHR", info.p_next);
             if info.copy_count == 0 {
                 return;
             }
@@ -3118,7 +3107,7 @@ pub unsafe extern "system" fn decompress_memory_ext(
             let Some(info) = (unsafe { info.as_ref() }) else {
                 return;
             };
-            warn_unmodeled_chain("vkCmdDecompressMemoryEXT", info.p_next);
+            crate::ffi::warn_unmodeled_chain("vkCmdDecompressMemoryEXT", info.p_next);
             if info.p_regions.is_null() || info.region_count == 0 {
                 return;
             }
@@ -3270,7 +3259,7 @@ pub unsafe extern "system" fn set_performance_marker_intel(
             if result == vk::Result::SUCCESS
                 && let Some(info) = (unsafe { info.as_ref() })
             {
-                warn_unmodeled_chain("vkCmdSetPerformanceMarkerINTEL", info.p_next);
+                crate::ffi::warn_unmodeled_chain("vkCmdSetPerformanceMarkerINTEL", info.p_next);
                 crate::emit::memory_indirect::set_performance_marker_intel(entry, info.marker);
             }
             result
@@ -3296,7 +3285,7 @@ pub unsafe extern "system" fn set_performance_override_intel(
             if result == vk::Result::SUCCESS
                 && let Some(info) = (unsafe { info.as_ref() })
             {
-                warn_unmodeled_chain("vkCmdSetPerformanceOverrideINTEL", info.p_next);
+                crate::ffi::warn_unmodeled_chain("vkCmdSetPerformanceOverrideINTEL", info.p_next);
                 crate::emit::memory_indirect::set_performance_override_intel(
                     entry,
                     info.ty as u32,
@@ -3327,7 +3316,10 @@ pub unsafe extern "system" fn set_performance_stream_marker_intel(
             if result == vk::Result::SUCCESS
                 && let Some(info) = (unsafe { info.as_ref() })
             {
-                warn_unmodeled_chain("vkCmdSetPerformanceStreamMarkerINTEL", info.p_next);
+                crate::ffi::warn_unmodeled_chain(
+                    "vkCmdSetPerformanceStreamMarkerINTEL",
+                    info.p_next,
+                );
                 crate::emit::memory_indirect::set_performance_stream_marker_intel(
                     entry,
                     info.marker,
@@ -3390,7 +3382,7 @@ pub unsafe extern "system" fn copy_buffer_to_image2(
                 return;
             }
             let info = unsafe { &*info };
-            warn_unmodeled_chain(
+            crate::ffi::warn_unmodeled_chain(
                 "vkCmdCopyBufferToImage2",
                 if info.p_regions.is_null() || info.region_count == 0 {
                     std::ptr::null()
@@ -3455,7 +3447,7 @@ pub unsafe extern "system" fn copy_image_to_buffer2(
                 return;
             }
             let info = unsafe { &*info };
-            warn_unmodeled_chain(
+            crate::ffi::warn_unmodeled_chain(
                 "vkCmdCopyImageToBuffer2",
                 if info.p_regions.is_null() || info.region_count == 0 {
                     std::ptr::null()
@@ -7129,7 +7121,7 @@ pub unsafe extern "system" fn begin_per_tile_execution_qcom(
             };
             unsafe { begin(command_buffer, info) };
             if let Some(info) = unsafe { info.as_ref() } {
-                warn_unmodeled_chain("vkCmdBeginPerTileExecutionQCOM", info.p_next);
+                crate::ffi::warn_unmodeled_chain("vkCmdBeginPerTileExecutionQCOM", info.p_next);
             }
             crate::emit::vendor::begin_per_tile_execution(entry);
         },
@@ -7152,7 +7144,7 @@ pub unsafe extern "system" fn end_per_tile_execution_qcom(
             };
             unsafe { end(command_buffer, info) };
             if let Some(info) = unsafe { info.as_ref() } {
-                warn_unmodeled_chain("vkCmdEndPerTileExecutionQCOM", info.p_next);
+                crate::ffi::warn_unmodeled_chain("vkCmdEndPerTileExecutionQCOM", info.p_next);
             }
             crate::emit::vendor::end_per_tile_execution(entry);
         },
@@ -7174,7 +7166,7 @@ pub unsafe extern "system" fn dispatch_tile_qcom(
             };
             unsafe { dispatch(command_buffer, info) };
             if let Some(info) = unsafe { info.as_ref() } {
-                warn_unmodeled_chain("vkCmdDispatchTileQCOM", info.p_next);
+                crate::ffi::warn_unmodeled_chain("vkCmdDispatchTileQCOM", info.p_next);
             }
             crate::emit::vendor::dispatch_tile(entry);
         },
@@ -7198,7 +7190,7 @@ pub unsafe extern "system" fn bind_tile_memory_qcom(
             let Some(info) = (unsafe { info.as_ref() }) else {
                 return;
             };
-            warn_unmodeled_chain("vkCmdBindTileMemoryQCOM", info.p_next);
+            crate::ffi::warn_unmodeled_chain("vkCmdBindTileMemoryQCOM", info.p_next);
             let memory = if info.memory.is_null() {
                 None
             } else {

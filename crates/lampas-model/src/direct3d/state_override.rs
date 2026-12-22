@@ -33,22 +33,11 @@ fn stream_effective_state(
     effective
 }
 
-fn slot_specific(state: &StateOverride) -> bool {
-    state.blend.has_slot_specific()
-        || state.write_mask.has_slot_specific()
-        || state.blend_src_color.has_slot_specific()
-        || state.blend_dst_color.has_slot_specific()
-        || state.blend_color_op.has_slot_specific()
-        || state.blend_src_alpha.has_slot_specific()
-        || state.blend_dst_alpha.has_slot_specific()
-        || state.blend_alpha_op.has_slot_specific()
-}
-
 fn apply_blend(blend: &mut BlendDesc, state: &StateOverride) {
     if !state.has_blend_override() {
         return;
     }
-    if !blend.independent_blend_enable && slot_specific(state) {
+    if !blend.independent_blend_enable && state.has_slot_specific() {
         blend.independent_blend_enable = true;
         let base = blend.render_targets[0];
         blend.render_targets = [base; 8];

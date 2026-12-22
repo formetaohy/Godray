@@ -1,3 +1,4 @@
+use crate::adapter::io::d3d_error;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -10,7 +11,7 @@ use crate::{
 };
 use lampas_core::ObjectId;
 use lampas_direct3d::file::{Capture, Error as FileError};
-use lampas_direct3d::windows::{INSTRUMENTATION_METRICS, InstrumentationReport, Profile};
+use lampas_direct3d::windows::{INSTRUMENTATION_METRICS, InstrumentationReport};
 use lampas_image::PixelFormat;
 use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
@@ -28,6 +29,7 @@ use super::stateobject::{
 use crate::adapter::Error;
 use crate::adapter::debug::DebugSearch;
 use crate::adapter::direct3d::descriptor_resource_id;
+use crate::adapter::geometry_contents::{EventBuffers, geometry_contents};
 use crate::adapter::names;
 use crate::geometry::{GeometryIssue, analysis_issues, empty_draw, mesh_issues};
 use lampas_direct3d::windows::root_signature::{
@@ -277,29 +279,9 @@ fn descriptor_resource_access(
     }
 }
 
-fn copy_location_resource(location: &md::TextureCopyLocation) -> ObjectId {
-    match location {
-        md::TextureCopyLocation::Resource { resource, .. }
-        | md::TextureCopyLocation::PlacedFootprint { resource, .. } => *resource,
-    }
-}
-
-fn combine_access(left: Access, right: Access) -> Access {
-    let read = matches!(left, Access::Read | Access::ReadWrite)
-        || matches!(right, Access::Read | Access::ReadWrite);
-    let write = matches!(left, Access::Write | Access::ReadWrite)
-        || matches!(right, Access::Write | Access::ReadWrite);
-    match (read, write) {
-        (true, true) => Access::ReadWrite,
-        (true, false) => Access::Read,
-        (false, true) => Access::Write,
-        (false, false) => Access::State,
-    }
-}
-
 fn push_access(out: &mut Vec<(ObjectId, Access)>, resource: ObjectId, access: Access) {
     if let Some(existing) = out.iter_mut().find(|(candidate, _)| *candidate == resource) {
-        existing.1 = combine_access(existing.1, access);
+        existing.1 = existing.1.merge(access);
     } else {
         out.push((resource, access));
     }
@@ -398,7 +380,7 @@ fn merge_access_range(ranges: &mut Vec<AccessRange>, mut incoming: AccessRange) 
                 } else {
                     end.saturating_sub(start)
                 },
-                access: combine_access(existing.access, incoming.access),
+                access: existing.access.merge(incoming.access),
             };
         } else {
             merged.push(existing);
@@ -407,13 +389,6 @@ fn merge_access_range(ranges: &mut Vec<AccessRange>, mut incoming: AccessRange) 
     merged.push(incoming);
     merged.sort_by_key(|range| (range.offset, range.size));
     *ranges = merged;
-}
-
-fn buffer_size(capture: &Capture, resource: ObjectId) -> Option<u64> {
-    match &capture.resources.get(&resource)?.resource.kind {
-        md::ResourceKind::Buffer { size } => Some(*size),
-        md::ResourceKind::Texture(_) => None,
-    }
 }
 
 fn binding_ranges(
@@ -431,7 +406,7 @@ fn binding_ranges(
         if binding.offset == 0 && binding.size.is_none() {
             continue;
         }
-        let capacity = buffer_size(capture, resource);
+        let capacity = super::constants::buffer_size(capture, resource);
         let offset = binding.offset;
         let size = match binding.size {
             Some(size) => size,
@@ -484,7 +459,7 @@ fn push_ranges(
         let access = ranges
             .iter()
             .map(|range| range.access)
-            .reduce(combine_access)
+            .reduce(Access::merge)
             .unwrap_or(Access::Read);
         dynamic_out.push(crate::ResourceDynamicAccess {
             resource,
@@ -704,8 +679,14 @@ fn command_accesses(
             source,
             ..
         } => {
-            out.push((copy_location_resource(source), Access::Read));
-            out.push((copy_location_resource(destination), Access::Write));
+            out.push((
+                lampas_model::direct3d::reference::copy_location_resource(source),
+                Access::Read,
+            ));
+            out.push((
+                lampas_model::direct3d::reference::copy_location_resource(destination),
+                Access::Write,
+            ));
         }
         md::Command::SetDescriptorHeaps { heaps } => {
             for heap in heaps {
@@ -1711,14 +1692,14 @@ fn mesh_shader_geometry(
     validate: bool,
 ) -> Result<lampas_frame::meshgeom::MeshGeometry, Error> {
     let extraction = lampas_direct3d::windows::mesh_shader_capture(capture, frame, event, validate)
-        .map_err(|error| d3d12_error(format!("mesh shader capture: {error}")))?;
+        .map_err(|error| d3d_error(format!("mesh shader capture: {error}")))?;
     let plan = &extraction.plan;
     let mut geometry = lampas_frame::dxmesh::decode_mesh_mirror(
         &plan.mesh_instrumented.layout,
         &extraction.bytes,
         extraction.meshlets,
     )
-    .map_err(|error| d3d12_error(format!("mesh shader geometry decode: {error}")))?;
+    .map_err(|error| d3d_error(format!("mesh shader geometry decode: {error}")))?;
     geometry.event = event;
     Ok(geometry)
 }
@@ -1730,7 +1711,7 @@ fn mesh_shader_geometry(
     _event: u32,
     _validate: bool,
 ) -> Result<lampas_frame::meshgeom::MeshGeometry, Error> {
-    Err(d3d12_error(
+    Err(d3d_error(
         "Direct3D 12 mesh shader geometry requires a Windows device",
     ))
 }
@@ -1764,15 +1745,15 @@ fn export_mesh_pipeline_obj(
 ) -> Result<(String, crate::view::GeometryExportView), Error> {
     use std::fmt::Write as _;
     let extraction = lampas_direct3d::windows::mesh_shader_capture(capture, frame, event, false)
-        .map_err(|error| d3d12_error(format!("mesh shader capture: {error}")))?;
+        .map_err(|error| d3d_error(format!("mesh shader capture: {error}")))?;
     let plan = &extraction.plan;
     let export = lampas_frame::dxmesh::decode_mesh_mirror_obj(
         &plan.mesh_instrumented.layout,
         &extraction.bytes,
         extraction.meshlets,
     )
-    .map_err(|error| d3d12_error(format!("mesh shader export: {error}")))?
-    .ok_or_else(|| d3d12_error("mesh shader export found no position output to build a mesh"))?;
+    .map_err(|error| d3d_error(format!("mesh shader export: {error}")))?
+    .ok_or_else(|| d3d_error("mesh shader export found no position output to build a mesh"))?;
     let text_obj = export.write_obj();
     crate::adapter::io::write_file(out, text_obj.as_bytes(), force)?;
     let bytes = text_obj.len() as u64;
@@ -1811,7 +1792,7 @@ fn export_obj_text(
     _stage: crate::geometry::ExportStage,
     _force: bool,
 ) -> Result<(String, crate::view::GeometryExportView), Error> {
-    Err(d3d12_error(
+    Err(d3d_error(
         "Direct3D 12 post-transform mesh export requires a Windows device",
     ))
 }
@@ -1826,7 +1807,7 @@ fn tess_mode(
         2 => DomainMode::Triangle,
         3 => DomainMode::Quad,
         other => {
-            return Err(d3d12_error(format!(
+            return Err(d3d_error(format!(
                 "tessellation domain {other} is not supported"
             )));
         }
@@ -1836,7 +1817,7 @@ fn tess_mode(
         3 => SpacingMode::FractionalOdd,
         4 => SpacingMode::FractionalEven,
         other => {
-            return Err(d3d12_error(format!(
+            return Err(d3d_error(format!(
                 "tessellation partitioning {other} is not supported"
             )));
         }
@@ -1856,7 +1837,7 @@ fn instance_segment<'a>(
     instance: u32,
 ) -> Result<&'a [u8], Error> {
     if instance >= plan.instance_count {
-        return Err(d3d12_error(format!(
+        return Err(d3d_error(format!(
             "event has {} instance(s); pass --instance with a value below {}",
             plan.instance_count, plan.instance_count
         )));
@@ -1864,11 +1845,11 @@ fn instance_segment<'a>(
     let start = u64::from(instance)
         .checked_mul(plan.pass_bytes)
         .and_then(|start| usize::try_from(start).ok())
-        .ok_or_else(|| d3d12_error("mesh export instance offset overflows"))?;
+        .ok_or_else(|| d3d_error("mesh export instance offset overflows"))?;
     let length = usize::try_from(plan.pass_bytes)
-        .map_err(|_| d3d12_error("mesh export instance size overflows"))?;
+        .map_err(|_| d3d_error("mesh export instance size overflows"))?;
     bytes.get(start..start + length).ok_or_else(|| {
-        d3d12_error(format!(
+        d3d_error(format!(
             "mesh export instance segment {instance} is missing from the capture buffer"
         ))
     })
@@ -1907,7 +1888,7 @@ fn export_obj_text(
         if let Some(requested) = requested
             && requested != lampas_shader::reflect::ShaderStage::Mesh
         {
-            return Err(d3d12_error(format!(
+            return Err(d3d_error(format!(
                 "event {event} has no {} shader stage",
                 requested.name()
             )));
@@ -1916,7 +1897,7 @@ fn export_obj_text(
     }
     let extraction =
         lampas_direct3d::windows::mesh_capture(capture, frame, event, validate, requested)
-            .map_err(|error| d3d12_error(format!("mesh capture: {error}")))?;
+            .map_err(|error| d3d_error(format!("mesh capture: {error}")))?;
     let plan = &extraction.plan;
     let output = lampas_frame::dxmesh::vertex_output(plan.stage.output());
     let (export, stage) = match &plan.stage {
@@ -1924,14 +1905,14 @@ fn export_obj_text(
             span, vertex_base, ..
         } => {
             if instance >= plan.instance_count {
-                return Err(d3d12_error(format!(
+                return Err(d3d_error(format!(
                     "event has {} instance(s); pass --instance with a value below {}",
                     plan.instance_count, plan.instance_count
                 )));
             }
             let mapping = lampas_frame::dxmesh::mapping(*span, *vertex_base, 0);
             let (topology, patch_points) = lampas_frame::dxmesh::export_topology(plan.topology)
-                .map_err(|error| d3d12_error(format!("mesh export topology: {error}")))?;
+                .map_err(|error| d3d_error(format!("mesh export topology: {error}")))?;
             let mut stream = Vec::new();
             if plan.indexed {
                 let width = if plan.index_format16 { 2usize } else { 4usize };
@@ -1940,7 +1921,7 @@ fn export_obj_text(
                     let bytes = plan
                         .index_bytes
                         .get(start..start + width)
-                        .ok_or_else(|| d3d12_error("mesh export index stream is truncated"))?;
+                        .ok_or_else(|| d3d_error("mesh export index stream is truncated"))?;
                     let raw = if width == 2 {
                         u32::from(u16::from_le_bytes(bytes.try_into().expect("two bytes")))
                     } else {
@@ -1973,7 +1954,7 @@ fn export_obj_text(
                 instance,
                 patch_points,
             )
-            .map_err(|error| d3d12_error(format!("mesh export: {error}")))?;
+            .map_err(|error| d3d_error(format!("mesh export: {error}")))?;
             (export, "vertex")
         }
         lampas_direct3d::windows::MirrorStage::Geometry {
@@ -1996,7 +1977,7 @@ fn export_obj_text(
                 *metadata_offset,
                 *output_topology,
             )
-            .map_err(|error| d3d12_error(format!("geometry shader export: {error}")))?;
+            .map_err(|error| d3d_error(format!("geometry shader export: {error}")))?;
             (export, "geometry")
         }
         lampas_direct3d::windows::MirrorStage::Domain {
@@ -2018,13 +1999,13 @@ fn export_obj_text(
                 *meta_stride,
                 tessellation.capacity,
             )
-            .map_err(|error| d3d12_error(format!("tessellation export: {error}")))?;
+            .map_err(|error| d3d_error(format!("tessellation export: {error}")))?;
             let export = lampas_frame::tessgeom::export_mesh_geometry(
                 &geometry,
                 output.stride,
                 &output.slot,
             )
-            .map_err(|error| d3d12_error(format!("tessellation export: {error}")))?;
+            .map_err(|error| d3d_error(format!("tessellation export: {error}")))?;
             (export, "tessellation-evaluation")
         }
         lampas_direct3d::windows::MirrorStage::Hull {
@@ -2040,7 +2021,7 @@ fn export_obj_text(
                 *patches,
                 *output_control_points,
             )
-            .map_err(|error| d3d12_error(format!("control cage export: {error}")))?;
+            .map_err(|error| d3d_error(format!("control cage export: {error}")))?;
             (export, "tessellation-control")
         }
     };
@@ -2072,7 +2053,6 @@ fn export_obj_text(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn geometry_output(
     capture: &Capture,
     frame: u32,
@@ -2306,111 +2286,6 @@ pub fn geometry_issues(capture: &Capture, frame: u32) -> Result<Vec<GeometryIssu
     Ok(issues)
 }
 
-struct EventBuffers<'a> {
-    capture: &'a Capture,
-    frame: u32,
-    event: u32,
-    written: BTreeSet<ObjectId>,
-    contents: BTreeMap<ObjectId, Vec<u8>>,
-}
-
-impl<'a> EventBuffers<'a> {
-    fn new(capture: &'a Capture, frame: u32, event: u32) -> Self {
-        let query = query_frame(capture, frame);
-        let mut written = BTreeSet::new();
-        for candidate in &query.events {
-            if candidate.id >= event {
-                continue;
-            }
-            for access in &candidate.accesses {
-                if access.access.is_write() {
-                    written.insert(access.resource);
-                }
-            }
-        }
-        Self {
-            capture,
-            frame,
-            event,
-            written,
-            contents: BTreeMap::new(),
-        }
-    }
-
-    fn ensure(&mut self, buffers: &[ObjectId]) -> Result<(), Error> {
-        let mut replayed = Vec::new();
-        for &buffer in buffers {
-            if self.contents.contains_key(&buffer) || replayed.contains(&buffer) {
-                continue;
-            }
-            if self.written.contains(&buffer) {
-                replayed.push(buffer);
-            } else {
-                let data = self
-                    .capture
-                    .content(self.frame, buffer, ContentStage::Start)
-                    .ok_or(Error::GeometryQuery(
-                        crate::geometry::Error::MissingBufferContent { buffer },
-                    ))?;
-                self.contents.insert(buffer, data.to_vec());
-            }
-        }
-        if replayed.is_empty() {
-            return Ok(());
-        }
-        let outcome = lampas_direct3d::windows::replay(
-            self.capture,
-            self.frame,
-            &lampas_direct3d::windows::ReplayOptions {
-                compare: false,
-                validate: false,
-                boundary: Some(self.event.saturating_sub(1)),
-                readback: replayed.clone(),
-                variant: None,
-                state: Default::default(),
-                image_compare: None,
-            },
-        )?;
-        for (buffer, data) in outcome.readback {
-            self.contents.insert(buffer, data);
-        }
-        for buffer in replayed {
-            if !self.contents.contains_key(&buffer) {
-                return Err(Error::GeometryQuery(
-                    crate::geometry::Error::MissingBufferContent { buffer },
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn data(&self, buffer: ObjectId) -> Result<&[u8], Error> {
-        self.contents
-            .get(&buffer)
-            .map(Vec::as_slice)
-            .ok_or(Error::GeometryQuery(
-                crate::geometry::Error::MissingBufferContent { buffer },
-            ))
-    }
-}
-
-fn geometry_contents(
-    buffers: &mut EventBuffers<'_>,
-    input: &crate::geometry::Input,
-) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
-    let ranges = input.ranges();
-    buffers.ensure(&ranges)?;
-    let mut contents = BTreeMap::new();
-    for buffer in ranges {
-        contents.insert(buffer, buffers.data(buffer)?.to_vec());
-    }
-    Ok(contents)
-}
-
-fn d3d12_error(message: impl Into<String>) -> Error {
-    Error::Direct3D(FileError::Windows(message.into()))
-}
-
 fn d3d12_index_format(code: u32, event: u32) -> Result<crate::geometry::IndexFormat, Error> {
     match code {
         57 | 18 => Ok(crate::geometry::IndexFormat::U16),
@@ -2442,7 +2317,7 @@ fn resolve_d3d12_buffer_address(capture: &Capture, address: u64) -> Result<(Obje
             }
         }
     }
-    Err(d3d12_error(format!(
+    Err(d3d_error(format!(
         "Direct3D 12 indirect vertex or index buffer address {address:#x} does not belong to a captured buffer"
     )))
 }
@@ -2485,7 +2360,7 @@ fn indirect_fields(signature: &md::CommandSignature) -> Result<Vec<IndirectField
                 IndirectField::Skip,
                 u64::from(*count)
                     .checked_mul(4)
-                    .ok_or_else(|| d3d12_error("Direct3D 12 command signature size overflow"))?,
+                    .ok_or_else(|| d3d_error("Direct3D 12 command signature size overflow"))?,
             ),
             md::IndirectArgument::ConstantBufferView { .. }
             | md::IndirectArgument::ShaderResourceView { .. }
@@ -2493,7 +2368,7 @@ fn indirect_fields(signature: &md::CommandSignature) -> Result<Vec<IndirectField
             md::IndirectArgument::DispatchMesh => (IndirectField::Skip, 12u64),
             md::IndirectArgument::IncrementingConstant { .. } => (IndirectField::Skip, 4u64),
             md::IndirectArgument::DispatchRays => {
-                return Err(d3d12_error(
+                return Err(d3d_error(
                     "Direct3D 12 geometry does not support dispatch-rays command signatures",
                 ));
             }
@@ -2505,10 +2380,10 @@ fn indirect_fields(signature: &md::CommandSignature) -> Result<Vec<IndirectField
         });
         offset = offset
             .checked_add(size)
-            .ok_or_else(|| d3d12_error("Direct3D 12 command signature size overflow"))?;
+            .ok_or_else(|| d3d_error("Direct3D 12 command signature size overflow"))?;
     }
     if !has_draw {
-        return Err(d3d12_error("Direct3D 12 command signature issues no draw"));
+        return Err(d3d_error("Direct3D 12 command signature issues no draw"));
     }
     Ok(fields)
 }
@@ -2523,14 +2398,14 @@ fn indirect_field_bytes<'a>(
     let start = record
         .checked_add(layout.offset)
         .and_then(|value| usize::try_from(value).ok())
-        .ok_or_else(|| d3d12_error("Direct3D 12 indirect draw offset overflow"))?;
+        .ok_or_else(|| d3d_error("Direct3D 12 indirect draw offset overflow"))?;
     let size = usize::try_from(layout.size)
-        .map_err(|_| d3d12_error("Direct3D 12 indirect draw size overflow"))?;
+        .map_err(|_| d3d_error("Direct3D 12 indirect draw size overflow"))?;
     let end = start
         .checked_add(size)
-        .ok_or_else(|| d3d12_error("Direct3D 12 indirect draw offset overflow"))?;
+        .ok_or_else(|| d3d_error("Direct3D 12 indirect draw offset overflow"))?;
     data.get(start..end).ok_or_else(|| {
-        d3d12_error(format!(
+        d3d_error(format!(
             "Direct3D 12 indirect draw {sub} reads outside argument buffer {}",
             buffer.raw()
         ))
@@ -2856,7 +2731,6 @@ fn d3d12_root_kind_matches(kind: RootDescriptorKind, binding: &str) -> bool {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn d3d12_binding_slot(
     state: &D3d12State,
     scopes: &[BindingScope<'_>],
@@ -3046,7 +2920,6 @@ pub(crate) fn d3d12_stage_visibility(stage: ShaderStage) -> u32 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn d3d12_add_reflection_bindings_scoped(
     state: &D3d12State,
     scopes: &[BindingScope<'_>],
@@ -3885,9 +3758,7 @@ fn geometry_input(
             .get(&pipeline_id)
             .and_then(md::PipelineDesc::graphics)
         else {
-            return Err(d3d12_error(format!(
-                "event {event} has no graphics pipeline"
-            )));
+            return Err(d3d_error(format!("event {event} has no graphics pipeline")));
         };
         (graphics.input_layout, graphics.ib_strip_cut_value)
     } else if let Some(graphics) = program_graphics.as_ref() {
@@ -3896,19 +3767,17 @@ fn geometry_input(
             graphics.ib_strip_cut_value,
         )
     } else if state.state_object.is_some() {
-        return Err(d3d12_error(format!(
+        return Err(d3d_error(format!(
             "geometry cannot resolve Direct3D 12 state object event {event} without a bound generic program"
         )));
     } else {
-        return Err(d3d12_error(format!(
-            "event {event} has no graphics pipeline"
-        )));
+        return Err(d3d_error(format!("event {event} has no graphics pipeline")));
     };
     let mut next_offset: BTreeMap<u32, u32> = BTreeMap::new();
     let mut attributes = Vec::with_capacity(input_layout.len());
     for (location, element) in input_layout.iter().enumerate() {
         let format = PixelFormat::from_dxgi_code(element.format).ok_or_else(|| {
-            d3d12_error(format!(
+            d3d_error(format!(
                 "vertex attribute {location} uses Direct3D 12 format 0x{:x}, which geometry cannot decode",
                 element.format
             ))
@@ -3920,7 +3789,7 @@ fn geometry_input(
         };
         let end = offset
             .checked_add(format.block().bytes)
-            .ok_or_else(|| d3d12_error("Direct3D 12 input layout offset overflow"))?;
+            .ok_or_else(|| d3d_error("Direct3D 12 input layout offset overflow"))?;
         next_offset.insert(element.input_slot, end);
         attributes.push(crate::geometry::Attribute {
             location: location as u32,
@@ -3995,7 +3864,7 @@ fn geometry_input(
                 .command_signatures
                 .get(command_signature)
                 .ok_or_else(|| {
-                    d3d12_error(format!(
+                    d3d_error(format!(
                         "Direct3D 12 command signature {} is missing",
                         command_signature.raw()
                     ))
@@ -4003,7 +3872,7 @@ fn geometry_input(
             let fields = indirect_fields(signature)?;
             let stride = u64::from(signature.byte_stride);
             if stride == 0 {
-                return Err(d3d12_error(
+                return Err(d3d_error(
                     "Direct3D 12 command signature has zero byte stride",
                 ));
             }
@@ -4011,12 +3880,12 @@ fn geometry_input(
                 buffers.ensure(&[*count_id])?;
                 let data = buffers.data(*count_id)?;
                 let start = usize::try_from(*count_buffer_offset)
-                    .map_err(|_| d3d12_error("Direct3D 12 indirect count offset overflow"))?;
+                    .map_err(|_| d3d_error("Direct3D 12 indirect count offset overflow"))?;
                 let end = start
                     .checked_add(4)
-                    .ok_or_else(|| d3d12_error("Direct3D 12 indirect count offset overflow"))?;
+                    .ok_or_else(|| d3d_error("Direct3D 12 indirect count offset overflow"))?;
                 let bytes = data.get(start..end).ok_or_else(|| {
-                    d3d12_error(format!(
+                    d3d_error(format!(
                         "Direct3D 12 count buffer {} at offset {} is too small",
                         count_id.raw(),
                         count_buffer_offset
@@ -4040,7 +3909,7 @@ fn geometry_input(
             for sub in 0..effective_count {
                 let record = argument_buffer_offset
                     .checked_add(u64::from(sub) * stride)
-                    .ok_or_else(|| d3d12_error("Direct3D 12 indirect draw offset overflow"))?;
+                    .ok_or_else(|| d3d_error("Direct3D 12 indirect draw offset overflow"))?;
                 for layout in &fields {
                     let bytes = indirect_field_bytes(data, record, layout, *argument_buffer, sub)?;
                     match layout.field {
@@ -4131,7 +4000,7 @@ fn geometry_input(
             )
         }
         _ => {
-            return Err(d3d12_error(format!("event {event} is not a draw")));
+            return Err(d3d_error(format!("event {event} is not a draw")));
         }
     };
     Ok(crate::geometry::Input {
@@ -5562,47 +5431,12 @@ pub fn shader_instrumentation_view(
     )
 }
 
-pub fn profile_view(capture: &Capture, frame: u32, profile: &Profile) -> crate::view::ProfileView {
-    let gpu = match &profile.samples {
-        Some(samples) => Some(crate::view::GpuProfileView::new(
-            &profile_gpu(capture, frame, samples).with_diagnostics(profile.diagnostics.clone()),
-        )),
-        None if !profile.diagnostics.is_empty() => Some(crate::view::GpuProfileView::new(
-            &lampas_model::profile::GpuProfile::default()
-                .with_diagnostics(profile.diagnostics.clone()),
-        )),
-        None => None,
-    };
-    crate::view::ProfileView::new(
-        profile.frame,
-        profile.phases.iter().map(|phase| (phase.name, phase.nanos)),
-        profile.total_nanos,
-        profile.commands,
-        profile.resources,
-        profile.submissions,
-        profile
-            .validation
-            .as_ref()
-            .map(|validation| crate::view::ValidationView {
-                errors: validation.errors,
-                messages: validation.messages.clone(),
-            }),
-        gpu,
-    )
-}
-
-pub fn profile_text(capture: &Capture, frame: u32, profile: &Profile) -> String {
-    let gpu = match &profile.samples {
-        Some(samples) => {
-            Some(profile_gpu(capture, frame, samples).with_diagnostics(profile.diagnostics.clone()))
-        }
-        None if !profile.diagnostics.is_empty() => Some(
-            lampas_model::profile::GpuProfile::default()
-                .with_diagnostics(profile.diagnostics.clone()),
-        ),
-        None => None,
-    };
-    crate::adapter::query_report::replay_profile_text(
+pub fn profile_view(
+    capture: &Capture,
+    frame: u32,
+    profile: &lampas_direct3d::windows::Profile,
+) -> crate::view::ProfileView {
+    crate::adapter::query_report::replay_profile_view(
         profile.frame,
         profile.phases.iter().map(|phase| (phase.name, phase.nanos)),
         profile.total_nanos,
@@ -5613,6 +5447,31 @@ pub fn profile_text(capture: &Capture, frame: u32, profile: &Profile) -> String 
             .validation
             .as_ref()
             .map(|report| (report.errors, report.messages.as_slice())),
-        gpu.as_ref(),
+        profile.samples.as_deref(),
+        &profile.diagnostics,
+        Vec::new(),
+        |samples| profile_gpu(capture, frame, samples),
+    )
+}
+
+pub fn profile_text(
+    capture: &Capture,
+    frame: u32,
+    profile: &lampas_direct3d::windows::Profile,
+) -> String {
+    crate::adapter::query_report::replay_profile_text_from(
+        profile.frame,
+        profile.phases.iter().map(|phase| (phase.name, phase.nanos)),
+        profile.total_nanos,
+        profile.commands,
+        profile.resources,
+        profile.submissions,
+        profile
+            .validation
+            .as_ref()
+            .map(|report| (report.errors, report.messages.as_slice())),
+        profile.samples.as_deref(),
+        &profile.diagnostics,
+        |samples| profile_gpu(capture, frame, samples),
     )
 }

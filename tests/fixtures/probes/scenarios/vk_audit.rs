@@ -1,24 +1,10 @@
 use crate::shader;
-use crate::support::{Window, pump_messages, running};
+use crate::support::{pump_messages, running};
+use crate::vk_support::{
+    Win32Context, create_color_render_pass, create_device, create_swapchain_framebuffers,
+    create_swapchain_image_views, find_memory_type, win32_context,
+};
 use ash::vk;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-
-fn find_memory_type(
-    instance: &ash::Instance,
-    physical: vk::PhysicalDevice,
-    requirements: &vk::MemoryRequirements,
-    flags: vk::MemoryPropertyFlags,
-) -> Result<u32, String> {
-    let properties = unsafe { instance.get_physical_device_memory_properties(physical) };
-    (0..properties.memory_type_count)
-        .find(|index| {
-            requirements.memory_type_bits & (1 << index) != 0
-                && properties.memory_types[*index as usize]
-                    .property_flags
-                    .contains(flags)
-        })
-        .ok_or_else(|| format!("no memory type for flags {:#x}", flags.as_raw()))
-}
 
 fn create_shader_module(device: &ash::Device, code: &[u8]) -> Result<vk::ShaderModule, String> {
     if !code.len().is_multiple_of(4) || code.is_empty() {
@@ -37,32 +23,13 @@ fn create_shader_module(device: &ash::Device, code: &[u8]) -> Result<vk::ShaderM
 }
 
 fn run() -> Result<(), String> {
-    let window = Window::create()?;
-    let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;
-    let extensions = [
-        ash::khr::surface::NAME.as_ptr(),
-        ash::khr::win32_surface::NAME.as_ptr(),
-    ];
-    let application = vk::ApplicationInfo::default()
-        .application_name(c"lampas-vk-audit-probe")
-        .api_version(vk::make_api_version(0, 1, 3, 0));
-    let instance = unsafe {
-        entry.create_instance(
-            &vk::InstanceCreateInfo::default()
-                .application_info(&application)
-                .enabled_extension_names(&extensions),
-            None,
-        )
-    }
-    .map_err(|error| format!("vkCreateInstance: {error}"))?;
-    let surface_instance = ash::khr::surface::Instance::new(&entry, &instance);
-    let win32_instance = ash::khr::win32_surface::Instance::new(&entry, &instance);
-    let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
-    let surface_info = vk::Win32SurfaceCreateInfoKHR::default()
-        .hinstance(hinstance as isize)
-        .hwnd(window.windows_handle().0 as isize);
-    let surface = unsafe { win32_instance.create_win32_surface(&surface_info, None) }
-        .map_err(|error| format!("vkCreateWin32SurfaceKHR: {error}"))?;
+    let Win32Context {
+        window: _window,
+        entry: _entry,
+        instance,
+        surface_instance,
+        surface,
+    } = win32_context(c"lampas-vk-audit-probe", vk::API_VERSION_1_3)?;
     let physicals = unsafe { instance.enumerate_physical_devices() }
         .map_err(|error| format!("enumerate physical devices: {error}"))?;
     let mut found = None;
@@ -87,22 +54,13 @@ fn run() -> Result<(), String> {
         }
     }
     let (physical, queue_family) = found.ok_or_else(|| "no graphics present queue".to_owned())?;
-    let priority = [1.0f32];
-    let queue_info = vk::DeviceQueueCreateInfo::default()
-        .queue_family_index(queue_family)
-        .queue_priorities(&priority);
     let device_extensions = [ash::khr::swapchain::NAME.as_ptr()];
-    let device = unsafe {
-        instance.create_device(
-            physical,
-            &vk::DeviceCreateInfo::default()
-                .queue_create_infos(std::slice::from_ref(&queue_info))
-                .enabled_extension_names(&device_extensions),
-            None,
-        )
-    }
-    .map_err(|error| format!("vkCreateDevice: {error}"))?;
-    let queue = unsafe { device.get_device_queue(queue_family, 0) };
+    let (device, queue) = create_device(
+        &instance,
+        physical,
+        queue_family,
+        vk::DeviceCreateInfo::default().enabled_extension_names(&device_extensions),
+    )?;
     let swapchain_device = ash::khr::swapchain::Device::new(&instance, &device);
     let capabilities =
         unsafe { surface_instance.get_physical_device_surface_capabilities(physical, surface) }
@@ -145,68 +103,10 @@ fn run() -> Result<(), String> {
         base_array_layer: 0,
         layer_count: 1,
     };
-    let mut swapchain_views = Vec::new();
-    for image in &swapchain_images {
-        let view = unsafe {
-            device.create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(*image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(format.format)
-                    .subresource_range(color_range),
-                None,
-            )
-        }
-        .map_err(|error| format!("swapchain view: {error}"))?;
-        swapchain_views.push(view);
-    }
-    let attachment = vk::AttachmentDescription::default()
-        .format(format.format)
-        .samples(vk::SampleCountFlags::TYPE_1)
-        .load_op(vk::AttachmentLoadOp::CLEAR)
-        .store_op(vk::AttachmentStoreOp::STORE)
-        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-        .initial_layout(vk::ImageLayout::UNDEFINED)
-        .final_layout(vk::ImageLayout::PRESENT_SRC_KHR);
-    let color_reference = vk::AttachmentReference::default()
-        .attachment(0)
-        .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-    let subpass = vk::SubpassDescription::default()
-        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-        .color_attachments(std::slice::from_ref(&color_reference));
-    let dependency = vk::SubpassDependency::default()
-        .src_subpass(vk::SUBPASS_EXTERNAL)
-        .dst_subpass(0)
-        .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-        .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
-    let render_pass = unsafe {
-        device.create_render_pass(
-            &vk::RenderPassCreateInfo::default()
-                .attachments(std::slice::from_ref(&attachment))
-                .subpasses(std::slice::from_ref(&subpass))
-                .dependencies(std::slice::from_ref(&dependency)),
-            None,
-        )
-    }
-    .map_err(|error| format!("render pass: {error}"))?;
-    let mut framebuffers = Vec::new();
-    for view in &swapchain_views {
-        let framebuffer = unsafe {
-            device.create_framebuffer(
-                &vk::FramebufferCreateInfo::default()
-                    .render_pass(render_pass)
-                    .attachments(std::slice::from_ref(view))
-                    .width(extent.width)
-                    .height(extent.height)
-                    .layers(1),
-                None,
-            )
-        }
-        .map_err(|error| format!("framebuffer: {error}"))?;
-        framebuffers.push(framebuffer);
-    }
+    let swapchain_views = create_swapchain_image_views(&device, &swapchain_images, format.format)?;
+    let render_pass = create_color_render_pass(&device, format.format)?;
+    let framebuffers =
+        create_swapchain_framebuffers(&device, render_pass, &swapchain_views, extent)?;
     let bindings = [
         vk::DescriptorSetLayoutBinding::default()
             .binding(0)

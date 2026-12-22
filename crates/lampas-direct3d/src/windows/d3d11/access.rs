@@ -13,7 +13,7 @@ use super::shader::{
     resolve_on_demand_stage_shader,
 };
 
-fn shader_stage(stage: md::ShaderStage) -> ShaderStage {
+pub(crate) fn shader_stage(stage: md::ShaderStage) -> ShaderStage {
     match stage {
         md::ShaderStage::Vertex => ShaderStage::Vertex,
         md::ShaderStage::Pixel => ShaderStage::Fragment,
@@ -43,33 +43,6 @@ fn stages_for_command(command: &md::Command) -> Vec<md::ShaderStage> {
             vec![md::ShaderStage::Compute]
         }
         _ => Vec::new(),
-    }
-}
-
-fn validate_stage(
-    stage: &mut StageAccess,
-    static_access: Option<&lampas_shader::access::AccessSet>,
-) {
-    if stage.unresolved {
-        return;
-    }
-    let Some(access) = static_access.filter(|access| access.complete) else {
-        stage.unresolved = true;
-        return;
-    };
-    for entry in &stage.bindings {
-        let Some(register) = entry.binding.binding.checked_add(entry.element) else {
-            stage.unresolved = true;
-            return;
-        };
-        let Some(role) = access.access(entry.binding.class, entry.binding.space, register) else {
-            stage.unresolved = true;
-            return;
-        };
-        if (entry.access.read && !role.read) || (entry.access.write && !role.write) {
-            stage.unresolved = true;
-            return;
-        }
     }
 }
 
@@ -123,7 +96,7 @@ fn probe_stage(
             unresolved: false,
             truncated: false,
         };
-        validate_stage(&mut access, static_access.as_ref());
+        crate::windows::com::validate_access_stage(&mut access, static_access.as_ref());
         return Ok(Some((access, 0)));
     }
     let frame_entry = capture.check_replayable(frame)?;
@@ -194,7 +167,7 @@ fn probe_stage(
         unresolved: false,
         truncated: false,
     };
-    validate_stage(&mut access, static_access.as_ref());
+    crate::windows::com::validate_access_stage(&mut access, static_access.as_ref());
     Ok(Some((access, decoded.total)))
 }
 

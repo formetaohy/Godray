@@ -224,6 +224,17 @@ pub unsafe fn chain_each(p_next: *const c_void, mut visit: impl FnMut(i32)) {
     }
 }
 
+pub(crate) fn warn_unmodeled_chain(subject: &str, next: *const c_void) {
+    if next.is_null() {
+        return;
+    }
+    let mut types = Vec::new();
+    unsafe { chain_each(next, |structure_type| types.push(structure_type)) };
+    crate::state::warning_now(format!(
+        "{subject} carries pNext structures {types:?}, which lampas does not model, so the replay ignores them"
+    ));
+}
+
 pub type FnDestroyInstance =
     for<'a> unsafe extern "system" fn(vk::Instance, *const vk::AllocationCallbacks<'a>);
 pub type FnEnumeratePhysicalDevices = for<'a> unsafe extern "system" fn(

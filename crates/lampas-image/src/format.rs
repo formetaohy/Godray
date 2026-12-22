@@ -809,6 +809,16 @@ impl PixelFormat {
         self.plane_count().is_some()
     }
 
+    pub fn default_aspect(self) -> ImageAspect {
+        if self.is_multiplanar() {
+            ImageAspect::Plane0
+        } else if self.is_depth() {
+            ImageAspect::Depth
+        } else {
+            ImageAspect::Color
+        }
+    }
+
     pub fn requires_ycbcr_conversion(self) -> bool {
         self.ycbcr_level_divisor().is_some()
     }

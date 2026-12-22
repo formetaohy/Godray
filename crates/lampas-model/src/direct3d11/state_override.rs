@@ -4,17 +4,6 @@ use super::pipeline::{
     BlendDesc, DepthStencilDesc, RasterizerDesc, RenderTargetBlendDesc, StateObject, StencilOpDesc,
 };
 
-fn slot_specific(state: &StateOverride) -> bool {
-    state.blend.has_slot_specific()
-        || state.write_mask.has_slot_specific()
-        || state.blend_src_color.has_slot_specific()
-        || state.blend_dst_color.has_slot_specific()
-        || state.blend_color_op.has_slot_specific()
-        || state.blend_src_alpha.has_slot_specific()
-        || state.blend_dst_alpha.has_slot_specific()
-        || state.blend_alpha_op.has_slot_specific()
-}
-
 fn apply_blend_target(desc: &mut RenderTargetBlendDesc, state: &StateOverride, slot: u32) {
     if let Some(enabled) = state.blend.resolved(slot) {
         desc.blend_enable = enabled;
@@ -107,7 +96,7 @@ impl BlendDesc {
         if !state.has_blend_override() {
             return;
         }
-        if !self.independent_blend_enable && slot_specific(state) {
+        if !self.independent_blend_enable && state.has_slot_specific() {
             self.independent_blend_enable = true;
             let base = self.render_targets[0];
             self.render_targets = [base; 8];

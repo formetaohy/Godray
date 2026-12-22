@@ -5,6 +5,7 @@ use crate::access_trace::{
     HEADER_BYTES, KIND_BINDING, MAX_CAPACITY, RECORD_BYTES, access_flags, class_code, stage_code,
 };
 use crate::error::{Error, Result};
+use crate::rewrite::add_origins;
 use crate::trace::TraceStage;
 
 use super::build::{BodyEditor, Code};
@@ -14,6 +15,7 @@ use super::emit::{
 };
 use super::interface::{self};
 use super::ir::*;
+use super::pointer_address_space;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instrumented {
@@ -101,31 +103,11 @@ fn binding_args(entry: &interface::EntryPoint) -> Vec<BindingArg> {
     bindings
 }
 
-fn pointer_address_space(module: &Module, body: &FunctionBody, id: u32) -> Option<u32> {
-    let ty = module.value_type(Some(body), id)?;
-    match module.types.get(ty as usize)? {
-        Type::Pointer { address_space } => Some(*address_space),
-        Type::TypedPointer { address_space, .. } => Some(*address_space),
-        _ => None,
-    }
-}
-
 fn is_pointer_type(module: &Module, ty: u32) -> bool {
     matches!(
         module.types.get(ty as usize),
         Some(Type::Pointer { .. } | Type::TypedPointer { .. })
     )
-}
-
-fn add_origins(
-    origins: &mut HashMap<u32, BTreeSet<Origin>>,
-    id: u32,
-    incoming: impl IntoIterator<Item = Origin>,
-) -> bool {
-    let entry = origins.entry(id).or_default();
-    let before = entry.len();
-    entry.extend(incoming);
-    entry.len() != before
 }
 
 fn origins_of(origins: &HashMap<u32, BTreeSet<Origin>>, id: u32) -> Vec<Origin> {

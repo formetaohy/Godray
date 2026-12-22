@@ -1,7 +1,9 @@
 use crate::shader;
-use crate::support::{Window, pump_messages, running};
-use std::ffi::CStr;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use crate::support::{pump_messages, running};
+use crate::vk_support::{
+    Win32Context, create_device, create_swapchain_image_views, find_memory_type, has_extension,
+    win32_context,
+};
 
 use ash::vk;
 const WIDTH: u32 = 64;
@@ -60,19 +62,6 @@ fn feature_value(instance: &ash::Instance, physical: vk::PhysicalDevice, s_type:
 
 fn words_to_bytes(words: Vec<u32>) -> Vec<u8> {
     words.into_iter().flat_map(u32::to_le_bytes).collect()
-}
-
-fn has_extension(
-    instance: &ash::Instance,
-    physical: vk::PhysicalDevice,
-    wanted: &CStr,
-) -> Result<bool, String> {
-    let properties = unsafe { instance.enumerate_device_extension_properties(physical) }
-        .map_err(|error| format!("enumerate device extensions: {error}"))?;
-    Ok(properties.iter().any(|property| {
-        let name = unsafe { CStr::from_ptr(property.extension_name.as_ptr()) };
-        name == wanted
-    }))
 }
 
 fn find_physical(
@@ -192,23 +181,6 @@ fn find_physical(
     Err(format!(
         "state probe unsupported: no physical device exposes VK_EXT_extended_dynamic_state3 blend and write mask dynamic state, fillModeNonSolid and presentation{scenario_suffix}"
     ))
-}
-
-fn find_memory_type(
-    instance: &ash::Instance,
-    physical: vk::PhysicalDevice,
-    requirements: &vk::MemoryRequirements,
-    flags: vk::MemoryPropertyFlags,
-) -> Result<u32, String> {
-    let properties = unsafe { instance.get_physical_device_memory_properties(physical) };
-    (0..properties.memory_type_count)
-        .find(|index| {
-            requirements.memory_type_bits & (1 << index) != 0
-                && properties.memory_types[*index as usize]
-                    .property_flags
-                    .contains(flags)
-        })
-        .ok_or_else(|| format!("no memory type for flags {:#x}", flags.as_raw()))
 }
 
 fn choose_depth_format(
@@ -972,28 +944,13 @@ fn run() -> Result<(), String> {
     } else {
         None
     };
-    let window = Window::create()?;
-    let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;
-    let application = vk::ApplicationInfo::default()
-        .application_name(c"lampas-vk-state-probe")
-        .application_version(1)
-        .api_version(vk::API_VERSION_1_3);
-    let instance_extensions = [
-        ash::khr::surface::NAME.as_ptr(),
-        ash::khr::win32_surface::NAME.as_ptr(),
-    ];
-    let instance_create = vk::InstanceCreateInfo::default()
-        .application_info(&application)
-        .enabled_extension_names(&instance_extensions);
-    let instance = unsafe { entry.create_instance(&instance_create, None) }
-        .map_err(|error| format!("vkCreateInstance: {error}"))?;
-    let surface_instance = ash::khr::surface::Instance::new(&entry, &instance);
-    let win32 = ash::khr::win32_surface::Instance::new(&entry, &instance);
-    let surface_create = vk::Win32SurfaceCreateInfoKHR::default()
-        .hinstance(unsafe { GetModuleHandleW(std::ptr::null()) } as _)
-        .hwnd(window.handle as _);
-    let surface = unsafe { win32.create_win32_surface(&surface_create, None) }
-        .map_err(|error| format!("vkCreateWin32SurfaceKHR: {error}"))?;
+    let Win32Context {
+        window: _window,
+        entry: _entry,
+        instance,
+        surface_instance,
+        surface,
+    } = win32_context(c"lampas-vk-state-probe", vk::API_VERSION_1_3)?;
     let found = find_physical(&instance, &surface_instance, surface, &scenario)?;
     let fragment_code = match found.early_late {
         Some(EarlyLate::Ext) => words_to_bytes(crate::vk_raw::spirv_early_late(true)),
@@ -1034,10 +991,6 @@ fn run() -> Result<(), String> {
             extent.width, extent.height
         ));
     }
-    let priorities = [1.0f32];
-    let queue_create = [vk::DeviceQueueCreateInfo::default()
-        .queue_family_index(found.queue_family)
-        .queue_priorities(&priorities)];
     let mut dynamic3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT {
         extended_dynamic_state3_color_blend_enable: vk::TRUE,
         extended_dynamic_state3_color_blend_equation: vk::TRUE,
@@ -1090,7 +1043,6 @@ fn run() -> Result<(), String> {
         device_extensions.push(c"VK_NV_push_constant_bank".as_ptr());
     }
     let mut device_create = vk::DeviceCreateInfo::default()
-        .queue_create_infos(&queue_create)
         .enabled_extension_names(&device_extensions)
         .enabled_features(&features);
     let dynamic3_pointer = std::ptr::from_mut(&mut dynamic3).cast::<std::ffi::c_void>();
@@ -1106,9 +1058,8 @@ fn run() -> Result<(), String> {
         feature_head = (&raw_feature as *const FeatureU32).cast();
     }
     device_create.p_next = feature_head;
-    let device = unsafe { instance.create_device(found.physical, &device_create, None) }
-        .map_err(|error| format!("vkCreateDevice: {error}"))?;
-    let queue = unsafe { device.get_device_queue(found.queue_family, 0) };
+    let (device, queue) =
+        create_device(&instance, found.physical, found.queue_family, device_create)?;
     let swapchain_device = ash::khr::swapchain::Device::new(&instance, &device);
     let dynamic3 = ash::ext::extended_dynamic_state3::Device::new(&instance, &device);
     let push_bank = if found.push_bank {
@@ -1156,24 +1107,7 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("vkCreateSwapchainKHR: {error}"))?;
     let swapchain_images = unsafe { swapchain_device.get_swapchain_images(swapchain) }
         .map_err(|error| format!("swapchain images: {error}"))?;
-    let mut views = Vec::new();
-    for image in &swapchain_images {
-        let create = vk::ImageViewCreateInfo::default()
-            .image(*image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(format.format)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            });
-        views.push(
-            unsafe { device.create_image_view(&create, None) }
-                .map_err(|error| format!("image view: {error}"))?,
-        );
-    }
+    let views = create_swapchain_image_views(&device, &swapchain_images, format.format)?;
     if let Some(mrt_fragment_code) = mrt_fragment_code.as_deref() {
         return run_msaa_mrt(
             &instance,

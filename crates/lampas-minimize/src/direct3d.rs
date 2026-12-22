@@ -5,9 +5,8 @@ use lampas_core::{GraphicsApi, ObjectId};
 use lampas_direct3d::file::Capture;
 use lampas_format::{RawFile, SectionKind, Verification};
 use lampas_model::direct3d as md;
-use lampas_query::Access;
 
-use crate::backend::Plan;
+use crate::backend::{self, Plan};
 use crate::oracle::Error;
 use crate::records::{Spools, transform_contents_section, transform_section};
 use crate::scan::{Selection, Unit};
@@ -21,32 +20,6 @@ pub struct Direct3DPlan {
     all_resources: BTreeSet<ObjectId>,
     action_positions: BTreeMap<u32, Vec<usize>>,
     group_sizes: BTreeMap<u32, usize>,
-}
-
-fn split_accesses(
-    accesses: &[lampas_query::ResourceAccess],
-) -> (BTreeSet<ObjectId>, BTreeSet<ObjectId>) {
-    let mut reads = BTreeSet::new();
-    let mut writes = BTreeSet::new();
-    for entry in accesses {
-        if entry.resource.is_none() {
-            continue;
-        }
-        match entry.access {
-            Access::Read => {
-                reads.insert(entry.resource);
-            }
-            Access::Write => {
-                writes.insert(entry.resource);
-            }
-            Access::ReadWrite => {
-                reads.insert(entry.resource);
-                writes.insert(entry.resource);
-            }
-            Access::State => {}
-        }
-    }
-    (reads, writes)
 }
 
 pub fn load(path: &Path, frame: Option<u32>) -> Result<Direct3DPlan, Error> {
@@ -91,7 +64,7 @@ pub fn load(path: &Path, frame: Option<u32>) -> Result<Direct3DPlan, Error> {
             ))?;
             event_index += 1;
             if event.kind.is_action() {
-                let (reads, writes) = split_accesses(&event.accesses);
+                let (reads, writes) = backend::split_accesses(&event.accesses);
                 let ordinal = action_positions.entry(group).or_default();
                 units.push(Unit {
                     key: (group, ordinal.len() as u32),
@@ -164,13 +137,7 @@ fn event_map(plan: &Direct3DPlan, selection: &Selection) -> BTreeMap<u32, u32> {
             .get(&group)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let deletable: BTreeSet<usize> = positions.iter().copied().collect();
-        let kept: BTreeSet<usize> = positions
-            .iter()
-            .enumerate()
-            .filter(|(ordinal, _)| selection.actions.contains(&(group, *ordinal as u32)))
-            .map(|(_, position)| *position)
-            .collect();
+        let (deletable, kept) = backend::position_sets(positions, group, selection);
         let selected = plan.roots.contains(&group) && selection.roots.contains(&group);
         for index in 0..size {
             old = old.saturating_add(1);
@@ -189,20 +156,8 @@ fn filter_commands(
     selection: &Selection,
     positions: &[usize],
 ) -> Vec<md::Command> {
-    let deletable: BTreeSet<usize> = positions.iter().copied().collect();
-    let kept: BTreeSet<usize> = positions
-        .iter()
-        .enumerate()
-        .filter(|(ordinal, _)| selection.actions.contains(&(group, *ordinal as u32)))
-        .map(|(_, position)| *position)
-        .collect();
-    commands
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, command)| {
-            (!deletable.contains(&index) || kept.contains(&index)).then_some(command)
-        })
-        .collect()
+    let (deletable, kept) = backend::position_sets(positions, group, selection);
+    backend::filter_positions(commands, &deletable, &kept)
 }
 
 impl Plan for Direct3DPlan {
@@ -219,22 +174,11 @@ impl Plan for Direct3DPlan {
     }
 
     fn full(&self) -> Selection {
-        Selection {
-            roots: self.roots.iter().copied().collect(),
-            actions: self.units.iter().map(|unit| unit.key).collect(),
-        }
+        backend::full(&self.roots, &self.units)
     }
 
     fn selection_from_roots(&self, roots: &BTreeSet<u32>) -> Selection {
-        Selection {
-            roots: roots.clone(),
-            actions: self
-                .units
-                .iter()
-                .filter(|unit| roots.contains(&unit.key.0))
-                .map(|unit| unit.key)
-                .collect(),
-        }
+        backend::selection_from_roots(&self.units, roots)
     }
 
     fn kept_recordings(&self, roots: &BTreeSet<u32>) -> BTreeSet<u32> {
@@ -242,20 +186,12 @@ impl Plan for Direct3DPlan {
     }
 
     fn live_resources(&self, selection: &Selection) -> BTreeSet<ObjectId> {
-        let mut live = self.structural.clone();
-        for unit in &self.units {
-            if !selection.actions.contains(&unit.key) {
-                continue;
-            }
-            match (&unit.reads, &unit.writes) {
-                (Some(reads), Some(writes)) => {
-                    live.extend(reads.iter().copied());
-                    live.extend(writes.iter().copied());
-                }
-                _ => return self.all_resources.clone(),
-            }
-        }
-        live
+        backend::live_resources(
+            &self.structural,
+            &self.all_resources,
+            &self.units,
+            selection,
+        )
     }
 
     fn rewrite(

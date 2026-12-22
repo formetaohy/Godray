@@ -1,54 +1,8 @@
 use super::*;
+use crate::windows::native_buffers::NativeBuffers;
 use crate::windows::video as video_abi;
 use crate::windows::video_encode as encode_abi;
 use windows::Win32::Media::MediaFoundation::*;
-
-#[derive(Default)]
-struct NativeBuffers {
-    pointers: Vec<Vec<*mut c_void>>,
-    u32s: Vec<Vec<u32>>,
-    blobs: Vec<Vec<u8>>,
-}
-
-impl NativeBuffers {
-    fn pointer_array(&mut self, values: Vec<*mut c_void>) -> *mut *mut c_void {
-        if values.is_empty() {
-            return std::ptr::null_mut();
-        }
-        self.pointers.push(values);
-        self.pointers
-            .last_mut()
-            .expect("pointer array was just pushed")
-            .as_mut_ptr()
-    }
-
-    fn u32_array(&mut self, values: Vec<u32>) -> *mut u32 {
-        if values.is_empty() {
-            return std::ptr::null_mut();
-        }
-        self.u32s.push(values);
-        self.u32s
-            .last_mut()
-            .expect("u32 array was just pushed")
-            .as_mut_ptr()
-    }
-
-    fn blob(&mut self, data: Vec<u8>) -> (*mut c_void, u32) {
-        if data.is_empty() {
-            return (std::ptr::null_mut(), 0);
-        }
-        let len = data.len() as u32;
-        self.blobs.push(data);
-        (
-            self.blobs
-                .last_mut()
-                .expect("blob was just pushed")
-                .as_mut_ptr()
-                .cast(),
-            len,
-        )
-    }
-}
 
 unsafe fn video_slot<F>(raw: *mut c_void, slot: usize) -> F {
     let value = unsafe { video_abi::slot_function(raw, slot) };

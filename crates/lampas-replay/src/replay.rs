@@ -13764,3 +13764,24 @@ fn legacy_stride(stride: u64) -> Result<u32, Error> {
         ))
     })
 }
+
+pub(crate) fn extraction_options(event: u32, depth: u32, frame: u32, validate: bool) -> Options {
+    Options {
+        compare: false,
+        validate,
+        profile: false,
+        profile_counters: false,
+        boundary: Some(Boundary {
+            event,
+            depth,
+            resource: None,
+            probe: None,
+        }),
+        target: None,
+        frame: Some(frame),
+        variant: None,
+        overrides: Default::default(),
+        state: Default::default(),
+        image_compare: None,
+    }
+}

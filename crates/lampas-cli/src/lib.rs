@@ -73,6 +73,14 @@ pub(crate) fn capture_notes<T>(action: impl FnOnce() -> T) -> (T, String) {
     (result, notes)
 }
 
+pub(crate) fn capture_api(path: &std::path::Path) -> Result<lampas_core::GraphicsApi, Error> {
+    Ok(lampas_format::RawFile::open(path)?.api)
+}
+
+pub(crate) fn is_api(path: &std::path::Path, api: lampas_core::GraphicsApi) -> Result<bool, Error> {
+    Ok(capture_api(path)? == api)
+}
+
 pub(crate) fn select_frame(
     data: &Capture,
     path: &std::path::Path,

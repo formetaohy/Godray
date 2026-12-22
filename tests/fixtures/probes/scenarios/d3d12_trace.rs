@@ -1,59 +1,18 @@
+use crate::d3d12_support::{
+    create_buffer, create_command_queue, create_compute_pipeline, create_device, create_factory,
+    create_swapchain, serialize_root_signature,
+};
 use crate::shader;
-use crate::support::{Window, pump_messages, running, wide};
-use std::mem::ManuallyDrop;
+use crate::support::{Window, pump_messages, running};
 use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::{Interface, PCWSTR};
+use windows::core::Interface;
 
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;
 const FRAMES: u32 = 2;
-
-fn set_name(resource: &ID3D12Resource, name: &str) {
-    let name = wide(name);
-    let _ = unsafe { resource.SetName(PCWSTR(name.as_ptr())) };
-}
-
-fn create_buffer(device: &ID3D12Device, size: u64, name: &str) -> Result<ID3D12Resource, String> {
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
-    };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Alignment: 0,
-        Width: size.max(16),
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        Format: DXGI_FORMAT_UNKNOWN,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    };
-    let mut buffer: Option<ID3D12Resource> = None;
-    unsafe {
-        device.CreateCommittedResource(
-            &heap,
-            D3D12_HEAP_FLAG_NONE,
-            &desc,
-            D3D12_RESOURCE_STATE_COMMON,
-            None,
-            &mut buffer,
-        )
-    }
-    .map_err(|error| format!("{name} buffer: {error}"))?;
-    let buffer = buffer.ok_or_else(|| format!("{name} buffer missing"))?;
-    set_name(&buffer, name);
-    Ok(buffer)
-}
 
 fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     let parameters = [D3D12_ROOT_PARAMETER {
@@ -73,53 +32,14 @@ fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, S
         pStaticSamplers: std::ptr::null(),
         Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
     };
-    let mut blob: Option<ID3DBlob> = None;
-    let mut error_blob: Option<ID3DBlob> = None;
-    unsafe {
-        D3D12SerializeRootSignature(
-            &desc,
-            D3D_ROOT_SIGNATURE_VERSION_1,
-            &mut blob,
-            Some(&mut error_blob),
-        )
-    }
-    .map_err(|error| format!("root signature serialize: {error}"))?;
-    let blob = blob.ok_or_else(|| "root signature blob missing".to_owned())?;
-    let bytes = unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
-    };
-    unsafe { device.CreateRootSignature(0, bytes) }
-        .map_err(|error| format!("root signature: {error}"))
-}
-
-fn create_pipeline(
-    device: &ID3D12Device,
-    root: &ID3D12RootSignature,
-    bytecode: &[u8],
-) -> Result<ID3D12PipelineState, String> {
-    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-        pRootSignature: ManuallyDrop::new(Some(root.clone())),
-        CS: D3D12_SHADER_BYTECODE {
-            pShaderBytecode: bytecode.as_ptr().cast(),
-            BytecodeLength: bytecode.len(),
-        },
-        NodeMask: 0,
-        CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
-        Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
-    };
-    unsafe { device.CreateComputePipelineState(&desc) }
-        .map_err(|error| format!("compute pipeline: {error}"))
+    serialize_root_signature(device, &desc)
 }
 
 fn run() -> Result<(), String> {
     let bytecode = shader::bytecode("d3d12_trace")?;
     let window = Window::create()?;
-    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
-        .map_err(|error| format!("dxgi factory: {error}"))?;
-    let mut device_out: Option<ID3D12Device> = None;
-    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device_out) }
-        .map_err(|error| format!("device: {error}"))?;
-    let device = device_out.ok_or_else(|| "D3D12CreateDevice returned no device".to_owned())?;
+    let factory = create_factory()?;
+    let device = create_device()?;
     let mut shader_model = D3D12_FEATURE_DATA_SHADER_MODEL {
         HighestShaderModel: D3D_SHADER_MODEL_6_0,
     };
@@ -137,35 +57,18 @@ fn run() -> Result<(), String> {
             shader_model.HighestShaderModel.0
         ));
     }
-    let queue: ID3D12CommandQueue =
-        unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }
-            .map_err(|error| format!("queue: {error}"))?;
-    let swapchain_desc = DXGI_SWAP_CHAIN_DESC1 {
-        Width: WIDTH,
-        Height: HEIGHT,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        Stereo: windows::core::BOOL(0),
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: FRAMES,
-        Scaling: DXGI_SCALING_NONE,
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-        Flags: 0,
-    };
-    let swapchain: IDXGISwapChain1 = unsafe {
-        factory.CreateSwapChainForHwnd(&queue, window.windows_handle(), &swapchain_desc, None, None)
-    }
-    .map_err(|error| format!("swapchain: {error}"))?;
-    let swapchain3: IDXGISwapChain3 = swapchain
-        .cast()
-        .map_err(|error| format!("swapchain3: {error}"))?;
+    let queue = create_command_queue(&device)?;
+    let swapchain3 = create_swapchain(&factory, &queue, &window, WIDTH, HEIGHT, FRAMES)?;
     let root = create_root_signature(&device)?;
-    let pipeline = create_pipeline(&device, &root, &bytecode)?;
-    let output = create_buffer(&device, 16, "trace-output")?;
+    let pipeline = create_compute_pipeline(&device, &root, &bytecode)?;
+    let output = create_buffer(
+        &device,
+        D3D12_HEAP_TYPE_DEFAULT,
+        16,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COMMON,
+        "trace-output",
+    )?;
     let output_address = unsafe { output.GetGPUVirtualAddress() };
     let allocators: Vec<ID3D12CommandAllocator> = (0..FRAMES)
         .map(|_| {

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
@@ -605,4 +605,61 @@ impl std::fmt::Display for ContentStage {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(self.name())
     }
+}
+
+pub fn content_end_resources(
+    contents: &ContentContents,
+    reuses: &ContentReuseMap,
+    frame: u32,
+) -> BTreeSet<ObjectId> {
+    let mut ids: BTreeSet<ObjectId> = contents
+        .keys()
+        .filter_map(|&(candidate, resource, stage)| {
+            (candidate == frame && stage == ContentStage::End).then_some(resource)
+        })
+        .collect();
+    ids.extend(
+        reuses
+            .iter()
+            .filter_map(|(&(candidate, resource, stage), _)| {
+                (candidate == frame && stage == ContentStage::End).then_some(resource)
+            }),
+    );
+    ids
+}
+
+pub fn content_capture_stats(
+    content_stats: &BTreeMap<u32, ContentCaptureStats>,
+    contents: &ContentContents,
+    reuses: &ContentReuseMap,
+) -> ContentCaptureStats {
+    if !content_stats.is_empty() {
+        let mut stats = ContentCaptureStats::default();
+        for entry in content_stats.values() {
+            stats.merge(entry);
+        }
+        return stats;
+    }
+    let mut resources: BTreeSet<(u32, ObjectId)> = contents
+        .keys()
+        .map(|&(frame, resource, _)| (frame, resource))
+        .collect();
+    resources.extend(reuses.keys().map(|&(frame, resource, _)| (frame, resource)));
+    let mut stats = ContentCaptureStats {
+        captured: u32::try_from(resources.len()).unwrap_or(u32::MAX),
+        ..ContentCaptureStats::default()
+    };
+    for (frame, resource) in resources {
+        let bytes = resolve_content(contents, reuses, frame, resource, ContentStage::End)
+            .or_else(|| resolve_content(contents, reuses, frame, resource, ContentStage::Start))
+            .map_or(0, |data| data.len() as u64);
+        stats.captured_bytes = stats.captured_bytes.saturating_add(bytes);
+        let reused = reuses.contains_key(&(frame, resource, ContentStage::Start))
+            || reuses.contains_key(&(frame, resource, ContentStage::End));
+        if reused {
+            stats.reused = stats.reused.saturating_add(1);
+            stats.reused_bytes = stats.reused_bytes.saturating_add(bytes);
+        }
+    }
+    stats
 }

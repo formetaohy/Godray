@@ -980,7 +980,7 @@ fn propagate(
     }
 }
 
-fn ray_tracing_acceleration_operand(opcode: Op) -> Option<usize> {
+pub(crate) fn ray_tracing_acceleration_operand(opcode: Op) -> Option<usize> {
     match opcode {
         Op::TraceRayKHR | Op::TraceNV | Op::TraceMotionNV | Op::TraceRayMotionNV => Some(0),
         Op::RayQueryInitializeKHR => Some(1),
@@ -994,7 +994,7 @@ fn ray_tracing_acceleration_operand(opcode: Op) -> Option<usize> {
     }
 }
 
-fn commutative_atomic(opcode: Op) -> bool {
+pub(crate) fn commutative_atomic(opcode: Op) -> bool {
     matches!(
         opcode,
         Op::AtomicIAdd
@@ -1009,7 +1009,7 @@ fn commutative_atomic(opcode: Op) -> bool {
     )
 }
 
-fn is_atomic_opcode(opcode: Op) -> bool {
+pub(crate) fn is_atomic_opcode(opcode: Op) -> bool {
     commutative_atomic(opcode)
         || matches!(
             opcode,

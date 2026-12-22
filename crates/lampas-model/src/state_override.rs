@@ -706,6 +706,17 @@ pub struct StateOverride {
 }
 
 impl StateOverride {
+    pub fn has_slot_specific(&self) -> bool {
+        self.blend.has_slot_specific()
+            || self.write_mask.has_slot_specific()
+            || self.blend_src_color.has_slot_specific()
+            || self.blend_dst_color.has_slot_specific()
+            || self.blend_color_op.has_slot_specific()
+            || self.blend_src_alpha.has_slot_specific()
+            || self.blend_dst_alpha.has_slot_specific()
+            || self.blend_alpha_op.has_slot_specific()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.cull.is_none()
             && self.depth_test.is_none()

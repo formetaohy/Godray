@@ -34,13 +34,6 @@ pub struct InstrumentedVertex {
     pub output: OutputMirror,
 }
 
-fn align_up(value: u32, alignment: u32) -> Result<u32> {
-    value
-        .div_ceil(alignment.max(1))
-        .checked_mul(alignment.max(1))
-        .ok_or(Error::LayoutOverflow)
-}
-
 fn dxil_system_value(value: u32) -> u32 {
     match value {
         1 => 3,
@@ -109,7 +102,7 @@ pub(super) fn build_output(code: &[u8]) -> Result<(OutputMirror, Vec<u32>)> {
         let width = scalar.size().max(4);
         let components = u32::from(entry.component_count.max(1));
         let packed = width.checked_mul(components).ok_or(Error::LayoutOverflow)?;
-        let offset = align_up(cursor, width)?;
+        let offset = crate::align_up(cursor, width)?;
         cursor = offset.checked_add(packed).ok_or(Error::LayoutOverflow)?;
         slots.push(SignatureSlot {
             name: entry.semantic.clone(),
@@ -128,7 +121,7 @@ pub(super) fn build_output(code: &[u8]) -> Result<(OutputMirror, Vec<u32>)> {
             },
         });
     }
-    let stride = align_up(cursor, 16)?;
+    let stride = crate::align_up(cursor, 16)?;
     let mut registers: Vec<u32> = slots.iter().map(|slot| slot.row).collect();
     registers.sort_unstable();
     registers.dedup();

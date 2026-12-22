@@ -1,29 +1,11 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::access::{AccessSet, Binding, BindingClass};
+use crate::rewrite::add_origins;
 
 use super::interface::{self, Access};
 use super::ir::{Instruction, Module, Type};
-
-fn pointer_address_space(module: &Module, body: &super::ir::FunctionBody, id: u32) -> Option<u32> {
-    let ty = module.value_type(Some(body), id)?;
-    match module.types.get(ty as usize)? {
-        Type::Pointer { address_space } => Some(*address_space),
-        Type::TypedPointer { address_space, .. } => Some(*address_space),
-        _ => None,
-    }
-}
-
-fn add_origins(
-    origins: &mut HashMap<u32, BTreeSet<u32>>,
-    id: u32,
-    incoming: impl IntoIterator<Item = u32>,
-) -> bool {
-    let entry = origins.entry(id).or_default();
-    let before = entry.len();
-    entry.extend(incoming);
-    entry.len() != before
-}
+use super::pointer_address_space;
 
 fn origins_of(origins: &HashMap<u32, BTreeSet<u32>>, id: u32) -> Vec<u32> {
     origins

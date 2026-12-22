@@ -1,4 +1,6 @@
 #[cfg(windows)]
+mod d3d12_support;
+#[cfg(windows)]
 mod scenarios;
 #[cfg(windows)]
 mod shader;
@@ -8,6 +10,8 @@ mod spirv;
 mod support;
 #[cfg(windows)]
 mod vk_raw;
+#[cfg(windows)]
+mod vk_support;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {

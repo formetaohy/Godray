@@ -20,6 +20,19 @@ use crate::error::Result;
 pub(crate) use access::access;
 pub use ir::Module;
 
+pub(crate) fn pointer_address_space(
+    module: &Module,
+    body: &ir::FunctionBody,
+    id: u32,
+) -> Option<u32> {
+    let ty = module.value_type(Some(body), id)?;
+    match module.types.get(ty as usize)? {
+        ir::Type::Pointer { address_space } => Some(*address_space),
+        ir::Type::TypedPointer { address_space, .. } => Some(*address_space),
+        _ => None,
+    }
+}
+
 pub fn decode(data: &[u8]) -> Result<Module> {
     decode::decode(data)
 }

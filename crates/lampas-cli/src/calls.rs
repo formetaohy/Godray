@@ -141,15 +141,5 @@ pub fn view(
 
 pub fn text(capture: &Capture, frame: u32) -> Result<String, lampas_frame::Error> {
     let view = view(capture, frame)?;
-    let mut output = String::from("seq queue depth call\n");
-    for call in &view.calls {
-        output.push_str(&format!(
-            "{} {} {} {}\n",
-            call.sequence, call.queue, call.depth, call.call
-        ));
-    }
-    if view.calls.is_empty() {
-        output.push_str("calls 0\n");
-    }
-    Ok(output)
+    Ok(lampas_query::view::calls_text(&view))
 }

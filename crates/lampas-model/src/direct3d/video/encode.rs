@@ -146,15 +146,6 @@ fn put_rects(writer: &mut Writer, rects: &[Rect]) -> Result<()> {
     Ok(())
 }
 
-fn get_rects(reader: &mut Reader<'_>) -> Result<Vec<Rect>> {
-    let count = reader.count()?;
-    let mut rects = Vec::with_capacity(count.min(1 << 16));
-    for _ in 0..count {
-        rects.push(Rect::decode(reader)?);
-    }
-    Ok(rects)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoEncoderCodecConfiguration {
     H264 {
@@ -2257,7 +2248,7 @@ impl VideoEncoderDirtyRegions {
                 full_frame_identical: reader.bool()?,
                 map_values_type: reader.i32()?,
                 source_dpb_frame_reference: reader.u32()?,
-                rects: get_rects(reader)?,
+                rects: super::super::get_rects(reader)?,
             },
             value => {
                 return Err(Error::UnknownTag {

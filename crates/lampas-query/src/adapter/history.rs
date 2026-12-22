@@ -7,9 +7,87 @@ use crate::{
 use lampas_core::ObjectId;
 use lampas_image::ImageAspect;
 
+use crate::QueryError;
 use crate::adapter::Error;
+use std::path::Path;
 
 const VARIANT_BUDGET: usize = 8;
+
+pub(crate) const VULKAN_LOGIC_OP_CLEAR: u32 = 0;
+pub(crate) const VULKAN_LOGIC_OP_COPY: u32 = 3;
+pub(crate) const VULKAN_LOGIC_OP_NO_OP: u32 = 5;
+const BLEND_ZERO: u32 = 1;
+const BLEND_ONE: u32 = 2;
+const BLEND_OP_ADD: u32 = 1;
+const BLEND_OP_REV_SUBTRACT: u32 = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlendEffect {
+    SourceIdentity,
+    Composite,
+    KeepsDestination,
+}
+
+pub(crate) fn blend_effect(op: u32, source: u32, destination: u32) -> BlendEffect {
+    if op == BLEND_OP_ADD {
+        if source == BLEND_ZERO && destination == BLEND_ONE {
+            BlendEffect::KeepsDestination
+        } else if source == BLEND_ONE && destination == BLEND_ZERO {
+            BlendEffect::SourceIdentity
+        } else {
+            BlendEffect::Composite
+        }
+    } else if op == BLEND_OP_REV_SUBTRACT && source == BLEND_ZERO && destination == BLEND_ONE {
+        BlendEffect::KeepsDestination
+    } else {
+        BlendEffect::Composite
+    }
+}
+
+pub(crate) fn blend_channel_writable(
+    color: BlendEffect,
+    alpha: BlendEffect,
+    write_mask: u32,
+) -> u8 {
+    let mut channels = 0u8;
+    match color {
+        BlendEffect::SourceIdentity | BlendEffect::Composite => {
+            channels |= (write_mask & 0x7) as u8;
+        }
+        BlendEffect::KeepsDestination => {}
+    }
+    match alpha {
+        BlendEffect::SourceIdentity | BlendEffect::Composite => {
+            if write_mask & 0x8 != 0 {
+                channels |= 0x8;
+            }
+        }
+        BlendEffect::KeepsDestination => {}
+    }
+    channels
+}
+
+pub(crate) fn logic_op_to_display(raw: u32) -> u32 {
+    match raw {
+        0 => 0,
+        1 => 15,
+        2 => 3,
+        3 => 12,
+        4 => 5,
+        5 => 10,
+        6 => 1,
+        7 => 14,
+        8 => 7,
+        9 => 8,
+        10 => 6,
+        11 => 9,
+        12 => 2,
+        13 => 4,
+        14 => 11,
+        15 => 13,
+        _ => 5,
+    }
+}
 const LOGIC_OP_NO_OP: u32 = 5;
 
 fn carries_value(kind: &str) -> bool {
@@ -454,4 +532,45 @@ pub(crate) fn analytic_blockers(tests: &HistoryTests, aspect: ImageAspect) -> Ve
         }
     }
     blockers
+}
+
+pub(crate) fn map_query_error(
+    error: QueryError,
+    path: &Path,
+    resource: ObjectId,
+    aspect: ImageAspect,
+    label: &str,
+    image_error: impl FnOnce(String) -> Error,
+) -> Error {
+    match error {
+        QueryError::MissingResource(_) => Error::MissingResource {
+            path: path.to_path_buf(),
+            resource: resource.raw(),
+        },
+        QueryError::NotImage(_) => image_error(format!(
+            "{label} resource {} is a buffer and has no pixels",
+            resource.raw()
+        )),
+        QueryError::UnreadableFormat { image, format } => image_error(format!(
+            "{label} resource {} uses format {format}, which pixel history cannot read",
+            image.raw()
+        )),
+        QueryError::MissingSubresource { image, mip, layer } => Error::MissingSubresource {
+            id: image.raw(),
+            mip,
+            layer,
+        },
+        QueryError::PixelOutside {
+            extent, mip, x, y, ..
+        } => image_error(format!(
+            "pixel {x},{y} is outside {}x{} mip {mip}",
+            extent[0], extent[1]
+        )),
+        QueryError::MissingAspect { image, .. } => Error::MissingSubresourceAspect {
+            id: image.raw(),
+            mip: 0,
+            layer: 0,
+            aspect: aspect.name(),
+        },
+    }
 }

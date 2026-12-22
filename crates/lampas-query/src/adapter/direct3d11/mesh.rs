@@ -17,7 +17,6 @@ fn stream_topology(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn export_obj_text(
     capture: &Capture,
     frame: u32,

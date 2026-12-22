@@ -23,13 +23,6 @@ pub struct TessInstrumented {
     pub buffer_index: u32,
 }
 
-fn align_up(value: u32, align: u32) -> Result<u32> {
-    value
-        .div_ceil(align.max(1))
-        .checked_mul(align.max(1))
-        .ok_or(Error::LayoutOverflow)
-}
-
 fn scalar_words(scalar: ScalarType) -> u32 {
     if scalar.width > 32 { 2 } else { 1 }
 }
@@ -206,7 +199,7 @@ fn plan_field(
         .map(|leaf| leaf.scalar.size().max(4))
         .max()
         .unwrap_or(4);
-    *cursor = align_up(*cursor, align)?;
+    *cursor = crate::align_up(*cursor, align)?;
     let slot_offset = *cursor;
     let mut slot_leaves = Vec::with_capacity(leaves.len());
     for leaf in &leaves {
@@ -485,7 +478,7 @@ pub fn instrument_tess_output(
         )?;
         fields.push((plan, field_ty));
     }
-    let stride = align_up(cursor, 16)?.max(16);
+    let stride = crate::align_up(cursor, 16)?.max(16);
     let control_points_input = entry
         .arguments
         .iter()
@@ -548,12 +541,12 @@ pub fn instrument_tess_output(
             )?;
             cage_fields.push((plan, ty));
         }
-        let control_point_stride = align_up(cage_cursor, 16)?.max(16);
+        let control_point_stride = crate::align_up(cage_cursor, 16)?.max(16);
         let controls_bytes = spec
             .control_points
             .checked_mul(control_point_stride)
             .ok_or(Error::LayoutOverflow)?;
-        let patch_stride = align_up(
+        let patch_stride = crate::align_up(
             CAGE_HEADER_BYTES
                 .checked_add(controls_bytes)
                 .ok_or(Error::LayoutOverflow)?,
@@ -567,7 +560,7 @@ pub fn instrument_tess_output(
                     .ok_or(Error::LayoutOverflow)?,
             )
             .ok_or(Error::LayoutOverflow)?;
-        let base_offset = align_up(records_end, 16)?;
+        let base_offset = crate::align_up(records_end, 16)?;
         let (_, cp_size) = llvm_size_align(&module, cp_ty, 0)?;
         let slot: Vec<VertexSlot> = cage_fields
             .iter()

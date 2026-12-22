@@ -7,7 +7,7 @@ use lampas_shader::tesout::{TABLE_ENTRY_BYTES, TABLE_HEADER_BYTES};
 
 use crate::error::Error;
 use crate::instrument::{Instrumentation, InstrumentedModule};
-use crate::replay::{Boundary, Options, ValidationReport, merge_validation};
+use crate::replay::{ValidationReport, merge_validation};
 
 const STAGE_VERTEX: u32 = lampas_shader::ShaderStage::Vertex.vulkan_flag();
 const STAGE_TESSELLATION_CONTROL: u32 =
@@ -185,27 +185,6 @@ pub fn event_has_tessellation(capture: &Capture, event: &lampas_frame::Event) ->
     crate::shader_probe::has_stage(capture, event, STAGE_TESSELLATION_EVALUATION)
 }
 
-fn options_of(event: u32, depth: u32, frame: u32, validate: bool) -> Options {
-    Options {
-        compare: false,
-        validate,
-        profile: false,
-        profile_counters: false,
-        boundary: Some(Boundary {
-            event,
-            depth,
-            resource: None,
-            probe: None,
-        }),
-        target: None,
-        frame: Some(frame),
-        variant: None,
-        overrides: Default::default(),
-        state: Default::default(),
-        image_compare: None,
-    }
-}
-
 pub fn extract_tessellation(
     capture: &Capture,
     event: u32,
@@ -228,7 +207,7 @@ pub fn extract_tessellation(
             size: object.size,
         });
     }
-    let options = || options_of(event, depth, frame, validate);
+    let options = || crate::replay::extraction_options(event, depth, frame, validate);
     let mut contents: BTreeMap<ObjectId, Vec<u8>> = BTreeMap::new();
     let mut validation = None;
     if !ranges.is_empty() {

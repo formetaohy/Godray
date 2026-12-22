@@ -4,20 +4,13 @@ use lampas_core::{GraphicsApi, ObjectId};
 use lampas_direct3d::d3d11;
 use lampas_direct3d::file::Error as FileError;
 use lampas_format::Verification;
-use lampas_image::{ImageAspect, ImageView, PixelFormat, Ycbcr, encode_exr, encode_png, recombine};
+use lampas_image::{ImageAspect, ImageView, PixelFormat, Ycbcr, recombine};
 use lampas_model::ContentStage;
 use lampas_model::direct3d11 as md;
 
 use crate::content::{AspectChoice, Exported, ExportedSet, Selection};
 use crate::{Command, ContentStageArg, Error};
-use lampas_query::adapter::direct3d11::{
-    command_contains_draw, command_description, visit_expanded,
-};
-
-fn is_direct3d11(path: &Path) -> Result<bool, Error> {
-    let file = lampas_format::RawFile::open(path)?;
-    Ok(file.api == GraphicsApi::Direct3D11)
-}
+use lampas_query::adapter::direct3d11::{command_description, visit_expanded};
 
 fn d3d_error(message: impl Into<String>) -> Error {
     Error::Direct3D(FileError::Windows(message.into()))
@@ -44,7 +37,7 @@ pub(crate) fn dispatch(
 ) -> Result<Option<String>, Error> {
     match command {
         Command::Summary { capture, .. } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
@@ -65,16 +58,17 @@ pub(crate) fn dispatch(
             limit,
             ..
         } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(if *calls {
-                calls_text(&data, index)
+                lampas_query::view::calls_text(&calls_view(&data, index))
             } else {
                 let filter = filter.build()?;
-                events_text(&data, index, &filter, *draws, *limit)
+                let query = lampas_query::adapter::direct3d11::query_frame(&data, index);
+                lampas_query::view::events_text(&query, &filter, *draws, *limit)
             }))
         }
         Command::Resources {
@@ -83,7 +77,7 @@ pub(crate) fn dispatch(
             event,
             ..
         } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
@@ -97,7 +91,7 @@ pub(crate) fn dispatch(
             symbols,
             ..
         } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
@@ -153,7 +147,7 @@ pub(crate) fn dispatch(
             validate,
             ..
         } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
@@ -178,15 +172,7 @@ pub(crate) fn dispatch(
                     "Direct3D 11 resource {id} is a buffer and has no subresources"
                 )));
             }
-            let aspect = aspect.map(|value| match value {
-                crate::AspectArg::Color => AspectChoice::Aspect(ImageAspect::Color),
-                crate::AspectArg::Depth => AspectChoice::Aspect(ImageAspect::Depth),
-                crate::AspectArg::Stencil => AspectChoice::Aspect(ImageAspect::Stencil),
-                crate::AspectArg::Plane0 => AspectChoice::Aspect(ImageAspect::Plane0),
-                crate::AspectArg::Plane1 => AspectChoice::Aspect(ImageAspect::Plane1),
-                crate::AspectArg::Plane2 => AspectChoice::Aspect(ImageAspect::Plane2),
-                crate::AspectArg::Planes => AspectChoice::Recombined,
-            });
+            let aspect = aspect.map(AspectChoice::from);
             if let Some(event) = event {
                 crate::replay_target::ensure_local(capture)?;
                 let query = lampas_query::adapter::direct3d11::query_frame(&data, index);
@@ -296,7 +282,7 @@ pub(crate) fn dispatch(
             force,
             ..
         } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
@@ -314,8 +300,7 @@ pub(crate) fn dispatch(
                 mip_level: *mip,
                 array_layer: *layer,
                 sample: *sample,
-                aspect: aspect
-                    .map(|value| AspectChoice::Aspect(lampas_image::ImageAspect::from(value))),
+                aspect: aspect.map(Into::into),
                 depth_slice: *slice,
             };
             let statistics = if let Some(event) = event {
@@ -387,7 +372,7 @@ pub(crate) fn dispatch(
             image_compare,
             ..
         } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let image_compare_options = image_compare.resolved()?;
@@ -563,7 +548,6 @@ pub(crate) fn dispatch(
                     crate::replay_image::export_heatmaps(directory, &comparison.images, *force)?;
                 crate::note(format!("heatmaps {} files={written}", directory.display()));
             }
-            let unresolved = comparison.differing.saturating_sub(comparison.tolerated);
             let selection = Selection::flat();
             let mut image_line = None;
             if let Some(target) = target
@@ -571,100 +555,49 @@ pub(crate) fn dispatch(
             {
                 let entry = data.resource(target)?;
                 if let Some(summary) = describe_data(entry, target.raw(), bytes, selection)? {
-                    image_line = Some(format!(
-                        "image {} {}x{} {} {}\n",
-                        target.raw(),
+                    image_line = Some(crate::content::image_line(
+                        target,
                         summary.width,
                         summary.height,
-                        summary.format.name(),
-                        summary.aspect.name()
+                        summary.format,
+                        summary.aspect,
                     ));
                 }
                 if let Some(path) = out.as_ref() {
                     export_data(entry, target.raw(), bytes, selection, path, *force)?;
                 }
             }
-            let mut text = format!(
-                "replay {}\napi Direct3D 11\nframe {}\n",
-                capture.display(),
-                index
-            );
-            if let Some(event) = boundary {
-                text.push_str(&format!("boundary {event}\n"));
-            }
-            if let Some(line) = image_line {
-                text.push_str(&line);
-            }
-            text.push_str(&format!(
-                "resources {}\nbytes {}\n",
-                comparison.resources, comparison.bytes
-            ));
-            if boundary.is_some() {
-                text.push_str("compare notApplicable boundary\n");
-            } else if *no_compare {
-                text.push_str("compare skipped\n");
-            } else if !override_lines.is_empty() {
-                text.push_str("compare skipped\n");
-                text.push_str(
-                    "warning content comparison skipped because replay overrides replace captured data\n",
-                );
-            } else if unresolved > 0 {
-                text.push_str(&format!(
-                    "compare differs bytes={} resources={}\n",
-                    unresolved,
-                    comparison.differing_resources.len()
-                ));
-                for id in &comparison.differing_resources {
-                    text.push_str(&format!("compare resource #{id} differs\n"));
-                }
-                if comparison.tolerated > 0 {
-                    text.push_str(&format!("compare tolerated={}\n", comparison.tolerated));
-                }
-            } else if !comparison.proven {
-                text.push_str("compare unproven\n");
-            } else if comparison.identical {
-                text.push_str("compare identical\n");
-            } else {
-                text.push_str(&format!(
-                    "compare equivalent tolerated={} bytes={}\n",
-                    comparison.tolerated, comparison.bytes
-                ));
-            }
-            crate::replay_image::text(&mut text, &comparison.images);
-            for line in &override_lines {
-                text.push_str(line);
-            }
-            if let Some(path) = out {
-                text.push_str(&format!("output {}\n", path.display()));
-            }
-            let mut failure = None;
-            if let Some(validation) = &comparison.validation {
-                text.push_str(&format!("validation errors {}\n", validation.errors));
-                for message in &validation.messages {
-                    text.push_str(&format!("validation {message}\n"));
-                }
-                if validation.errors > 0 {
-                    failure = Some(Error::Direct3D11Validation {
-                        count: validation.errors,
-                        messages: validation.messages.join("\n"),
-                    });
-                }
-            }
-            for warning in &comparison.warnings {
-                text.push_str(&format!("warning {warning}\n"));
-            }
-            if failure.is_none() && compare && !(comparison.proven && unresolved == 0) {
-                failure =
-                    crate::replay_compare::failure(unresolved, comparison.bytes, comparison.proven);
-            }
-            let text = text;
-            match failure {
-                Some(error) => Err(error.with_output(text)),
-                None => Ok(Some(text)),
-            }
+            let text = crate::replay_compare::render(crate::replay_compare::ReplayText {
+                api: crate::replay_compare::ReplayApi::Direct3D11,
+                capture,
+                frame: index,
+                boundary,
+                image: image_line,
+                no_compare: *no_compare,
+                out: out.as_deref(),
+                overrides: &override_lines,
+                comparison: crate::replay_compare::ComparisonSummary {
+                    resources: comparison.resources,
+                    bytes: comparison.bytes,
+                    differing: comparison.differing,
+                    tolerated: comparison.tolerated,
+                    differing_resources: &comparison.differing_resources,
+                    images: &comparison.images,
+                    identical: comparison.identical,
+                    proven: comparison.proven,
+                    warnings: &comparison.warnings,
+                    validation: comparison.validation.as_ref().map(|validation| {
+                        crate::replay_compare::ValidationSummary {
+                            errors: validation.errors,
+                            messages: &validation.messages,
+                        }
+                    }),
+                },
+            })?;
+            Ok(Some(text))
         }
         Command::Validate { capture, .. } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
@@ -683,7 +616,7 @@ pub(crate) fn dispatch(
             counters,
             ..
         } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
@@ -712,7 +645,7 @@ pub(crate) fn dispatch(
             validate,
             ..
         } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             if group.is_some() {
@@ -756,7 +689,7 @@ pub(crate) fn dispatch(
             stage,
             limit,
         } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
@@ -777,7 +710,7 @@ pub(crate) fn dispatch(
             shader,
             debug,
         } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
@@ -794,7 +727,7 @@ pub(crate) fn dispatch(
             debug,
             ..
         } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
@@ -809,7 +742,7 @@ pub(crate) fn dispatch(
             Ok(Some(lampas_query::constants::constants_text(&report)))
         }
         Command::Draw { capture, event, .. } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
@@ -821,7 +754,7 @@ pub(crate) fn dispatch(
         Command::Usage {
             capture, resource, ..
         } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
@@ -844,7 +777,7 @@ pub(crate) fn dispatch(
             validate,
             ..
         } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
@@ -877,7 +810,7 @@ pub(crate) fn dispatch(
             force,
             ..
         } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
@@ -900,7 +833,7 @@ pub(crate) fn dispatch(
             )?))
         }
         Command::Pipelines { capture, .. } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
@@ -926,7 +859,7 @@ pub(crate) fn dispatch(
             validate,
             ..
         } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             if group.is_some() {
@@ -1033,7 +966,7 @@ pub(crate) fn dispatch(
             }
         }
         Command::Submissions { capture, .. } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
@@ -1043,14 +976,14 @@ pub(crate) fn dispatch(
             )))
         }
         Command::Fault { capture, .. } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
             Ok(Some(lampas_query::adapter::direct3d11::fault_text(&data)))
         }
         Command::Timing { capture, .. } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
@@ -1060,7 +993,7 @@ pub(crate) fn dispatch(
             )))
         }
         Command::Acceleration { capture, .. } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             Err(Error::Direct3D11Unsupported {
@@ -1068,7 +1001,7 @@ pub(crate) fn dispatch(
             })
         }
         Command::Overlap { capture, .. } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             Err(Error::UnsupportedCommand {
@@ -1077,7 +1010,7 @@ pub(crate) fn dispatch(
             })
         }
         Command::Sbt { capture, .. } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             Err(Error::UnsupportedCommand {
@@ -1107,7 +1040,7 @@ pub(crate) fn dispatch(
             force,
             ..
         } => {
-            if !is_direct3d11(capture)? {
+            if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             if group.is_some() {
@@ -1281,70 +1214,7 @@ fn shaders_text(
     Ok(out)
 }
 
-fn events_text(
-    capture: &d3d11::Capture,
-    frame: u32,
-    filter: &lampas_query::EventFilter,
-    draws: bool,
-    limit: Option<usize>,
-) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    let allowed: Option<std::collections::BTreeSet<u32>> = (!filter.is_empty()).then(|| {
-        lampas_query::adapter::direct3d11::query_frame(capture, frame)
-            .events
-            .iter()
-            .filter(|event| filter.matches(event))
-            .map(|event| event.id)
-            .collect()
-    });
-    let commands: Vec<&md::Command> = capture
-        .frames
-        .get(&frame)
-        .map(|entry| entry.commands.iter().collect())
-        .unwrap_or_default();
-    let mut written = 0usize;
-    for (index, command) in commands.iter().enumerate() {
-        let event = index + 1;
-        if draws && !command_contains_draw(capture, command) {
-            continue;
-        }
-        if allowed
-            .as_ref()
-            .is_some_and(|allowed| !allowed.contains(&(event as u32)))
-        {
-            continue;
-        }
-        if limit.is_some_and(|limit| written >= limit) {
-            break;
-        }
-        written += 1;
-        let _ = writeln!(out, "event {event} {}", command_description(command));
-    }
-    if limit.is_none() || written < limit.unwrap_or(usize::MAX) {
-        out.push_str(&format!("events {written}\n"));
-    }
-    out
-}
-
-fn calls_text(capture: &d3d11::Capture, frame: u32) -> String {
-    use std::fmt::Write as _;
-    let view = calls_view_inner(capture, frame);
-    let mut out = String::from("seq queue depth call\n");
-    for call in &view.calls {
-        let _ = writeln!(
-            out,
-            "{} {} {} {}",
-            call.sequence, call.queue, call.depth, call.call
-        );
-    }
-    if view.calls.is_empty() {
-        out.push_str("calls 0\n");
-    }
-    out
-}
-
-fn calls_view_inner(capture: &d3d11::Capture, frame: u32) -> lampas_query::view::CallsView {
+fn calls_view(capture: &d3d11::Capture, frame: u32) -> lampas_query::view::CallsView {
     let mut view = lampas_query::view::CallsView::new(frame);
     if let Some(entry) = capture.frames.get(&frame) {
         for (index, command) in entry.commands.iter().enumerate() {
@@ -1476,45 +1346,6 @@ fn resources_text(
     out
 }
 
-enum Extension {
-    Raw,
-    Png,
-    Exr,
-    Dds,
-}
-
-impl Extension {
-    fn parse(out: &Path) -> Result<Self, Error> {
-        let extension = out
-            .extension()
-            .and_then(|value| value.to_str())
-            .ok_or_else(|| Error::MissingExtension {
-                path: out.to_path_buf(),
-            })?
-            .to_lowercase();
-        match extension.as_str() {
-            "raw" => Ok(Self::Raw),
-            "png" => Ok(Self::Png),
-            "exr" => Ok(Self::Exr),
-            "dds" => Ok(Self::Dds),
-            _ => Err(Error::UnsupportedExtension {
-                path: out.to_path_buf(),
-                extension,
-            }),
-        }
-    }
-}
-
-fn default_aspect(format: PixelFormat) -> ImageAspect {
-    if format.is_multiplanar() {
-        ImageAspect::Plane0
-    } else if format.is_depth() {
-        ImageAspect::Depth
-    } else {
-        ImageAspect::Color
-    }
-}
-
 type SelectedTexture<'a> = (&'a [u8], PixelFormat, ImageAspect, [u32; 3], u32);
 
 fn resource_format(kind: &md::ResourceKind) -> Result<PixelFormat, Error> {
@@ -1573,7 +1404,7 @@ fn texture_view<'a>(
                     aspect: "plane",
                 });
             }
-            None => default_aspect(format),
+            None => format.default_aspect(),
         };
         let slice = layout
             .slices
@@ -1627,7 +1458,7 @@ fn texture_view<'a>(
                     "Direct3D 11 recombined planes cannot be viewed as a single plane",
                 ));
             }
-            None => default_aspect(format),
+            None => format.default_aspect(),
         };
         let slice = layout
             .slices
@@ -1673,7 +1504,7 @@ fn texture_view<'a>(
                 aspect: "plane",
             });
         }
-        None => default_aspect(format),
+        None => format.default_aspect(),
     };
     let layout = format.aspect_layout(aspect).ok_or_else(|| {
         d3d_error(format!(
@@ -1729,42 +1560,9 @@ fn write_view(
     out: &Path,
     force: bool,
 ) -> Result<Exported, Error> {
-    let extension = Extension::parse(out)?;
-    let view = ImageView::new(format, aspect, extent, row_pitch, data)
-        .map_err(|error| d3d_error(format!("Direct3D 11 texture view failed: {error}")))?;
-    match extension {
-        Extension::Raw => {
-            let bytes = view.data().to_vec();
-            crate::content::write_file(out, &bytes, force)?;
-            Ok(Exported {
-                bytes: bytes.len() as u64,
-                format: "image",
-            })
-        }
-        Extension::Png => {
-            let image = view
-                .to_rgba8()
-                .map_err(|error| d3d_error(format!("Direct3D 11 PNG decode failed: {error}")))?;
-            let encoded = encode_png(image.width, image.height, &image.pixels)?;
-            crate::content::write_file(out, &encoded, force)?;
-            Ok(Exported {
-                bytes: encoded.len() as u64,
-                format: "png",
-            })
-        }
-        Extension::Exr => {
-            let image = view
-                .to_rgba32f()
-                .map_err(|error| d3d_error(format!("Direct3D 11 EXR decode failed: {error}")))?;
-            let encoded = encode_exr(image.width, image.height, &image.pixels)?;
-            crate::content::write_file(out, &encoded, force)?;
-            Ok(Exported {
-                bytes: encoded.len() as u64,
-                format: "exr",
-            })
-        }
-        Extension::Dds => crate::content::write_dds_view(&view, out, force),
-    }
+    let extension = crate::content::ExportExtension::parse(out)?;
+    let view = ImageView::new(format, aspect, extent, row_pitch, data)?;
+    crate::content::write_view(&view, extension, out, force)
 }
 
 fn describe_data(
@@ -1772,14 +1570,14 @@ fn describe_data(
     resource: u32,
     data: &[u8],
     selection: Selection,
-) -> Result<Option<crate::direct3d_content::ImageSummary>, Error> {
+) -> Result<Option<crate::content::ImageSummary>, Error> {
     if matches!(entry.resource.kind, md::ResourceKind::Buffer(_))
         || selection.aspect == Some(AspectChoice::Recombined)
     {
         return Ok(None);
     }
     let (_, format, aspect, extent, _) = texture_view(entry, data, selection, resource)?;
-    Ok(Some(crate::direct3d_content::ImageSummary {
+    Ok(Some(crate::content::ImageSummary {
         width: extent[0],
         height: extent[1],
         format,
@@ -1806,8 +1604,8 @@ fn export_data(
                 "Direct3D 11 resource {resource} is a buffer and has no subresources"
             )));
         }
-        let extension = Extension::parse(out)?;
-        if !matches!(extension, Extension::Raw) {
+        let extension = crate::content::ExportExtension::parse(out)?;
+        if !matches!(extension, crate::content::ExportExtension::Raw) {
             return Err(Error::UnsupportedExtension {
                 path: out.to_path_buf(),
                 extension: out
@@ -1932,14 +1730,6 @@ fn export(
     export_data(entry, resource.raw(), data, selection, out, force)
 }
 
-fn rgba8(image: &lampas_image::FloatImage) -> Vec<u8> {
-    image
-        .pixels
-        .iter()
-        .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
-        .collect()
-}
-
 fn recombined(
     entry: &d3d11::Resource,
     data: &[u8],
@@ -2021,40 +1811,8 @@ fn export_recombined(
     resource: u32,
 ) -> Result<Exported, Error> {
     let converted = recombined(entry, data, selection, resource)?;
-    let extension = Extension::parse(out)?;
-    match extension {
-        Extension::Raw => {
-            let bytes = rgba8(&converted);
-            crate::content::write_file(out, &bytes, force)?;
-            Ok(Exported {
-                bytes: bytes.len() as u64,
-                format: "image",
-            })
-        }
-        Extension::Png => {
-            let encoded = encode_png(converted.width, converted.height, &rgba8(&converted))?;
-            crate::content::write_file(out, &encoded, force)?;
-            Ok(Exported {
-                bytes: encoded.len() as u64,
-                format: "png",
-            })
-        }
-        Extension::Exr => {
-            let encoded = encode_exr(converted.width, converted.height, &converted.pixels)?;
-            crate::content::write_file(out, &encoded, force)?;
-            Ok(Exported {
-                bytes: encoded.len() as u64,
-                format: "exr",
-            })
-        }
-        Extension::Dds => crate::content::write_dds_rgba8(
-            converted.width,
-            converted.height,
-            &rgba8(&converted),
-            out,
-            force,
-        ),
-    }
+    let extension = crate::content::ExportExtension::parse(out)?;
+    crate::content::write_recombined_image(&converted, extension, out, force)
 }
 fn export_all(
     capture: &d3d11::Capture,
@@ -2113,13 +1871,18 @@ fn export_all_data(
                 aspect: Some(AspectChoice::Recombined),
                 depth_slice: None,
             };
-            let rgba = rgba8(&recombined(entry, data, selection, resource.raw())?);
+            let converted = recombined(entry, data, selection, resource.raw())?;
             let path = directory.join(format!(
                 "{}-mip0-layer{layer}-planes.rgba.raw",
                 resource.raw()
             ));
-            crate::content::write_file(&path, &rgba, force)?;
-            bytes += rgba.len() as u64;
+            let exported = crate::content::write_recombined_image(
+                &converted,
+                crate::content::ExportExtension::Raw,
+                &path,
+                force,
+            )?;
+            bytes += exported.bytes;
             files.push(path);
         }
         return Ok(ExportedSet { files, bytes });
@@ -2203,7 +1966,7 @@ fn export_all_data(
         Some(AspectChoice::Aspect(value)) => Some(value),
         Some(AspectChoice::Recombined) | None => None,
     };
-    let aspect_value = chosen_aspect.unwrap_or_else(|| default_aspect(format));
+    let aspect_value = chosen_aspect.unwrap_or_else(|| format.default_aspect());
     let layout = format.aspect_layout(aspect_value).ok_or_else(|| {
         d3d_error(format!(
             "Direct3D 11 format {format} has no {} aspect",
