@@ -1092,8 +1092,8 @@ pub(crate) struct D3d11ConstantBuffer {
 pub(crate) struct D3d11DrawState {
     context_state: Option<ObjectId>,
     saved_states: BTreeMap<Option<ObjectId>, D3d11DrawState>,
-    input_layout: Option<ObjectId>,
-    vertex_buffers: BTreeMap<u32, md::VertexBufferSlot>,
+    pub(super) input_layout: Option<ObjectId>,
+    pub(super) vertex_buffers: BTreeMap<u32, md::VertexBufferSlot>,
     index_buffer: Option<Option<ObjectId>>,
     index_format: u32,
     index_offset: u32,
@@ -1439,7 +1439,7 @@ fn apply_state_command(
     }
 }
 
-fn d3d11_state(
+pub(super) fn d3d11_state(
     capture: &Capture,
     frame: u32,
     event: u32,

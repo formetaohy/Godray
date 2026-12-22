@@ -8,6 +8,7 @@ pub mod geometry;
 pub mod history;
 pub mod memory;
 pub mod model;
+pub mod pipeline;
 pub mod reflection;
 pub mod report;
 pub mod sbt;
@@ -28,6 +29,7 @@ pub use geometry::{geometry_issues, geometry_json, geometry_text};
 pub use history::{history_json, history_text};
 pub use memory::memory_report;
 pub use model::{query_frame, query_frame_with_access};
+pub use pipeline::pipeline_issues;
 pub use reflection::reflection_text as vulkan_reflection_text;
 pub use reflection::words_of_object as shader_object_words;
 pub use report::{

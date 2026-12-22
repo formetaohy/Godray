@@ -270,6 +270,7 @@ pub(crate) fn audit_report(
             );
             let geometry =
                 lampas_query::adapter::vulkan::geometry_issues(&mut data, capture, &model, index)?;
+            let pipeline = lampas_query::adapter::vulkan::pipeline_issues(&data, &model);
 
             Ok(lampas_query::audit_report(
                 index,
@@ -283,6 +284,7 @@ pub(crate) fn audit_report(
                     capabilities: &capabilities,
                     interfaces: &interfaces,
                     geometry: &geometry,
+                    pipeline: &pipeline,
                 },
             ))
         }
@@ -312,6 +314,7 @@ pub(crate) fn audit_report(
                     .collect(),
             );
             let geometry = lampas_query::adapter::direct3d::geometry_issues(&data, index)?;
+            let pipeline = lampas_query::adapter::direct3d::pipeline_issues(&data, index);
             Ok(lampas_query::audit_report(
                 index,
                 lampas_query::AuditInput {
@@ -324,6 +327,7 @@ pub(crate) fn audit_report(
                     capabilities: &capabilities,
                     interfaces: &interfaces,
                     geometry: &geometry,
+                    pipeline: &pipeline,
                 },
             ))
         }
@@ -353,6 +357,7 @@ pub(crate) fn audit_report(
                     .collect(),
             );
             let geometry = lampas_query::adapter::direct3d11::geometry_issues(&data, index)?;
+            let pipeline = lampas_query::adapter::direct3d11::pipeline_issues(&data, index);
             Ok(lampas_query::audit_report(
                 index,
                 lampas_query::AuditInput {
@@ -365,6 +370,7 @@ pub(crate) fn audit_report(
                     capabilities: &capabilities,
                     interfaces: &interfaces,
                     geometry: &geometry,
+                    pipeline: &pipeline,
                 },
             ))
         }
@@ -392,6 +398,7 @@ pub(crate) fn audit_report(
                     .collect(),
             );
             let geometry = lampas_query::adapter::metal::geometry_issues(&data, index)?;
+            let pipeline = lampas_query::adapter::metal::pipeline_issues(&data, index);
             Ok(lampas_query::audit_report(
                 index,
                 lampas_query::AuditInput {
@@ -404,6 +411,7 @@ pub(crate) fn audit_report(
                     capabilities: &capabilities,
                     interfaces: &interfaces,
                     geometry: &geometry,
+                    pipeline: &pipeline,
                 },
             ))
         }

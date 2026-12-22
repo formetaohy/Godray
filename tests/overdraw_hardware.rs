@@ -58,6 +58,10 @@ fn assert_probe_overdraw(api: &str, probe: &str, expect_reflection_io: bool) {
         !audit.contains("category=shader-interface"),
         "{probe} matching interfaces raised audit findings:\n{audit}"
     );
+    assert!(
+        !audit.contains("category=pipeline"),
+        "{probe} valid pipeline state raised audit findings:\n{audit}"
+    );
     let stats = support::run_ok(&registry, &["stats", &capture_arg], "stats");
     assert!(
         stats.contains("anomalies nan=0 posInf=0 negInf=0 negative=0 aboveOne=0"),

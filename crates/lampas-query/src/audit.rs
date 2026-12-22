@@ -150,6 +150,7 @@ pub struct AuditInput<'a> {
     pub capabilities: &'a [CapabilityDiagnostic],
     pub interfaces: &'a [InterfaceFinding],
     pub geometry: &'a [crate::geometry::GeometryIssue],
+    pub pipeline: &'a [crate::PipelineIssue],
 }
 
 fn diagnostic_severity(name: &str) -> AuditSeverity {
@@ -306,6 +307,21 @@ pub fn audit_report(frame: u32, input: AuditInput<'_>) -> AuditReport {
         findings.push(AuditFinding::new(
             AuditSeverity::Warning,
             "geometry",
+            Some(issue.event),
+            issue.code,
+            issue.message.clone(),
+        ));
+    }
+    for issue in input.pipeline {
+        let severity = match issue.code {
+            "unbound-shader-binding" | "unbound-vertex-buffer" | "vertex-stride-too-small" => {
+                AuditSeverity::Error
+            }
+            _ => AuditSeverity::Warning,
+        };
+        findings.push(AuditFinding::new(
+            severity,
+            "pipeline",
             Some(issue.event),
             issue.code,
             issue.message.clone(),

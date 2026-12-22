@@ -6,6 +6,7 @@ pub mod diagnostics;
 pub mod memory;
 pub mod meshgeom;
 pub mod model;
+pub mod pipeline;
 pub mod reflection;
 pub mod report;
 pub mod sync;
@@ -19,6 +20,7 @@ pub use constants::{
 pub use diagnostics::diagnostics_report;
 pub use memory::memory_report;
 pub use model::command_description;
+pub use pipeline::pipeline_issues;
 pub use reflection::reflection_text;
 pub use report::*;
 pub use sync::sync_report;

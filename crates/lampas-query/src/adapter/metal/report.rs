@@ -3375,7 +3375,7 @@ fn geometry_contents(
     Ok(contents)
 }
 
-fn mtl_vertex_format(code: u32) -> Option<PixelFormat> {
+pub(super) fn mtl_vertex_format(code: u32) -> Option<PixelFormat> {
     match code {
         1 => Some(PixelFormat::R8G8Uint),
         2 => Some(PixelFormat::R8G8B8Uint),

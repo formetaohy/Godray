@@ -11,6 +11,7 @@ pub mod input;
 pub mod marker;
 pub mod memory;
 pub mod model;
+pub mod pipeline;
 pub mod reflection;
 pub mod report;
 pub mod sampling;
@@ -36,6 +37,7 @@ pub use memory::memory_report;
 pub use model::{
     command_description, command_resources, descriptor_resource, descriptor_resource_id,
 };
+pub use pipeline::pipeline_issues;
 pub use reflection::reflection_text;
 pub use report::shader_disassembly;
 pub use report::*;
