@@ -3,9 +3,18 @@ use std::path::Path;
 use lampas_core::GraphicsApi;
 use lampas_model::OverdrawCoverage;
 use lampas_query::view::PassesView;
-use lampas_query::{EventKind, OverdrawDiagnostic, OverdrawEventReport, OverdrawReport};
+use lampas_query::{EventKind, OverdrawDiagnostic, OverdrawEventInput, OverdrawReport};
 
 use crate::{Command, Error};
+
+struct PreparedEvent {
+    event: u32,
+    label: String,
+    pass: Option<usize>,
+    pass_label: Option<String>,
+    width: u32,
+    height: u32,
+}
 
 pub(crate) fn dispatch(
     command: &Command,
@@ -61,7 +70,7 @@ pub(crate) fn dispatch(
             selected.len()
         )));
     }
-    let mut reports = Vec::new();
+    let mut prepared = Vec::new();
     let mut diagnostics = Vec::new();
     for event_id in selected {
         let Some(query_event) = query.event(event_id) else {
@@ -99,31 +108,86 @@ pub(crate) fn dispatch(
             });
             continue;
         };
-        match replay_overdraw(
-            api, session, capture, index, event_id, width, height, *validate,
-        ) {
-            Ok(coverage) => {
-                let (pass, pass_label) = pass_for(&passes, event_id);
-                reports.push(OverdrawEventReport {
-                    event: event_id,
-                    label: query_event.label.clone(),
-                    pass,
-                    pass_label,
+        let (pass, pass_label) = pass_for(&passes, event_id);
+        prepared.push(PreparedEvent {
+            event: event_id,
+            label: query_event.label.clone(),
+            pass,
+            pass_label,
+            width,
+            height,
+        });
+    }
+    if let Some(directory) = dir {
+        std::fs::create_dir_all(directory)?;
+    }
+    let keep_coverage = out.is_some();
+    let mut inputs = Vec::new();
+    let mut single_coverage = None;
+    let mut event_files = 0usize;
+    if api == GraphicsApi::Direct3D12 && prepared.len() > 1 {
+        let data = session.direct3d(capture)?;
+        let requests: Vec<lampas_direct3d::windows::OverdrawRequest> = prepared
+            .iter()
+            .map(|entry| lampas_direct3d::windows::OverdrawRequest {
+                event: entry.event,
+                width: entry.width,
+                height: entry.height,
+            })
+            .collect();
+        let outcomes = lampas_direct3d::windows::overdraw_batch(&data, index, &requests, *validate);
+        for (entry, outcome) in prepared.into_iter().zip(outcomes) {
+            match outcome {
+                Ok(coverage) => record_event(
+                    &entry,
                     coverage,
-                });
+                    keep_coverage,
+                    &mut single_coverage,
+                    &mut inputs,
+                    dir.as_deref(),
+                    *force,
+                    &mut event_files,
+                )?,
+                Err(message) => diagnostics.push(OverdrawDiagnostic {
+                    event: Some(entry.event),
+                    code: "replay".to_owned(),
+                    message,
+                }),
             }
-            Err(error) => {
-                diagnostics.push(OverdrawDiagnostic {
-                    event: Some(event_id),
+        }
+    } else {
+        for entry in prepared {
+            match replay_overdraw(
+                api,
+                session,
+                capture,
+                index,
+                entry.event,
+                entry.width,
+                entry.height,
+                *validate,
+            ) {
+                Ok(coverage) => record_event(
+                    &entry,
+                    coverage,
+                    keep_coverage,
+                    &mut single_coverage,
+                    &mut inputs,
+                    dir.as_deref(),
+                    *force,
+                    &mut event_files,
+                )?,
+                Err(error) => diagnostics.push(OverdrawDiagnostic {
+                    event: Some(entry.event),
                     code: "replay".to_owned(),
                     message: error.to_string(),
-                });
+                }),
             }
         }
     }
-    let report = OverdrawReport::new(index, reports, diagnostics);
+    let report = OverdrawReport::new(index, inputs, diagnostics);
     if let Some(out) = out {
-        let Some(event) = report.events.first() else {
+        let Some(coverage) = single_coverage.as_ref() else {
             return Err(Error::Overdraw(
                 "the selected event produced no overdraw coverage; see diagnostics".to_owned(),
             )
@@ -132,9 +196,9 @@ pub(crate) fn dispatch(
         let png = if let Some(path) = screenshot {
             let bytes = std::fs::read(path)?;
             let image = lampas_query::overdraw::decode_screenshot(&bytes)?;
-            lampas_query::overdraw::comparison_png(&event.coverage, &image)?
+            lampas_query::overdraw::comparison_png(coverage, &image)?
         } else {
-            lampas_query::overdraw::heatmap_png(&event.coverage)?
+            lampas_query::overdraw::heatmap_png(coverage)?
         };
         crate::content::write_file(out, &png, *force)?;
         crate::note(format!(
@@ -149,9 +213,38 @@ pub(crate) fn dispatch(
         ));
     }
     if let Some(directory) = dir {
-        write_directory(directory, &report, *force)?;
+        write_pass_heatmaps(directory, &report, *force, event_files)?;
     }
     Ok(Some(report.text()))
+}
+
+fn record_event(
+    entry: &PreparedEvent,
+    coverage: OverdrawCoverage,
+    keep_coverage: bool,
+    single_coverage: &mut Option<OverdrawCoverage>,
+    inputs: &mut Vec<OverdrawEventInput>,
+    directory: Option<&Path>,
+    force: bool,
+    event_files: &mut usize,
+) -> Result<(), Error> {
+    if let Some(directory) = directory {
+        let png = lampas_query::overdraw::heatmap_png(&coverage)?;
+        let path = directory.join(format!("event-{:04}.png", entry.event));
+        crate::content::write_file(&path, &png, force)?;
+        *event_files += 1;
+    }
+    if keep_coverage {
+        *single_coverage = Some(coverage.clone());
+    }
+    inputs.push(OverdrawEventInput {
+        event: entry.event,
+        label: entry.label.clone(),
+        pass: entry.pass,
+        pass_label: entry.pass_label.clone(),
+        coverage,
+    });
+    Ok(())
 }
 
 fn target_size(query: &lampas_query::Frame, draw: &lampas_query::DrawReport) -> Option<(u32, u32)> {
@@ -238,15 +331,13 @@ fn replay_overdraw(
     }
 }
 
-fn write_directory(directory: &Path, report: &OverdrawReport, force: bool) -> Result<(), Error> {
-    std::fs::create_dir_all(directory)?;
-    let mut written = 0usize;
-    for event in &report.events {
-        let png = lampas_query::overdraw::heatmap_png(&event.coverage)?;
-        let path = directory.join(format!("event-{:04}.png", event.event));
-        crate::content::write_file(&path, &png, force)?;
-        written += 1;
-    }
+fn write_pass_heatmaps(
+    directory: &Path,
+    report: &OverdrawReport,
+    force: bool,
+    event_files: usize,
+) -> Result<(), Error> {
+    let mut written = event_files;
     for pass in &report.passes {
         let Some(coverage) = &pass.coverage else {
             continue;

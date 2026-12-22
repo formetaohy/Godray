@@ -45,6 +45,13 @@ pub trait Runtime {
         validate: bool,
     ) -> Result<lampas_model::OverdrawCoverage, Error>;
 
+    fn overdraw_batch(
+        capture: &Capture,
+        frame: u32,
+        requests: &[super::OverdrawRequest],
+        validate: bool,
+    ) -> Vec<Result<lampas_model::OverdrawCoverage, String>>;
+
     fn overdraw_d3d11(
         capture: &D3d11Capture,
         frame: u32,

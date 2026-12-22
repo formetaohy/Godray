@@ -804,6 +804,50 @@ fn assert_probe_overdraw(api: &str, probe: &str, expect_reflection_io: bool) {
         }),
         "{probe} overdraw includes the culled draw:\n{overdraw}"
     );
+    let events = support::run_ok(&registry, &["events", &capture_arg, "--draws"], "events");
+    let draw_ids: Vec<u32> = events
+        .lines()
+        .filter(|line| line.to_ascii_lowercase().contains("draw"))
+        .filter_map(|line| {
+            line.split_whitespace()
+                .find_map(|token| token.parse::<u32>().ok())
+        })
+        .collect();
+    assert!(
+        !draw_ids.is_empty(),
+        "{probe} lists no draw event:\n{events}"
+    );
+    let heatmap_directory = directory.path().join(format!("{probe}-heatmaps"));
+    let heatmap_arg = heatmap_directory.to_string_lossy().into_owned();
+    let heatmap_output = support::run_ok(
+        &registry,
+        &["overdraw", &capture_arg, "--dir", &heatmap_arg],
+        "overdraw directory",
+    );
+    assert_eq!(
+        heatmap_output, overdraw,
+        "{probe} overdraw output changed with --dir"
+    );
+    let heatmap_files: Vec<_> = std::fs::read_dir(&heatmap_directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let has_heatmap = |prefix: &str| {
+        heatmap_files.iter().any(|path| {
+            path.file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| name.starts_with(prefix) && name.ends_with(".png"))
+                && std::fs::read(path).is_ok_and(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
+        })
+    };
+    assert!(
+        has_heatmap("event-"),
+        "{probe} overdraw --dir omitted the event heatmap"
+    );
+    assert!(
+        has_heatmap("pass-"),
+        "{probe} overdraw --dir omitted the pass heatmap"
+    );
     if expect_reflection_io {
         let reflection = support::run_ok(&registry, &["reflection", &capture_arg], "reflection");
         assert!(
@@ -847,17 +891,26 @@ fn assert_probe_overdraw(api: &str, probe: &str, expect_reflection_io: bool) {
         png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() > 8,
         "{probe} stats --out did not write a PNG"
     );
-    let events = support::run_ok(&registry, &["events", &capture_arg, "--draws"], "events");
-    let event = events
-        .lines()
-        .find_map(|line| {
-            if !line.contains("draw") {
-                return None;
-            }
-            line.split_whitespace()
-                .find_map(|token| token.parse::<u32>().ok())
-        })
-        .unwrap_or_else(|| panic!("{probe} lists no draw event:\n{events}"));
+    for id in &draw_ids {
+        let single = support::run_ok(
+            &registry,
+            &["overdraw", &capture_arg, "--event", &id.to_string()],
+            "overdraw single event",
+        );
+        let single_line = single
+            .lines()
+            .find(|line| line.starts_with("overdrawEvent "))
+            .unwrap_or_else(|| panic!("{probe} single overdraw lacks event {id}:\n{single}"));
+        let combined_line = overdraw
+            .lines()
+            .find(|line| line.starts_with(&format!("overdrawEvent event={id} ")))
+            .unwrap_or_else(|| panic!("{probe} combined overdraw lacks event {id}:\n{overdraw}"));
+        assert_eq!(
+            combined_line, single_line,
+            "{probe} batched overdraw diverged for event {id}"
+        );
+    }
+    let event = draw_ids[0];
     let geometry = support::run_ok(
         &registry,
         &["geometry", &capture_arg, &event.to_string()],

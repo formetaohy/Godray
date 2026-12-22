@@ -58,6 +58,15 @@ impl Runtime for Backend {
         crate::windows::replay::shader_overdraw(capture, frame, event, width, height, validate)
     }
 
+    fn overdraw_batch(
+        capture: &Capture,
+        frame: u32,
+        requests: &[super::super::OverdrawRequest],
+        validate: bool,
+    ) -> Vec<Result<lampas_model::OverdrawCoverage, String>> {
+        crate::windows::replay::shader_overdraw_batch(capture, frame, requests, validate)
+    }
+
     fn overdraw_d3d11(
         capture: &D3d11Capture,
         frame: u32,

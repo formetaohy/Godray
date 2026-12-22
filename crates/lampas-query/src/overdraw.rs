@@ -7,8 +7,22 @@ use serde::Serialize;
 
 use crate::adapter::format::quote;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OverdrawEventReport {
+    pub event: u32,
+    pub label: String,
+    pub pass: Option<usize>,
+    pub pass_label: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub total_fragments: u64,
+    pub covered_pixels: u32,
+    pub max_overdraw: u32,
+    pub average_overdraw: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct OverdrawEventInput {
     pub event: u32,
     pub label: String,
     pub pass: Option<usize>,
@@ -44,55 +58,63 @@ pub struct OverdrawReport {
 impl OverdrawReport {
     pub fn new(
         frame: u32,
-        events: Vec<OverdrawEventReport>,
+        events: Vec<OverdrawEventInput>,
         diagnostics: Vec<OverdrawDiagnostic>,
     ) -> Self {
+        let mut reports = Vec::with_capacity(events.len());
         let mut passes: Vec<OverdrawPassReport> = Vec::new();
-        for event in &events {
-            let Some(pass) = event.pass else {
-                continue;
-            };
-            let label = event.pass_label.clone().unwrap_or_default();
-            let existing = passes.iter_mut().find(|entry| entry.pass == pass);
-            match existing {
-                Some(entry) => {
-                    entry.events.push(event.event);
-                    entry.total_fragments += event.coverage.total_fragments();
-                    let merged = entry.coverage.as_ref().and_then(|coverage| {
-                        if coverage.width == event.coverage.width
-                            && coverage.height == event.coverage.height
-                        {
-                            Some(OverdrawCoverage::new(
-                                coverage.width,
-                                coverage.height,
-                                coverage
-                                    .counts
-                                    .iter()
-                                    .zip(event.coverage.counts.iter())
-                                    .map(|(left, right)| left.saturating_add(*right))
-                                    .collect(),
-                            ))
-                        } else {
-                            None
+        for event in events {
+            let coverage = event.coverage;
+            let width = coverage.width;
+            let height = coverage.height;
+            let total_fragments = coverage.total_fragments();
+            let covered_pixels = coverage.covered_pixels();
+            let max_overdraw = coverage.max_overdraw();
+            let average_overdraw = coverage.average_overdraw();
+            if let Some(pass) = event.pass {
+                let label = event.pass_label.clone().unwrap_or_default();
+                match passes.iter_mut().find(|entry| entry.pass == pass) {
+                    Some(entry) => {
+                        entry.events.push(event.event);
+                        entry.total_fragments += total_fragments;
+                        if let Some(merged) = entry.coverage.as_mut() {
+                            if merged.width == width && merged.height == height {
+                                for (total, count) in
+                                    merged.counts.iter_mut().zip(coverage.counts.iter())
+                                {
+                                    *total = total.saturating_add(*count);
+                                }
+                            } else {
+                                entry.coverage = None;
+                            }
                         }
-                    });
-                    if entry.coverage.is_some() {
-                        entry.coverage = merged;
                     }
+                    None => passes.push(OverdrawPassReport {
+                        pass,
+                        label,
+                        events: vec![event.event],
+                        coverage: Some(coverage),
+                        total_fragments,
+                    }),
                 }
-                None => passes.push(OverdrawPassReport {
-                    pass,
-                    label,
-                    events: vec![event.event],
-                    coverage: Some(event.coverage.clone()),
-                    total_fragments: event.coverage.total_fragments(),
-                }),
             }
+            reports.push(OverdrawEventReport {
+                event: event.event,
+                label: event.label,
+                pass: event.pass,
+                pass_label: event.pass_label,
+                width,
+                height,
+                total_fragments,
+                covered_pixels,
+                max_overdraw,
+                average_overdraw,
+            });
         }
         passes.sort_by_key(|entry| entry.pass);
         Self {
             frame,
-            events,
+            events: reports,
             passes,
             diagnostics,
         }
@@ -159,12 +181,12 @@ impl OverdrawReport {
                 event.event,
                 pass,
                 quote(&event.label),
-                event.coverage.width,
-                event.coverage.height,
-                event.coverage.total_fragments(),
-                event.coverage.covered_pixels(),
-                event.coverage.max_overdraw(),
-                crate::adapter::format::decimal(event.coverage.average_overdraw(), 3)
+                event.width,
+                event.height,
+                event.total_fragments,
+                event.covered_pixels,
+                event.max_overdraw,
+                crate::adapter::format::decimal(event.average_overdraw, 3)
             );
         }
         for diagnostic in &self.diagnostics {
@@ -206,12 +228,12 @@ impl From<&OverdrawEventReport> for OverdrawEventView {
             label: event.label.clone(),
             pass: event.pass,
             pass_label: event.pass_label.clone(),
-            width: event.coverage.width,
-            height: event.coverage.height,
-            fragments: event.coverage.total_fragments(),
-            covered_pixels: event.coverage.covered_pixels(),
-            max_overdraw: event.coverage.max_overdraw(),
-            average_overdraw: event.coverage.average_overdraw(),
+            width: event.width,
+            height: event.height,
+            fragments: event.total_fragments,
+            covered_pixels: event.covered_pixels,
+            max_overdraw: event.max_overdraw,
+            average_overdraw: event.average_overdraw,
         }
     }
 }
@@ -336,14 +358,14 @@ mod tests {
 
     #[test]
     fn report_merges_events_per_pass_and_exports_comparison() {
-        let first = OverdrawEventReport {
+        let first = OverdrawEventInput {
             event: 10,
             label: "first".to_owned(),
             pass: Some(0),
             pass_label: Some("scene".to_owned()),
             coverage: OverdrawCoverage::new(2, 2, vec![1, 2, 0, 0]),
         };
-        let second = OverdrawEventReport {
+        let second = OverdrawEventInput {
             event: 11,
             label: "second".to_owned(),
             pass: Some(0),
@@ -359,6 +381,12 @@ mod tests {
                 message: "missing extent".to_owned(),
             }],
         );
+        assert_eq!(report.events.len(), 2);
+        assert_eq!(report.events[0].total_fragments, 3);
+        assert_eq!(report.events[0].covered_pixels, 2);
+        assert_eq!(report.events[0].max_overdraw, 2);
+        assert_eq!(report.events[1].total_fragments, 4);
+        assert_eq!(report.events[1].average_overdraw, 2.0);
         assert_eq!(report.passes.len(), 1);
         assert_eq!(report.passes[0].events, vec![10, 11]);
         assert_eq!(report.passes[0].total_fragments, 7);

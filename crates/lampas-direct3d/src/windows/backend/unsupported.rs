@@ -66,6 +66,18 @@ impl Runtime for Backend {
         ))
     }
 
+    fn overdraw_batch(
+        _capture: &Capture,
+        _frame: u32,
+        requests: &[super::super::OverdrawRequest],
+        _validate: bool,
+    ) -> Vec<Result<lampas_model::OverdrawCoverage, String>> {
+        requests
+            .iter()
+            .map(|_| Err("Direct3D 12 overdraw is only available on Windows".to_owned()))
+            .collect()
+    }
+
     fn overdraw_d3d11(
         _capture: &D3d11Capture,
         _frame: u32,

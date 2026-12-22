@@ -52,7 +52,8 @@ pub use history::{
 };
 pub use memory::{MemoryAllocation, MemoryPlacement, MemoryReport, MemoryResource, MemoryTotals};
 pub use overdraw::{
-    OverdrawDiagnostic, OverdrawEventReport, OverdrawPassReport, OverdrawReport, OverdrawView,
+    OverdrawDiagnostic, OverdrawEventInput, OverdrawEventReport, OverdrawPassReport,
+    OverdrawReport, OverdrawView,
 };
 pub use pass_graph::{
     PassGraph, PassGraphEdge, PassGraphNode, UnusedTarget, UnusedTargets, pass_graph,
