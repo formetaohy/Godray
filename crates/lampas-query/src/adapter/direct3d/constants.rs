@@ -348,11 +348,13 @@ fn emit_heap_cbuffer_bindings(
                 .into_iter()
                 .collect(),
             (Some(heap), None) => {
-                let raw = heap.raw();
+                let range = md::DescriptorRef { heap, index: 0 }..=md::DescriptorRef {
+                    heap,
+                    index: u32::MAX,
+                };
                 let mut entries: Vec<(u32, md::Descriptor)> = state
                     .descriptors
-                    .iter()
-                    .filter(|(reference, _)| reference.heap.raw() == raw)
+                    .range(range)
                     .map(|(reference, descriptor)| (reference.index, descriptor.clone()))
                     .collect();
                 entries.sort_by_key(|(index, _)| *index);

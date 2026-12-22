@@ -1,5 +1,6 @@
 pub mod acceleration;
 pub mod access;
+pub mod cache;
 pub mod capability;
 pub mod constants;
 pub mod database;
@@ -24,6 +25,7 @@ pub mod view;
 
 pub use crate::adapter::direct3d::fault::debug_message_line;
 pub use acceleration::{acceleration_json, acceleration_text, overlap_text};
+pub use cache::Cache;
 pub use capability::capability_risks;
 pub use constants::{constants_report, constants_report_with_dynamic, constants_text};
 pub use database::{databases_text, databases_view};
@@ -37,7 +39,7 @@ pub use memory::memory_report;
 pub use model::{
     command_description, command_resources, descriptor_resource, descriptor_resource_id,
 };
-pub use pipeline::pipeline_issues;
+pub use pipeline::{pipeline_issues, pipeline_issues_cached};
 pub use reflection::reflection_text;
 pub use report::shader_disassembly;
 pub use report::*;

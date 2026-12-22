@@ -475,8 +475,8 @@ fn state_source(source: lampas_frame::StateSource) -> &'static str {
 pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> {
     let position = frame
         .events
-        .iter()
-        .position(|event| event.id.raw() == event_id)?;
+        .binary_search_by_key(&event_id, |event| event.id.raw())
+        .ok()?;
     let event = &frame.events[position];
     let mut out = String::new();
     let kind = event.kind.name();
@@ -2475,15 +2475,22 @@ fn apply_dynamic_graphics_state(
 }
 
 pub fn draw_report(capture: &Capture, frame: &Frame, event_id: u32) -> Option<crate::DrawReport> {
+    let mut cache = super::cache::Cache::new();
+    draw_report_cached(capture, frame, event_id, &mut cache)
+}
+
+pub fn draw_report_cached(
+    capture: &Capture,
+    frame: &Frame,
+    event_id: u32,
+    cache: &mut super::cache::Cache,
+) -> Option<crate::DrawReport> {
     use crate::{
         AttachmentReport, BindingReport, BlendStateReport, BlendTargetReport,
         DepthStencilStateReport, IndexStream, RasterizerStateReport, ScissorStateReport,
         StencilFaceReport, VertexStream, ViewportStateReport,
     };
-    let event = frame
-        .events
-        .iter()
-        .find(|candidate| candidate.id.raw() == event_id)?;
+    let event = frame.event(event_id)?;
     let mut report = crate::DrawReport::new(frame.frame, event_id, event.label.clone());
     report.pipeline = event.pipeline;
     if let Some(pipeline_id) = event.pipeline
@@ -2697,10 +2704,11 @@ pub fn draw_report(capture: &Capture, frame: &Frame, event_id: u32) -> Option<cr
             back: face(&pipeline.stencil_back),
         });
     }
-    let event_accesses = super::constants::event_accesses(capture, event);
-    report.bindings = event
-        .descriptors(capture)
-        .into_iter()
+    let event_accesses = super::constants::event_accesses(capture, event, cache);
+    let descriptors = cache.descriptors(capture, frame, event_id)?;
+    report.bindings = descriptors
+        .iter()
+        .cloned()
         .map(|binding| BindingReport {
             stage: "",
             kind: descriptor_kind_name(binding.kind),

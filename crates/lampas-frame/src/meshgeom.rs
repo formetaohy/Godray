@@ -220,11 +220,7 @@ pub enum MeshShape {
 
 impl MeshShape {
     pub fn of(capture: &Capture, frame: &Frame, event: u32) -> Result<Self, Error> {
-        let entry = frame
-            .events
-            .iter()
-            .find(|candidate| candidate.id.raw() == event)
-            .ok_or(Error::MissingEvent(event))?;
+        let entry = frame.event(event).ok_or(Error::MissingEvent(event))?;
         if entry.kind != EventKind::Draw {
             return Err(Error::NotDraw {
                 event,

@@ -1,7 +1,8 @@
-use lampas_model::vulkan::Object;
 use lampas_shader::reflect::ShaderStage;
 
 use crate::view::GeometryStageView;
+
+use super::cache::Cache;
 
 fn rank(stage: ShaderStage) -> Option<u8> {
     Some(match stage {
@@ -21,12 +22,9 @@ fn collect_stages(
     frame: &lampas_frame::Frame,
     event: u32,
     fragment: bool,
+    cache: &mut Cache,
 ) -> Vec<GeometryStageView> {
-    let Some(entry) = frame
-        .events
-        .iter()
-        .find(|candidate| candidate.id.raw() == event)
-    else {
+    let Some(entry) = frame.event(event) else {
         return Vec::new();
     };
     let mut stages: Vec<(u8, GeometryStageView)> = Vec::new();
@@ -40,37 +38,24 @@ fn collect_stages(
         if stages.iter().any(|(existing, _)| *existing == rank) {
             continue;
         }
-        let words = match capture
-            .objects
-            .get(active.module)
-            .map(|entry| &entry.object)
-        {
-            Some(Object::Shader(shader)) => shader.code.clone(),
-            Some(Object::ShaderObject(object)) => {
-                super::reflection::words_of_object(object).unwrap_or_default()
-            }
-            _ => continue,
-        };
-        if words.is_empty() {
+        let Some(view) =
+            cache.stage_view(capture, active.module, active.stage, &active.entry_point)
+        else {
             continue;
-        }
-        let io = lampas_shader::stageio::spirv(
-            &words,
-            active.stage,
-            (!active.entry_point.is_empty()).then_some(active.entry_point.as_str()),
-        )
-        .unwrap_or_default();
-        stages.push((
-            rank,
-            GeometryStageView::of(
-                active.stage,
-                (!active.entry_point.is_empty()).then_some(active.entry_point),
-                io,
-            ),
-        ));
+        };
+        stages.push((rank, (*view).clone()));
     }
     stages.sort_by_key(|(rank, _)| *rank);
     stages.into_iter().map(|(_, view)| view).collect()
+}
+
+pub(super) fn event_stages_cached(
+    cache: &mut Cache,
+    capture: &lampas_frame::Capture,
+    frame: &lampas_frame::Frame,
+    event: u32,
+) -> Vec<GeometryStageView> {
+    collect_stages(capture, frame, event, false, cache)
 }
 
 pub(super) fn event_stages(
@@ -78,7 +63,17 @@ pub(super) fn event_stages(
     frame: &lampas_frame::Frame,
     event: u32,
 ) -> Vec<GeometryStageView> {
-    collect_stages(capture, frame, event, false)
+    let mut cache = Cache::new();
+    event_stages_cached(&mut cache, capture, frame, event)
+}
+
+pub fn interface_stages_cached(
+    cache: &mut Cache,
+    capture: &lampas_frame::Capture,
+    frame: &lampas_frame::Frame,
+    event: u32,
+) -> Vec<GeometryStageView> {
+    collect_stages(capture, frame, event, true, cache)
 }
 
 pub fn interface_stages(
@@ -86,5 +81,25 @@ pub fn interface_stages(
     frame: &lampas_frame::Frame,
     event: u32,
 ) -> Vec<GeometryStageView> {
-    collect_stages(capture, frame, event, true)
+    let mut cache = Cache::new();
+    interface_stages_cached(&mut cache, capture, frame, event)
+}
+
+pub fn interface_findings_cached(
+    cache: &mut Cache,
+    capture: &lampas_frame::Capture,
+    frame: &lampas_frame::Frame,
+) -> Vec<crate::shader_interface::InterfaceFinding> {
+    let findings = frame
+        .events
+        .iter()
+        .filter(|event| event.kind == lampas_frame::EventKind::Draw)
+        .flat_map(|event| {
+            crate::shader_interface::interface_findings(
+                event.id.raw(),
+                &collect_stages(capture, frame, event.id.raw(), true, cache),
+            )
+        })
+        .collect();
+    crate::shader_interface::dedupe_interface_findings(findings)
 }

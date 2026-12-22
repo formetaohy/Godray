@@ -4,15 +4,19 @@ use lampas_direct3d::file::Capture;
 use lampas_image::PixelFormat;
 use lampas_model::direct3d as md;
 
+use super::cache::Cache;
 use super::state::D3d12State;
-use super::stateobject::resolve_generic_program;
 use crate::EventKind;
 use crate::pipeline::{
     PipelineIssue, VertexAttribute, VertexBuffer, dedupe_pipeline_issues, draw_state_issues,
     unbound_binding_issues, vertex_input_issues,
 };
 
-fn vertex_layout(capture: &Capture, state: &D3d12State) -> Option<Vec<md::InputElement>> {
+fn vertex_layout(
+    capture: &Capture,
+    state: &D3d12State,
+    cache: &mut Cache,
+) -> Option<Vec<md::InputElement>> {
     if let Some(pipeline) = state.pipeline {
         return capture
             .pipelines
@@ -20,32 +24,29 @@ fn vertex_layout(capture: &Capture, state: &D3d12State) -> Option<Vec<md::InputE
             .and_then(md::PipelineDesc::graphics)
             .map(|graphics| graphics.input_layout.to_vec());
     }
-    resolve_generic_program(capture, state)
+    super::stateobject::resolve_generic_program_cached(capture, state, cache)
         .ok()
         .flatten()
-        .map(|program| program.input_layout)
+        .map(|program| program.input_layout.clone())
 }
 
 fn vertex_issues(
     capture: &Capture,
     frame: u32,
     event: u32,
-    command: Option<&md::Command>,
+    command: &md::Command,
+    state: &D3d12State,
+    cache: &mut Cache,
 ) -> Vec<PipelineIssue> {
-    let Some(stage) = super::interface_stages(capture, frame, event)
-        .into_iter()
-        .find(|stage| stage.stage == "vertex")
-    else {
+    let views = super::report::stage_views_for_state(capture, state, cache);
+    let Some(stage) = views.iter().find(|stage| stage.stage == "vertex") else {
         return Vec::new();
     };
     let inputs = crate::pipeline::semantic_shader_inputs(&stage.inputs);
     if inputs.is_empty() {
         return Vec::new();
     }
-    let Ok(state) = D3d12State::state_at(capture, frame, event) else {
-        return Vec::new();
-    };
-    let Some(layout) = vertex_layout(capture, &state) else {
+    let Some(layout) = vertex_layout(capture, state, cache) else {
         return Vec::new();
     };
     let mut next_offset: BTreeMap<u32, u32> = BTreeMap::new();
@@ -78,8 +79,8 @@ fn vertex_issues(
         .map(|(slot, view)| (*slot, u64::from(view.stride)))
         .collect();
     let binding_sets = match command {
-        Some(command @ md::Command::ExecuteIndirect { .. }) => {
-            super::report::d3d12_indirect_draw_buffers(capture, frame, command, &state)
+        md::Command::ExecuteIndirect { .. } => {
+            super::report::d3d12_indirect_draw_buffers(capture, frame, command, state)
                 .filter(|draws| !draws.is_empty())
                 .unwrap_or_else(|| vec![base])
         }
@@ -97,41 +98,50 @@ fn vertex_issues(
 }
 
 pub fn pipeline_issues(capture: &Capture, frame: u32) -> Vec<PipelineIssue> {
-    let commands: Vec<&md::Command> = capture
-        .frames
-        .get(&frame)
-        .map(|entry| entry.commands().collect())
-        .unwrap_or_default();
+    let mut cache = Cache::new(capture);
+    pipeline_issues_cached(capture, frame, &mut cache)
+}
+
+pub fn pipeline_issues_cached(
+    capture: &Capture,
+    frame: u32,
+    cache: &mut Cache,
+) -> Vec<PipelineIssue> {
+    let Some(entry) = capture.frames.get(&frame) else {
+        return Vec::new();
+    };
+    let mut state = D3d12State::new(capture, frame);
     let mut issues = Vec::new();
-    for (index, event) in super::query_frame(capture, frame).events.iter().enumerate() {
-        let command = commands.get(index).copied();
-        let indirect_draw = command.is_some_and(|command| {
-            matches!(
-                command,
-                md::Command::ExecuteIndirect {
-                    command_signature,
-                    ..
-                } if super::report::signature_issues_graphics_draw(capture, *command_signature)
-            )
-        });
-        let rasterized =
-            matches!(event.kind, EventKind::Draw | EventKind::DispatchMesh) || indirect_draw;
+    for (index, command) in entry.commands().enumerate() {
+        let event_id = index as u32 + 1;
+        let kind = super::report::event_kind(command);
+        let indirect_draw = matches!(
+            command,
+            md::Command::ExecuteIndirect {
+                command_signature,
+                ..
+            } if super::report::signature_issues_graphics_draw(capture, *command_signature)
+        );
+        let rasterized = matches!(kind, EventKind::Draw | EventKind::DispatchMesh) || indirect_draw;
         let bound = rasterized
             || matches!(
-                event.kind,
+                kind,
                 EventKind::Dispatch | EventKind::DispatchGraph | EventKind::ExecuteIndirect
             );
-        if !bound {
-            continue;
+        if bound
+            && let Ok(report) = super::report::draw_report_with_state(
+                capture, frame, event_id, command, &state, cache,
+            )
+        {
+            if rasterized {
+                issues.extend(draw_state_issues(event_id, &report));
+                issues.extend(vertex_issues(
+                    capture, frame, event_id, command, &state, cache,
+                ));
+            }
+            issues.extend(unbound_binding_issues(event_id, &report));
         }
-        let Ok(report) = super::draw_report(capture, frame, event.id) else {
-            continue;
-        };
-        if rasterized {
-            issues.extend(draw_state_issues(event.id, &report));
-            issues.extend(vertex_issues(capture, frame, event.id, command));
-        }
-        issues.extend(unbound_binding_issues(event.id, &report));
+        state.apply(command);
     }
     dedupe_pipeline_issues(issues)
 }

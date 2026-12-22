@@ -1,7 +1,8 @@
 use lampas_metal::file::Capture;
 use lampas_model::metal as md;
 
-use crate::EventKind;
+use super::cache::Cache;
+use super::report::MetalState;
 use crate::pipeline::{
     PipelineIssue, ShaderInput, VertexAttribute, VertexBuffer, dedupe_pipeline_issues,
     draw_state_issues, vertex_input_issues,
@@ -24,11 +25,12 @@ fn shader_inputs(inputs: &[GeometryStageColumnView]) -> Vec<ShaderInput> {
 
 fn vertex_issues(
     capture: &Capture,
-    frame: u32,
+    state: &MetalState,
     event: u32,
     report: &crate::DrawReport,
+    cache: &mut Cache,
 ) -> Vec<PipelineIssue> {
-    let Some(stage) = super::interface_stages(capture, frame, event)
+    let Some(stage) = super::report::interface_stages_cached(capture, state, cache)
         .into_iter()
         .find(|stage| stage.stage == "vertex")
     else {
@@ -69,16 +71,33 @@ fn vertex_issues(
 }
 
 pub fn pipeline_issues(capture: &Capture, frame: u32) -> Vec<PipelineIssue> {
+    let mut cache = Cache::new(capture);
+    pipeline_issues_cached(capture, frame, &mut cache)
+}
+
+pub fn pipeline_issues_cached(
+    capture: &Capture,
+    frame: u32,
+    cache: &mut Cache,
+) -> Vec<PipelineIssue> {
+    let Some(entry) = capture.frames.get(&frame) else {
+        return Vec::new();
+    };
+    let mut state = MetalState::new();
     let mut issues = Vec::new();
-    for event in &super::query_frame(capture, frame).events {
-        if event.kind != EventKind::Draw {
+    for (index, command) in entry.commands.iter().enumerate() {
+        state.apply(capture, command);
+        if super::report::event_kind(command) != crate::EventKind::Draw {
             continue;
         }
-        let Ok(report) = super::draw_report(capture, frame, event.id) else {
+        let event_id = index as u32 + 1;
+        let Ok(report) =
+            super::report::draw_report_with_state(capture, frame, event_id, command, &state)
+        else {
             continue;
         };
-        issues.extend(draw_state_issues(event.id, &report));
-        issues.extend(vertex_issues(capture, frame, event.id, &report));
+        issues.extend(draw_state_issues(event_id, &report));
+        issues.extend(vertex_issues(capture, &state, event_id, &report, cache));
     }
     dedupe_pipeline_issues(issues)
 }

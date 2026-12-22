@@ -18,7 +18,6 @@ use lampas_shader::dxbc::reflect::Reflection;
 use lampas_shader::reflect::ShaderStage as QueryShaderStage;
 
 use crate::adapter::Error;
-use crate::adapter::debug::DebugSearch;
 use crate::adapter::direct3d11::command_description;
 use crate::adapter::direct3d11::sampling::resource_format;
 use crate::adapter::geometry_contents::{BufferWriteSpans, EventBuffers};
@@ -133,6 +132,16 @@ pub fn query_frame_with_access(
     frame: u32,
     traces: &BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>,
 ) -> QueryFrame {
+    let mut cache = super::cache::Cache::new(capture);
+    query_frame_cached(capture, frame, traces, &mut cache)
+}
+
+pub fn query_frame_cached(
+    capture: &Capture,
+    frame: u32,
+    traces: &BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>,
+    cache: &mut super::cache::Cache,
+) -> QueryFrame {
     let mut result = QueryFrame {
         frame,
         events: Vec::new(),
@@ -156,7 +165,6 @@ pub fn query_frame_with_access(
         return result;
     };
     let mut state = D3d11DrawState::default();
-    let mut access_cache = BTreeMap::new();
     for (index, command) in entry.commands.iter().enumerate() {
         let event_id = index as u32 + 1;
         let mut dynamic = Vec::new();
@@ -165,7 +173,7 @@ pub fn query_frame_with_access(
             command,
             &mut state,
             0,
-            &mut access_cache,
+            cache,
             traces.get(&event_id),
             &mut dynamic,
         );
@@ -244,7 +252,7 @@ fn direct_draw_parameters(command: &md::Command) -> Option<DrawParameters> {
     }
 }
 
-fn event_kind(command: &md::Command) -> EventKind {
+pub(crate) fn event_kind(command: &md::Command) -> EventKind {
     match command {
         md::Command::Draw { .. }
         | md::Command::DrawIndexed { .. }
@@ -366,29 +374,11 @@ fn push_buffers(out: &mut Vec<ResourceAccess>, buffers: &[Option<ObjectId>], acc
     }
 }
 
-type ShaderAccessCache = BTreeMap<ObjectId, Option<lampas_shader::access::AccessSet>>;
-
-fn shader_access(
-    capture: &Capture,
-    shader: ObjectId,
-    cache: &mut ShaderAccessCache,
-) -> Option<lampas_shader::access::AccessSet> {
-    cache
-        .entry(shader)
-        .or_insert_with(|| {
-            capture
-                .shaders
-                .get(&shader)
-                .and_then(|shader| super::super::shader_access::direct3d(&shader.bytecode))
-        })
-        .clone()
-}
-
 fn push_shader_access(
     capture: &Capture,
     state: &D3d11DrawState,
     stages: &[md::ShaderStage],
-    cache: &mut ShaderAccessCache,
+    cache: &mut super::cache::Cache,
     skip: &[lampas_shader::reflect::ShaderStage],
     out: &mut Vec<ResourceAccess>,
 ) {
@@ -400,8 +390,7 @@ fn push_shader_access(
         let Some(shader) = state.shaders[index] else {
             continue;
         };
-        let Some(access) = shader_access(capture, shader, cache).filter(|access| access.complete)
-        else {
+        let Some(access) = cache.access(shader).filter(|access| access.complete) else {
             for buffer in state.constant_buffers[index].values() {
                 push_access(out, buffer.buffer, Access::Read);
             }
@@ -484,7 +473,7 @@ fn command_accesses(
     command: &md::Command,
     state: &mut D3d11DrawState,
     depth: u32,
-    cache: &mut ShaderAccessCache,
+    cache: &mut super::cache::Cache,
     dynamic: Option<&lampas_shader::access_trace::DynamicAccess>,
     dynamic_out: &mut Vec<crate::ResourceDynamicAccess>,
 ) -> Vec<ResourceAccess> {
@@ -1203,7 +1192,7 @@ fn apply_uav_state(
     }
 }
 
-fn apply_state_command(
+pub(super) fn apply_state_command(
     capture: &Capture,
     state: &mut D3d11DrawState,
     command: &md::Command,
@@ -1836,6 +1825,18 @@ fn d3d11_add_reflection_bindings(
 
 pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::DrawReport, Error> {
     let (state, command) = d3d11_state(capture, frame, event)?;
+    let mut cache = super::cache::Cache::new(capture);
+    draw_report_with_state(capture, frame, event, command, &state, &mut cache)
+}
+
+pub(crate) fn draw_report_with_state(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    command: &md::Command,
+    state: &D3d11DrawState,
+    cache: &mut super::cache::Cache,
+) -> Result<crate::DrawReport, Error> {
     let mut report = crate::DrawReport::new(
         frame,
         event,
@@ -1911,11 +1912,11 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
     report.scissors = state.scissors.len();
     report.stencil_ref = state.stencil_ref;
     report.blend_factor = state.blend_factor;
-    let rasterizer = d3d11_rasterizer_desc(capture, &state);
+    let rasterizer = d3d11_rasterizer_desc(capture, state);
     report.rasterizer = Some(d3d11_rasterizer_report(&rasterizer));
-    let blend = d3d11_blend_desc(capture, &state);
+    let blend = d3d11_blend_desc(capture, state);
     report.blend = Some(d3d11_blend_report(&blend, state.sample_mask));
-    let depth_stencil = d3d11_depth_stencil_desc(capture, &state);
+    let depth_stencil = d3d11_depth_stencil_desc(capture, state);
     report.depth_stencil = Some(d3d11_depth_stencil_report(&depth_stencil));
     report.viewport_rects = state
         .viewports
@@ -1944,7 +1945,6 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
     {
         crate::adapter::direct3d::vertex_input_lines(&layout.elements, &mut report.extra);
     }
-    let search = DebugSearch::new(&capture.path, &capture.debug_files, &[]);
     let stages: &[md::ShaderStage] = if compute {
         &[md::ShaderStage::Compute]
     } else {
@@ -1956,24 +1956,17 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
             md::ShaderStage::Pixel,
         ]
     };
-    let mut access_cache = BTreeMap::new();
     for stage in stages {
         let Some(shader_id) = state.shaders[stage_index(*stage)] else {
             continue;
         };
-        let Some(shader) = capture.shaders.get(&shader_id) else {
-            continue;
-        };
-        let Ok(Some(reflection)) =
-            search.reflect(&shader.bytecode, super::access::shader_stage(*stage))
+        let Ok(Some(reflection)) = cache.reflection(shader_id, super::access::shader_stage(*stage))
         else {
             continue;
         };
         let start = report.bindings.len();
-        d3d11_add_reflection_bindings(capture, &state, *stage, &reflection, &mut report);
-        if let Some(access) =
-            shader_access(capture, shader_id, &mut access_cache).filter(|access| access.complete)
-        {
+        d3d11_add_reflection_bindings(capture, state, *stage, &reflection, &mut report);
+        if let Some(access) = cache.access(shader_id).filter(|access| access.complete) {
             annotate_bindings_access(&mut report.bindings[start..], &access);
         }
     }
@@ -2048,7 +2041,7 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
         command,
         &mut access_state,
         0,
-        &mut BTreeMap::new(),
+        cache,
         None,
         &mut dynamic,
     );
@@ -2065,14 +2058,10 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
     Ok(crate::adapter::query_report::draw_text(&report))
 }
 
-pub fn interface_stages(
-    capture: &Capture,
-    frame: u32,
-    event: u32,
+fn interface_stages_for_state(
+    state: &D3d11DrawState,
+    cache: &mut super::cache::Cache,
 ) -> Vec<crate::view::GeometryStageView> {
-    let Ok((state, _)) = d3d11_state(capture, frame, event) else {
-        return Vec::new();
-    };
     let stages = [
         (md::ShaderStage::Vertex, QueryShaderStage::Vertex),
         (md::ShaderStage::Hull, QueryShaderStage::TessellationControl),
@@ -2088,14 +2077,31 @@ pub fn interface_stages(
         let Some(shader_id) = state.shaders[stage_index(stage)] else {
             continue;
         };
-        let Some(shader) = capture.shaders.get(&shader_id) else {
+        let Some(view) = cache.stage_view(shader_id, shader_stage) else {
             continue;
         };
-        let io =
-            lampas_shader::stageio::shader_io(&shader.bytecode, shader_stage).unwrap_or_default();
-        views.push(crate::view::GeometryStageView::of(shader_stage, None, io));
+        views.push((*view).clone());
     }
     views
+}
+
+pub(crate) fn interface_stages_cached(
+    state: &D3d11DrawState,
+    cache: &mut super::cache::Cache,
+) -> Vec<crate::view::GeometryStageView> {
+    interface_stages_for_state(state, cache)
+}
+
+pub fn interface_stages(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+) -> Vec<crate::view::GeometryStageView> {
+    let Ok((state, _)) = d3d11_state(capture, frame, event) else {
+        return Vec::new();
+    };
+    let mut cache = super::cache::Cache::new(capture);
+    interface_stages_for_state(&state, &mut cache)
 }
 
 fn geometry_stages(
@@ -2106,6 +2112,7 @@ fn geometry_stages(
     let Ok((state, _)) = d3d11_state(capture, frame, event) else {
         return Vec::new();
     };
+    let mut cache = super::cache::Cache::new(capture);
     let stages = [
         (md::ShaderStage::Vertex, QueryShaderStage::Vertex),
         (md::ShaderStage::Hull, QueryShaderStage::TessellationControl),
@@ -2120,14 +2127,43 @@ fn geometry_stages(
         let Some(shader_id) = state.shaders[stage_index(stage)] else {
             continue;
         };
-        let Some(shader) = capture.shaders.get(&shader_id) else {
+        let Some(view) = cache.stage_view(shader_id, shader_stage) else {
             continue;
         };
-        let io =
-            lampas_shader::stageio::shader_io(&shader.bytecode, shader_stage).unwrap_or_default();
-        views.push(crate::view::GeometryStageView::of(shader_stage, None, io));
+        views.push((*view).clone());
     }
     views
+}
+
+pub fn interface_findings(
+    capture: &Capture,
+    frame: u32,
+) -> Vec<crate::shader_interface::InterfaceFinding> {
+    let mut cache = super::cache::Cache::new(capture);
+    interface_findings_cached(capture, frame, &mut cache)
+}
+
+pub fn interface_findings_cached(
+    capture: &Capture,
+    frame: u32,
+    cache: &mut super::cache::Cache,
+) -> Vec<crate::shader_interface::InterfaceFinding> {
+    let Some(entry) = capture.frames.get(&frame) else {
+        return Vec::new();
+    };
+    let mut state = D3d11DrawState::default();
+    let mut findings = Vec::new();
+    for (index, command) in entry.commands.iter().enumerate() {
+        let event_id = index as u32 + 1;
+        if event_kind(command) == crate::EventKind::Draw {
+            findings.extend(crate::shader_interface::interface_findings(
+                event_id,
+                &interface_stages_for_state(&state, cache),
+            ));
+        }
+        apply_state_command(capture, &mut state, command, 0);
+    }
+    crate::shader_interface::dedupe_interface_findings(findings)
 }
 
 fn geometry_output(
@@ -2172,7 +2208,8 @@ fn geometry_output(
             event,
         })?;
     let mut buffers = EventBuffers::new(capture, frame, event, position, &writes);
-    let input = geometry_input(capture, frame, event, &mut buffers)?;
+    let (state, command) = d3d11_state(capture, frame, event)?;
+    let input = geometry_input(capture, frame, event, command, &state, &mut buffers)?;
     buffers.ensure(&input.ranges())?;
     let selection = crate::geometry::Selection {
         instance,
@@ -2269,45 +2306,60 @@ pub fn geometry_text(
 }
 
 pub fn geometry_issues(capture: &Capture, frame: u32) -> Result<Vec<GeometryIssue>, Error> {
-    let query = query_frame(capture, frame);
-    let writes = BufferWriteSpans::from_query(&query);
+    let mut cache = super::cache::Cache::new(capture);
+    let query = query_frame_cached(capture, frame, &BTreeMap::new(), &mut cache);
+    geometry_issues_with_query(capture, frame, &query)
+}
+
+pub fn geometry_issues_with_query(
+    capture: &Capture,
+    frame: u32,
+    query: &QueryFrame,
+) -> Result<Vec<GeometryIssue>, Error> {
+    let writes = BufferWriteSpans::from_query(query);
+    let Some(entry) = capture.frames.get(&frame) else {
+        return Ok(Vec::new());
+    };
+    let mut state = D3d11DrawState::default();
     let mut issues = Vec::new();
-    for (position, event) in query.events.iter().enumerate() {
-        if !matches!(
+    for (position, command) in entry.commands.iter().enumerate() {
+        let Some(event) = query.events.get(position) else {
+            break;
+        };
+        if matches!(
             event.kind,
             crate::EventKind::Draw | crate::EventKind::ExecuteIndirect
         ) {
-            continue;
+            let mut buffers = EventBuffers::new(capture, frame, event.id, position, &writes);
+            let input = geometry_input(capture, frame, event.id, command, &state, &mut buffers);
+            if let Ok(input) = input
+                && buffers.ensure(&input.ranges()).is_ok()
+            {
+                if let Some(issue) = empty_draw(event.id, &event.label, &input.draws) {
+                    issues.push(issue);
+                }
+                for sub in 0..input.draws.len() as u32 {
+                    let Ok(geometry) = input.decode_with(
+                        |id| buffers.data(id).ok(),
+                        crate::geometry::Selection {
+                            instance: 0,
+                            sub,
+                            first: 0,
+                            count: None,
+                        },
+                    ) else {
+                        continue;
+                    };
+                    let label = if input.draws.len() > 1 {
+                        format!("{} sub {sub}", event.label)
+                    } else {
+                        event.label.clone()
+                    };
+                    issues.extend(analysis_issues(event.id, &label, &geometry.analysis));
+                }
+            }
         }
-        let mut buffers = EventBuffers::new(capture, frame, event.id, position, &writes);
-        let Ok(input) = geometry_input(capture, frame, event.id, &mut buffers) else {
-            continue;
-        };
-        if buffers.ensure(&input.ranges()).is_err() {
-            continue;
-        }
-        if let Some(issue) = empty_draw(event.id, &event.label, &input.draws) {
-            issues.push(issue);
-        }
-        for sub in 0..input.draws.len() as u32 {
-            let Ok(geometry) = input.decode_with(
-                |id| buffers.data(id).ok(),
-                crate::geometry::Selection {
-                    instance: 0,
-                    sub,
-                    first: 0,
-                    count: None,
-                },
-            ) else {
-                continue;
-            };
-            let label = if input.draws.len() > 1 {
-                format!("{} sub {sub}", event.label)
-            } else {
-                event.label.clone()
-            };
-            issues.extend(analysis_issues(event.id, &label, &geometry.analysis));
-        }
+        apply_state_command(capture, &mut state, command, 0);
     }
     Ok(issues)
 }
@@ -2592,17 +2644,18 @@ fn geometry_input(
     capture: &Capture,
     frame: u32,
     event: u32,
+    command: &md::Command,
+    state: &D3d11DrawState,
     buffers: &mut EventBuffers<'_>,
 ) -> Result<crate::geometry::Input, Error> {
-    let (state, command) = d3d11_state(capture, frame, event)?;
-    let frame_commands: Vec<md::Command> = capture
-        .frames
-        .get(&frame)
-        .map(|entry| entry.commands[..event as usize - 1].to_vec())
-        .unwrap_or_default();
     let mut draws = Vec::new();
     match command {
         md::Command::ExecuteCommandList { list, .. } => {
+            let frame_commands: Vec<md::Command> = capture
+                .frames
+                .get(&frame)
+                .map(|entry| entry.commands[..event as usize - 1].to_vec())
+                .unwrap_or_default();
             let mut state = state.clone();
             let mut prefix = frame_commands;
             collect_command_list_draws(
@@ -2621,14 +2674,17 @@ fn geometry_input(
             }
         }
         _ if geometry_draw_command(command) => {
+            let prefix: &[md::Command] = if matches!(command, md::Command::DrawAuto) {
+                capture
+                    .frames
+                    .get(&frame)
+                    .map(|entry| &entry.commands[..event as usize - 1])
+                    .unwrap_or(&[])
+            } else {
+                &[]
+            };
             draws.push(command_draw(
-                capture,
-                frame,
-                event,
-                command,
-                &state,
-                buffers,
-                &frame_commands,
+                capture, frame, event, command, state, buffers, prefix,
             )?);
         }
         _ => return Err(d3d_error(format!("event {event} is not a draw"))),

@@ -10,7 +10,7 @@ use lampas_shader::{Binding, BindingKind, ShaderStage};
 use crate::adapter::Error;
 use crate::constants::{ConstantBinding, ConstantKind, Constants};
 
-use super::reflection::{entry_bindings, module_access, module_reflection};
+use super::reflection::entry_bindings;
 
 pub(super) struct ActiveStage {
     pub(super) flags: u32,
@@ -136,14 +136,17 @@ pub(super) fn active_stages(capture: &Capture, event: &Event) -> Vec<ActiveStage
 pub(super) fn event_accesses(
     capture: &Capture,
     event: &Event,
-) -> Option<Vec<lampas_shader::access::AccessSet>> {
+    cache: &mut super::cache::Cache,
+) -> Option<Vec<std::rc::Rc<lampas_shader::access::AccessSet>>> {
     let stages = active_stages(capture, event);
     if stages.is_empty() {
         return None;
     }
     let mut accesses = Vec::with_capacity(stages.len());
     for stage in stages {
-        let access = module_access(capture, stage.module).filter(|access| access.complete)?;
+        let access = cache
+            .access(capture, stage.module)
+            .filter(|access| access.complete)?;
         accesses.push(access);
     }
     Some(accesses)
@@ -294,20 +297,17 @@ pub fn constants_report_with_dynamic(
     stage_filter: Option<ShaderStage>,
     dynamic: Option<&lampas_shader::access_trace::DynamicAccess>,
 ) -> Result<Constants, Error> {
-    let event = model
-        .events
-        .iter()
-        .find(|candidate| candidate.id.raw() == event_id)
-        .ok_or_else(|| Error::MissingEvent {
-            path: path.to_path_buf(),
-            event: event_id,
-        })?;
+    let event = model.event(event_id).ok_or_else(|| Error::MissingEvent {
+        path: path.to_path_buf(),
+        event: event_id,
+    })?;
     if event.kind != EventKind::Draw && event.kind != EventKind::Dispatch {
         return Err(Error::UnsupportedQuery(format!(
             "event {event_id} is a {}, not a draw or dispatch",
             event.kind.name()
         )));
     }
+    let mut cache = super::cache::Cache::new();
     let descriptors = event.descriptors(capture);
     let stages = active_stages(capture, event);
     let validated = dynamic.map(|access| super::access::validated_stages(capture, event, access));
@@ -323,10 +323,12 @@ pub fn constants_report_with_dynamic(
         if stage_filter.is_some_and(|requested| requested != stage.stage) {
             continue;
         }
-        let access = super::reflection::module_access(capture, stage.module)
-            .filter(|access| access.complete);
+        let access = cache
+            .access(capture, stage.module)
+            .filter(|access| access.complete)
+            .map(|access| (*access).clone());
         stage_access.insert(stage.stage.name().to_owned(), access);
-        let Some(shader) = module_reflection(capture, stage.module) else {
+        let Some(shader) = cache.reflection(capture, stage.module) else {
             bindings.push(ConstantBinding {
                 stage: stage.stage.name().to_owned(),
                 kind: ConstantKind::ConstantBuffer,

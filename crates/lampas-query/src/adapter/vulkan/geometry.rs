@@ -155,9 +155,7 @@ fn pipeline_restart_enable(
 impl Plan {
     fn of(capture: &Capture, frame: &Frame, event: u32) -> Result<Self, GeometryError> {
         let entry = frame
-            .events
-            .iter()
-            .find(|candidate| candidate.id.raw() == event)
+            .event(event)
             .ok_or(GeometryError::MissingEvent(event))?;
         if entry.kind != EventKind::Draw {
             return Err(GeometryError::NotDraw {
@@ -1075,11 +1073,7 @@ fn mesh_indirect_contents(
     event: u32,
 ) -> BTreeMap<ObjectId, Vec<u8>> {
     let mut contents = BTreeMap::new();
-    let Some(entry) = frame
-        .events
-        .iter()
-        .find(|candidate| candidate.id.raw() == event)
-    else {
+    let Some(entry) = frame.event(event) else {
         return contents;
     };
     let mut buffers = Vec::new();
@@ -1112,11 +1106,7 @@ fn mesh_indirect_patch(
     event: u32,
     sub: u32,
 ) -> Result<Option<lampas_replay::mesh::MeshPatch>, Error> {
-    let Some(entry) = frame
-        .events
-        .iter()
-        .find(|candidate| candidate.id.raw() == event)
-    else {
+    let Some(entry) = frame.event(event) else {
         return Ok(None);
     };
     let Some(call) = entry.draw.clone() else {
@@ -1203,14 +1193,10 @@ fn mesh_geometry_data(
     let mesh_draw = &draws[chosen as usize];
     let slots = mesh_draw.meshlets();
     let patch = mesh_indirect_patch(data, model, event, chosen)?;
-    let entry = model
-        .events
-        .iter()
-        .find(|candidate| candidate.id.raw() == event)
-        .ok_or_else(|| Error::MissingEvent {
-            path: path.to_path_buf(),
-            event,
-        })?;
+    let entry = model.event(event).ok_or_else(|| Error::MissingEvent {
+        path: path.to_path_buf(),
+        event,
+    })?;
     let extraction = lampas_replay::mesh::extract(
         data,
         event,
@@ -1293,6 +1279,7 @@ fn fast_draw_geometry_issues(
     frame: &Frame,
     entry: &lampas_frame::Event,
     position: usize,
+    first_write: &BTreeMap<ObjectId, usize>,
     last_write: &BTreeMap<ObjectId, usize>,
     label: &str,
 ) -> Option<Vec<GeometryIssue>> {
@@ -1301,10 +1288,13 @@ fn fast_draw_geometry_issues(
     let input = plan.direct_input()?;
     let mut buffers = BTreeMap::new();
     for buffer in input.ranges() {
-        let stage = match last_write.get(&buffer) {
+        let stage = match first_write.get(&buffer) {
             None => ContentStage::Start,
-            Some(&last) if last < position => ContentStage::End,
-            Some(_) => return None,
+            Some(&first) if first >= position => ContentStage::Start,
+            Some(_) => match last_write.get(&buffer) {
+                Some(&last) if last < position => ContentStage::End,
+                _ => return None,
+            },
         };
         let content = capture.resource_content(frame.frame, buffer)?;
         let snapshot = content.at(stage)?;
@@ -1322,6 +1312,72 @@ fn fast_draw_geometry_issues(
     Some(issues)
 }
 
+enum DrawContents<'a> {
+    Owned(BTreeMap<ObjectId, Vec<u8>>),
+    Borrowed(BTreeMap<ObjectId, &'a [u8]>),
+}
+
+impl DrawContents<'_> {
+    fn get(&self, id: ObjectId) -> Option<&[u8]> {
+        match self {
+            Self::Owned(contents) => contents.get(&id).map(Vec::as_slice),
+            Self::Borrowed(contents) => contents.get(&id).copied(),
+        }
+    }
+}
+
+fn direct_geometry_snapshots<'a>(
+    capture: &'a Capture,
+    frame: &Frame,
+    event: u32,
+    plan: &Plan,
+) -> Option<(Input, BTreeMap<ObjectId, &'a [u8]>)> {
+    let position = frame
+        .events
+        .binary_search_by_key(&event, |entry| entry.id.raw())
+        .ok()?;
+    let mut first_write: BTreeMap<ObjectId, usize> = BTreeMap::new();
+    let mut last_write: BTreeMap<ObjectId, usize> = BTreeMap::new();
+    for (index, entry) in frame.events.iter().enumerate() {
+        for edge in &entry.edges {
+            if edge.access.writes()
+                && matches!(
+                    capture
+                        .objects
+                        .get(edge.resource)
+                        .map(|entry| &entry.object),
+                    Some(lampas_model::vulkan::Object::Buffer(_))
+                )
+            {
+                first_write.entry(edge.resource).or_insert(index);
+                last_write.insert(edge.resource, index);
+            }
+        }
+    }
+    let input = plan.direct_input()?;
+    let mut buffers = BTreeMap::new();
+    for buffer in input.ranges() {
+        let stage = match first_write.get(&buffer) {
+            None => ContentStage::Start,
+            Some(&first) if first >= position => ContentStage::Start,
+            Some(_) => match last_write.get(&buffer) {
+                Some(&last) if last < position => ContentStage::End,
+                _ => return None,
+            },
+        };
+        let content = capture.resource_content(frame.frame, buffer)?;
+        let snapshot = content.at(stage)?;
+        if !snapshot.is_complete() {
+            return None;
+        }
+        let lampas_model::vulkan::Content::Buffer { data, .. } = &snapshot.content else {
+            return None;
+        };
+        buffers.insert(buffer, data.as_slice());
+    }
+    Some((input, buffers))
+}
+
 fn draw_geometry_issues(
     capture: &mut Capture,
     frame: &Frame,
@@ -1331,11 +1387,7 @@ fn draw_geometry_issues(
     validate: bool,
 ) -> Result<Vec<GeometryIssue>, Error> {
     let plan = Plan::of(capture, frame, event)?;
-    let entry = frame
-        .events
-        .iter()
-        .find(|candidate| candidate.id.raw() == event)
-        .expect("geometry event checked present");
+    let entry = frame.event(event).expect("geometry event checked present");
     let options = || Options {
         compare: false,
         validate,
@@ -1388,6 +1440,7 @@ pub fn geometry_issues(
         return Ok(Vec::new());
     }
     let mut issues = Vec::new();
+    let mut first_write: BTreeMap<ObjectId, usize> = BTreeMap::new();
     let mut last_write: BTreeMap<ObjectId, usize> = BTreeMap::new();
     for (position, event) in frame.events.iter().enumerate() {
         for edge in &event.edges {
@@ -1401,6 +1454,7 @@ pub fn geometry_issues(
                     .map(|entry| &entry.object),
                 Some(lampas_model::vulkan::Object::Buffer(_))
             ) {
+                first_write.entry(edge.resource).or_insert(position);
                 last_write.insert(edge.resource, position);
             }
         }
@@ -1435,9 +1489,15 @@ pub fn geometry_issues(
             }
             continue;
         }
-        if let Some(found) =
-            fast_draw_geometry_issues(capture, frame, entry, position, &last_write, &label)
-        {
+        if let Some(found) = fast_draw_geometry_issues(
+            capture,
+            frame,
+            entry,
+            position,
+            &first_write,
+            &last_write,
+            &label,
+        ) {
             issues.extend(found);
             continue;
         }
@@ -1454,11 +1514,7 @@ fn event_has_stage(
     event: u32,
     stage: lampas_shader::ShaderStage,
 ) -> bool {
-    let Some(entry) = frame
-        .events
-        .iter()
-        .find(|candidate| candidate.id.raw() == event)
-    else {
+    let Some(entry) = frame.event(event) else {
         return false;
     };
     super::constants::active_stages(capture, entry)
@@ -1491,14 +1547,10 @@ fn export_obj_text(
     capture.attach_content(path, |frame_id, _, stage| {
         frame_id == frame_index && stage == ContentStage::Start
     })?;
-    let entry = frame
-        .events
-        .iter()
-        .find(|candidate| candidate.id.raw() == event)
-        .ok_or_else(|| Error::MissingEvent {
-            path: path.to_path_buf(),
-            event,
-        })?;
+    let entry = frame.event(event).ok_or_else(|| Error::MissingEvent {
+        path: path.to_path_buf(),
+        event,
+    })?;
     let depth = entry.depth;
     let mesh_pipeline = lampas_frame::meshgeom::MeshShape::of(capture, frame, event).is_ok();
     let tessellation_pipeline = lampas_replay::posttes::event_has_tessellation(capture, entry);
@@ -1824,14 +1876,8 @@ fn geometry_output(
         return Ok(lampas_replay::ProbeResult { value, validation });
     }
     let plan = Plan::of(capture, frame, event)?;
-    capture.attach_content(path, |frame_id, _, stage| {
-        frame_id == frame_index && stage == ContentStage::Start
-    })?;
-    let entry = frame
-        .events
-        .iter()
-        .find(|candidate| candidate.id.raw() == event)
-        .expect("geometry event checked present");
+    capture.attach_content(path, |frame_id, _, _| frame_id == frame_index)?;
+    let entry = frame.event(event).expect("geometry event checked present");
     let options = || Options {
         compare: false,
         validate,
@@ -1850,26 +1896,34 @@ fn geometry_output(
         state: Default::default(),
         image_compare: None,
     };
-    let probe = lampas_replay::read_buffers(capture, &options(), plan.ranges())?;
-    let mut validation = probe.validation;
-    let mut contents: BTreeMap<ObjectId, Vec<u8>> = probe
-        .value
-        .into_iter()
-        .map(|read| (read.buffer, read.data))
-        .collect();
-    let extra = plan.extra_buffers(capture, &contents)?;
-    if !extra.is_empty() {
-        let extra_read = lampas_replay::read_buffers(capture, &options(), &extra)?;
-        lampas_replay::merge_validation(&mut validation, extra_read.validation);
-        for read in extra_read.value {
-            contents.insert(read.buffer, read.data);
+    let (input, list, contents, validation) = if !validate
+        && let Some((input, snapshots)) = direct_geometry_snapshots(capture, frame, event, &plan)
+    {
+        let list = input.draws.clone();
+        (input, list, DrawContents::Borrowed(snapshots), None)
+    } else {
+        let probe = lampas_replay::read_buffers(capture, &options(), plan.ranges())?;
+        let mut validation = probe.validation;
+        let mut contents: BTreeMap<ObjectId, Vec<u8>> = probe
+            .value
+            .into_iter()
+            .map(|read| (read.buffer, read.data))
+            .collect();
+        let extra = plan.extra_buffers(capture, &contents)?;
+        if !extra.is_empty() {
+            let extra_read = lampas_replay::read_buffers(capture, &options(), &extra)?;
+            lampas_replay::merge_validation(&mut validation, extra_read.validation);
+            for read in extra_read.value {
+                contents.insert(read.buffer, read.data);
+            }
         }
-    }
-    let (input, list) = plan.input(capture, &contents)?;
+        let (input, list) = plan.input(capture, &contents)?;
+        (input, list, DrawContents::Owned(contents), validation)
+    };
     let (mut text, mut view) = match sub {
         Some(sub) => {
-            let geometry = input.decode(
-                &contents,
+            let geometry = input.decode_with(
+                |id| contents.get(id),
                 Selection {
                     instance,
                     sub,
@@ -1883,8 +1937,8 @@ fn geometry_output(
             )
         }
         None if list.len() == 1 => {
-            let geometry = input.decode(
-                &contents,
+            let geometry = input.decode_with(
+                |id| contents.get(id),
                 Selection {
                     instance,
                     sub: 0,
@@ -1911,8 +1965,8 @@ fn geometry_output(
             let mut geometries = Vec::new();
             if let Some(count) = count {
                 for sub in 0..list.len() as u32 {
-                    let geometry = input.decode(
-                        &contents,
+                    let geometry = input.decode_with(
+                        |id| contents.get(id),
                         Selection {
                             instance,
                             sub,

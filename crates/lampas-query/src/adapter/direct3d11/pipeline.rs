@@ -3,17 +3,21 @@ use std::collections::BTreeMap;
 use lampas_direct3d::d3d11::Capture;
 use lampas_image::PixelFormat;
 
+use super::cache::Cache;
+use super::report::{D3d11DrawState, apply_state_command};
 use crate::EventKind;
 use crate::pipeline::{
     PipelineIssue, VertexAttribute, VertexBuffer, dedupe_pipeline_issues, draw_state_issues,
     unbound_binding_issues, vertex_input_issues,
 };
 
-fn vertex_issues(capture: &Capture, frame: u32, event: u32) -> Vec<PipelineIssue> {
-    let Ok((state, _)) = super::report::d3d11_state(capture, frame, event) else {
-        return Vec::new();
-    };
-    let Some(stage) = super::interface_stages(capture, frame, event)
+fn vertex_issues(
+    capture: &Capture,
+    event: u32,
+    state: &D3d11DrawState,
+    cache: &mut Cache,
+) -> Vec<PipelineIssue> {
+    let Some(stage) = super::report::interface_stages_cached(state, cache)
         .into_iter()
         .find(|stage| stage.stage == "vertex")
     else {
@@ -61,20 +65,37 @@ fn vertex_issues(capture: &Capture, frame: u32, event: u32) -> Vec<PipelineIssue
 }
 
 pub fn pipeline_issues(capture: &Capture, frame: u32) -> Vec<PipelineIssue> {
+    let mut cache = Cache::new(capture);
+    pipeline_issues_cached(capture, frame, &mut cache)
+}
+
+pub fn pipeline_issues_cached(
+    capture: &Capture,
+    frame: u32,
+    cache: &mut Cache,
+) -> Vec<PipelineIssue> {
+    let Some(entry) = capture.frames.get(&frame) else {
+        return Vec::new();
+    };
+    let mut state = D3d11DrawState::default();
     let mut issues = Vec::new();
-    for event in &super::query_frame(capture, frame).events {
-        let draw_like = matches!(event.kind, EventKind::Draw | EventKind::ExecuteIndirect);
-        if !draw_like && event.kind != EventKind::Dispatch {
-            continue;
+    for (index, command) in entry.commands.iter().enumerate() {
+        let event_id = index as u32 + 1;
+        let kind = super::report::event_kind(command);
+        let draw_like = matches!(kind, EventKind::Draw | EventKind::ExecuteIndirect);
+        let bound = draw_like || kind == EventKind::Dispatch;
+        if bound
+            && let Ok(report) = super::report::draw_report_with_state(
+                capture, frame, event_id, command, &state, cache,
+            )
+        {
+            if draw_like {
+                issues.extend(draw_state_issues(event_id, &report));
+                issues.extend(vertex_issues(capture, event_id, &state, cache));
+            }
+            issues.extend(unbound_binding_issues(event_id, &report));
         }
-        let Ok(report) = super::draw_report(capture, frame, event.id) else {
-            continue;
-        };
-        if draw_like {
-            issues.extend(draw_state_issues(event.id, &report));
-            issues.extend(vertex_issues(capture, frame, event.id));
-        }
-        issues.extend(unbound_binding_issues(event.id, &report));
+        apply_state_command(capture, &mut state, command, 0);
     }
     dedupe_pipeline_issues(issues)
 }

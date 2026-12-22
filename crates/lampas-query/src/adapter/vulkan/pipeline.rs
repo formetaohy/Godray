@@ -23,12 +23,15 @@ fn binding_label(binding: &lampas_shader::Binding, element: Option<u32>) -> Stri
 
 fn binding_issues(
     capture: &Capture,
+    frame: &Frame,
     event: &Event,
     event_id: u32,
-    _report: &crate::DrawReport,
+    cache: &mut super::cache::Cache,
 ) -> Vec<PipelineIssue> {
     let mut issues = Vec::new();
-    let descriptors = event.descriptors(capture);
+    let Some(descriptors) = cache.descriptors(capture, frame, event_id) else {
+        return Vec::new();
+    };
     let bound = |set: u32, binding: u32, element: u32| {
         descriptors.iter().any(|descriptor| {
             descriptor.slot == set
@@ -61,10 +64,11 @@ fn binding_issues(
         ));
     };
     for stage in super::constants::active_stages(capture, event) {
-        let Some(reflection) = super::reflection::module_reflection(capture, stage.module) else {
+        let Some(reflection) = cache.reflection(capture, stage.module) else {
             continue;
         };
-        let Some(access) = super::reflection::module_access(capture, stage.module)
+        let Some(access) = cache
+            .access(capture, stage.module)
             .filter(|access| access.complete)
         else {
             continue;
@@ -141,6 +145,7 @@ fn vertex_issues(
     frame: &Frame,
     event: &Event,
     event_id: u32,
+    cache: &mut super::cache::Cache,
 ) -> Vec<PipelineIssue> {
     let pipeline_id = event
         .pipeline
@@ -176,7 +181,7 @@ fn vertex_issues(
             pipeline.vertex_attributes.as_slice(),
         ),
     };
-    let Some(stage) = super::stageio::interface_stages(capture, frame, event_id)
+    let Some(stage) = super::stageio::interface_stages_cached(cache, capture, frame, event_id)
         .into_iter()
         .find(|stage| stage.stage == "vertex")
     else {
@@ -222,20 +227,30 @@ fn vertex_issues(
 }
 
 pub fn pipeline_issues(capture: &Capture, frame: &Frame) -> Vec<PipelineIssue> {
+    let mut cache = super::cache::Cache::new();
+    pipeline_issues_cached(capture, frame, &mut cache)
+}
+
+pub fn pipeline_issues_cached(
+    capture: &Capture,
+    frame: &Frame,
+    cache: &mut super::cache::Cache,
+) -> Vec<PipelineIssue> {
     let mut issues = Vec::new();
     for event in &frame.events {
         if !matches!(event.kind, EventKind::Draw | EventKind::Dispatch) {
             continue;
         }
         let event_id = event.id.raw();
-        let Some(report) = super::report::draw_report(capture, frame, event_id) else {
+        let Some(report) = super::report::draw_report_cached(capture, frame, event_id, cache)
+        else {
             continue;
         };
         if event.kind == EventKind::Draw {
             issues.extend(draw_state_issues(event_id, &report));
-            issues.extend(vertex_issues(capture, frame, event, event_id));
+            issues.extend(vertex_issues(capture, frame, event, event_id, cache));
         }
-        issues.extend(binding_issues(capture, event, event_id, &report));
+        issues.extend(binding_issues(capture, frame, event, event_id, cache));
     }
     dedupe_pipeline_issues(issues)
 }

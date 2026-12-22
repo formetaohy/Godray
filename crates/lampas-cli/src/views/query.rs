@@ -279,12 +279,13 @@ pub(crate) fn audit_report(
             let passes = lampas_query::adapter::vulkan::passes_view(&data, &model);
             let query = lampas_query::adapter::vulkan::query_frame(&data, &model);
             let capabilities = lampas_query::adapter::vulkan::capability_risks(&data);
-            let interfaces = lampas_query::query_interfaces(&query, |event| {
-                lampas_query::adapter::vulkan::interface_stages(&data, &model, event)
-            });
+            let mut cache = lampas_query::adapter::vulkan::Cache::new();
+            let interfaces =
+                lampas_query::adapter::vulkan::interface_findings_cached(&mut cache, &data, &model);
             let geometry =
                 lampas_query::adapter::vulkan::geometry_issues(&mut data, capture, &model, index)?;
-            let pipeline = lampas_query::adapter::vulkan::pipeline_issues(&data, &model);
+            let pipeline =
+                lampas_query::adapter::vulkan::pipeline_issues_cached(&data, &model, &mut cache);
             Ok(finish_audit(
                 index,
                 &diagnostics,
@@ -307,13 +308,22 @@ pub(crate) fn audit_report(
                 lampas_query::adapter::direct3d::diagnostics_report(&data, index, &filter);
             let sync = lampas_query::adapter::direct3d::sync_report(&data, index);
             let passes = lampas_query::adapter::direct3d::view::passes_view(&data, index);
-            let query = lampas_query::adapter::direct3d::query_frame(&data, index);
             let capabilities = lampas_query::adapter::direct3d::capability_risks(&data);
-            let interfaces = lampas_query::query_interfaces(&query, |event| {
-                lampas_query::adapter::direct3d::interface_stages(&data, index, event)
-            });
-            let geometry = lampas_query::adapter::direct3d::geometry_issues(&data, index)?;
-            let pipeline = lampas_query::adapter::direct3d::pipeline_issues(&data, index);
+            let mut cache = lampas_query::adapter::direct3d::Cache::new(&data);
+            let query = lampas_query::adapter::direct3d::query_frame_cached(
+                &data,
+                index,
+                &std::collections::BTreeMap::new(),
+                &mut cache,
+            );
+            let interfaces = lampas_query::adapter::direct3d::interface_findings_cached(
+                &data, index, &mut cache,
+            );
+            let geometry = lampas_query::adapter::direct3d::geometry_issues_with_query(
+                &data, index, &query, &mut cache,
+            )?;
+            let pipeline =
+                lampas_query::adapter::direct3d::pipeline_issues_cached(&data, index, &mut cache);
             Ok(finish_audit(
                 index,
                 &diagnostics,
@@ -336,13 +346,22 @@ pub(crate) fn audit_report(
                 lampas_query::adapter::direct3d11::diagnostics_report(&data, index, &filter);
             let sync = lampas_query::adapter::direct3d11::sync_report(&data, index);
             let passes = lampas_query::adapter::direct3d11::passes_view(&data, index);
-            let query = lampas_query::adapter::direct3d11::query_frame(&data, index);
             let capabilities = lampas_query::adapter::direct3d11::capability_risks(&data);
-            let interfaces = lampas_query::query_interfaces(&query, |event| {
-                lampas_query::adapter::direct3d11::interface_stages(&data, index, event)
-            });
-            let geometry = lampas_query::adapter::direct3d11::geometry_issues(&data, index)?;
-            let pipeline = lampas_query::adapter::direct3d11::pipeline_issues(&data, index);
+            let mut cache = lampas_query::adapter::direct3d11::Cache::new(&data);
+            let query = lampas_query::adapter::direct3d11::query_frame_cached(
+                &data,
+                index,
+                &std::collections::BTreeMap::new(),
+                &mut cache,
+            );
+            let interfaces = lampas_query::adapter::direct3d11::interface_findings_cached(
+                &data, index, &mut cache,
+            );
+            let geometry = lampas_query::adapter::direct3d11::geometry_issues_with_query(
+                &data, index, &query,
+            )?;
+            let pipeline =
+                lampas_query::adapter::direct3d11::pipeline_issues_cached(&data, index, &mut cache);
             Ok(finish_audit(
                 index,
                 &diagnostics,
@@ -365,13 +384,20 @@ pub(crate) fn audit_report(
                 lampas_query::adapter::metal::diagnostics_report(&data, index, &filter);
             let sync = lampas_query::adapter::metal::sync_report(&data, index);
             let passes = lampas_query::adapter::metal::passes_view(&data, index);
-            let query = lampas_query::adapter::metal::query_frame(&data, index);
             let capabilities = lampas_query::adapter::metal::capability_risks(&data);
-            let interfaces = lampas_query::query_interfaces(&query, |event| {
-                lampas_query::adapter::metal::interface_stages(&data, index, event)
-            });
-            let geometry = lampas_query::adapter::metal::geometry_issues(&data, index)?;
-            let pipeline = lampas_query::adapter::metal::pipeline_issues(&data, index);
+            let mut cache = lampas_query::adapter::metal::Cache::new(&data);
+            let query = lampas_query::adapter::metal::query_frame_cached(
+                &data,
+                index,
+                &std::collections::BTreeMap::new(),
+                &mut cache,
+            );
+            let interfaces =
+                lampas_query::adapter::metal::interface_findings_cached(&data, index, &mut cache);
+            let geometry =
+                lampas_query::adapter::metal::geometry_issues_with_query(&data, index, &query)?;
+            let pipeline =
+                lampas_query::adapter::metal::pipeline_issues_cached(&data, index, &mut cache);
             Ok(finish_audit(
                 index,
                 &diagnostics,

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use lampas_core::ObjectId;
 use lampas_direct3d::file::Capture;
@@ -472,7 +473,7 @@ pub struct WorkGraphInstance {
 pub struct WorkGraphProgram {
     pub state_object: ObjectId,
     pub program_name: String,
-    pub graph: StateGraph,
+    pub graph: Rc<StateGraph>,
     pub global_desc: Option<RootSignatureDesc>,
     pub uses_graphics_state: bool,
     pub instances: Vec<WorkGraphInstance>,
@@ -500,7 +501,50 @@ pub fn work_graph_program(
             },
         ));
     }
-    let graph = state_graph(capture, state_object, search)?;
+    let graph = Rc::new(state_graph(capture, state_object, search)?);
+    work_graph_program_with_graph(
+        state_object,
+        captured_name,
+        node_local_root_arguments_table,
+        graph,
+        load_table,
+    )
+}
+
+pub(crate) fn work_graph_program_cached(
+    capture: &Capture,
+    fallback_state_object: Option<ObjectId>,
+    identifier: &md::ProgramIdentifier,
+    node_local_root_arguments_table: Option<md::BufferRangeStride>,
+    cache: &mut super::cache::Cache,
+    load_table: &WorkGraphTableLoader<'_>,
+) -> Result<WorkGraphProgram, Error> {
+    let (state_object, captured_name) =
+        program_identifier_state(capture, identifier, fallback_state_object)?;
+    if !capture.state_objects.contains_key(&state_object) {
+        return Err(Error::Direct3D(
+            lampas_direct3d::file::Error::MissingStateObject {
+                state_object: state_object.raw(),
+            },
+        ));
+    }
+    let graph = cache.state_graph(state_object)?;
+    work_graph_program_with_graph(
+        state_object,
+        captured_name,
+        node_local_root_arguments_table,
+        graph,
+        load_table,
+    )
+}
+
+fn work_graph_program_with_graph(
+    state_object: ObjectId,
+    captured_name: String,
+    node_local_root_arguments_table: Option<md::BufferRangeStride>,
+    graph: Rc<StateGraph>,
+    load_table: &WorkGraphTableLoader<'_>,
+) -> Result<WorkGraphProgram, Error> {
     let program_name = if !captured_name.is_empty() {
         if !graph.work_graphs.contains_key(&captured_name) {
             return Err(Error::UnsupportedQuery(format!(
@@ -707,8 +751,9 @@ fn state_object_error(message: impl Into<String>) -> Error {
     Error::Direct3D(lampas_direct3d::file::Error::Windows(message.into()))
 }
 
-#[derive(Default)]
+#[derive(Clone)]
 pub(crate) struct GenericProgramGraphics {
+    pub(crate) state_object: ObjectId,
     pub(crate) program_name: String,
     pub(crate) variant_replay: bool,
     pub(crate) stages: Vec<(ShaderStage, &'static str, Vec<u8>)>,
@@ -723,6 +768,28 @@ pub(crate) struct GenericProgramGraphics {
     pub(crate) blend: Option<md::BlendDesc>,
     pub(crate) rasterizer: Option<md::RasterizerDesc>,
     pub(crate) depth_stencil: Option<md::DepthStencilDesc>,
+}
+
+impl Default for GenericProgramGraphics {
+    fn default() -> Self {
+        Self {
+            state_object: ObjectId::NONE,
+            program_name: String::new(),
+            variant_replay: false,
+            stages: Vec::new(),
+            export_stages: Vec::new(),
+            input_layout: Vec::new(),
+            ib_strip_cut_value: 0,
+            primitive_topology: None,
+            render_targets: None,
+            depth_stencil_format: None,
+            sample_desc: None,
+            sample_mask: None,
+            blend: None,
+            rasterizer: None,
+            depth_stencil: None,
+        }
+    }
 }
 
 fn collect_program_graphics(
@@ -841,6 +908,16 @@ pub(crate) fn resolve_generic_program(
     capture: &Capture,
     state: &D3d12State,
 ) -> Result<Option<GenericProgramGraphics>, Error> {
+    let mut cache = super::cache::Cache::new(capture);
+    Ok(resolve_generic_program_cached(capture, state, &mut cache)?
+        .map(|program| (*program).clone()))
+}
+
+pub(crate) fn resolve_generic_program_cached(
+    capture: &Capture,
+    state: &D3d12State,
+    cache: &mut super::cache::Cache,
+) -> Result<Option<Rc<GenericProgramGraphics>>, Error> {
     let Some(md::SetProgram::GenericPipeline { program_identifier }) = state.program.as_ref()
     else {
         return Ok(None);
@@ -850,12 +927,16 @@ pub(crate) fn resolve_generic_program(
     else {
         return Ok(None);
     };
+    if let Some(program) = cache.cached_generic_program(state_object, &name) {
+        return Ok(Some(program));
+    }
     let (declared, indices) = match generic_program(capture, state_object, &name) {
         Ok(program) => program,
         Err(_) => return Ok(None),
     };
     let mut graphics = GenericProgramGraphics {
-        program_name: name,
+        state_object,
+        program_name: name.clone(),
         ..GenericProgramGraphics::default()
     };
     graphics.variant_replay = capture
@@ -909,5 +990,7 @@ pub(crate) fn resolve_generic_program(
                 .push((stage, original, library.clone()));
         }
     }
+    let graphics = Rc::new(graphics);
+    cache.insert_generic_program(state_object, name, Rc::clone(&graphics));
     Ok(Some(graphics))
 }

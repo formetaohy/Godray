@@ -2058,6 +2058,13 @@ fn mark(
 }
 
 impl Frame {
+    pub fn event(&self, id: u32) -> Option<&Event> {
+        self.events
+            .binary_search_by_key(&id, |event| event.id.raw())
+            .ok()
+            .map(|index| &self.events[index])
+    }
+
     pub fn discarded_subresources(&self) -> std::collections::BTreeSet<DiscardedSubresource> {
         use lampas_image::ImageAspect;
         let mut discarded: std::collections::BTreeSet<DiscardedSubresource> =

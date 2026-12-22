@@ -271,21 +271,6 @@ fn set_texture_slot(
     }
 }
 
-fn metal_function_access(
-    capture: &Capture,
-    function: ObjectId,
-    cache: &mut BTreeMap<ObjectId, Option<lampas_shader::access::AccessSet>>,
-) -> Option<lampas_shader::access::AccessSet> {
-    cache
-        .entry(function)
-        .or_insert_with(|| {
-            let function = capture.functions.get(&function)?;
-            let library = capture.libraries.get(&function.library)?;
-            lampas_metal::access::function_access(library, function)
-        })
-        .clone()
-}
-
 fn render_stage_functions(
     capture: &Capture,
     pipeline: ObjectId,
@@ -384,7 +369,7 @@ fn push_stage_access(
     state: &MetalFrameState,
     stage: usize,
     function: ObjectId,
-    cache: &mut BTreeMap<ObjectId, Option<lampas_shader::access::AccessSet>>,
+    cache: &mut super::cache::Cache,
     out: &mut Vec<ResourceAccess>,
 ) {
     let push_fallback = |out: &mut Vec<ResourceAccess>| {
@@ -395,9 +380,7 @@ fn push_stage_access(
             push_access(out, view_resource(capture, *texture), Access::Read);
         }
     };
-    let Some(access) =
-        metal_function_access(capture, function, cache).filter(|access| access.complete)
-    else {
+    let Some(access) = cache.access(function).filter(|access| access.complete) else {
         push_fallback(out);
         return;
     };
@@ -443,7 +426,7 @@ fn push_shader_access(
     capture: &Capture,
     state: &MetalFrameState,
     command: &md::Command,
-    cache: &mut BTreeMap<ObjectId, Option<lampas_shader::access::AccessSet>>,
+    cache: &mut super::cache::Cache,
     skip: &[lampas_shader::reflect::ShaderStage],
     out: &mut Vec<ResourceAccess>,
 ) {
@@ -463,6 +446,16 @@ pub fn query_frame_with_access(
     capture: &Capture,
     frame: u32,
     traces: &BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>,
+) -> QueryFrame {
+    let mut cache = super::cache::Cache::new(capture);
+    query_frame_cached(capture, frame, traces, &mut cache)
+}
+
+pub fn query_frame_cached(
+    capture: &Capture,
+    frame: u32,
+    traces: &BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>,
+    cache: &mut super::cache::Cache,
 ) -> QueryFrame {
     let mut result = QueryFrame {
         frame,
@@ -518,7 +511,6 @@ pub fn query_frame_with_access(
         return result;
     };
     let mut state = MetalFrameState::new();
-    let mut access_cache = BTreeMap::new();
     for (index, command) in entry.commands.iter().enumerate() {
         state.apply(command);
         let event_id = index as u32 + 1;
@@ -602,14 +594,7 @@ pub fn query_frame_with_access(
         }
         let mut dynamic = Vec::new();
         if !matches!(command, md::Command::DispatchNetwork { .. }) {
-            push_shader_access(
-                capture,
-                &state,
-                command,
-                &mut access_cache,
-                skip,
-                &mut accesses,
-            );
+            push_shader_access(capture, &state, command, cache, skip, &mut accesses);
         }
         if let Some(mapped) = mapped {
             for detail in mapped.resources.into_values() {
@@ -699,7 +684,7 @@ fn direct_draw_parameters(command: &md::Command) -> Option<DrawParameters> {
     }
 }
 
-fn event_kind(command: &md::Command) -> EventKind {
+pub(crate) fn event_kind(command: &md::Command) -> EventKind {
     match command {
         md::Command::DrawPrimitives(_)
         | md::Command::DrawIndexedPrimitives(_)
@@ -1237,7 +1222,7 @@ pub fn usage_text(capture: &Capture, frame: u32, resource: ObjectId) -> Result<S
     Ok(crate::adapter::query_report::usage_text(&usage))
 }
 
-struct MetalState {
+pub(crate) struct MetalState {
     render_pass_active: bool,
     render_targets: Vec<Option<ObjectId>>,
     depth_target: Option<ObjectId>,
@@ -1361,6 +1346,204 @@ impl MetalState {
         }
         bindings
     }
+    pub(crate) fn new() -> Self {
+        Self {
+            render_pass_active: false,
+            render_targets: Vec::new(),
+            depth_target: None,
+            stencil_target: None,
+            render_pipeline: None,
+            compute_pipeline: None,
+            depth_stencil_state: None,
+            vertex_buffers: BTreeMap::new(),
+            fragment_buffers: BTreeMap::new(),
+            compute_buffers: BTreeMap::new(),
+            vertex_bytes: BTreeMap::new(),
+            fragment_bytes: BTreeMap::new(),
+            compute_bytes: BTreeMap::new(),
+            viewport: None,
+            scissor: None,
+            blend_color: None,
+            cull_mode: None,
+            winding: None,
+            fill_mode: None,
+            depth_bias: 0.0,
+            slope_scale: 0.0,
+            depth_bias_clamp: 0.0,
+            depth_clip: true,
+            stencil_front_reference: 0,
+            stencil_back_reference: 0,
+            argument_states: BTreeMap::new(),
+            render_arguments: [None; 5],
+            compute_argument: None,
+            machine_learning_pipeline: None,
+            machine_learning_argument: None,
+            render_indirect_buffers: std::array::from_fn(|_| BTreeMap::new()),
+            compute_indirect_buffers: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn apply(&mut self, capture: &Capture, command: &md::Command) {
+        match command {
+            md::Command::BeginRenderPass(desc) => {
+                self.render_pass_active = true;
+                self.render_targets = desc
+                    .color_attachments
+                    .iter()
+                    .map(|attachment| attachment.as_ref().map(|attachment| attachment.texture))
+                    .collect();
+                self.depth_target = desc
+                    .depth_attachment
+                    .as_ref()
+                    .map(|attachment| attachment.texture);
+                self.stencil_target = desc
+                    .stencil_attachment
+                    .as_ref()
+                    .map(|attachment| attachment.texture);
+                self.render_pipeline = None;
+                self.depth_stencil_state = None;
+                self.vertex_buffers.clear();
+                self.fragment_buffers.clear();
+                self.vertex_bytes.clear();
+                self.fragment_bytes.clear();
+                self.viewport = None;
+                self.scissor = None;
+                self.blend_color = None;
+                self.cull_mode = None;
+                self.winding = None;
+                self.fill_mode = None;
+                self.depth_bias = 0.0;
+                self.slope_scale = 0.0;
+                self.depth_bias_clamp = 0.0;
+                self.depth_clip = true;
+                self.stencil_front_reference = 0;
+                self.stencil_back_reference = 0;
+                self.render_arguments = [None; 5];
+                self.compute_argument = None;
+                self.refresh_argument_buffers(capture);
+            }
+            md::Command::BeginCompute => {
+                self.render_pass_active = false;
+                self.compute_pipeline = None;
+                self.compute_buffers.clear();
+                self.compute_bytes.clear();
+                self.compute_argument = None;
+                self.render_arguments = [None; 5];
+                self.refresh_argument_buffers(capture);
+            }
+            md::Command::BeginBlit => {
+                self.render_pass_active = false;
+                self.compute_argument = None;
+                self.render_arguments = [None; 5];
+                self.refresh_argument_buffers(capture);
+            }
+            md::Command::BeginAccelerationStructure => {
+                self.render_pass_active = false;
+                self.compute_argument = None;
+                self.render_arguments = [None; 5];
+                self.refresh_argument_buffers(capture);
+            }
+            md::Command::BeginMachineLearning => {
+                self.render_pass_active = false;
+                self.compute_argument = None;
+                self.render_arguments = [None; 5];
+                self.refresh_argument_buffers(capture);
+                self.machine_learning_pipeline = None;
+                self.machine_learning_argument = None;
+            }
+            md::Command::EndEncoding => {
+                self.render_pass_active = false;
+                self.compute_argument = None;
+                self.render_arguments = [None; 5];
+                self.refresh_argument_buffers(capture);
+            }
+            md::Command::SetRenderPipelineState(pipeline) => self.render_pipeline = *pipeline,
+            md::Command::SetComputePipelineState(pipeline) => self.compute_pipeline = *pipeline,
+            md::Command::SetMachineLearningPipelineState(pipeline) => {
+                self.machine_learning_pipeline = *pipeline;
+            }
+            md::Command::SetMachineLearningArgumentTable(table) => {
+                self.machine_learning_argument = *table;
+            }
+            md::Command::SetDepthStencilState(value) => self.depth_stencil_state = *value,
+            md::Command::SetRenderArgumentTable { stages, table } => {
+                for (bit, slot) in self.render_arguments.iter_mut().enumerate() {
+                    if stages & (1 << bit) != 0 {
+                        *slot = Some(*table);
+                    }
+                }
+                self.refresh_argument_buffers(capture);
+            }
+            md::Command::SetComputeArgumentTable(table) => {
+                self.compute_argument = *table;
+                self.refresh_argument_buffers(capture);
+            }
+            md::Command::SetArgumentTableState {
+                table,
+                state: contents,
+            } => {
+                self.argument_states.insert(*table, contents.clone());
+                self.refresh_argument_buffers(capture);
+            }
+            md::Command::SetVertexBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                self.vertex_buffers.insert(*index, (*resource, *offset));
+            }
+            md::Command::SetFragmentBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                self.fragment_buffers.insert(*index, (*resource, *offset));
+            }
+            md::Command::SetComputeBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                self.compute_buffers.insert(*index, (*resource, *offset));
+            }
+            md::Command::SetVertexBytes { index, data } => {
+                self.vertex_bytes.insert(*index, data.len());
+            }
+            md::Command::SetFragmentBytes { index, data } => {
+                self.fragment_bytes.insert(*index, data.len());
+            }
+            md::Command::SetComputeBytes { index, data } => {
+                self.compute_bytes.insert(*index, data.len());
+            }
+            md::Command::SetViewport(viewport) => self.viewport = Some(*viewport),
+            md::Command::SetScissorRect(rect) => self.scissor = Some(*rect),
+            md::Command::SetBlendColor(color) => self.blend_color = Some(*color),
+            md::Command::SetCullMode(mode) => self.cull_mode = Some(*mode),
+            md::Command::SetFrontFacingWinding(winding) => self.winding = Some(*winding),
+            md::Command::SetTriangleFillMode(mode) => self.fill_mode = Some(*mode),
+            md::Command::SetDepthBias {
+                depth_bias,
+                slope_scale,
+                clamp,
+            } => {
+                self.depth_bias = *depth_bias;
+                self.slope_scale = *slope_scale;
+                self.depth_bias_clamp = *clamp;
+            }
+            md::Command::SetDepthClipMode(mode) => {
+                self.depth_clip = md::names::depth_clip(*mode);
+            }
+            md::Command::SetStencilReferenceValue(value) => {
+                self.stencil_front_reference = *value;
+                self.stencil_back_reference = *value;
+            }
+            md::Command::SetStencilFrontBackReferenceValue { front, back } => {
+                self.stencil_front_reference = *front;
+                self.stencil_back_reference = *back;
+            }
+            _ => {}
+        }
+    }
 }
 
 fn metal_state(
@@ -1379,200 +1562,9 @@ fn metal_state(
             event,
         });
     }
-    let mut state = MetalState {
-        render_pass_active: false,
-        render_targets: Vec::new(),
-        depth_target: None,
-        stencil_target: None,
-        render_pipeline: None,
-        compute_pipeline: None,
-        depth_stencil_state: None,
-        vertex_buffers: BTreeMap::new(),
-        fragment_buffers: BTreeMap::new(),
-        compute_buffers: BTreeMap::new(),
-        vertex_bytes: BTreeMap::new(),
-        fragment_bytes: BTreeMap::new(),
-        compute_bytes: BTreeMap::new(),
-        viewport: None,
-        scissor: None,
-        blend_color: None,
-        cull_mode: None,
-        winding: None,
-        fill_mode: None,
-        depth_bias: 0.0,
-        slope_scale: 0.0,
-        depth_bias_clamp: 0.0,
-        depth_clip: true,
-        stencil_front_reference: 0,
-        stencil_back_reference: 0,
-        argument_states: BTreeMap::new(),
-        render_arguments: [None; 5],
-        compute_argument: None,
-        machine_learning_pipeline: None,
-        machine_learning_argument: None,
-        render_indirect_buffers: std::array::from_fn(|_| BTreeMap::new()),
-        compute_indirect_buffers: BTreeMap::new(),
-    };
+    let mut state = MetalState::new();
     for command in commands.iter().take(event as usize) {
-        match command {
-            md::Command::BeginRenderPass(desc) => {
-                state.render_pass_active = true;
-                state.render_targets = desc
-                    .color_attachments
-                    .iter()
-                    .map(|attachment| attachment.as_ref().map(|attachment| attachment.texture))
-                    .collect();
-                state.depth_target = desc
-                    .depth_attachment
-                    .as_ref()
-                    .map(|attachment| attachment.texture);
-                state.stencil_target = desc
-                    .stencil_attachment
-                    .as_ref()
-                    .map(|attachment| attachment.texture);
-                state.render_pipeline = None;
-                state.depth_stencil_state = None;
-                state.vertex_buffers.clear();
-                state.fragment_buffers.clear();
-                state.vertex_bytes.clear();
-                state.fragment_bytes.clear();
-                state.viewport = None;
-                state.scissor = None;
-                state.blend_color = None;
-                state.cull_mode = None;
-                state.winding = None;
-                state.fill_mode = None;
-                state.depth_bias = 0.0;
-                state.slope_scale = 0.0;
-                state.depth_bias_clamp = 0.0;
-                state.depth_clip = true;
-                state.stencil_front_reference = 0;
-                state.stencil_back_reference = 0;
-                state.render_arguments = [None; 5];
-                state.compute_argument = None;
-                state.refresh_argument_buffers(capture);
-            }
-            md::Command::BeginCompute => {
-                state.render_pass_active = false;
-                state.compute_pipeline = None;
-                state.compute_buffers.clear();
-                state.compute_bytes.clear();
-                state.compute_argument = None;
-                state.render_arguments = [None; 5];
-                state.refresh_argument_buffers(capture);
-            }
-            md::Command::BeginBlit => {
-                state.render_pass_active = false;
-                state.compute_argument = None;
-                state.render_arguments = [None; 5];
-                state.refresh_argument_buffers(capture);
-            }
-            md::Command::BeginAccelerationStructure => {
-                state.render_pass_active = false;
-                state.compute_argument = None;
-                state.render_arguments = [None; 5];
-                state.refresh_argument_buffers(capture);
-            }
-            md::Command::BeginMachineLearning => {
-                state.render_pass_active = false;
-                state.compute_argument = None;
-                state.render_arguments = [None; 5];
-                state.refresh_argument_buffers(capture);
-                state.machine_learning_pipeline = None;
-                state.machine_learning_argument = None;
-            }
-            md::Command::EndEncoding => {
-                state.render_pass_active = false;
-                state.compute_argument = None;
-                state.render_arguments = [None; 5];
-                state.refresh_argument_buffers(capture);
-            }
-            md::Command::SetRenderPipelineState(pipeline) => state.render_pipeline = *pipeline,
-            md::Command::SetComputePipelineState(pipeline) => state.compute_pipeline = *pipeline,
-            md::Command::SetMachineLearningPipelineState(pipeline) => {
-                state.machine_learning_pipeline = *pipeline;
-            }
-            md::Command::SetMachineLearningArgumentTable(table) => {
-                state.machine_learning_argument = *table;
-            }
-            md::Command::SetDepthStencilState(value) => state.depth_stencil_state = *value,
-            md::Command::SetRenderArgumentTable { stages, table } => {
-                for (bit, slot) in state.render_arguments.iter_mut().enumerate() {
-                    if stages & (1 << bit) != 0 {
-                        *slot = Some(*table);
-                    }
-                }
-                state.refresh_argument_buffers(capture);
-            }
-            md::Command::SetComputeArgumentTable(table) => {
-                state.compute_argument = *table;
-                state.refresh_argument_buffers(capture);
-            }
-            md::Command::SetArgumentTableState {
-                table,
-                state: contents,
-            } => {
-                state.argument_states.insert(*table, contents.clone());
-                state.refresh_argument_buffers(capture);
-            }
-            md::Command::SetVertexBuffer {
-                index,
-                resource,
-                offset,
-            } => {
-                state.vertex_buffers.insert(*index, (*resource, *offset));
-            }
-            md::Command::SetFragmentBuffer {
-                index,
-                resource,
-                offset,
-            } => {
-                state.fragment_buffers.insert(*index, (*resource, *offset));
-            }
-            md::Command::SetComputeBuffer {
-                index,
-                resource,
-                offset,
-            } => {
-                state.compute_buffers.insert(*index, (*resource, *offset));
-            }
-            md::Command::SetVertexBytes { index, data } => {
-                state.vertex_bytes.insert(*index, data.len());
-            }
-            md::Command::SetFragmentBytes { index, data } => {
-                state.fragment_bytes.insert(*index, data.len());
-            }
-            md::Command::SetComputeBytes { index, data } => {
-                state.compute_bytes.insert(*index, data.len());
-            }
-            md::Command::SetViewport(viewport) => state.viewport = Some(*viewport),
-            md::Command::SetScissorRect(rect) => state.scissor = Some(*rect),
-            md::Command::SetBlendColor(color) => state.blend_color = Some(*color),
-            md::Command::SetCullMode(mode) => state.cull_mode = Some(*mode),
-            md::Command::SetFrontFacingWinding(winding) => state.winding = Some(*winding),
-            md::Command::SetTriangleFillMode(mode) => state.fill_mode = Some(*mode),
-            md::Command::SetDepthBias {
-                depth_bias,
-                slope_scale,
-                clamp,
-            } => {
-                state.depth_bias = *depth_bias;
-                state.slope_scale = *slope_scale;
-                state.depth_bias_clamp = *clamp;
-            }
-            md::Command::SetDepthClipMode(mode) => {
-                state.depth_clip = md::names::depth_clip(*mode);
-            }
-            md::Command::SetStencilReferenceValue(value) => {
-                state.stencil_front_reference = *value;
-                state.stencil_back_reference = *value;
-            }
-            md::Command::SetStencilFrontBackReferenceValue { front, back } => {
-                state.stencil_front_reference = *front;
-                state.stencil_back_reference = *back;
-            }
-            _ => {}
-        }
+        state.apply(capture, command);
     }
     Ok((state, commands[event as usize - 1]))
 }
@@ -1594,6 +1586,16 @@ pub fn event_image(capture: &Capture, frame: u32, event: u32) -> Result<Option<O
 
 pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::DrawReport, Error> {
     let (state, command) = metal_state(capture, frame, event)?;
+    draw_report_with_state(capture, frame, event, command, &state)
+}
+
+pub(crate) fn draw_report_with_state(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    command: &md::Command,
+    state: &MetalState,
+) -> Result<crate::DrawReport, Error> {
     let mut report = crate::DrawReport::new(
         frame,
         event,
@@ -2606,29 +2608,47 @@ fn tessellation_event(capture: &Capture, frame: u32, event: u32) -> bool {
     lampas_metal::tess::is_tess_event(capture, frame, event)
 }
 
-fn function_stage_io(
+fn stages_for_state(
     capture: &Capture,
-    function_id: ObjectId,
-    stage: lampas_shader::reflect::ShaderStage,
-) -> Option<crate::view::GeometryStageView> {
-    let function = capture.functions.get(&function_id)?;
-    let library = capture.libraries.get(&function.library)?;
-    let io = if library.source {
-        let source = std::str::from_utf8(&library.data).ok()?;
-        let options = lampas_metal::msl_compile_options(library);
-        lampas_shader::stageio::msl(source, &function.name, &options)
-            .ok()
-            .flatten()?
-    } else {
-        lampas_shader::stageio::metallib(&library.data, &function.name)
-            .ok()
-            .flatten()?
+    state: &MetalState,
+    cache: &mut super::cache::Cache,
+    fragment: bool,
+) -> Vec<crate::view::GeometryStageView> {
+    let Some(pipeline_id) = state.render_pipeline else {
+        return Vec::new();
     };
-    Some(crate::view::GeometryStageView::of(
-        stage,
-        Some(function.name.clone()),
-        io,
-    ))
+    let Some(pipeline) = capture.render_pipelines.get(&pipeline_id) else {
+        return Vec::new();
+    };
+    let mut stages = Vec::new();
+    let mut push = |function: ObjectId, stage: lampas_shader::reflect::ShaderStage| {
+        if let Some(view) = cache.stage_view(function, stage) {
+            stages.push((*view).clone());
+        }
+    };
+    let fragment_function = match pipeline {
+        md::RenderPipelineDesc::Vertex(desc) => {
+            push(
+                desc.vertex_function,
+                lampas_shader::reflect::ShaderStage::Vertex,
+            );
+            desc.fragment_function
+        }
+        md::RenderPipelineDesc::Mesh(desc) => {
+            if let Some(object) = desc.object_function {
+                push(object, lampas_shader::reflect::ShaderStage::Object);
+            }
+            if let Some(mesh) = desc.mesh_function {
+                push(mesh, lampas_shader::reflect::ShaderStage::Mesh);
+            }
+            desc.fragment_function
+        }
+        md::RenderPipelineDesc::Tile(_) => None,
+    };
+    if fragment && let Some(fragment) = fragment_function {
+        push(fragment, lampas_shader::reflect::ShaderStage::Fragment);
+    }
+    stages
 }
 
 fn geometry_stages(
@@ -2639,40 +2659,16 @@ fn geometry_stages(
     let Ok((state, _)) = metal_state(capture, frame, event) else {
         return Vec::new();
     };
-    let Some(pipeline_id) = state.render_pipeline else {
-        return Vec::new();
-    };
-    let Some(pipeline) = capture.render_pipelines.get(&pipeline_id) else {
-        return Vec::new();
-    };
-    let mut stages = Vec::new();
-    match pipeline {
-        md::RenderPipelineDesc::Vertex(desc) => {
-            if let Some(view) = function_stage_io(
-                capture,
-                desc.vertex_function,
-                lampas_shader::reflect::ShaderStage::Vertex,
-            ) {
-                stages.push(view);
-            }
-        }
-        md::RenderPipelineDesc::Mesh(desc) => {
-            if let Some(object) = desc.object_function
-                && let Some(view) =
-                    function_stage_io(capture, object, lampas_shader::reflect::ShaderStage::Object)
-            {
-                stages.push(view);
-            }
-            if let Some(mesh) = desc.mesh_function
-                && let Some(view) =
-                    function_stage_io(capture, mesh, lampas_shader::reflect::ShaderStage::Mesh)
-            {
-                stages.push(view);
-            }
-        }
-        md::RenderPipelineDesc::Tile(_) => {}
-    }
-    stages
+    let mut cache = super::cache::Cache::new(capture);
+    stages_for_state(capture, &state, &mut cache, false)
+}
+
+pub(crate) fn interface_stages_cached(
+    capture: &Capture,
+    state: &MetalState,
+    cache: &mut super::cache::Cache,
+) -> Vec<crate::view::GeometryStageView> {
+    stages_for_state(capture, state, cache, true)
 }
 
 pub fn interface_stages(
@@ -2683,51 +2679,38 @@ pub fn interface_stages(
     let Ok((state, _)) = metal_state(capture, frame, event) else {
         return Vec::new();
     };
-    let Some(pipeline_id) = state.render_pipeline else {
+    let mut cache = super::cache::Cache::new(capture);
+    stages_for_state(capture, &state, &mut cache, true)
+}
+
+pub fn interface_findings(
+    capture: &Capture,
+    frame: u32,
+) -> Vec<crate::shader_interface::InterfaceFinding> {
+    let mut cache = super::cache::Cache::new(capture);
+    interface_findings_cached(capture, frame, &mut cache)
+}
+
+pub fn interface_findings_cached(
+    capture: &Capture,
+    frame: u32,
+    cache: &mut super::cache::Cache,
+) -> Vec<crate::shader_interface::InterfaceFinding> {
+    let Some(entry) = capture.frames.get(&frame) else {
         return Vec::new();
     };
-    let Some(pipeline) = capture.render_pipelines.get(&pipeline_id) else {
-        return Vec::new();
-    };
-    let mut stages = Vec::new();
-    let fragment = match pipeline {
-        md::RenderPipelineDesc::Vertex(desc) => desc.fragment_function,
-        md::RenderPipelineDesc::Mesh(desc) => desc.fragment_function,
-        md::RenderPipelineDesc::Tile(_) => None,
-    };
-    if let md::RenderPipelineDesc::Vertex(desc) = pipeline
-        && let Some(view) = function_stage_io(
-            capture,
-            desc.vertex_function,
-            lampas_shader::reflect::ShaderStage::Vertex,
-        )
-    {
-        stages.push(view);
-    }
-    if let md::RenderPipelineDesc::Mesh(desc) = pipeline {
-        if let Some(object) = desc.object_function
-            && let Some(view) =
-                function_stage_io(capture, object, lampas_shader::reflect::ShaderStage::Object)
-        {
-            stages.push(view);
-        }
-        if let Some(mesh) = desc.mesh_function
-            && let Some(view) =
-                function_stage_io(capture, mesh, lampas_shader::reflect::ShaderStage::Mesh)
-        {
-            stages.push(view);
+    let mut state = MetalState::new();
+    let mut findings = Vec::new();
+    for (index, command) in entry.commands.iter().enumerate() {
+        state.apply(capture, command);
+        if event_kind(command) == crate::EventKind::Draw {
+            findings.extend(crate::shader_interface::interface_findings(
+                index as u32 + 1,
+                &interface_stages_cached(capture, &state, cache),
+            ));
         }
     }
-    if let Some(fragment) = fragment
-        && let Some(view) = function_stage_io(
-            capture,
-            fragment,
-            lampas_shader::reflect::ShaderStage::Fragment,
-        )
-    {
-        stages.push(view);
-    }
-    stages
+    crate::shader_interface::dedupe_interface_findings(findings)
 }
 
 fn export_tess_obj_text(
@@ -3036,8 +3019,9 @@ fn geometry_output(
         }
         return Ok(text);
     }
-    let input = geometry_input(capture, frame, event)?;
     let query = query_frame(capture, frame);
+    let (state, command) = metal_state(capture, frame, event)?;
+    let input = geometry_input(capture, frame, event, command, &state, &query)?;
     let writes = BufferWriteSpans::from_query(&query);
     let position =
         BufferWriteSpans::position(&query, event).ok_or_else(|| Error::MissingEvent {
@@ -3186,10 +3170,27 @@ pub fn geometry_text(
 }
 
 pub fn geometry_issues(capture: &Capture, frame: u32) -> Result<Vec<GeometryIssue>, Error> {
-    let query = query_frame(capture, frame);
-    let writes = BufferWriteSpans::from_query(&query);
+    let mut cache = super::cache::Cache::new(capture);
+    let query = query_frame_cached(capture, frame, &BTreeMap::new(), &mut cache);
+    geometry_issues_with_query(capture, frame, &query)
+}
+
+pub fn geometry_issues_with_query(
+    capture: &Capture,
+    frame: u32,
+    query: &QueryFrame,
+) -> Result<Vec<GeometryIssue>, Error> {
+    let writes = BufferWriteSpans::from_query(query);
+    let Some(entry) = capture.frames.get(&frame) else {
+        return Ok(Vec::new());
+    };
+    let mut state = MetalState::new();
     let mut issues = Vec::new();
-    for (position, event) in query.events.iter().enumerate() {
+    for (position, command) in entry.commands.iter().enumerate() {
+        state.apply(capture, command);
+        let Some(event) = query.events.get(position) else {
+            break;
+        };
         if !matches!(event.kind, EventKind::Draw | EventKind::ExecuteIndirect) {
             continue;
         }
@@ -3204,7 +3205,7 @@ pub fn geometry_issues(capture: &Capture, frame: u32) -> Result<Vec<GeometryIssu
         if tessellation_event(capture, frame, event.id) {
             continue;
         }
-        let Ok(input) = geometry_input(capture, frame, event.id) else {
+        let Ok(input) = geometry_input(capture, frame, event.id, command, &state, query) else {
             continue;
         };
         let mut buffers = EventBuffers::new(capture, frame, event.id, position, &writes);
@@ -3294,13 +3295,13 @@ pub(super) fn mtl_vertex_format(code: u32) -> Option<PixelFormat> {
     }
 }
 
-fn buffer_start(
-    capture: &Capture,
+fn buffer_start<'a>(
+    capture: &'a Capture,
     frame: u32,
     buffer: ObjectId,
     event: u32,
-) -> Result<&[u8], Error> {
-    let query = query_frame(capture, frame);
+    query: &QueryFrame,
+) -> Result<&'a [u8], Error> {
     if query.events.iter().any(|candidate| {
         candidate.id < event
             && candidate
@@ -3351,8 +3352,10 @@ fn geometry_input(
     capture: &Capture,
     frame: u32,
     event: u32,
+    command: &md::Command,
+    state: &MetalState,
+    query: &QueryFrame,
 ) -> Result<crate::geometry::Input, Error> {
-    let (state, command) = metal_state(capture, frame, event)?;
     let mut pipeline_id = state.render_pipeline;
     let mut vertex_buffers = state.vertex_buffers.clone();
     enum PendingDraw {
@@ -3477,7 +3480,7 @@ fn geometry_input(
                 offset,
                 ..
             } => {
-                let data = buffer_start(capture, frame, indirect_buffer, event)?;
+                let data = buffer_start(capture, frame, indirect_buffer, event, query)?;
                 let words = read_words(data, offset, 4, indirect_buffer, event)?;
                 indirect = true;
                 draws.push(DrawParameters::direct(
@@ -3492,7 +3495,7 @@ fn geometry_input(
                 offset,
                 ..
             } => {
-                let data = buffer_start(capture, frame, indirect_buffer, event)?;
+                let data = buffer_start(capture, frame, indirect_buffer, event, query)?;
                 indexed = true;
                 defer_index(index_buffer, index_buffer_offset, index_type, event)?;
                 let words = read_words(data, offset, 5, indirect_buffer, event)?;
@@ -3535,7 +3538,7 @@ fn geometry_input(
                         buffer: range_buffer,
                         offset,
                     } => {
-                        let data = buffer_start(capture, frame, range_buffer, event)?;
+                        let data = buffer_start(capture, frame, range_buffer, event, query)?;
                         let words = read_words(data, offset, 2, range_buffer, event)?;
                         let start = words[0] as usize;
                         let end = start.saturating_add(words[1] as usize);
