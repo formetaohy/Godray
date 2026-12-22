@@ -512,6 +512,7 @@ pub(crate) struct BufferArgs {
 #[derive(Parser)]
 #[command(
     name = "lampas",
+    bin_name = "lampas",
     version,
     about = "Frame capture and inspection for Vulkan, Direct3D 12, Direct3D 11 and Metal"
 )]
