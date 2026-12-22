@@ -256,6 +256,7 @@ fn run() -> Result<(), String> {
     let trace_16bit_mode = mode == "trace-16bit";
     let long_vector_mode = mode == "long-vector";
     let push_bank_mode = mode == "push-bank";
+    let subgroup_partitioned_mode = mode == "subgroup-partitioned";
     let Win32Context {
         window: _window,
         entry,
@@ -272,6 +273,7 @@ fn run() -> Result<(), String> {
         "untyped-pointers" => Some(c"VK_KHR_shader_untyped_pointers"),
         "long-vector" => Some(c"VK_EXT_shader_long_vector"),
         "push-bank" => Some(c"VK_NV_push_constant_bank"),
+        "subgroup-partitioned" => Some(c"VK_EXT_shader_subgroup_partitioned"),
         _ => None,
     };
     let found = find_physical(&instance, &surface_instance, surface, required_extension)?;
@@ -304,6 +306,7 @@ fn run() -> Result<(), String> {
     let untyped_pointers_available = has_extension(c"VK_KHR_shader_untyped_pointers");
     let long_vector_available = has_extension(c"VK_EXT_shader_long_vector");
     let push_bank_available = has_extension(c"VK_NV_push_constant_bank");
+    let subgroup_partitioned_available = has_extension(c"VK_EXT_shader_subgroup_partitioned");
     let maintenance6_available = has_extension(c"VK_KHR_maintenance6");
     let mut split_barrier = FeatureBlock::<1> {
         s_type: 1_000_305_000,
@@ -440,6 +443,11 @@ fn run() -> Result<(), String> {
         p_next: std::ptr::null_mut(),
         flags: [0],
     };
+    let mut subgroup_partitioned = FeatureBlock::<1> {
+        s_type: 1_000_662_000,
+        p_next: std::ptr::null_mut(),
+        flags: [0],
+    };
     let mut maintenance6 = FeatureBlock::<1> {
         s_type: 1_000_545_000,
         p_next: std::ptr::null_mut(),
@@ -533,6 +541,9 @@ fn run() -> Result<(), String> {
     if push_bank_available {
         query_tail = push_bank.link(query_tail);
     }
+    if subgroup_partitioned_available {
+        query_tail = subgroup_partitioned.link(query_tail);
+    }
     if maintenance6_available {
         query_tail = maintenance6.link(query_tail);
     }
@@ -547,6 +558,8 @@ fn run() -> Result<(), String> {
     let ycbcr_conversion_enabled = ycbcr_conversion.flags[0] != 0;
     let cooperative_layouts_enabled =
         cooperative_layouts_available && cooperative_layouts.flags[0] != 0;
+    let subgroup_partitioned_enabled =
+        subgroup_partitioned_available && subgroup_partitioned.flags[0] != 0;
     let gpa_mode = mode == "gpa";
     let spirv_types = mode == "spirv-types";
     let extensions_mode = mode == "extensions";
@@ -631,6 +644,12 @@ fn run() -> Result<(), String> {
     {
         return Err(
             "trace unsupported: missing VK_NV_push_constant_bank pushConstantBank or VK_KHR_maintenance6 feature".to_owned(),
+        );
+    }
+    if subgroup_partitioned_mode && !subgroup_partitioned_enabled {
+        return Err(
+            "trace unsupported: missing VK_EXT_shader_subgroup_partitioned shaderSubgroupPartitioned feature"
+                .to_owned(),
         );
     }
     #[repr(C)]
@@ -832,6 +851,8 @@ fn run() -> Result<(), String> {
         crate::vk_raw::spirv_long_vector()
     } else if push_bank_mode {
         crate::vk_raw::spirv_push_bank()
+    } else if subgroup_partitioned_mode {
+        crate::vk_raw::spirv_subgroup_partitioned()
     } else if gpa_mode || ycbcr_mode || performance_query_mode {
         spirv::spirv("vk_presentation")?
     } else {
@@ -950,6 +971,10 @@ fn run() -> Result<(), String> {
         feature_tail = push_bank.link(feature_tail);
         device_extensions.push(c"VK_KHR_maintenance6".as_ptr());
         device_extensions.push(c"VK_NV_push_constant_bank".as_ptr());
+    }
+    if subgroup_partitioned_mode {
+        feature_tail = subgroup_partitioned.link(feature_tail);
+        device_extensions.push(c"VK_EXT_shader_subgroup_partitioned".as_ptr());
     }
     let device_create = vk::DeviceCreateInfo {
         p_next: feature_tail,

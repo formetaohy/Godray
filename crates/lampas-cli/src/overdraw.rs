@@ -1,11 +1,17 @@
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use lampas_core::GraphicsApi;
-use lampas_model::OverdrawCoverage;
+use lampas_model::{OverdrawCoverage, OverdrawSamples};
 use lampas_query::view::PassesView;
-use lampas_query::{EventKind, OverdrawDiagnostic, OverdrawEventInput, OverdrawReport};
+use lampas_query::{
+    EventKind, OverdrawDiagnostic, OverdrawEventReport, OverdrawPassReport, OverdrawReport,
+};
 
-use crate::{Command, Error};
+use crate::Command;
+use crate::Error;
+
+const MAX_DENSE_PASS_PIXELS: u64 = 4 * 1024 * 1024;
 
 struct PreparedEvent {
     event: u32,
@@ -14,6 +20,341 @@ struct PreparedEvent {
     pass_label: Option<String>,
     width: u32,
     height: u32,
+}
+
+struct CoverageStats {
+    total_fragments: u64,
+    covered_pixels: u32,
+    max_overdraw: u32,
+    average_overdraw: f64,
+}
+
+fn sample_width(coverage: &OverdrawSamples) -> u32 {
+    match coverage {
+        OverdrawSamples::Dense(coverage) => coverage.width,
+        OverdrawSamples::Sparse(coverage) => coverage.width,
+    }
+}
+
+fn sample_height(coverage: &OverdrawSamples) -> u32 {
+    match coverage {
+        OverdrawSamples::Dense(coverage) => coverage.height,
+        OverdrawSamples::Sparse(coverage) => coverage.height,
+    }
+}
+
+fn sample_stats(coverage: &OverdrawSamples) -> CoverageStats {
+    let (total_fragments, covered_pixels, max_overdraw) = match coverage {
+        OverdrawSamples::Dense(coverage) => {
+            let mut total = 0u64;
+            let mut covered = 0u32;
+            let mut max = 0u32;
+            for count in &coverage.counts {
+                if *count > 0 {
+                    covered += 1;
+                    total += u64::from(*count);
+                    max = max.max(*count);
+                }
+            }
+            (total, covered, max)
+        }
+        OverdrawSamples::Sparse(coverage) => {
+            let mut total = 0u64;
+            let mut max = 0u32;
+            for (_, count) in &coverage.counts {
+                total += u64::from(*count);
+                max = max.max(*count);
+            }
+            (total, coverage.counts.len() as u32, max)
+        }
+    };
+    CoverageStats {
+        total_fragments,
+        covered_pixels,
+        max_overdraw,
+        average_overdraw: average(total_fragments, covered_pixels),
+    }
+}
+
+fn sample_to_coverage(coverage: &OverdrawSamples) -> OverdrawCoverage {
+    match coverage {
+        OverdrawSamples::Dense(coverage) => coverage.clone(),
+        OverdrawSamples::Sparse(coverage) => coverage.to_coverage(),
+    }
+}
+
+enum PassData {
+    Dense { counts: Vec<u32> },
+    Sparse { counts: HashMap<u32, u32> },
+}
+
+struct PassAccumulator {
+    width: u32,
+    height: u32,
+    valid: bool,
+    data: Option<PassData>,
+}
+
+impl PassAccumulator {
+    fn new(width: u32, height: u32) -> Self {
+        let pixels = u64::from(width) * u64::from(height);
+        let data = if pixels <= MAX_DENSE_PASS_PIXELS {
+            PassData::Dense {
+                counts: vec![0u32; pixels as usize],
+            }
+        } else {
+            PassData::Sparse {
+                counts: HashMap::new(),
+            }
+        };
+        Self {
+            width,
+            height,
+            valid: true,
+            data: Some(data),
+        }
+    }
+
+    fn merge(&mut self, coverage: &OverdrawSamples) {
+        if !self.valid {
+            return;
+        }
+        if sample_width(coverage) != self.width || sample_height(coverage) != self.height {
+            self.valid = false;
+            self.data = None;
+            return;
+        }
+        let Some(data) = self.data.as_mut() else {
+            return;
+        };
+        match (data, coverage) {
+            (PassData::Dense { counts }, OverdrawSamples::Dense(coverage)) => {
+                for (total, count) in counts.iter_mut().zip(coverage.counts.iter()) {
+                    *total = total.saturating_add(*count);
+                }
+            }
+            (PassData::Dense { counts }, OverdrawSamples::Sparse(coverage)) => {
+                for (pixel, count) in &coverage.counts {
+                    if let Some(total) = counts.get_mut(*pixel as usize) {
+                        *total = total.saturating_add(*count);
+                    }
+                }
+            }
+            (PassData::Sparse { counts }, OverdrawSamples::Dense(coverage)) => {
+                for (pixel, count) in coverage.counts.iter().enumerate() {
+                    if *count == 0 {
+                        continue;
+                    }
+                    let total = counts.entry(pixel as u32).or_insert(0);
+                    *total = total.saturating_add(*count);
+                }
+            }
+            (PassData::Sparse { counts }, OverdrawSamples::Sparse(coverage)) => {
+                for (pixel, count) in &coverage.counts {
+                    let total = counts.entry(*pixel).or_insert(0);
+                    *total = total.saturating_add(*count);
+                }
+            }
+        }
+    }
+
+    fn stats(&self) -> Option<CoverageStats> {
+        if !self.valid {
+            return None;
+        }
+        match self.data.as_ref()? {
+            PassData::Dense { counts } => {
+                let total_fragments = counts.iter().map(|count| u64::from(*count)).sum();
+                let covered_pixels = counts.iter().filter(|count| **count > 0).count() as u32;
+                let max_overdraw = counts.iter().copied().max().unwrap_or(0);
+                Some(CoverageStats {
+                    total_fragments,
+                    covered_pixels,
+                    max_overdraw,
+                    average_overdraw: average(total_fragments, covered_pixels),
+                })
+            }
+            PassData::Sparse { counts } => {
+                let total_fragments = counts.values().map(|count| u64::from(*count)).sum();
+                let covered_pixels = counts.len() as u32;
+                let max_overdraw = counts.values().copied().max().unwrap_or(0);
+                Some(CoverageStats {
+                    total_fragments,
+                    covered_pixels,
+                    max_overdraw,
+                    average_overdraw: average(total_fragments, covered_pixels),
+                })
+            }
+        }
+    }
+
+    fn to_coverage(&self) -> Option<OverdrawCoverage> {
+        if !self.valid {
+            return None;
+        }
+        match self.data.as_ref()? {
+            PassData::Dense { counts } => Some(OverdrawCoverage::new(
+                self.width,
+                self.height,
+                counts.clone(),
+            )),
+            PassData::Sparse { counts } => {
+                let mut dense = vec![0u32; self.width as usize * self.height as usize];
+                for (pixel, count) in counts {
+                    if let Some(slot) = dense.get_mut(*pixel as usize) {
+                        *slot = *count;
+                    }
+                }
+                Some(OverdrawCoverage::new(self.width, self.height, dense))
+            }
+        }
+    }
+}
+
+fn average(total_fragments: u64, covered_pixels: u32) -> f64 {
+    if covered_pixels == 0 {
+        0.0
+    } else {
+        total_fragments as f64 / f64::from(covered_pixels)
+    }
+}
+
+struct PassEntry {
+    label: String,
+    events: Vec<u32>,
+    accumulator: PassAccumulator,
+    total_fragments: u64,
+}
+
+struct Collector<'a> {
+    directory: Option<&'a Path>,
+    force: bool,
+    keep_coverage: bool,
+    single_coverage: Option<OverdrawCoverage>,
+    files: usize,
+    events: Vec<OverdrawEventReport>,
+    passes: BTreeMap<usize, PassEntry>,
+    diagnostics: Vec<OverdrawDiagnostic>,
+}
+
+impl<'a> Collector<'a> {
+    fn new(
+        directory: Option<&'a Path>,
+        force: bool,
+        keep_coverage: bool,
+        diagnostics: Vec<OverdrawDiagnostic>,
+    ) -> Self {
+        Self {
+            directory,
+            force,
+            keep_coverage,
+            single_coverage: None,
+            files: 0,
+            events: Vec::new(),
+            passes: BTreeMap::new(),
+            diagnostics,
+        }
+    }
+
+    fn record(
+        &mut self,
+        entry: &PreparedEvent,
+        outcome: Result<OverdrawSamples, String>,
+    ) -> Result<(), Error> {
+        let coverage = match outcome {
+            Ok(coverage) => coverage,
+            Err(message) => {
+                self.diagnostics.push(OverdrawDiagnostic {
+                    event: Some(entry.event),
+                    code: "replay".to_owned(),
+                    message,
+                });
+                return Ok(());
+            }
+        };
+        let stats = sample_stats(&coverage);
+        if let Some(directory) = self.directory {
+            let png = lampas_query::overdraw::heatmap_png(&sample_to_coverage(&coverage))?;
+            let path = directory.join(format!("event-{:04}.png", entry.event));
+            crate::content::write_file(&path, &png, self.force)?;
+            self.files += 1;
+        }
+        if self.keep_coverage {
+            self.single_coverage = Some(sample_to_coverage(&coverage));
+        }
+        if let Some(pass) = entry.pass {
+            let label = entry.pass_label.clone().unwrap_or_default();
+            let pass_entry = self.passes.entry(pass).or_insert_with(|| PassEntry {
+                label,
+                events: Vec::new(),
+                accumulator: PassAccumulator::new(entry.width, entry.height),
+                total_fragments: 0,
+            });
+            pass_entry.events.push(entry.event);
+            pass_entry.total_fragments += stats.total_fragments;
+            pass_entry.accumulator.merge(&coverage);
+        }
+        self.events.push(OverdrawEventReport {
+            event: entry.event,
+            label: entry.label.clone(),
+            pass: entry.pass,
+            pass_label: entry.pass_label.clone(),
+            width: entry.width,
+            height: entry.height,
+            total_fragments: stats.total_fragments,
+            covered_pixels: stats.covered_pixels,
+            max_overdraw: stats.max_overdraw,
+            average_overdraw: stats.average_overdraw,
+        });
+        Ok(())
+    }
+
+    fn finish(mut self, frame: u32) -> Result<(OverdrawReport, Option<OverdrawCoverage>), Error> {
+        let mut passes = Vec::with_capacity(self.passes.len());
+        for (pass, entry) in self.passes {
+            let stats = entry.accumulator.stats();
+            if let Some(directory) = self.directory
+                && let Some(coverage) = entry.accumulator.to_coverage()
+            {
+                let png = lampas_query::overdraw::heatmap_png(&coverage)?;
+                let path = directory.join(format!("pass-{:04}.png", pass));
+                crate::content::write_file(&path, &png, self.force)?;
+                self.files += 1;
+            }
+            let (width, height, covered_pixels, max_overdraw, average_overdraw) = match stats {
+                Some(stats) => (
+                    Some(entry.accumulator.width),
+                    Some(entry.accumulator.height),
+                    Some(stats.covered_pixels),
+                    Some(stats.max_overdraw),
+                    Some(stats.average_overdraw),
+                ),
+                None => (None, None, None, None, None),
+            };
+            passes.push(OverdrawPassReport {
+                pass,
+                label: entry.label,
+                events: entry.events,
+                total_fragments: entry.total_fragments,
+                width,
+                height,
+                covered_pixels,
+                max_overdraw,
+                average_overdraw,
+            });
+        }
+        if let Some(directory) = self.directory {
+            crate::note(format!(
+                "heatmaps {} files={}",
+                directory.display(),
+                self.files
+            ));
+        }
+        Ok((
+            OverdrawReport::from_reports(frame, self.events, passes, self.diagnostics),
+            self.single_coverage,
+        ))
+    }
 }
 
 pub(crate) fn dispatch(
@@ -130,102 +471,70 @@ pub(crate) fn dispatch(
     if let Some(directory) = dir {
         std::fs::create_dir_all(directory)?;
     }
-    let keep_coverage = out.is_some();
-    let mut inputs = Vec::new();
-    let mut single_coverage = None;
-    let mut event_files = 0usize;
-    let outcomes = if prepared.len() > 1 {
-        let requests: Vec<lampas_model::OverdrawRequest> = prepared
-            .iter()
-            .map(|entry| lampas_model::OverdrawRequest {
-                event: entry.event,
-                width: entry.width,
-                height: entry.height,
-            })
-            .collect();
-        match api {
-            GraphicsApi::Vulkan => {
-                let entry = session.load(capture)?;
-                let _model = session.frame(capture, index)?;
-                let mut data = entry.borrow_mut();
-                data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
-                Some(lampas_replay::overdraw::probe_batch(
-                    &data, index, &requests, *validate,
-                ))
-            }
-            GraphicsApi::Direct3D12 => {
-                let data = session.direct3d(capture)?;
-                Some(lampas_direct3d::windows::overdraw_batch(
-                    &data, index, &requests, *validate,
-                ))
-            }
-            GraphicsApi::Direct3D11 => {
-                let data = session.direct3d11(capture)?;
-                Some(lampas_direct3d::windows::overdraw_d3d11_batch(
-                    &data, index, &requests, *validate,
-                ))
-            }
-            GraphicsApi::Metal => {
-                let data = session.metal(capture)?;
-                Some(lampas_metal::instrumentation::overdraw_batch(
-                    &data, index, &requests, *validate,
-                ))
+    let mut collector = Collector::new(dir.as_deref(), *force, out.is_some(), diagnostics);
+    let requests: Vec<lampas_model::OverdrawRequest> = prepared
+        .iter()
+        .map(|entry| lampas_model::OverdrawRequest {
+            event: entry.event,
+            width: entry.width,
+            height: entry.height,
+        })
+        .collect();
+    match api {
+        GraphicsApi::Vulkan if !prepared.is_empty() => {
+            let entry = session.load(capture)?;
+            let model = session.frame(capture, index)?;
+            let mut data = entry.borrow_mut();
+            data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
+            let outcomes =
+                lampas_replay::overdraw::probe_batch(&data, index, &model, &requests, *validate);
+            for (entry, outcome) in prepared.iter().zip(outcomes) {
+                collector.record(entry, outcome)?;
             }
         }
-    } else {
-        None
-    };
-    if let Some(outcomes) = outcomes {
-        for (entry, outcome) in prepared.into_iter().zip(outcomes) {
-            match outcome {
-                Ok(coverage) => record_event(
-                    &entry,
-                    coverage,
-                    keep_coverage,
-                    &mut single_coverage,
-                    &mut inputs,
-                    dir.as_deref(),
-                    *force,
-                    &mut event_files,
-                )?,
-                Err(message) => diagnostics.push(OverdrawDiagnostic {
-                    event: Some(entry.event),
-                    code: "replay".to_owned(),
-                    message,
-                }),
+        _ if prepared.len() > 1 => {
+            let outcomes = match api {
+                GraphicsApi::Direct3D12 => {
+                    let data = session.direct3d(capture)?;
+                    lampas_direct3d::windows::overdraw_batch(&data, index, &requests, *validate)
+                }
+                GraphicsApi::Direct3D11 => {
+                    let data = session.direct3d11(capture)?;
+                    lampas_direct3d::windows::overdraw_d3d11_batch(
+                        &data, index, &requests, *validate,
+                    )
+                }
+                GraphicsApi::Metal => {
+                    let data = session.metal(capture)?;
+                    lampas_metal::instrumentation::overdraw_batch(
+                        &data, index, &requests, *validate,
+                    )
+                }
+                GraphicsApi::Vulkan => unreachable!("Vulkan overdraw uses the log probe batch"),
+            };
+            for (entry, outcome) in prepared.iter().zip(outcomes) {
+                collector.record(entry, outcome.map(OverdrawSamples::Dense))?;
             }
         }
-    } else {
-        for entry in prepared {
-            match replay_overdraw(
-                api,
-                session,
-                capture,
-                index,
-                entry.event,
-                entry.width,
-                entry.height,
-                *validate,
-            ) {
-                Ok(coverage) => record_event(
-                    &entry,
-                    coverage,
-                    keep_coverage,
-                    &mut single_coverage,
-                    &mut inputs,
-                    dir.as_deref(),
-                    *force,
-                    &mut event_files,
-                )?,
-                Err(error) => diagnostics.push(OverdrawDiagnostic {
-                    event: Some(entry.event),
-                    code: "replay".to_owned(),
-                    message: error.to_string(),
-                }),
+        _ => {
+            for entry in &prepared {
+                let outcome = replay_overdraw(
+                    api,
+                    session,
+                    capture,
+                    index,
+                    entry.event,
+                    entry.width,
+                    entry.height,
+                    *validate,
+                )
+                .map(OverdrawSamples::Dense)
+                .map_err(|error| error.to_string());
+                collector.record(entry, outcome)?;
             }
         }
     }
-    let report = OverdrawReport::new(index, inputs, diagnostics);
+    let (report, single_coverage) = collector.finish(index)?;
     if let Some(out) = out {
         let Some(coverage) = single_coverage.as_ref() else {
             return Err(Error::Overdraw(
@@ -252,39 +561,7 @@ pub(crate) fn dispatch(
             png.len()
         ));
     }
-    if let Some(directory) = dir {
-        write_pass_heatmaps(directory, &report, *force, event_files)?;
-    }
     Ok(Some(report.text()))
-}
-
-fn record_event(
-    entry: &PreparedEvent,
-    coverage: OverdrawCoverage,
-    keep_coverage: bool,
-    single_coverage: &mut Option<OverdrawCoverage>,
-    inputs: &mut Vec<OverdrawEventInput>,
-    directory: Option<&Path>,
-    force: bool,
-    event_files: &mut usize,
-) -> Result<(), Error> {
-    if let Some(directory) = directory {
-        let png = lampas_query::overdraw::heatmap_png(&coverage)?;
-        let path = directory.join(format!("event-{:04}.png", entry.event));
-        crate::content::write_file(&path, &png, force)?;
-        *event_files += 1;
-    }
-    if keep_coverage {
-        *single_coverage = Some(coverage.clone());
-    }
-    inputs.push(OverdrawEventInput {
-        event: entry.event,
-        label: entry.label.clone(),
-        pass: entry.pass,
-        pass_label: entry.pass_label.clone(),
-        coverage,
-    });
-    Ok(())
 }
 
 fn target_size(
@@ -366,24 +643,4 @@ fn replay_overdraw(
             )?)
         }
     }
-}
-
-fn write_pass_heatmaps(
-    directory: &Path,
-    report: &OverdrawReport,
-    force: bool,
-    event_files: usize,
-) -> Result<(), Error> {
-    let mut written = event_files;
-    for pass in &report.passes {
-        let Some(coverage) = &pass.coverage else {
-            continue;
-        };
-        let png = lampas_query::overdraw::heatmap_png(coverage)?;
-        let path = directory.join(format!("pass-{:04}.png", pass.pass));
-        crate::content::write_file(&path, &png, force)?;
-        written += 1;
-    }
-    crate::note(format!("heatmaps {} files={written}", directory.display()));
-    Ok(())
 }

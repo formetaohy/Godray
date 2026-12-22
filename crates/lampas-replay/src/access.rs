@@ -248,6 +248,7 @@ pub fn probe(
             spec_id: instrumented.spec_id,
             patch,
             offset: 0,
+            tag: None,
         });
     }
     let mut access = DynamicAccess::default();

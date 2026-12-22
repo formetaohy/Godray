@@ -132,6 +132,15 @@ pub fn image_tiling(value: u32) -> Option<&'static str> {
     }
 }
 
+pub fn image_tiling_control(value: u32) -> Option<&'static str> {
+    match value {
+        0 => Some("DEFAULT"),
+        1 => Some("MIN_SIZE"),
+        2 => Some("MAX_PERFORMANCE"),
+        _ => None,
+    }
+}
+
 pub fn image_type(value: u32) -> Option<&'static str> {
     match value {
         0 => Some("1D"),

@@ -30,13 +30,17 @@ pub struct OverdrawEventInput {
     pub coverage: OverdrawCoverage,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OverdrawPassReport {
     pub pass: usize,
     pub label: String,
     pub events: Vec<u32>,
-    pub coverage: Option<OverdrawCoverage>,
     pub total_fragments: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub covered_pixels: Option<u32>,
+    pub max_overdraw: Option<u32>,
+    pub average_overdraw: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -55,6 +59,14 @@ pub struct OverdrawReport {
     pub diagnostics: Vec<OverdrawDiagnostic>,
 }
 
+struct PassBuild {
+    pass: usize,
+    label: String,
+    events: Vec<u32>,
+    coverage: Option<OverdrawCoverage>,
+    total_fragments: u64,
+}
+
 impl OverdrawReport {
     pub fn new(
         frame: u32,
@@ -62,7 +74,7 @@ impl OverdrawReport {
         diagnostics: Vec<OverdrawDiagnostic>,
     ) -> Self {
         let mut reports = Vec::with_capacity(events.len());
-        let mut passes: Vec<OverdrawPassReport> = Vec::new();
+        let mut passes: Vec<PassBuild> = Vec::new();
         for event in events {
             let coverage = event.coverage;
             let width = coverage.width;
@@ -89,7 +101,7 @@ impl OverdrawReport {
                             }
                         }
                     }
-                    None => passes.push(OverdrawPassReport {
+                    None => passes.push(PassBuild {
                         pass,
                         label,
                         events: vec![event.event],
@@ -111,10 +123,46 @@ impl OverdrawReport {
                 average_overdraw,
             });
         }
+        let passes: Vec<OverdrawPassReport> = passes
+            .into_iter()
+            .map(|entry| match entry.coverage {
+                Some(coverage) => OverdrawPassReport {
+                    pass: entry.pass,
+                    label: entry.label,
+                    events: entry.events,
+                    total_fragments: entry.total_fragments,
+                    width: Some(coverage.width),
+                    height: Some(coverage.height),
+                    covered_pixels: Some(coverage.covered_pixels()),
+                    max_overdraw: Some(coverage.max_overdraw()),
+                    average_overdraw: Some(coverage.average_overdraw()),
+                },
+                None => OverdrawPassReport {
+                    pass: entry.pass,
+                    label: entry.label,
+                    events: entry.events,
+                    total_fragments: entry.total_fragments,
+                    width: None,
+                    height: None,
+                    covered_pixels: None,
+                    max_overdraw: None,
+                    average_overdraw: None,
+                },
+            })
+            .collect();
+        Self::from_reports(frame, reports, passes, diagnostics)
+    }
+
+    pub fn from_reports(
+        frame: u32,
+        events: Vec<OverdrawEventReport>,
+        mut passes: Vec<OverdrawPassReport>,
+        diagnostics: Vec<OverdrawDiagnostic>,
+    ) -> Self {
         passes.sort_by_key(|entry| entry.pass);
         Self {
             frame,
-            events: reports,
+            events,
             passes,
             diagnostics,
         }
@@ -149,20 +197,22 @@ impl OverdrawReport {
                     .collect::<Vec<_>>()
                     .join(",")
             );
-            match &pass.coverage {
-                Some(coverage) => {
+            match (
+                pass.width,
+                pass.height,
+                pass.covered_pixels,
+                pass.max_overdraw,
+                pass.average_overdraw,
+            ) {
+                (Some(width), Some(height), Some(covered), Some(max), Some(average)) => {
                     let _ = writeln!(
                         out,
-                        " width={} height={} fragments={} covered={} max={} average={}",
-                        coverage.width,
-                        coverage.height,
-                        coverage.total_fragments(),
-                        coverage.covered_pixels(),
-                        coverage.max_overdraw(),
-                        crate::adapter::format::decimal(coverage.average_overdraw(), 3)
+                        " width={width} height={height} fragments={} covered={covered} max={max} average={}",
+                        pass.total_fragments,
+                        crate::adapter::format::decimal(average, 3)
                     );
                 }
-                None => {
+                _ => {
                     let _ = writeln!(
                         out,
                         " width=- height=- fragments={} covered=- max=- average=-",
@@ -263,14 +313,11 @@ impl From<&OverdrawPassReport> for OverdrawPassView {
             label: pass.label.clone(),
             events: pass.events.clone(),
             fragments: pass.total_fragments,
-            width: pass.coverage.as_ref().map(|coverage| coverage.width),
-            height: pass.coverage.as_ref().map(|coverage| coverage.height),
-            covered_pixels: pass.coverage.as_ref().map(OverdrawCoverage::covered_pixels),
-            max_overdraw: pass.coverage.as_ref().map(OverdrawCoverage::max_overdraw),
-            average_overdraw: pass
-                .coverage
-                .as_ref()
-                .map(OverdrawCoverage::average_overdraw),
+            width: pass.width,
+            height: pass.height,
+            covered_pixels: pass.covered_pixels,
+            max_overdraw: pass.max_overdraw,
+            average_overdraw: pass.average_overdraw,
         }
     }
 }
@@ -390,25 +437,27 @@ mod tests {
         assert_eq!(report.passes.len(), 1);
         assert_eq!(report.passes[0].events, vec![10, 11]);
         assert_eq!(report.passes[0].total_fragments, 7);
-        let coverage = report.passes[0].coverage.as_ref().expect("merged coverage");
-        assert_eq!(coverage.counts, vec![1, 2, 3, 1]);
-        assert_eq!(coverage.max_overdraw(), 3);
+        assert_eq!(report.passes[0].width, Some(2));
+        assert_eq!(report.passes[0].covered_pixels, Some(4));
+        assert_eq!(report.passes[0].max_overdraw, Some(3));
+        assert_eq!(report.passes[0].average_overdraw, Some(1.75));
         let text = report.text();
         assert!(text.contains("overdrawPass pass=0 label=scene events=10,11"));
         assert!(text.contains("fragments=7 covered=4 max=3 average=1.75"));
         assert!(text.contains("overdrawDiagnostic event=12 code=no-color-target"));
 
+        let coverage = OverdrawCoverage::new(2, 2, vec![1, 2, 3, 1]);
         let screenshot = RgbaImage {
             width: 1,
             height: 1,
             pixels: vec![255, 0, 0, 255],
         };
-        let png = comparison_png(coverage, &screenshot).expect("comparison png");
+        let png = comparison_png(&coverage, &screenshot).expect("comparison png");
         let decoded = decode_screenshot(&png).expect("decode comparison");
         assert_eq!((decoded.width, decoded.height), (4, 2));
         assert_eq!(&decoded.pixels[0..4], &[255, 0, 0, 255]);
         assert_eq!(&decoded.pixels[4..8], &[255, 0, 0, 255]);
-        let heatmap = heatmap_rgba8(coverage);
+        let heatmap = heatmap_rgba8(&coverage);
         assert_eq!(&decoded.pixels[8..12], &heatmap[0..4]);
         assert_eq!(&decoded.pixels[12..16], &heatmap[4..8]);
     }

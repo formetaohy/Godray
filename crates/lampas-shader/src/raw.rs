@@ -12,6 +12,9 @@ pub(crate) const CAPABILITY_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_EXT: u32 = 5453
 pub(crate) const CAPABILITY_ABORT_KHR: u32 = 5120;
 pub(crate) const CAPABILITY_CONSTANT_DATA_KHR: u32 = 5146;
 pub(crate) const CAPABILITY_SPLIT_BARRIER_EXT: u32 = 6141;
+pub(crate) const CAPABILITY_GROUP_NON_UNIFORM_PARTITIONED_EXT: u32 = 5297;
+pub(crate) const CAPABILITY_RAY_TRACING_MULTI_LEVEL_ACCELERATION_STRUCTURE_AMDX: u32 = 5191;
+pub(crate) const CAPABILITY_RAY_QUERY_MULTI_LEVEL_ACCELERATION_STRUCTURE_AMDX: u32 = 5192;
 pub(crate) const DECORATION_UTF_ENCODED_KHR: u32 = 5145;
 
 const OP_TYPE_FLOAT: u16 = 22;
@@ -144,8 +147,8 @@ const RAW_OPCODES: &[RawOpcode] = &[
 ];
 
 const RAW_OPCODE_LIST: &[u16] = &[
-    4505, 4537, 4538, 4545, 5158, 5159, 5193, 5194, 5195, 5196, 5197, 5198, 5199, 5200, 5201, 6208,
-    6217, 6219, 6258, 6259, 6267, 6424, 6916, 6917, 6918,
+    4505, 4537, 4538, 4545, 5158, 5159, 5193, 5194, 5195, 5196, 5197, 5198, 5199, 5200, 5201, 5296,
+    6208, 6217, 6219, 6258, 6259, 6267, 6424, 6916, 6917, 6918,
 ];
 
 pub(crate) fn spec(opcode: u16) -> Option<RawOpcode> {
@@ -711,6 +714,12 @@ pub(crate) fn capability_feature(
         CAPABILITY_COOPERATIVE_VECTOR_TRAINING_EXT => "CooperativeVectorTrainingEXT",
         CAPABILITY_COOPERATIVE_VECTOR_NV => "CooperativeVectorNV",
         CAPABILITY_COOPERATIVE_VECTOR_TRAINING_NV => "CooperativeVectorTrainingNV",
+        CAPABILITY_RAY_TRACING_MULTI_LEVEL_ACCELERATION_STRUCTURE_AMDX => {
+            "RayTracingMultiLevelAccelerationStructureAMDX"
+        }
+        CAPABILITY_RAY_QUERY_MULTI_LEVEL_ACCELERATION_STRUCTURE_AMDX => {
+            "RayQueryMultiLevelAccelerationStructureAMDX"
+        }
         4201 => "CooperativeMatrixLayoutsARM",
         4212 => "Float8EXT",
         4213 => "Float8CooperativeMatrixEXT",

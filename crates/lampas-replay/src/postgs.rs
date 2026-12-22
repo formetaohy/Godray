@@ -321,6 +321,7 @@ pub fn extract_geometry(
                 spec_id: 0,
                 patch: crate::instrument::ModulePatch::Stage,
                 offset: 0,
+                tag: None,
             });
         }
     }
@@ -407,6 +408,7 @@ pub fn extract_geometry(
         spec_id: output.spec_id,
         patch: crate::instrument::ModulePatch::Stage,
         offset: 0,
+        tag: None,
     });
     let instrumentation = Instrumentation {
         modules,

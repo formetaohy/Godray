@@ -602,6 +602,43 @@ pub fn spirv_long_vector() -> Vec<u32> {
     words
 }
 
+pub fn spirv_subgroup_partitioned() -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    for capability in [1u32, 5297] {
+        words.extend(inst(17, &[capability]));
+    }
+    words.extend(inst(10, &pack_name("SPV_EXT_shader_subgroup_partitioned")));
+    words.extend(inst(14, &[0, 1]));
+    let mut entry = vec![5u32, 1];
+    entry.extend(pack_name("main"));
+    entry.push(2);
+    words.extend(inst(15, &entry));
+    words.extend(inst(16, &[1, 17, 1, 1, 1]));
+    words.extend(inst(71, &[8, 2]));
+    words.extend(inst(72, &[8, 0, 35, 0]));
+    words.extend(inst(71, &[2, 34, 0]));
+    words.extend(inst(71, &[2, 33, 0]));
+    words.extend(inst(19, &[3]));
+    words.extend(inst(33, &[4, 3]));
+    words.extend(inst(21, &[5, 32, 0]));
+    words.extend(inst(23, &[6, 5, 4]));
+    words.extend(inst(30, &[8, 5]));
+    words.extend(inst(32, &[9, 12, 8]));
+    words.extend(inst(32, &[10, 12, 5]));
+    words.extend(inst(59, &[9, 2, 12]));
+    words.extend(inst(43, &[5, 11, 1]));
+    words.extend(inst(43, &[5, 12, 0]));
+    words.extend(inst(54, &[3, 1, 0, 4]));
+    words.extend(inst(248, &[20]));
+    words.extend(inst(5296, &[6, 21, 11]));
+    words.extend(inst(81, &[5, 22, 21, 0]));
+    words.extend(inst(65, &[10, 23, 2, 12]));
+    words.extend(inst(62, &[23, 22]));
+    words.extend(inst(253, &[]));
+    words.extend(inst(56, &[]));
+    words
+}
+
 pub fn spirv_push_bank() -> Vec<u32> {
     let mut words = HEADER.to_vec();
     words.extend(inst(17, &[1]));

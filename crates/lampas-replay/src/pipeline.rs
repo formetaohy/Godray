@@ -11,6 +11,7 @@ use lampas_model::vulkan::{
 
 use crate::context::{Context, c_string, raw_stage_flags};
 use crate::error::{Error, check};
+use crate::federation::Federation;
 use crate::object::Scene;
 
 #[derive(Clone)]
@@ -872,6 +873,7 @@ impl Scene {
         &mut self,
         compiled: &CompiledPipelines,
         capture: &Capture,
+        federation: &Federation,
     ) -> Result<(), Error> {
         for (id, handle) in &compiled.graphics {
             self.graphics_pipelines.insert(*id, *handle);
@@ -898,6 +900,12 @@ impl Scene {
             let Some(captured) = capture.shader_group_handles(*id) else {
                 continue;
             };
+            let realm = self.owner(*id)?;
+            if pipeline.is_library()
+                && !pipeline_library_group_handles_supported(federation.realm(realm))
+            {
+                continue;
+            }
             let group_count = lampas_frame::raytracing::layout(capture, pipeline)
                 .map_err(|error| Error::UnsupportedCapture(error.to_string()))?
                 .groups
@@ -1063,7 +1071,7 @@ impl Scene {
         Ok(())
     }
 
-    fn tables_view(&self) -> PipelineTables {
+    pub(crate) fn tables_view(&self) -> PipelineTables {
         PipelineTables {
             shaders: self
                 .shaders
@@ -1141,6 +1149,20 @@ impl Scene {
         pipeline: &lampas_model::vulkan::RayTracingPipeline,
         captured: &[u8],
     ) -> Result<(), Error> {
+        let query_handles =
+            !pipeline.is_library() || pipeline_library_group_handles_supported(context);
+        if !query_handles {
+            let tables = self.tables_view();
+            let linked = self
+                .ray_tracing_pipelines
+                .iter()
+                .map(|(id, handle)| (*id, *handle))
+                .collect();
+            let handle =
+                compile_ray_tracing(&tables, &linked, &CompileTarget::of(context), id, pipeline)?;
+            self.ray_tracing_pipelines.insert(id, handle);
+            return Ok(());
+        }
         let group_count = pipeline.groups.len();
         if group_count == 0 || captured.is_empty() || !captured.len().is_multiple_of(group_count) {
             return Err(Error::MissingShaderGroupHandles(id));
@@ -2260,6 +2282,11 @@ pub(crate) fn compile_graphics(
         source,
     })?;
     Ok(pipelines[0])
+}
+
+fn pipeline_library_group_handles_supported(context: &Context) -> bool {
+    context.has_extension("VK_KHR_pipeline_library_group_handles")
+        || context.has_extension("VK_EXT_pipeline_library_group_handles")
 }
 
 fn ray_tracing_group_handles(

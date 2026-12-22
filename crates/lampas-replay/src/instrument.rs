@@ -21,6 +21,12 @@ pub enum ModulePatch {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstrumentedTag {
+    pub spec_id: u32,
+    pub value: u32,
+}
+
 pub struct InstrumentedModule {
     pub pipeline: ObjectId,
     pub destination: ObjectId,
@@ -31,6 +37,7 @@ pub struct InstrumentedModule {
     pub spec_id: u32,
     pub patch: ModulePatch,
     pub offset: u64,
+    pub tag: Option<InstrumentedTag>,
 }
 
 pub struct Instrumentation {
@@ -79,6 +86,7 @@ pub struct ShaderProbeWindow {
 pub struct ShaderProbeBatch {
     pub windows: Vec<ShaderProbeWindow>,
     pub instrumentation: Instrumentation,
+    pub log_capacity: Option<u32>,
 }
 
 pub(crate) struct Output {
@@ -155,6 +163,7 @@ pub(crate) fn apply_instrumentation(
         (ObjectId, Option<u32>),
         Vec<&InstrumentedModule>,
     > = std::collections::BTreeMap::new();
+    let mut graphics_tasks: Vec<(ObjectId, GraphicsPipeline)> = Vec::new();
     for module in &instrumentation.modules {
         let Some(object) = capture
             .objects
@@ -187,6 +196,13 @@ pub(crate) fn apply_instrumentation(
                     .push(module);
             }
             _ => {
+                if scene.shaders.contains_key(&module.module) {
+                    pipeline_groups
+                        .entry((module.pipeline, module.destination))
+                        .or_default()
+                        .push(module);
+                    continue;
+                }
                 let subject = format!("instrumented shader #{}", module.module.raw());
                 let lowered = crate::lower::lower_words(context, &module.spirv, &subject)?;
                 let code = lowered.as_deref().unwrap_or(&module.spirv);
@@ -215,21 +231,11 @@ pub(crate) fn apply_instrumentation(
                     for stage in patched.stages.iter_mut() {
                         if stage.stage == module.stage && stage.module == module.original {
                             stage.module = module.module;
-                            merge_spec_constant(stage, module.spec_id, address);
+                            merge_module_specialization(&mut stage.specialization, module, address);
                         }
                     }
                 }
-                let previous = scene.graphics_pipelines.get(&destination).copied();
-                scene.create_graphics_pipeline(context, destination, &patched)?;
-                let handle = *scene
-                    .graphics_pipelines
-                    .get(&destination)
-                    .expect("instrumented graphics pipeline was created");
-                if let Some(previous) = previous
-                    && previous != handle
-                {
-                    unsafe { context.device.destroy_pipeline(previous, None) };
-                }
+                graphics_tasks.push((destination, patched));
             }
             Object::ComputePipeline(pipeline) => {
                 let mut patched: ComputePipeline = pipeline.clone();
@@ -239,7 +245,11 @@ pub(crate) fn apply_instrumentation(
                         && patched.stage.module == module.original
                     {
                         patched.stage.module = module.module;
-                        merge_spec_constant(&mut patched.stage, module.spec_id, address);
+                        merge_module_specialization(
+                            &mut patched.stage.specialization,
+                            module,
+                            address,
+                        );
                     }
                 }
                 let previous = scene.compute_pipelines.get(&destination).copied();
@@ -275,7 +285,11 @@ pub(crate) fn apply_instrumentation(
                             )?;
                             verify_ray_stage(pipeline_id, stage_index, stage, module)?;
                             stage.module = module.module;
-                            merge_spec_constant(stage, module.spec_id, module_address);
+                            merge_module_specialization(
+                                &mut stage.specialization,
+                                module,
+                                module_address,
+                            );
                         }
                         ModulePatch::RayTracingGroup { group, stage_index } => {
                             let original = patched
@@ -291,7 +305,11 @@ pub(crate) fn apply_instrumentation(
                             verify_ray_stage(pipeline_id, stage_index, &original, module)?;
                             let mut cloned = original;
                             cloned.module = module.module;
-                            merge_spec_constant(&mut cloned, module.spec_id, module_address);
+                            merge_module_specialization(
+                                &mut cloned.specialization,
+                                module,
+                                module_address,
+                            );
                             let new_index = u32::try_from(patched.stages.len()).map_err(|_| {
                                 Error::UnsupportedCapture(
                                     "ray tracing pipeline has too many stages to clone one"
@@ -346,6 +364,78 @@ pub(crate) fn apply_instrumentation(
             _ => return Err(Error::MissingObject(pipeline_id.raw())),
         }
     }
+    if !graphics_tasks.is_empty() {
+        let tables = scene.tables_view();
+        let linked: std::collections::BTreeMap<ObjectId, vk::Pipeline> = scene
+            .graphics_pipelines
+            .iter()
+            .map(|(id, handle)| (*id, *handle))
+            .collect();
+        let target = crate::pipeline::CompileTarget::of(context);
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZero::get)
+            .unwrap_or(1)
+            .min(graphics_tasks.len())
+            .max(1);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let tables = &tables;
+            let linked = &linked;
+            let target = &target;
+            let tasks = &graphics_tasks;
+            let next = &next;
+            let sender = &sender;
+            for _ in 0..workers {
+                scope.spawn(move || {
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((destination, pipeline)) = tasks.get(index) else {
+                            break;
+                        };
+                        let result = crate::pipeline::compile_graphics(
+                            tables,
+                            linked,
+                            target,
+                            *destination,
+                            pipeline,
+                            None,
+                        );
+                        if sender.send((*destination, result)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        drop(sender);
+        let mut handles = Vec::with_capacity(graphics_tasks.len());
+        let mut failure = None;
+        for (destination, result) in receiver {
+            match result {
+                Ok(handle) => handles.push((destination, handle)),
+                Err(error) => {
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(error) = failure {
+            for (_, handle) in handles {
+                unsafe { context.device.destroy_pipeline(handle, None) };
+            }
+            return Err(error);
+        }
+        for (destination, handle) in handles {
+            let previous = scene.graphics_pipelines.insert(destination, handle);
+            if let Some(previous) = previous
+                && previous != handle
+            {
+                unsafe { context.device.destroy_pipeline(previous, None) };
+            }
+        }
+    }
     for ((anchor, mode), modules) in shader_object_groups {
         let first = modules[0];
         let members = crate::shader_probe::shader_object_link_group(capture, anchor)?;
@@ -397,9 +487,9 @@ pub(crate) fn apply_instrumentation(
                 .iter()
                 .flat_map(|word| word.to_le_bytes())
                 .collect();
-            merge_specialization(
+            merge_module_specialization(
                 &mut patched.specialization,
-                module.spec_id,
+                module,
                 module_address(address, module)?,
             );
             if patches.insert(module.pipeline, patched).is_some() {
@@ -445,8 +535,15 @@ fn module_address(address: u64, module: &InstrumentedModule) -> Result<u64, Erro
     })
 }
 
-pub(crate) fn merge_spec_constant(stage: &mut PipelineStage, spec_id: u32, address: u64) {
-    merge_specialization(&mut stage.specialization, spec_id, address);
+fn merge_module_specialization(
+    specialization: &mut Specialization,
+    module: &InstrumentedModule,
+    address: u64,
+) {
+    merge_specialization_bytes(specialization, module.spec_id, &address.to_le_bytes());
+    if let Some(tag) = module.tag {
+        merge_specialization_bytes(specialization, tag.spec_id, &tag.value.to_le_bytes());
+    }
 }
 
 fn patch_matching_stage(
@@ -457,7 +554,7 @@ fn patch_matching_stage(
     for stage in &mut pipeline.stages {
         if stage.stage == module.stage && stage.module == module.original {
             stage.module = module.module;
-            merge_spec_constant(stage, module.spec_id, address);
+            merge_module_specialization(&mut stage.specialization, module, address);
         }
     }
 }
@@ -478,18 +575,16 @@ fn verify_ray_stage(
     Ok(())
 }
 
-fn merge_specialization(specialization: &mut Specialization, spec_id: u32, address: u64) {
+fn merge_specialization_bytes(specialization: &mut Specialization, spec_id: u32, bytes: &[u8]) {
     let offset = specialization.data.len() as u32;
-    specialization
-        .data
-        .extend_from_slice(&address.to_le_bytes());
+    specialization.data.extend_from_slice(bytes);
     specialization
         .constants
         .retain(|constant| constant.id != spec_id);
     specialization.constants.push(SpecializationConstant {
         id: spec_id,
         offset,
-        size: 8,
+        size: bytes.len() as u32,
     });
 }
 
@@ -561,6 +656,28 @@ pub(crate) fn read_output(
             .map_memory(state.memory, 0, size, vk::MemoryMapFlags::empty())
     })?;
     let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size as usize) }.to_vec();
+    unsafe {
+        context.device.unmap_memory(state.memory);
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn read_log_output(
+    context: &crate::context::Context,
+    state: &Output,
+    capacity: u32,
+) -> Result<Vec<u8>, Error> {
+    let size = state.bytes.min(u64::from(capacity) * 8 + 8).max(8);
+    let pointer = check("vkMapMemory", unsafe {
+        context
+            .device
+            .map_memory(state.memory, 0, size, vk::MemoryMapFlags::empty())
+    })?;
+    let header = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), 8) };
+    let count = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let records = count.min(capacity);
+    let length = (8u64 + u64::from(records) * 8).min(size) as usize;
+    let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), length) }.to_vec();
     unsafe {
         context.device.unmap_memory(state.memory);
     }

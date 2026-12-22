@@ -363,6 +363,12 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             if let Some(compression) = &image.compression {
                 text.push_str(&image_compression_detail(compression));
             }
+            if let Some(control) = image.tiling_control {
+                text.push_str(&format!(
+                    " tilingControl={}",
+                    names::image_tiling_control(control).unwrap_or("?")
+                ));
+            }
             if let Some(memory) = capture.sparse_images.get(&entry.id) {
                 text.push_str(&sparse_image_detail(memory));
             }

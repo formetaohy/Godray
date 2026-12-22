@@ -5,13 +5,19 @@ use rspirv::spirv::{
 
 use crate::error::{Error, Result};
 use crate::rewrite::{
-    DecorationIndex, EditModule, TypeIndex, emit_address_spec_constant, inst,
-    prepare_physical_module, resolve_instrument_spec_id,
+    DecorationIndex, EditModule, TypeIndex, emit_address_spec_constant, emit_u32_spec_constant,
+    inst, prepare_physical_module, resolve_instrument_spec_id, resolve_instrument_spec_id_after,
 };
 
 pub struct Instrumented {
     pub spirv: Vec<Word>,
     pub spec_id: u32,
+}
+
+pub struct InstrumentedLog {
+    pub spirv: Vec<Word>,
+    pub spec_id: u32,
+    pub tag_spec_id: u32,
 }
 
 struct Emitter<'a> {
@@ -69,7 +75,7 @@ impl<'a> Emitter<'a> {
         id
     }
 
-    fn increment(&mut self, out: &mut Vec<Instruction>, frag_coord: Word) -> Result<()> {
+    fn fragment_index(&mut self, out: &mut Vec<Instruction>, frag_coord: Word) -> Result<Word> {
         let coordinate_type = self.edit.type_vector(self.float, 4);
         let coordinate = self.append(
             out,
@@ -109,12 +115,16 @@ impl<'a> Emitter<'a> {
             self.uint,
             vec![Operand::IdRef(my), Operand::IdRef(self.width)],
         );
-        let index = self.append(
+        Ok(self.append(
             out,
             Op::IAdd,
             self.uint,
             vec![Operand::IdRef(row), Operand::IdRef(mx)],
-        );
+        ))
+    }
+
+    fn increment(&mut self, out: &mut Vec<Instruction>, frag_coord: Word) -> Result<()> {
+        let index = self.fragment_index(out, frag_coord)?;
         let bytes = self.append(
             out,
             Op::IMul,
@@ -145,6 +155,226 @@ impl<'a> Emitter<'a> {
                 Operand::IdRef(self.one),
             ],
         );
+        Ok(())
+    }
+}
+
+struct LogEmitter<'a> {
+    edit: &'a mut EditModule,
+    base: Word,
+    tag: Word,
+    uint: Word,
+    ulong: Word,
+    boolean: Word,
+    float: Word,
+    pointer: Word,
+    scope: Word,
+    semantics: Word,
+    one: Word,
+    width: Word,
+    height: Word,
+    capacity: Word,
+    last_slot: Word,
+    record_bytes: Word,
+    header_bytes: Word,
+    four64: Word,
+}
+
+impl<'a> LogEmitter<'a> {
+    fn new(
+        edit: &'a mut EditModule,
+        base: Word,
+        tag: Word,
+        width: u32,
+        height: u32,
+        capacity: u32,
+    ) -> Self {
+        let uint = edit.type_int(32, false);
+        let ulong = edit.type_int(64, false);
+        let boolean = edit.type_bool();
+        let float = edit.type_float(32);
+        let pointer = edit.type_pointer(StorageClass::PhysicalStorageBuffer, uint);
+        let scope = edit.constant_u32(Scope::Device as u32);
+        let semantics = edit.constant_u32(MemorySemantics::RELAXED.bits());
+        let one = edit.constant_u32(1);
+        let width = edit.constant_u32(width);
+        let height = edit.constant_u32(height);
+        let capacity = edit.constant_u32(capacity);
+        let last_slot = edit.constant_u32(capacity.saturating_sub(1));
+        let record_bytes = edit.constant_u32(crate::overdraw::LOG_RECORD_BYTES as u32);
+        let header_bytes = edit.constant_u32(crate::overdraw::LOG_HEADER_BYTES as u32);
+        let four64 = edit.constant_u64(4);
+        Self {
+            edit,
+            base,
+            tag,
+            uint,
+            ulong,
+            boolean,
+            float,
+            pointer,
+            scope,
+            semantics,
+            one,
+            width,
+            height,
+            capacity,
+            last_slot,
+            record_bytes,
+            header_bytes,
+            four64,
+        }
+    }
+
+    fn append(
+        &mut self,
+        out: &mut Vec<Instruction>,
+        opcode: Op,
+        result_type: Word,
+        operands: Vec<Operand>,
+    ) -> Word {
+        let id = self.edit.fresh_id();
+        out.push(inst(opcode, Some(result_type), Some(id), operands));
+        id
+    }
+
+    fn fragment_index(&mut self, out: &mut Vec<Instruction>, frag_coord: Word) -> Result<Word> {
+        let coordinate_type = self.edit.type_vector(self.float, 4);
+        let coordinate = self.append(
+            out,
+            Op::Load,
+            coordinate_type,
+            vec![Operand::IdRef(frag_coord)],
+        );
+        let x = self.append(
+            out,
+            Op::CompositeExtract,
+            self.float,
+            vec![Operand::IdRef(coordinate), Operand::LiteralBit32(0)],
+        );
+        let y = self.append(
+            out,
+            Op::CompositeExtract,
+            self.float,
+            vec![Operand::IdRef(coordinate), Operand::LiteralBit32(1)],
+        );
+        let ux = self.append(out, Op::ConvertFToU, self.uint, vec![Operand::IdRef(x)]);
+        let uy = self.append(out, Op::ConvertFToU, self.uint, vec![Operand::IdRef(y)]);
+        let mx = self.append(
+            out,
+            Op::UMod,
+            self.uint,
+            vec![Operand::IdRef(ux), Operand::IdRef(self.width)],
+        );
+        let my = self.append(
+            out,
+            Op::UMod,
+            self.uint,
+            vec![Operand::IdRef(uy), Operand::IdRef(self.height)],
+        );
+        let row = self.append(
+            out,
+            Op::IMul,
+            self.uint,
+            vec![Operand::IdRef(my), Operand::IdRef(self.width)],
+        );
+        Ok(self.append(
+            out,
+            Op::IAdd,
+            self.uint,
+            vec![Operand::IdRef(row), Operand::IdRef(mx)],
+        ))
+    }
+
+    fn record(&mut self, out: &mut Vec<Instruction>, frag_coord: Word) -> Result<()> {
+        let pixel = self.fragment_index(out, frag_coord)?;
+        let counter = self.append(
+            out,
+            Op::ConvertUToPtr,
+            self.pointer,
+            vec![Operand::IdRef(self.base)],
+        );
+        let slot = self.append(
+            out,
+            Op::AtomicIAdd,
+            self.uint,
+            vec![
+                Operand::IdRef(counter),
+                Operand::IdScope(self.scope),
+                Operand::IdMemorySemantics(self.semantics),
+                Operand::IdRef(self.one),
+            ],
+        );
+        let fits = self.append(
+            out,
+            Op::ULessThan,
+            self.boolean,
+            vec![Operand::IdRef(slot), Operand::IdRef(self.capacity)],
+        );
+        let slot = self.append(
+            out,
+            Op::Select,
+            self.uint,
+            vec![
+                Operand::IdRef(fits),
+                Operand::IdRef(slot),
+                Operand::IdRef(self.last_slot),
+            ],
+        );
+        let record = self.append(
+            out,
+            Op::IMul,
+            self.uint,
+            vec![Operand::IdRef(slot), Operand::IdRef(self.record_bytes)],
+        );
+        let offset32 = self.append(
+            out,
+            Op::IAdd,
+            self.uint,
+            vec![Operand::IdRef(record), Operand::IdRef(self.header_bytes)],
+        );
+        let offset64 = self.append(
+            out,
+            Op::UConvert,
+            self.ulong,
+            vec![Operand::IdRef(offset32)],
+        );
+        let address = self.append(
+            out,
+            Op::IAdd,
+            self.ulong,
+            vec![Operand::IdRef(self.base), Operand::IdRef(offset64)],
+        );
+        let pointer = self.append(
+            out,
+            Op::ConvertUToPtr,
+            self.pointer,
+            vec![Operand::IdRef(address)],
+        );
+        out.push(inst(
+            Op::Store,
+            None,
+            None,
+            vec![Operand::IdRef(pointer), Operand::IdRef(pixel)],
+        ));
+        let tag_address = self.append(
+            out,
+            Op::IAdd,
+            self.ulong,
+            vec![Operand::IdRef(address), Operand::IdRef(self.four64)],
+        );
+        let tag_pointer = self.append(
+            out,
+            Op::ConvertUToPtr,
+            self.pointer,
+            vec![Operand::IdRef(tag_address)],
+        );
+        out.push(inst(
+            Op::Store,
+            None,
+            None,
+            vec![Operand::IdRef(tag_pointer), Operand::IdRef(self.tag)],
+        ));
         Ok(())
     }
 }
@@ -194,6 +424,44 @@ fn acquire_frag_coord(edit: &mut EditModule, entries: &[Word]) -> Result<(Word, 
     Ok((variable, coordinate))
 }
 
+fn fragment_entries(edit: &EditModule) -> Vec<Word> {
+    edit.module
+        .entry_points
+        .iter()
+        .filter_map(|instruction| match instruction.operands.as_slice() {
+            [
+                Operand::ExecutionModel(ExecutionModel::Fragment),
+                Operand::IdRef(function),
+                ..,
+            ] => Some(*function),
+            _ => None,
+        })
+        .collect()
+}
+
+fn splices_increments(
+    edit: &mut EditModule,
+    entries: &[Word],
+    increments: &mut [Vec<Instruction>],
+) -> Result<()> {
+    let mut increment_index = 0usize;
+    for function in &mut edit.module.functions {
+        if !function.def_id().is_some_and(|id| entries.contains(&id)) {
+            continue;
+        }
+        let Some(block) = function.blocks.first_mut() else {
+            return Err(Error::TraceEntry {
+                function: function.def_id().unwrap_or(0),
+            });
+        };
+        let at = insertion_point(&block.instructions);
+        let instructions = std::mem::take(&mut increments[increment_index]);
+        block.instructions.splice(at..at, instructions);
+        increment_index += 1;
+    }
+    Ok(())
+}
+
 pub fn instrument(
     words: &[Word],
     width: u32,
@@ -210,19 +478,7 @@ pub fn instrument(
     let spec_id = resolve_instrument_spec_id(&edit, spec_id)?;
     prepare_physical_module(&mut edit);
     let base = emit_address_spec_constant(&mut edit, spec_id);
-    let entries: Vec<Word> = edit
-        .module
-        .entry_points
-        .iter()
-        .filter_map(|instruction| match instruction.operands.as_slice() {
-            [
-                Operand::ExecutionModel(ExecutionModel::Fragment),
-                Operand::IdRef(function),
-                ..,
-            ] => Some(*function),
-            _ => None,
-        })
-        .collect();
+    let entries = fragment_entries(&edit);
     if entries.is_empty() {
         return Err(Error::NoStageEntry { stage: "fragment" });
     }
@@ -236,23 +492,51 @@ pub fn instrument(
             increments.push(out);
         }
     }
-    let mut increment_index = 0usize;
-    for function in &mut edit.module.functions {
-        if !function.def_id().is_some_and(|id| entries.contains(&id)) {
-            continue;
-        }
-        let Some(block) = function.blocks.first_mut() else {
-            return Err(Error::TraceEntry {
-                function: function.def_id().unwrap_or(0),
-            });
-        };
-        let at = insertion_point(&block.instructions);
-        let instructions = std::mem::take(&mut increments[increment_index]);
-        block.instructions.splice(at..at, instructions);
-        increment_index += 1;
-    }
+    splices_increments(&mut edit, &entries, &mut increments)?;
     Ok(Instrumented {
         spirv: edit.assemble(),
         spec_id,
+    })
+}
+
+pub fn instrument_log(
+    words: &[Word],
+    width: u32,
+    height: u32,
+    capacity: u32,
+    spec_id: Option<u32>,
+) -> Result<InstrumentedLog> {
+    if width == 0 || height == 0 || capacity == 0 {
+        return Err(Error::OverdrawBuffer {
+            bytes: 0,
+            needed: crate::overdraw::LOG_HEADER_BYTES as usize
+                + crate::overdraw::LOG_RECORD_BYTES as usize,
+        });
+    }
+    let mut edit = EditModule::parse(words)?;
+    let spec_id = resolve_instrument_spec_id(&edit, spec_id)?;
+    let tag_spec_id = resolve_instrument_spec_id_after(&edit, spec_id);
+    prepare_physical_module(&mut edit);
+    let base = emit_address_spec_constant(&mut edit, spec_id);
+    let tag = emit_u32_spec_constant(&mut edit, tag_spec_id, 0);
+    let entries = fragment_entries(&edit);
+    if entries.is_empty() {
+        return Err(Error::NoStageEntry { stage: "fragment" });
+    }
+    let (frag_coord, _) = acquire_frag_coord(&mut edit, &entries)?;
+    let mut records = Vec::with_capacity(entries.len());
+    {
+        let mut emitter = LogEmitter::new(&mut edit, base, tag, width, height, capacity);
+        for _ in &entries {
+            let mut out = Vec::new();
+            emitter.record(&mut out, frag_coord)?;
+            records.push(out);
+        }
+    }
+    splices_increments(&mut edit, &entries, &mut records)?;
+    Ok(InstrumentedLog {
+        spirv: edit.assemble(),
+        spec_id,
+        tag_spec_id,
     })
 }

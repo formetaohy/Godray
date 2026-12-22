@@ -1476,6 +1476,14 @@ const CAPABILITY_CASES: &[CapabilityCase] = &[
         trace: false,
     },
     CapabilityCase {
+        mode: "subgroup-partitioned",
+        features: &["GroupNonUniformPartitionedEXT"],
+        components: &[],
+        output: Some(1),
+        risk: Some("replay-capability-risk.shader-subgroup-partitioned"),
+        trace: true,
+    },
+    CapabilityCase {
         mode: "trace-16bit",
         features: &[],
         components: &[],
@@ -2362,6 +2370,62 @@ fn vulkan_extended_feature_probes_replay_and_audit_clean_hardware() {
     if tested == 0 {
         eprintln!("skipping Vulkan extended feature audit hardware test: no probe supported");
     }
+}
+
+#[test]
+fn vulkan_image_tiling_control_probe_captures_replays_hardware() {
+    let directory = support::TempDir::new("vulkan-image-tiling-control");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "vulkan",
+        "image-tiling-control",
+        "vk_image_tiling_control",
+        &[],
+        &[],
+    ) else {
+        return;
+    };
+    let capture_path = directory.path().join("image-tiling-control.lcap");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if !target.capture_or_skip(&capture_path, 1, 30) {
+        return;
+    }
+    drop(target);
+
+    support::run_ok(
+        &registry,
+        &["validate", &capture_arg],
+        "image tiling control validation",
+    );
+    let resources = support::run_ok(
+        &registry,
+        &["resources", &capture_arg],
+        "image tiling control resources",
+    );
+    assert!(
+        resources.contains("tiling=OPTIMAL") && resources.contains("tilingControl=MIN_SIZE"),
+        "image tiling control capture omits the tiled image:\n{resources}"
+    );
+    let audit = support::run_ok(
+        &registry,
+        &["audit", &capture_arg],
+        "image tiling control audit",
+    );
+    assert!(
+        audit.contains("code=replay-capability-risk.image-tiling-control"),
+        "image tiling control audit omits the capability risk:\n{audit}"
+    );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &capture_arg, "--validate"],
+        "image tiling control replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validation errors 0"),
+        "image tiling control replay is not clean:\n{replay}"
+    );
 }
 
 #[test]

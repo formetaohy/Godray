@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_core::ObjectId;
-use lampas_frame::{Capture, FrameOp};
+use lampas_frame::{Capture, Frame, FrameOp};
 use lampas_model::vulkan::{
     AccelerationStructureBuild, BufferBarrier, BuildGeometry, BuildRange, Command, Content,
     ContentSnapshot, ContentStage, ImageBarrier, IndirectBuild, MemoryBarrier, Object,
@@ -35,6 +35,15 @@ pub struct FrameScan {
 
 impl FrameScan {
     pub fn load(capture: &Capture, frame: u32) -> Result<Self, Error> {
+        let model = Frame::build(capture, frame)?;
+        Self::load_with_model(capture, frame, &model)
+    }
+
+    pub fn load_with_model(
+        capture: &Capture,
+        frame: u32,
+        frame_model: &Frame,
+    ) -> Result<Self, Error> {
         let mut scan = Self {
             frame,
             ..Self::default()
@@ -184,7 +193,6 @@ impl FrameScan {
             }
             scan.events.insert(recording, events);
         }
-        let frame_model = lampas_frame::Frame::build(capture, frame)?;
         for event in &frame_model.events {
             if !matches!(
                 event.kind,

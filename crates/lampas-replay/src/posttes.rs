@@ -347,6 +347,7 @@ pub fn extract_tessellation(
             spec_id: 0,
             patch: crate::instrument::ModulePatch::Stage,
             offset: 0,
+            tag: None,
         });
     }
     control_modules.push(InstrumentedModule {
@@ -359,6 +360,7 @@ pub fn extract_tessellation(
         spec_id: control.spec_id,
         patch: crate::instrument::ModulePatch::Stage,
         offset: 0,
+        tag: None,
     });
     let control_instrumentation = Instrumentation {
         modules: control_modules,
@@ -451,6 +453,7 @@ pub fn extract_tessellation(
             spec_id: 0,
             patch: crate::instrument::ModulePatch::Stage,
             offset: 0,
+            tag: None,
         });
     }
     if let Some(forward) = &evaluation_forward {
@@ -464,6 +467,7 @@ pub fn extract_tessellation(
             spec_id: 0,
             patch: crate::instrument::ModulePatch::Stage,
             offset: 0,
+            tag: None,
         });
     }
     evaluation_modules.push(InstrumentedModule {
@@ -476,6 +480,7 @@ pub fn extract_tessellation(
         spec_id: output.spec_id,
         patch: crate::instrument::ModulePatch::Stage,
         offset: 0,
+        tag: None,
     });
     let evaluation_instrumentation = Instrumentation {
         modules: evaluation_modules,

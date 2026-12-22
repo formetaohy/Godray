@@ -45,6 +45,64 @@ impl OverdrawCoverage {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverdrawSparse {
+    pub width: u32,
+    pub height: u32,
+    pub counts: Vec<(u32, u32)>,
+}
+
+impl OverdrawSparse {
+    pub fn new(width: u32, height: u32, counts: Vec<(u32, u32)>) -> Self {
+        Self {
+            width,
+            height,
+            counts: counts.into_iter().filter(|(_, count)| *count > 0).collect(),
+        }
+    }
+
+    pub fn total_fragments(&self) -> u64 {
+        self.counts.iter().map(|(_, count)| u64::from(*count)).sum()
+    }
+
+    pub fn covered_pixels(&self) -> u32 {
+        self.counts.len() as u32
+    }
+
+    pub fn max_overdraw(&self) -> u32 {
+        self.counts
+            .iter()
+            .map(|(_, count)| *count)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn average_overdraw(&self) -> f64 {
+        let covered = self.covered_pixels();
+        if covered == 0 {
+            0.0
+        } else {
+            self.total_fragments() as f64 / f64::from(covered)
+        }
+    }
+
+    pub fn to_coverage(&self) -> OverdrawCoverage {
+        let mut counts = vec![0u32; self.width as usize * self.height as usize];
+        for (pixel, count) in &self.counts {
+            if let Some(slot) = counts.get_mut(*pixel as usize) {
+                *slot = *count;
+            }
+        }
+        OverdrawCoverage::new(self.width, self.height, counts)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverdrawSamples {
+    Dense(OverdrawCoverage),
+    Sparse(OverdrawSparse),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OverdrawRequest {
     pub event: u32,

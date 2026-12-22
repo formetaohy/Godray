@@ -121,6 +121,7 @@ pub(crate) fn instrument_pipeline(
                     .unwrap_or(lampas_shader::meshout::DEFAULT_SPEC_ID),
                 patch: crate::instrument::ModulePatch::Stage,
                 offset: 0,
+                tag: None,
             })
         }
         _ => None,
@@ -158,6 +159,7 @@ pub(crate) fn instrument_pipeline(
             .unwrap_or(lampas_shader::meshout::DEFAULT_SPEC_ID),
         patch: crate::instrument::ModulePatch::Stage,
         offset: 0,
+        tag: None,
     }];
     if let Some(relay_module) = relay_module {
         modules.push(relay_module);

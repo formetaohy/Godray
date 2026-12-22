@@ -666,9 +666,18 @@ fn collect_features(module: &Module, edits: &PreservedEdits, types: &TypeIndex) 
         })
         .collect();
     let split_extension = extensions.contains("SPV_EXT_split_barrier");
+    let subgroup_partitioned_ext = extensions.contains("SPV_EXT_shader_subgroup_partitioned");
+    let subgroup_partitioned_nv = extensions.contains("SPV_NV_shader_subgroup_partitioned");
     let cooperative_matrix_maintenance1 =
         extensions.contains("SPV_EXT_cooperative_matrix_maintenance1");
     let cooperative_matrix2 = extensions.contains("SPV_NV_cooperative_matrix2");
+    let subgroup_partitioned_feature = || {
+        if subgroup_partitioned_nv && !subgroup_partitioned_ext {
+            "GroupNonUniformPartitionedNV"
+        } else {
+            "GroupNonUniformPartitionedEXT"
+        }
+    };
     for extension in &extensions {
         match *extension {
             "SPV_EXT_split_barrier" => {
@@ -676,6 +685,12 @@ fn collect_features(module: &Module, edits: &PreservedEdits, types: &TypeIndex) 
             }
             "SPV_INTEL_split_barrier" => {
                 features.insert("SplitBarrierINTEL");
+            }
+            "SPV_EXT_shader_subgroup_partitioned" => {
+                features.insert("GroupNonUniformPartitionedEXT");
+            }
+            "SPV_NV_shader_subgroup_partitioned" => {
+                features.insert("GroupNonUniformPartitionedNV");
             }
             "SPV_KHR_abort" => {
                 features.insert("AbortKHR");
@@ -753,6 +768,9 @@ fn collect_features(module: &Module, edits: &PreservedEdits, types: &TypeIndex) 
                     "SplitBarrierINTEL"
                 });
             }
+            if value == crate::raw::CAPABILITY_GROUP_NON_UNIFORM_PARTITIONED_EXT {
+                features.insert(subgroup_partitioned_feature());
+            }
             if let Some(name) = crate::raw::capability_feature(
                 value,
                 cooperative_matrix_maintenance1,
@@ -763,14 +781,17 @@ fn collect_features(module: &Module, edits: &PreservedEdits, types: &TypeIndex) 
         }
     }
     for instruction in edits.capability_instructions() {
-        if let Some(value) = instruction.get(1)
-            && let Some(name) = crate::raw::capability_feature(
+        if let Some(value) = instruction.get(1) {
+            if *value == crate::raw::CAPABILITY_GROUP_NON_UNIFORM_PARTITIONED_EXT {
+                features.insert(subgroup_partitioned_feature());
+            }
+            if let Some(name) = crate::raw::capability_feature(
                 *value,
                 cooperative_matrix_maintenance1,
                 cooperative_matrix2,
-            )
-        {
-            features.insert(name);
+            ) {
+                features.insert(name);
+            }
         }
     }
     for instruction in edits.raw().instructions.values() {
@@ -790,6 +811,9 @@ fn collect_features(module: &Module, edits: &PreservedEdits, types: &TypeIndex) 
                     } else {
                         "SplitBarrierINTEL"
                     });
+                }
+                if matches!(instruction.class.opcode, Op::GroupNonUniformPartitionEXT) {
+                    features.insert(subgroup_partitioned_feature());
                 }
                 if instruction.class.opcode == Op::ExecutionMode
                     && instruction.operands.iter().any(|operand| {

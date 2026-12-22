@@ -2384,6 +2384,15 @@ impl Scene {
         id: ObjectId,
         structure: &lampas_model::vulkan::AccelerationStructure,
     ) -> Result<(), Error> {
+        let kind = crate::acceleration::effective_acceleration_structure_kind(capture, id)
+            .unwrap_or(structure.kind);
+        if kind == lampas_model::vulkan::acceleration::ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX
+            && !context.has_extension("VK_AMDX_multi_level_acceleration_structure")
+        {
+            return Err(Error::MissingExtension(
+                "VK_AMDX_multi_level_acceleration_structure",
+            ));
+        }
         if let Some(nv) = &structure.nv {
             return self.create_nv_acceleration_structure(context, id, structure, nv);
         }
@@ -4282,7 +4291,9 @@ impl Scene {
                     p_next: std::ptr::null(),
                     tiling_control,
                 });
-        if let Some(raw) = tiling_control.as_mut() {
+        if let Some(raw) = tiling_control.as_mut()
+            && context.has_extension("VK_EXT_image_tiling_control")
+        {
             raw.p_next = create.p_next;
             create.p_next = (raw as *const ImageTilingControlCreateInfoExtRaw).cast();
         }

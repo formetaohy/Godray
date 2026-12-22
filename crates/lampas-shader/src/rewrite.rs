@@ -2085,9 +2085,21 @@ pub fn emit_address_spec_constant(edit: &mut EditModule, spec_id: u32) -> Word {
     id
 }
 
-pub fn resolve_instrument_spec_id(edit: &EditModule, requested: Option<u32>) -> Result<u32> {
-    let used: std::collections::HashSet<u32> = edit
-        .module
+pub fn emit_u32_spec_constant(edit: &mut EditModule, spec_id: u32, value: u32) -> Word {
+    let uint = edit.type_int(32, false);
+    let id = edit.fresh_id();
+    edit.module.types_global_values.push(inst(
+        Op::SpecConstant,
+        Some(uint),
+        Some(id),
+        vec![Operand::LiteralBit32(value)],
+    ));
+    edit.add_decoration(id, Decoration::SpecId, vec![Operand::LiteralBit32(spec_id)]);
+    id
+}
+
+fn used_spec_ids(edit: &EditModule) -> std::collections::HashSet<u32> {
+    edit.module
         .annotations
         .iter()
         .filter_map(|instruction| {
@@ -2104,7 +2116,20 @@ pub fn resolve_instrument_spec_id(edit: &EditModule, requested: Option<u32>) -> 
             };
             Some(*id)
         })
-        .collect();
+        .collect()
+}
+
+pub fn resolve_instrument_spec_id_after(edit: &EditModule, spec_id: u32) -> u32 {
+    let used = used_spec_ids(edit);
+    let mut candidate = spec_id.wrapping_add(1);
+    while used.contains(&candidate) {
+        candidate = candidate.wrapping_add(1);
+    }
+    candidate
+}
+
+pub fn resolve_instrument_spec_id(edit: &EditModule, requested: Option<u32>) -> Result<u32> {
+    let used = used_spec_ids(edit);
     match requested {
         Some(spec_id) => {
             if used.contains(&spec_id) {

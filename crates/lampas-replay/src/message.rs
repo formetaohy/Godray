@@ -205,6 +205,7 @@ pub fn collect(
             spec_id: instrumented.spec_id,
             patch,
             offset: 0,
+            tag: None,
         });
     }
     if modules.is_empty() {

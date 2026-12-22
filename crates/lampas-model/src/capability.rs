@@ -244,6 +244,10 @@ fn extension_aliases(extension: &str) -> &'static [&'static str] {
     match extension {
         "VK_KHR_robustness2" => &["VK_EXT_robustness2"],
         "VK_EXT_robustness2" => &["VK_KHR_robustness2"],
+        "VK_EXT_shader_subgroup_partitioned" => &["VK_NV_shader_subgroup_partitioned"],
+        "VK_NV_shader_subgroup_partitioned" => &["VK_EXT_shader_subgroup_partitioned"],
+        "VK_KHR_pipeline_library_group_handles" => &["VK_EXT_pipeline_library_group_handles"],
+        "VK_EXT_pipeline_library_group_handles" => &["VK_KHR_pipeline_library_group_handles"],
         _ => &[],
     }
 }
@@ -283,6 +287,10 @@ const SHADER_LONG_VECTOR_FEATURES: i32 = 1_000_635_000;
 const PUSH_CONSTANT_BANK_FEATURES: i32 = 1_000_580_001;
 const SHADER_UNIFORM_BUFFER_UNSIZED_ARRAY_FEATURES: i32 = 1_000_642_000;
 const DEVICE_ADDRESS_COMMANDS_FEATURES: i32 = 1_000_318_006;
+const SHADER_SUBGROUP_PARTITIONED_FEATURES: i32 = 1_000_662_000;
+const MULTI_LEVEL_ACCELERATION_STRUCTURE_FEATURES: i32 = 1_000_648_000;
+const PIPELINE_LIBRARY_GROUP_HANDLES_FEATURES: i32 = 1_000_498_000;
+const IMAGE_TILING_CONTROL_FEATURES: i32 = 1_000_687_000;
 
 pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
     VulkanCapabilityRule {
@@ -568,6 +576,48 @@ pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
         message: "the replay device does not support VK_KHR_device_address_commands, so replay clears buffer device address command features that the capture does not use",
         requires: &[],
         requirements: &[requirement("DeviceAddressCommandsKHR", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-subgroup-partitioned",
+        extension: "VK_EXT_shader_subgroup_partitioned",
+        feature_structure: SHADER_SUBGROUP_PARTITIONED_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_EXT_shader_subgroup_partitioned, so replay clears subgroup partitioned features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[
+            requirement("GroupNonUniformPartitionedEXT", &[0]),
+            requirement("GroupNonUniformPartitionedNV", &[0]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "multi-level-acceleration-structure",
+        extension: "VK_AMDX_multi_level_acceleration_structure",
+        feature_structure: MULTI_LEVEL_ACCELERATION_STRUCTURE_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_AMDX_multi_level_acceleration_structure, so replay clears multi-level acceleration structure features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[
+            requirement("RayTracingMultiLevelAccelerationStructureAMDX", &[0]),
+            requirement("RayQueryMultiLevelAccelerationStructureAMDX", &[0]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "pipeline-library-group-handles",
+        extension: "VK_KHR_pipeline_library_group_handles",
+        feature_structure: PIPELINE_LIBRARY_GROUP_HANDLES_FEATURES,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_KHR_pipeline_library_group_handles, so replay drops captured ray tracing library group handle queries",
+        requires: &[],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "image-tiling-control",
+        extension: "VK_EXT_image_tiling_control",
+        feature_structure: IMAGE_TILING_CONTROL_FEATURES,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_EXT_image_tiling_control, so replay creates captured images with the default tiling arrangement",
+        requires: &[],
+        requirements: &[],
     },
 ];
 

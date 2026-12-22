@@ -69,6 +69,7 @@ pub fn instrument(
                 spec_id: instrumented.spec_id,
                 patch: target.patch,
                 offset: 0,
+                tag: None,
             }],
             size: plan.buffer_bytes(),
             mesh_output: None,

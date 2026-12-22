@@ -575,6 +575,20 @@ const PROMOTED_VULKAN_1_4_DEVICE_EXTENSIONS: &[&str] = &[
     "VK_KHR_maintenance6",
 ];
 
+fn capture_uses_multi_level_acceleration_structure(capture: &Capture) -> bool {
+    let kind = lampas_model::vulkan::acceleration::ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX;
+    let flag =
+        lampas_model::vulkan::acceleration::PIPELINE_CREATE_2_RAY_TRACING_ALLOW_MULTI_LEVEL_ACCELERATION_STRUCTURES_BIT_AMDX;
+    capture.objects.iter().any(|entry| match &entry.object {
+        Object::AccelerationStructure(structure) => structure.kind == kind,
+        Object::RayTracingPipeline(pipeline) => pipeline.flags2 & flag != 0,
+        _ => false,
+    }) || capture
+        .acceleration_builds
+        .values()
+        .any(|builds| builds.iter().any(|build| build.ty == kind))
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Requirements {
     pub probe_features: bool,
@@ -626,6 +640,14 @@ impl Profile {
             && capture.uses_device_address_commands()?
         {
             used_features.push("DeviceAddressCommandsKHR".to_owned());
+        }
+        if device
+            .enabled_extensions
+            .iter()
+            .any(|name| name == "VK_AMDX_multi_level_acceleration_structure")
+            && capture_uses_multi_level_acceleration_structure(capture)
+        {
+            used_features.push("RayTracingMultiLevelAccelerationStructureAMDX".to_owned());
         }
         used_features.sort();
         used_features.dedup();
@@ -2103,6 +2125,104 @@ mod tests {
                 .enabled_extensions
                 .iter()
                 .any(|name| name == "VK_EXT_shader_uniform_buffer_unsized_array")
+        );
+
+        let mut partitioned = profile(
+            API_VERSION_1_4,
+            &["VK_EXT_shader_subgroup_partitioned"],
+            vec![FeatureBlock::of(
+                1_000_662_000,
+                "shader subgroup partitioned",
+                vec![1],
+            )],
+        );
+        partitioned
+            .used_features
+            .push("GroupNonUniformPartitionedEXT".to_owned());
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        partitioned.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "shader-subgroup-partitioned"
+                && diagnostic.code == lampas_model::capability::CODE_REPLAY_REQUIRED
+        }));
+        assert!(
+            !partitioned
+                .enabled_extensions
+                .iter()
+                .any(|name| name == "VK_EXT_shader_subgroup_partitioned")
+        );
+
+        let mut multi_level = profile(
+            API_VERSION_1_4,
+            &["VK_AMDX_multi_level_acceleration_structure"],
+            vec![FeatureBlock::of(
+                1_000_648_000,
+                "multi-level acceleration structure",
+                vec![1],
+            )],
+        );
+        multi_level
+            .used_features
+            .push("RayTracingMultiLevelAccelerationStructureAMDX".to_owned());
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        multi_level.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "multi-level-acceleration-structure"
+                && diagnostic.code == lampas_model::capability::CODE_REPLAY_REQUIRED
+        }));
+        assert!(
+            !multi_level
+                .enabled_extensions
+                .iter()
+                .any(|name| name == "VK_AMDX_multi_level_acceleration_structure")
+        );
+
+        let mut group_handles = profile(
+            API_VERSION_1_4,
+            &["VK_KHR_pipeline_library_group_handles"],
+            vec![FeatureBlock::of(
+                1_000_498_000,
+                "pipeline library group handles",
+                vec![1],
+            )],
+        );
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        group_handles.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "pipeline-library-group-handles"
+                && diagnostic.code == lampas_model::capability::CODE_REPLAY_DEGRADED
+        }));
+        assert!(
+            !group_handles
+                .enabled_extensions
+                .iter()
+                .any(|name| name == "VK_KHR_pipeline_library_group_handles")
+        );
+
+        let mut tiling = profile(
+            API_VERSION_1_4,
+            &["VK_EXT_image_tiling_control"],
+            vec![FeatureBlock::of(
+                1_000_687_000,
+                "image tiling control",
+                vec![1],
+            )],
+        );
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        tiling.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "image-tiling-control"
+                && diagnostic.code == lampas_model::capability::CODE_REPLAY_DEGRADED
+        }));
+        assert!(
+            !tiling
+                .enabled_extensions
+                .iter()
+                .any(|name| name == "VK_EXT_image_tiling_control")
         );
     }
 }

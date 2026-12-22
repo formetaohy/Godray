@@ -111,6 +111,43 @@ fn shader_feature_scan_recognizes_shader_clock_and_early_late_extensions() {
             .iter()
             .any(|feature| feature == "PushConstantBanksNV")
     );
+    let mut subgroup_partitioned = instruction(17, &[5297]);
+    subgroup_partitioned.extend(instruction(
+        10,
+        &string_words("SPV_EXT_shader_subgroup_partitioned"),
+    ));
+    let features =
+        scan_features(&module(&subgroup_partitioned)).expect("subgroup partitioned features");
+    assert!(
+        features
+            .iter()
+            .any(|feature| feature == "GroupNonUniformPartitionedEXT")
+    );
+    let mut subgroup_partitioned_nv = instruction(17, &[5297]);
+    subgroup_partitioned_nv.extend(instruction(
+        10,
+        &string_words("SPV_NV_shader_subgroup_partitioned"),
+    ));
+    let features =
+        scan_features(&module(&subgroup_partitioned_nv)).expect("NV subgroup partitioned features");
+    assert!(
+        features
+            .iter()
+            .any(|feature| feature == "GroupNonUniformPartitionedNV")
+    );
+    let mut multi_level = instruction(17, &[5191]);
+    multi_level.extend(instruction(17, &[5192]));
+    let features = scan_features(&module(&multi_level)).expect("multi-level acceleration features");
+    assert!(
+        features
+            .iter()
+            .any(|feature| feature == "RayTracingMultiLevelAccelerationStructureAMDX")
+    );
+    assert!(
+        features
+            .iter()
+            .any(|feature| feature == "RayQueryMultiLevelAccelerationStructureAMDX")
+    );
     let unsized_ubo = include_bytes!("../../../tests/fixtures/shaders/compiled/vk_unsized_ubo.bin");
     let words: Vec<u32> = unsized_ubo
         .as_chunks::<4>()

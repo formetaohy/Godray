@@ -498,8 +498,15 @@ pub(crate) fn execute_probed_batch(
     capture: &Capture,
     options: &Options,
     probe: &crate::instrument::ShaderProbeBatch,
+    model: &lampas_frame::Frame,
 ) -> Result<ProbeResult<Vec<u8>>, Error> {
-    let (replayer, _, bytes) = execute_core(capture, options, Some(Probe::ShaderBatch(probe)))?;
+    let (replayer, bytes) = execute_core_with(
+        capture,
+        options,
+        Some(Probe::ShaderBatch(probe)),
+        None,
+        model,
+    )?;
     let validation = validation_report(&replayer.federation);
     let value = bytes.ok_or(Error::UnsupportedCapture(
         "shader probe replay produced no output".to_owned(),
@@ -553,7 +560,8 @@ fn execute_with_federation(
     options: &Options,
     federation: crate::federation::Federation,
 ) -> Result<(Replayer, lampas_frame::Frame), Error> {
-    let (replayer, model, _) = execute_core_with(capture, options, None, Some(federation))?;
+    let model = prepare_model(capture, options)?;
+    let (replayer, _) = execute_core_with(capture, options, None, Some(federation), &model)?;
     Ok((replayer, model))
 }
 
@@ -639,15 +647,12 @@ fn execute_core(
     options: &Options,
     probe: Option<Probe>,
 ) -> Result<(Replayer, lampas_frame::Frame, Option<Vec<u8>>), Error> {
-    execute_core_with(capture, options, probe, None)
+    let model = prepare_model(capture, options)?;
+    let (replayer, bytes) = execute_core_with(capture, options, probe, None, &model)?;
+    Ok((replayer, model, bytes))
 }
 
-fn execute_core_with(
-    capture: &Capture,
-    options: &Options,
-    probe: Option<Probe>,
-    provided_federation: Option<crate::federation::Federation>,
-) -> Result<(Replayer, lampas_frame::Frame, Option<Vec<u8>>), Error> {
+fn verify_capture(capture: &Capture, options: &Options) -> Result<u32, Error> {
     if !capture.blockers.is_empty() {
         return Err(Error::UnsupportedCapture(capture.blockers.join("; ")));
     }
@@ -662,14 +667,28 @@ fn execute_core_with(
                 .join(" ")
         )));
     }
-    let frame = capture
+    capture
         .selected_frame(options.frame)
         .ok_or(match options.frame {
             Some(frame) => Error::MissingFrame { frame },
             None => Error::NoFrames,
-        })?;
-    let scan = crate::scan::FrameScan::load(capture, frame)?;
-    let model = lampas_frame::Frame::build(capture, frame)?;
+        })
+}
+
+fn prepare_model(capture: &Capture, options: &Options) -> Result<lampas_frame::Frame, Error> {
+    let frame = verify_capture(capture, options)?;
+    Ok(lampas_frame::Frame::build(capture, frame)?)
+}
+
+fn execute_core_with(
+    capture: &Capture,
+    options: &Options,
+    probe: Option<Probe>,
+    provided_federation: Option<crate::federation::Federation>,
+    model: &lampas_frame::Frame,
+) -> Result<(Replayer, Option<Vec<u8>>), Error> {
+    let frame = verify_capture(capture, options)?;
+    let scan = crate::scan::FrameScan::load_with_model(capture, frame, model)?;
     verify_acceleration_structures(capture, &scan)?;
     trace("create federation");
     let federation = match provided_federation {
@@ -783,7 +802,7 @@ fn execute_core_with(
             let compiled = worker
                 .join()
                 .expect("lampas pipeline compilation thread must not panic")?;
-            scene.adopt_pipelines(&compiled, capture)?;
+            scene.adopt_pipelines(&compiled, capture, &federation)?;
         }
         if capture_has_execution_graph(capture) {
             adopt_execution_graph_nodes(&mut scene, capture, &federation)?;
@@ -796,10 +815,10 @@ fn execute_core_with(
             Ok::<(), Error>(())
         })??;
     }
-    let mut patcher = crate::patch::Patcher::build(capture, frame, &scene, &scan, &model)?;
+    let mut patcher = crate::patch::Patcher::build(capture, frame, &scene, &scan, model)?;
     trace("create descriptors");
     descriptor::create_descriptors(&mut scene, &federation, capture)?;
-    let deferred_contents = crate::content::schedule_start_contents(capture, frame, &model);
+    let deferred_contents = crate::content::schedule_start_contents(capture, frame, model);
     trace("upload contents");
     let (transfers, multisample, content) = crate::content::upload(
         &mut scene,
@@ -832,18 +851,18 @@ fn execute_core_with(
         .collect();
     let remaining = options
         .boundary
-        .map(|boundary| locate(&model, boundary))
+        .map(|boundary| locate(model, boundary))
         .transpose()?;
     let variant = options
         .variant
-        .map(|variant| variant_window(&model, variant))
+        .map(|variant| variant_window(model, variant))
         .transpose()?;
     for (_, worker) in std::mem::take(&mut compiling) {
         trace("join pipeline compilation");
         let compiled = worker
             .join()
             .expect("lampas pipeline compilation thread must not panic")?;
-        scene.adopt_pipelines(&compiled, capture)?;
+        scene.adopt_pipelines(&compiled, capture, &federation)?;
     }
     trace("create data graph sessions");
     scene.create_data_graph_sessions(&federation, capture, &mut warnings)?;
@@ -896,7 +915,7 @@ fn execute_core_with(
         profile_data: None,
         discarded: model.discarded_subresources(),
         nondeterministic: BTreeMap::new(),
-        frame_resources: frame_resources(&model),
+        frame_resources: frame_resources(model),
         neutralized_events: BTreeSet::new(),
         host_joined: BTreeSet::new(),
         cross_joined: BTreeSet::new(),
@@ -961,7 +980,7 @@ fn execute_core_with(
             "content edits by event cannot be combined with a replay boundary".to_owned(),
         ));
     }
-    replayer.prepare_edits(capture, frame, &model, &options.overrides)?;
+    replayer.prepare_edits(capture, frame, model, &options.overrides)?;
     trace("micromap prestate");
     replayer.execute_micromap_prestate(capture, frame)?;
     trace("acceleration prestate");
@@ -975,10 +994,14 @@ fn execute_core_with(
         capture,
         frame,
         &sparse_binds,
-        &model,
+        model,
         options.profile,
         options.profile_counters,
     )?;
+    let log_capacity = match probe {
+        Some(Probe::ShaderBatch(batch)) => batch.log_capacity,
+        _ => None,
+    };
     let bytes = match (instrumentation, extraction) {
         (Some(instrumentation), Some(state)) => {
             check("vkDeviceWaitIdle", unsafe {
@@ -990,13 +1013,16 @@ fn execute_core_with(
             })?;
             let size = instrumentation.size;
             let realm = replayer.federation.realm(instrumentation_realm);
-            let bytes = crate::instrument::read_output(realm, &state, size)?;
+            let bytes = match log_capacity {
+                Some(capacity) => crate::instrument::read_log_output(realm, &state, capacity)?,
+                None => crate::instrument::read_output(realm, &state, size)?,
+            };
             crate::instrument::destroy_output(realm, state);
             Some(bytes)
         }
         _ => None,
     };
-    Ok((replayer, model, bytes))
+    Ok((replayer, bytes))
 }
 
 fn write_mesh_patch(
@@ -13171,6 +13197,13 @@ fn record_acceleration_build(
             ));
         }
         return record_nv_acceleration_build(scene, context, capture, buffer, build);
+    }
+    if build.ty == lampas_model::vulkan::acceleration::ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX
+        && !context.has_extension("VK_AMDX_multi_level_acceleration_structure")
+    {
+        return Err(Error::MissingExtension(
+            "VK_AMDX_multi_level_acceleration_structure",
+        ));
     }
     let destination = match destination {
         Some(destination) => destination,
