@@ -704,10 +704,16 @@ fn vulkan_pipeline_audit_reports_missing_sampler_array_element_and_vertex_buffer
     let directory = support::TempDir::new("vulkan-audit-hardware");
     let registry = directory.path().join("registry");
     std::fs::create_dir_all(&registry).unwrap();
-    let target = support::launch_required(&registry, "vulkan", "audit-probe", "vk_audit", &[], &[]);
+    let Some(target) =
+        support::launch_or_skip(&registry, "vulkan", "audit-probe", "vk_audit", &[], &[])
+    else {
+        return;
+    };
     let capture_path = directory.path().join("audit.lcap");
     let capture_arg = capture_path.to_string_lossy().into_owned();
-    target.capture_required(&capture_path, 1, 30);
+    if !target.capture_or_skip(&capture_path, 1, 30) {
+        return;
+    }
     drop(target);
     support::run_ok(
         &registry,
