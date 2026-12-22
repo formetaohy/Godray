@@ -291,12 +291,15 @@ pub fn command_description(command: &md::Command) -> String {
         md::Command::IASetVertexBuffers { start_slot, views } => {
             format!("vertex-buffers slot {start_slot} count {}", views.len())
         }
-        md::Command::IASetIndexBuffer { view } => format!(
-            "index-buffer {}@{} format {}",
-            reference(view.resource),
-            view.offset,
-            view.format
-        ),
+        md::Command::IASetIndexBuffer { view } => match view {
+            Some(view) => format!(
+                "index-buffer {}@{} format {}",
+                reference(view.resource),
+                view.offset,
+                view.format
+            ),
+            None => "index-buffer none".to_owned(),
+        },
         md::Command::RSSetViewports { viewports } => format!("viewports {}", viewports.len()),
         md::Command::RSSetScissorRects { rects } => format!("scissor-rects {}", rects.len()),
         md::Command::OMSetBlendFactor { factor } => format!(

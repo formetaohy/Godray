@@ -272,7 +272,7 @@ impl D3d12State {
                     }
                 }
             }
-            md::Command::IASetIndexBuffer { view } => self.index_buffer = Some(*view),
+            md::Command::IASetIndexBuffer { view } => self.index_buffer = *view,
             md::Command::IASetPrimitiveTopology { topology } => self.topology = Some(*topology),
             md::Command::RSSetViewports { viewports } => self.viewports = viewports.clone(),
             md::Command::RSSetScissorRects { rects } => self.scissors = rects.clone(),

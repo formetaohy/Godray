@@ -7445,20 +7445,23 @@ fn record_command(
             };
             unsafe { list.IASetVertexBuffers(*start_slot, slice) };
         }
-        md::Command::IASetIndexBuffer { view } => {
-            let entry = state
-                .resources
-                .get(&view.resource)
-                .ok_or(Error::MissingResource {
-                    resource: view.resource.raw(),
-                })?;
-            let converted = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: entry.gpu_base + view.offset,
-                SizeInBytes: view.size,
-                Format: DXGI_FORMAT(view.format as i32),
-            };
-            unsafe { list.IASetIndexBuffer(Some(&converted)) };
-        }
+        md::Command::IASetIndexBuffer { view } => match view {
+            Some(view) => {
+                let entry = state
+                    .resources
+                    .get(&view.resource)
+                    .ok_or(Error::MissingResource {
+                        resource: view.resource.raw(),
+                    })?;
+                let converted = D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: entry.gpu_base + view.offset,
+                    SizeInBytes: view.size,
+                    Format: DXGI_FORMAT(view.format as i32),
+                };
+                unsafe { list.IASetIndexBuffer(Some(&converted)) };
+            }
+            None => unsafe { list.IASetIndexBuffer(None) },
+        },
         md::Command::SOSetTargets {
             start_slot,
             targets,

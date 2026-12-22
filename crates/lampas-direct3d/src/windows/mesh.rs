@@ -377,7 +377,7 @@ pub fn scan_draw(
     for command in &commands[..index] {
         match command {
             md::Command::IASetPrimitiveTopology { topology: value } => topology = *value,
-            md::Command::IASetIndexBuffer { view } => index_view = Some(*view),
+            md::Command::IASetIndexBuffer { view } => index_view = *view,
             md::Command::ClearState { .. } => {
                 topology = 0;
                 index_view = None;

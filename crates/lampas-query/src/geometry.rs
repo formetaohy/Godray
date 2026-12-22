@@ -514,11 +514,16 @@ impl Input {
         contents: &BTreeMap<ObjectId, Vec<u8>>,
         selection: Selection,
     ) -> Result<Geometry, Error> {
+        self.decode_with(|id| contents.get(&id).map(Vec::as_slice), selection)
+    }
+
+    pub fn decode_with<'a>(
+        &self,
+        contents: impl Fn(ObjectId) -> Option<&'a [u8]>,
+        selection: Selection,
+    ) -> Result<Geometry, Error> {
         let buffer = |id: ObjectId| -> Result<&[u8], Error> {
-            contents
-                .get(&id)
-                .map(Vec::as_slice)
-                .ok_or(Error::MissingBufferContent { buffer: id })
+            contents(id).ok_or(Error::MissingBufferContent { buffer: id })
         };
         let draw = *self
             .draws

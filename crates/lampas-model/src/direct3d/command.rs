@@ -1,4 +1,4 @@
-﻿use lampas_core::ObjectId;
+use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
 use super::BufferAddress;
@@ -215,6 +215,46 @@ pub struct BarrierSubresourceRange {
 }
 
 impl BarrierSubresourceRange {
+    pub fn texture_indices(self, desc: &super::ResourceDesc) -> Vec<usize> {
+        let count = desc.subresource_count() as usize;
+        let super::ResourceKind::Texture(texture) = &desc.kind else {
+            return Vec::new();
+        };
+        if self.num_mip_levels == 0 {
+            if self.index_or_first_mip == u32::MAX {
+                return (0..count).collect();
+            }
+            let index = self.index_or_first_mip as usize;
+            return (index < count).then_some(index).into_iter().collect();
+        }
+        let mips = u32::from(texture.mip_levels.max(1));
+        let arrays = match texture.dimension {
+            super::TextureDimension::Texture3D => 1,
+            _ => u32::from(texture.depth_or_array_size.max(1)),
+        };
+        let planes = desc.plane_count();
+        let first_mip = self.index_or_first_mip.min(mips);
+        let mip_end = first_mip.saturating_add(self.num_mip_levels).min(mips);
+        let first_array = self.first_array_slice.min(arrays);
+        let array_end = first_array
+            .saturating_add(self.num_array_slices)
+            .min(arrays);
+        let first_plane = self.first_plane.min(planes);
+        let plane_end = first_plane.saturating_add(self.num_planes).min(planes);
+        let mut indices = Vec::new();
+        for plane in first_plane..plane_end {
+            for array in first_array..array_end {
+                for mip in first_mip..mip_end {
+                    let index = (mip + array * mips + plane * mips * arrays) as usize;
+                    if index < count {
+                        indices.push(index);
+                    }
+                }
+            }
+        }
+        indices
+    }
+
     fn encode(self, writer: &mut Writer) {
         writer.u32(self.index_or_first_mip);
         writer.u32(self.num_mip_levels);
@@ -1461,7 +1501,7 @@ pub enum Command {
         views: Vec<VertexBufferView>,
     },
     IASetIndexBuffer {
-        view: IndexBufferView,
+        view: Option<IndexBufferView>,
     },
     RSSetViewports {
         viewports: Vec<Viewport>,
@@ -1972,7 +2012,13 @@ impl Command {
             }
             Self::IASetIndexBuffer { view } => {
                 writer.u8(18);
-                view.encode(writer);
+                match view {
+                    Some(view) => {
+                        writer.bool(true);
+                        view.encode(writer);
+                    }
+                    None => writer.bool(false),
+                }
             }
             Self::RSSetViewports { viewports } => {
                 writer.u8(19);
@@ -2815,7 +2861,11 @@ impl Command {
                 Ok(Self::IASetVertexBuffers { start_slot, views })
             }
             18 => Ok(Self::IASetIndexBuffer {
-                view: IndexBufferView::decode(reader)?,
+                view: if reader.bool()? {
+                    Some(IndexBufferView::decode(reader)?)
+                } else {
+                    None
+                },
             }),
             19 => {
                 let count = reader.count()?;

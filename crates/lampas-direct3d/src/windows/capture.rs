@@ -176,6 +176,7 @@ enum Kind {
     DescriptorHeap,
     RootSignature,
     PipelineState,
+    PipelineLibrary,
     Fence,
     QueryHeap,
     CommandSignature,
@@ -241,6 +242,7 @@ impl Kind {
             Self::DescriptorHeap => "descriptor heap",
             Self::RootSignature => "root signature",
             Self::PipelineState => "pipeline state",
+            Self::PipelineLibrary => "pipeline library",
             Self::Fence => "fence",
             Self::QueryHeap => "query heap",
             Self::CommandSignature => "command signature",
@@ -1854,7 +1856,6 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> Option<*m
         table[slot] = forwarder(slot);
     };
     for slot in [
-        std::mem::offset_of!(ID3D12Device1_Vtbl, CreatePipelineLibrary) / 8,
         std::mem::offset_of!(ID3D12Device4_Vtbl, GetResourceAllocationInfo1) / 8,
         std::mem::offset_of!(ID3D12Device5_Vtbl, CreateLifetimeTracker) / 8,
         std::mem::offset_of!(ID3D12Device5_Vtbl, EnumerateMetaCommands) / 8,
@@ -1893,6 +1894,8 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> Option<*m
     table
         [agility::DEVICE17_BASE + agility::DEVICE17_SET_DEFAULT_PRECOMPILED_SHADER_CACHE_SESSION] =
         device_set_default_precompiled_shader_cache_session as *const () as usize;
+    table[std::mem::offset_of!(ID3D12Device1_Vtbl, CreatePipelineLibrary) / 8] =
+        device_create_pipeline_library as *const () as usize;
     table[std::mem::offset_of!(ID3D12Device1_Vtbl, SetEventOnMultipleFenceCompletion) / 8] =
         device_set_event_on_multiple_fence_completion as *const () as usize;
     table[std::mem::offset_of!(ID3D12Device1_Vtbl, SetResidencyPriority) / 8] =
@@ -2962,6 +2965,10 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
             candidates.push(ID3D12Pageable::IID);
             candidates.push(ID3D12PipelineState::IID);
             candidates.push(agility::IID_PIPELINE_STATE1);
+        }
+        Kind::PipelineLibrary => {
+            candidates.push(ID3D12PipelineLibrary::IID);
+            candidates.push(ID3D12PipelineLibrary1::IID);
         }
         Kind::Fence => {
             candidates.push(ID3D12Pageable::IID);
@@ -6023,6 +6030,240 @@ unsafe extern "system" fn pipeline_state1_get_root_signature(
         };
         unsafe { *output = wrapped };
     }
+    result
+}
+
+unsafe fn finish_loaded_pipeline(pipeline: md::PipelineDesc, raw: *mut c_void) -> *mut c_void {
+    let psdb = capture_psdb_binding();
+    let mut guard = state();
+    if guard.finished {
+        drop(guard);
+        return unsafe { wrap_pipeline_state(raw, 0) };
+    }
+    let id = guard.next_id;
+    guard.next_id += 1;
+    let object = ObjectId::from_raw(id);
+    guard.records.push(md::Record::Pipeline {
+        id: object,
+        pipeline,
+    });
+    if psdb.0 {
+        guard.records.push(md::Record::PsdbBinding {
+            object,
+            binding: psdb.1,
+        });
+    }
+    drop(guard);
+    unsafe { wrap_pipeline_state(raw, id) }
+}
+
+unsafe fn parse_graphics_pipeline_desc(
+    desc: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+) -> md::PipelineDesc {
+    let original = unsafe { &*desc };
+    match pipeline::graphics_from_windows(original, &mut |pointer| {
+        let (id, _) = unsafe { resolve_root_signature(pointer) };
+        Ok(id)
+    }) {
+        Ok(pipeline) => pipeline,
+        Err(message) => abort_capture(&message),
+    }
+}
+
+unsafe fn parse_compute_pipeline_desc(
+    desc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
+) -> md::PipelineDesc {
+    let original = unsafe { &*desc };
+    match pipeline::compute_from_windows(original, &mut |pointer| {
+        let (id, _) = unsafe { resolve_root_signature(pointer) };
+        Ok(id)
+    }) {
+        Ok(pipeline) => pipeline,
+        Err(message) => abort_capture(&message),
+    }
+}
+
+unsafe fn parse_stream_pipeline_desc(
+    desc: *const D3D12_PIPELINE_STATE_STREAM_DESC,
+) -> md::PipelineDesc {
+    let mut resolve_root = |pointer: *mut c_void| -> Result<Option<ObjectId>, String> {
+        let (id, _) = unsafe { resolve_root_signature(pointer) };
+        Ok(id)
+    };
+    let mut resolve_session = |pointer: *mut c_void| -> Result<Option<ObjectId>, String> {
+        unsafe { resolve_shader_cache_session(pointer).map(|(id, _)| id) }
+    };
+    match pipeline::stream_from_windows(unsafe { &*desc }, &mut resolve_root, &mut resolve_session)
+    {
+        Ok(pipeline) => pipeline,
+        Err(message) => abort_capture(&message),
+    }
+}
+
+fn build_stream_pipeline(parsed: &md::PipelineDesc) -> pipeline::BuiltStreamPipeline {
+    let guard = state();
+    let mut resolve_root = |id: ObjectId| -> *mut c_void {
+        guard
+            .root_signatures
+            .get(&id.raw())
+            .copied()
+            .unwrap_or_else(|| {
+                abort_capture("Direct3D 12 pipeline referenced a missing root signature")
+            }) as *mut c_void
+    };
+    let mut resolve_session = |id: ObjectId| -> *mut c_void {
+        guard
+            .shader_cache_sessions
+            .get(&id.raw())
+            .copied()
+            .unwrap_or_else(|| {
+                abort_capture("Direct3D 12 pipeline referenced a missing shader cache session")
+            }) as *mut c_void
+    };
+    match pipeline::BuiltStreamPipeline::build(parsed, &mut resolve_root, &mut resolve_session) {
+        Ok(built) => built,
+        Err(message) => {
+            drop(guard);
+            abort_capture(&message)
+        }
+    }
+}
+
+fn pipeline_library_table() -> Vec<usize> {
+    let slots = std::mem::size_of::<ID3D12PipelineLibrary1_Vtbl>() / 8;
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    table[std::mem::offset_of!(ID3D12PipelineLibrary_Vtbl, StorePipeline) / 8] =
+        pipeline_library_store_pipeline as *const () as usize;
+    table[std::mem::offset_of!(ID3D12PipelineLibrary_Vtbl, LoadGraphicsPipeline) / 8] =
+        pipeline_library_load_graphics_pipeline as *const () as usize;
+    table[std::mem::offset_of!(ID3D12PipelineLibrary_Vtbl, LoadComputePipeline) / 8] =
+        pipeline_library_load_compute_pipeline as *const () as usize;
+    table[std::mem::offset_of!(ID3D12PipelineLibrary1_Vtbl, LoadPipeline) / 8] =
+        pipeline_library_load_pipeline as *const () as usize;
+    set_common(&mut table);
+    table
+}
+
+unsafe extern "system" fn device_create_pipeline_library(
+    this: *mut c_void,
+    blob: *const c_void,
+    blob_length: usize,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12Device1_Vtbl) };
+    let result =
+        unsafe { (vtable.CreatePipelineLibrary)(wrapper.inner, blob, blob_length, riid, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let wrapped = unsafe { wrap_object(raw, Kind::PipelineLibrary, 0, pipeline_library_table()) };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn pipeline_library_store_pipeline(
+    this: *mut c_void,
+    name: windows::core::PCWSTR,
+    pipeline: *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let (_, inner_pipeline) = unsafe { resolve_pipeline(pipeline) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12PipelineLibrary_Vtbl) };
+    unsafe { (vtable.StorePipeline)(wrapper.inner, name, inner_pipeline) }
+}
+
+unsafe extern "system" fn pipeline_library_load_graphics_pipeline(
+    this: *mut c_void,
+    name: windows::core::PCWSTR,
+    desc: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    if desc.is_null() {
+        abort_capture("Direct3D 12 LoadGraphicsPipeline received a null descriptor");
+    }
+    let original_root = root_option_raw(&unsafe { &*desc }.pRootSignature);
+    let (_, root_inner) = unsafe { resolve_root_signature(original_root) };
+    let mut patched = unsafe { std::ptr::read(desc) };
+    patched.pRootSignature = unsafe { root_signature_option(root_inner) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12PipelineLibrary_Vtbl) };
+    let result =
+        unsafe { (vtable.LoadGraphicsPipeline)(wrapper.inner, name, &patched, riid, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let parsed = unsafe { parse_graphics_pipeline_desc(desc) };
+    let wrapped = unsafe { finish_loaded_pipeline(parsed, raw) };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn pipeline_library_load_compute_pipeline(
+    this: *mut c_void,
+    name: windows::core::PCWSTR,
+    desc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    if desc.is_null() {
+        abort_capture("Direct3D 12 LoadComputePipeline received a null descriptor");
+    }
+    let original_root = root_option_raw(&unsafe { &*desc }.pRootSignature);
+    let (_, root_inner) = unsafe { resolve_root_signature(original_root) };
+    let mut patched = unsafe { std::ptr::read(desc) };
+    patched.pRootSignature = unsafe { root_signature_option(root_inner) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12PipelineLibrary_Vtbl) };
+    let result =
+        unsafe { (vtable.LoadComputePipeline)(wrapper.inner, name, &patched, riid, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let parsed = unsafe { parse_compute_pipeline_desc(desc) };
+    let wrapped = unsafe { finish_loaded_pipeline(parsed, raw) };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn pipeline_library_load_pipeline(
+    this: *mut c_void,
+    name: windows::core::PCWSTR,
+    desc: *const D3D12_PIPELINE_STATE_STREAM_DESC,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    if desc.is_null() {
+        abort_capture("Direct3D 12 LoadPipeline received a null descriptor");
+    }
+    let parsed = unsafe { parse_stream_pipeline_desc(desc) };
+    let built = build_stream_pipeline(&parsed);
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12PipelineLibrary1_Vtbl) };
+    let result = unsafe { (vtable.LoadPipeline)(wrapper.inner, name, &built.desc, riid, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let wrapped = unsafe { finish_loaded_pipeline(parsed, raw) };
+    unsafe { *output = wrapped };
     result
 }
 
@@ -11381,20 +11622,26 @@ unsafe extern "system" fn command_list_ia_set_index_buffer(
     let wrapper = unsafe { wrapper_from(this) };
     let vtable = unsafe { list_vtable(wrapper.inner) };
     unsafe { (vtable.IASetIndexBuffer)(wrapper.inner, view) };
-    if view.is_null() {
-        abort_capture("Direct3D 12 IASetIndexBuffer received a null view");
-    }
-    let view = unsafe { &*view };
+    let source = if view.is_null() {
+        None
+    } else {
+        let view = unsafe { &*view };
+        Some((view.BufferLocation, view.SizeInBytes, view.Format.0 as u32))
+    };
     record_command(wrapper, |guard| {
-        let (resource, offset) = guard.resolve_gpu_address(view.BufferLocation)?;
-        Ok(md::Command::IASetIndexBuffer {
-            view: md::IndexBufferView {
-                resource,
-                offset,
-                size: view.SizeInBytes,
-                format: view.Format.0 as u32,
-            },
-        })
+        let view = match source {
+            Some((buffer_location, size, format)) => {
+                let (resource, offset) = guard.resolve_gpu_address(buffer_location)?;
+                Some(md::IndexBufferView {
+                    resource,
+                    offset,
+                    size,
+                    format,
+                })
+            }
+            None => None,
+        };
+        Ok(md::Command::IASetIndexBuffer { view })
     });
 }
 

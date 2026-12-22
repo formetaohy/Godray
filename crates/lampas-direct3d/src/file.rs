@@ -1576,7 +1576,9 @@ impl Capture {
                 }
             }
             md::Command::IASetIndexBuffer { view } => {
-                self.require_resource(view.resource)?;
+                if let Some(view) = view {
+                    self.require_resource(view.resource)?;
+                }
             }
             md::Command::SOSetTargets { targets, .. } => {
                 for target in targets {

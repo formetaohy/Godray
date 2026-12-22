@@ -872,6 +872,28 @@ impl Plan {
         })
     }
 
+    fn direct_input(&self) -> Option<Input> {
+        let draws = match &self.sequence {
+            Sequence::Direct(draw) => vec![*draw],
+            Sequence::Multi(draws) => draws.clone(),
+            _ => return None,
+        };
+        let parameters = draws.iter().copied().map(Draw::parameters).collect();
+        Some(Input {
+            event: self.event,
+            label: self.label.clone(),
+            indexed: self.indexed,
+            indirect: false,
+            draws: parameters,
+            attributes: self.attributes.clone(),
+            bindings: self.bindings.clone(),
+            index: self.index,
+            restart: self.restart,
+            topology: self.topology,
+            draw_states: BTreeMap::new(),
+        })
+    }
+
     fn input(
         &self,
         capture: &Capture,
@@ -1236,6 +1258,70 @@ fn mesh_geometry_text(
     }))
 }
 
+fn draw_issues_from_input(
+    event: u32,
+    label: &str,
+    input: &Input,
+    mut decode: impl FnMut(Selection) -> Result<crate::geometry::Geometry, crate::geometry::Error>,
+) -> Vec<GeometryIssue> {
+    let mut issues = Vec::new();
+    if let Some(issue) = empty_draw(event, label, &input.draws) {
+        issues.push(issue);
+    }
+    for sub in 0..input.draws.len() as u32 {
+        let selection = Selection {
+            instance: 0,
+            sub,
+            first: 0,
+            count: None,
+        };
+        let Ok(geometry) = decode(selection) else {
+            continue;
+        };
+        let label = if input.draws.len() > 1 {
+            format!("{label} sub {sub}")
+        } else {
+            label.to_owned()
+        };
+        issues.extend(analysis_issues(event, &label, &geometry.analysis));
+    }
+    issues
+}
+
+fn fast_draw_geometry_issues(
+    capture: &Capture,
+    frame: &Frame,
+    entry: &lampas_frame::Event,
+    position: usize,
+    last_write: &BTreeMap<ObjectId, usize>,
+    label: &str,
+) -> Option<Vec<GeometryIssue>> {
+    let event = entry.id.raw();
+    let plan = Plan::of(capture, frame, event).ok()?;
+    let input = plan.direct_input()?;
+    let mut buffers = BTreeMap::new();
+    for buffer in input.ranges() {
+        let stage = match last_write.get(&buffer) {
+            None => ContentStage::Start,
+            Some(&last) if last < position => ContentStage::End,
+            Some(_) => return None,
+        };
+        let content = capture.resource_content(frame.frame, buffer)?;
+        let snapshot = content.at(stage)?;
+        if !snapshot.is_complete() {
+            return None;
+        }
+        let lampas_model::vulkan::Content::Buffer { data, .. } = &snapshot.content else {
+            return None;
+        };
+        buffers.insert(buffer, data.as_slice());
+    }
+    let issues = draw_issues_from_input(event, label, &input, |selection| {
+        input.decode_with(|id| buffers.get(&id).copied(), selection)
+    });
+    Some(issues)
+}
+
 fn draw_geometry_issues(
     capture: &mut Capture,
     frame: &Frame,
@@ -1284,28 +1370,9 @@ fn draw_geometry_issues(
         }
     }
     let (input, _) = plan.input(capture, &contents)?;
-    let mut issues = Vec::new();
-    if let Some(issue) = empty_draw(event, label, &input.draws) {
-        issues.push(issue);
-    }
-    for sub in 0..input.draws.len() as u32 {
-        let selection = Selection {
-            instance: 0,
-            sub,
-            first: 0,
-            count: None,
-        };
-        let Ok(geometry) = input.decode(&contents, selection) else {
-            continue;
-        };
-        let label = if input.draws.len() > 1 {
-            format!("{label} sub {sub}")
-        } else {
-            label.to_owned()
-        };
-        issues.extend(analysis_issues(event, &label, &geometry.analysis));
-    }
-    Ok(issues)
+    Ok(draw_issues_from_input(event, label, &input, |selection| {
+        input.decode(&contents, selection)
+    }))
 }
 
 pub fn geometry_issues(
@@ -1315,15 +1382,30 @@ pub fn geometry_issues(
     frame_index: u32,
 ) -> Result<Vec<GeometryIssue>, Error> {
     if capture
-        .attach_content(path, |frame_id, _, stage| {
-            frame_id == frame_index && stage == ContentStage::Start
-        })
+        .attach_content(path, |frame_id, _, _| frame_id == frame_index)
         .is_err()
     {
         return Ok(Vec::new());
     }
     let mut issues = Vec::new();
-    for entry in &frame.events {
+    let mut last_write: BTreeMap<ObjectId, usize> = BTreeMap::new();
+    for (position, event) in frame.events.iter().enumerate() {
+        for edge in &event.edges {
+            if !edge.access.writes() {
+                continue;
+            }
+            if matches!(
+                capture
+                    .objects
+                    .get(edge.resource)
+                    .map(|entry| &entry.object),
+                Some(lampas_model::vulkan::Object::Buffer(_))
+            ) {
+                last_write.insert(edge.resource, position);
+            }
+        }
+    }
+    for (position, entry) in frame.events.iter().enumerate() {
         if entry.kind != EventKind::Draw {
             continue;
         }
@@ -1351,6 +1433,12 @@ pub fn geometry_issues(
             {
                 issues.extend(mesh_issues(event, &label, &result.value.analysis()));
             }
+            continue;
+        }
+        if let Some(found) =
+            fast_draw_geometry_issues(capture, frame, entry, position, &last_write, &label)
+        {
+            issues.extend(found);
             continue;
         }
         if let Ok(found) = draw_geometry_issues(capture, frame, frame_index, event, &label, false) {

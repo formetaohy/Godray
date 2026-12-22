@@ -196,55 +196,6 @@ fn subresource_indices(desc: &md::ResourceDesc, subresource: u32) -> Vec<usize> 
     (index < count).then_some(index).into_iter().collect()
 }
 
-fn texture_range_indices(
-    desc: &md::ResourceDesc,
-    range: md::BarrierSubresourceRange,
-) -> Vec<usize> {
-    let md::ResourceKind::Texture(texture) = &desc.kind else {
-        return Vec::new();
-    };
-    let count = desc.subresource_count() as usize;
-    let mips = u32::from(texture.mip_levels.max(1));
-    let arrays = if texture.dimension == md::TextureDimension::Texture3D {
-        1
-    } else {
-        u32::from(texture.depth_or_array_size.max(1))
-    };
-    let planes = desc.plane_count();
-    let first_mip = range.index_or_first_mip.min(mips);
-    let mip_count = if range.num_mip_levels == 0 {
-        mips.saturating_sub(first_mip)
-    } else {
-        range.num_mip_levels.min(mips.saturating_sub(first_mip))
-    };
-    let first_array = range.first_array_slice.min(arrays);
-    let array_count = if range.num_array_slices == 0 {
-        arrays.saturating_sub(first_array)
-    } else {
-        range
-            .num_array_slices
-            .min(arrays.saturating_sub(first_array))
-    };
-    let first_plane = range.first_plane.min(planes);
-    let plane_count = if range.num_planes == 0 {
-        planes.saturating_sub(first_plane)
-    } else {
-        range.num_planes.min(planes.saturating_sub(first_plane))
-    };
-    let mut indices = Vec::new();
-    for plane in first_plane..first_plane.saturating_add(plane_count) {
-        for array in first_array..first_array.saturating_add(array_count) {
-            for mip in first_mip..first_mip.saturating_add(mip_count) {
-                let index = (mip + array * mips + plane * mips * arrays) as usize;
-                if index < count {
-                    indices.push(index);
-                }
-            }
-        }
-    }
-    indices
-}
-
 const SPLIT_SYNC: u32 = 0x8000_0000;
 
 #[derive(Clone, Debug)]
@@ -655,7 +606,7 @@ impl<'a> StateTracker<'a> {
         else {
             return;
         };
-        let indices = texture_range_indices(&desc, range);
+        let indices = range.texture_indices(&desc);
         if indices.is_empty() {
             return;
         }

@@ -725,7 +725,11 @@ fn command_accesses(
         md::Command::IASetVertexBuffers { views, .. } => {
             out.extend(views.iter().map(|view| (view.resource, Access::Read)));
         }
-        md::Command::IASetIndexBuffer { view } => out.push((view.resource, Access::Read)),
+        md::Command::IASetIndexBuffer { view } => {
+            if let Some(view) = view.as_ref() {
+                out.push((view.resource, Access::Read));
+            }
+        }
         md::Command::OMSetRenderTargets {
             render_targets,
             depth_stencil,

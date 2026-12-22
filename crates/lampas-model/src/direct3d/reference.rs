@@ -138,7 +138,11 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
         md::Command::IASetVertexBuffers { views, .. } => {
             out.read_extend(views.iter().map(|view| view.resource));
         }
-        md::Command::IASetIndexBuffer { view } => out.read(view.resource),
+        md::Command::IASetIndexBuffer { view } => {
+            if let Some(view) = view.as_ref() {
+                out.read(view.resource);
+            }
+        }
         md::Command::SetGraphicsRootDescriptorTable { base, .. }
         | md::Command::SetComputeRootDescriptorTable { base, .. } => {
             out.read_descriptor(*base);
