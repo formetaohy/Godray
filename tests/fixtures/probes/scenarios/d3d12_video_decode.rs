@@ -659,9 +659,7 @@ fn create_probe_device(factory: &IDXGIFactory4) -> Result<ID3D12Device, String> 
 }
 
 fn run() -> Result<(), String> {
-    let frames = parse_frames(include_bytes!(
-        "../../../../tests/fixtures/video_decode_probe.h264"
-    ))?;
+    let frames = parse_frames(include_bytes!("../../video_decode_probe.h264"))?;
     let window = Window::create()?;
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
         .map_err(|error| format!("dxgi factory: {error}"))?;

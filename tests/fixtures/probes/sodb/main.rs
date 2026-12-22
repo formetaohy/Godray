@@ -1,20 +1,12 @@
 #[cfg(windows)]
-mod probes;
+mod probe;
 #[cfg(windows)]
-#[path = "../shared/shader.rs"]
+#[path = "../shader.rs"]
 mod shader;
-#[cfg(windows)]
-#[path = "../shared/spirv.rs"]
-mod spirv;
-#[cfg(windows)]
-mod support;
-#[cfg(windows)]
-#[path = "../shared/vk_raw.rs"]
-mod vk_raw;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    probes::run()
+    probe::main()
 }
 
 #[cfg(not(windows))]

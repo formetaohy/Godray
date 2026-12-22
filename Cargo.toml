@@ -82,6 +82,18 @@ repository.workspace = true
 name = "lampas"
 path = "src/main.rs"
 
+[[bin]]
+name = "lampas-probe"
+path = "tests/fixtures/probes/main.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "lampas-sodb-probe"
+path = "tests/fixtures/probes/sodb/main.rs"
+test = false
+doc = false
+
 [dependencies]
 lampas-cli = { workspace = true }
 
