@@ -11,7 +11,6 @@ use super::trace::{
 const OP_UMIN: u16 = 84;
 const OP_IMAD: u16 = 35;
 const OP_FTOU: u16 = 28;
-const OP_ISHL: u16 = 41;
 const OP_ATOMIC_IADD: u16 = 173;
 const OP_DCL_TEMPS: u16 = 104;
 const OP_DCL_INPUT: u16 = 95;
@@ -60,6 +59,21 @@ pub fn instrument(
     height: u32,
     reserved_uav_slots: u32,
 ) -> Result<Instrumented> {
+    instrument_with_base(code, width, height, reserved_uav_slots, 0)
+}
+
+pub fn instrument_with_base(
+    code: &[u8],
+    width: u32,
+    height: u32,
+    reserved_uav_slots: u32,
+    base_offset: u32,
+) -> Result<Instrumented> {
+    if !base_offset.is_multiple_of(4) {
+        return Err(Error::DxbcUnsupported(
+            "overdraw buffer base offset must be four-byte aligned".to_owned(),
+        ));
+    }
     let buffer_bytes = crate::overdraw::buffer_bytes(width, height)?;
     let mut container = Container::parse(code)?;
     let chunk_index = container
@@ -194,12 +208,13 @@ pub fn instrument(
     );
     emit(
         &mut prologue,
-        OP_ISHL,
+        OP_IMAD,
         0,
         &[
             dest_temp(offset, 1),
             src_temp_component(index, 0),
-            immediate(2),
+            immediate(4),
+            immediate(base_offset),
         ],
     );
     emit(

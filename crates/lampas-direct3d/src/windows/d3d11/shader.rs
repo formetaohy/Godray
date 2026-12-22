@@ -58,7 +58,7 @@ fn is_compute_dispatch(command: &md::Command) -> bool {
     )
 }
 
-fn scan_bound_shader(
+pub(super) fn scan_bound_shader(
     capture: &crate::d3d11::Capture,
     commands: &[md::Command],
     stage: md::ShaderStage,

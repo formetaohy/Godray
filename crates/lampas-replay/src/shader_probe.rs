@@ -521,6 +521,23 @@ pub(crate) fn resolve(
         .iter()
         .position(|event| event.id.raw() == event_id)
         .ok_or(Error::MissingEvent(event_id))?;
+    let start = model.events[..index]
+        .iter()
+        .map(|event| event.command_end)
+        .max()
+        .unwrap_or(0);
+    resolve_event(capture, &model, index, start, event_id, stage, group)
+}
+
+pub(crate) fn resolve_event(
+    capture: &Capture,
+    model: &Frame,
+    index: usize,
+    start: u32,
+    event_id: u32,
+    stage: TraceStage,
+    group: Option<u32>,
+) -> Result<StageTarget, Error> {
     let event = &model.events[index];
     if !matches!(event.kind, EventKind::Draw | EventKind::Dispatch) {
         return Err(Error::UnsupportedCommand(
@@ -645,12 +662,7 @@ pub(crate) fn resolve(
         ProbeBinding::ShaderObject => shader_object_code(capture, module_id)?,
     };
     let end = event.command_end;
-    let start = model.events[..index]
-        .iter()
-        .map(|event| event.command_end)
-        .max()
-        .unwrap_or(0)
-        .min(end);
+    let start = start.min(end);
     if start == end {
         return Err(Error::UnsupportedCommand(
             "shader trace of an event whose commands the frame model does not cover",

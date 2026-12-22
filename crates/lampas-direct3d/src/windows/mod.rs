@@ -112,12 +112,7 @@ pub fn overdraw(
     backend::Backend::overdraw(capture, frame, event, width, height, validate)
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct OverdrawRequest {
-    pub event: u32,
-    pub width: u32,
-    pub height: u32,
-}
+pub use lampas_model::OverdrawRequest;
 
 pub fn overdraw_batch(
     capture: &crate::file::Capture,
@@ -137,6 +132,15 @@ pub fn overdraw_d3d11(
     validate: bool,
 ) -> Result<lampas_model::OverdrawCoverage, crate::file::Error> {
     backend::Backend::overdraw_d3d11(capture, frame, event, width, height, validate)
+}
+
+pub fn overdraw_d3d11_batch(
+    capture: &crate::d3d11::Capture,
+    frame: u32,
+    requests: &[OverdrawRequest],
+    validate: bool,
+) -> Vec<Result<lampas_model::OverdrawCoverage, String>> {
+    backend::Backend::overdraw_d3d11_batch(capture, frame, requests, validate)
 }
 
 pub fn profile(

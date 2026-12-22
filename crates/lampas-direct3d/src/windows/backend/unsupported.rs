@@ -78,6 +78,15 @@ impl Runtime for Backend {
             .collect()
     }
 
+    fn overdraw_d3d11_batch(
+        capture: &D3d11Capture,
+        frame: u32,
+        requests: &[super::super::OverdrawRequest],
+        validate: bool,
+    ) -> Vec<Result<lampas_model::OverdrawCoverage, String>> {
+        crate::windows::d3d11::overdraw_batch(capture, frame, requests, validate)
+    }
+
     fn overdraw_d3d11(
         _capture: &D3d11Capture,
         _frame: u32,

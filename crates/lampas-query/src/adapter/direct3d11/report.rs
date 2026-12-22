@@ -1823,6 +1823,43 @@ fn d3d11_add_reflection_bindings(
     }
 }
 
+pub fn overdraw_target_candidates(
+    capture: &Capture,
+    frame: u32,
+    events: &[u32],
+) -> Vec<Vec<ObjectId>> {
+    let mut result = vec![Vec::new(); events.len()];
+    let mut by_event: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (index, event) in events.iter().copied().enumerate() {
+        by_event.entry(event).or_default().push(index);
+    }
+    let Some(entry) = capture.frames.get(&frame) else {
+        return result;
+    };
+    let mut state = D3d11DrawState::default();
+    for (index, command) in entry.commands.iter().enumerate() {
+        let event = index as u32 + 1;
+        if let Some(indices) = by_event.get(&event) {
+            let mut candidates = Vec::new();
+            for view in state.render_targets.iter().flatten() {
+                if let Some(entry) = capture.views.get(view) {
+                    candidates.push(entry.resource);
+                }
+            }
+            if let Some(view) = state.depth_stencil
+                && let Some(entry) = capture.views.get(&view)
+            {
+                candidates.push(entry.resource);
+            }
+            for &index in indices {
+                result[index] = candidates.clone();
+            }
+        }
+        apply_state_command(capture, &mut state, command, 0);
+    }
+    result
+}
+
 pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::DrawReport, Error> {
     let (state, command) = d3d11_state(capture, frame, event)?;
     let mut cache = super::cache::Cache::new(capture);

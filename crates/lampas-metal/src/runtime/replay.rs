@@ -1704,12 +1704,25 @@ struct ProbeState {
     buffer_index: usize,
     buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
     buffer_length: usize,
+    offset: usize,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     function: Retained<ProtocolObject<dyn MTLFunction>>,
     render_pipeline: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     compute_pipeline: Option<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
     indirect: Option<crate::probe::IndirectTracePlan>,
     label: &'static str,
+}
+
+struct CompiledProbe {
+    library: Retained<ProtocolObject<dyn MTLLibrary>>,
+    function: Retained<ProtocolObject<dyn MTLFunction>>,
+    render_pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+}
+
+struct ProbeRestore {
+    render_pipeline: Option<ObjectId>,
+    compute_pipeline: Option<ObjectId>,
+    fragment_buffer: Option<(usize, Option<ObjectId>, usize)>,
 }
 
 struct ProbeSpec<'a> {
@@ -1787,6 +1800,9 @@ struct Replay {
     samplers: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLSamplerState>>>,
     mtl4: RefCell<ReplayMtl4>,
     probe: RefCell<Option<ProbeState>>,
+    batch_probes: RefCell<Vec<ProbeState>>,
+    probe_restore: RefCell<Option<ProbeRestore>>,
+    fragment_buffers: RefCell<BTreeMap<usize, (Option<ObjectId>, usize)>>,
     mesh_mirror: RefCell<Option<MeshMirrorState>>,
     meshstage_mirror: RefCell<Option<MeshStageMirrorState>>,
     traced_indirect: RefCell<Option<TracedIndirect>>,
@@ -1872,6 +1888,9 @@ impl Replay {
             samplers: BTreeMap::new(),
             mtl4: RefCell::new(ReplayMtl4::default()),
             probe: RefCell::new(None),
+            batch_probes: RefCell::new(Vec::new()),
+            probe_restore: RefCell::new(None),
+            fragment_buffers: RefCell::new(BTreeMap::new()),
             mesh_mirror: RefCell::new(None),
             meshstage_mirror: RefCell::new(None),
             traced_indirect: RefCell::new(None),
@@ -5420,6 +5439,7 @@ impl Replay {
             buffer_index: spec.buffer_index as usize,
             buffer,
             buffer_length: length,
+            offset: 0,
             library,
             function,
             render_pipeline,
@@ -5427,6 +5447,149 @@ impl Replay {
             indirect: spec.indirect,
             label,
         });
+        Ok(())
+    }
+
+    fn compile_probe_shader(
+        &self,
+        capture: &file::Capture,
+        shader_code: &crate::InstrumentedShader,
+        shader: ObjectId,
+        pipeline_id: ObjectId,
+        label: &'static str,
+    ) -> Result<CompiledProbe, file::Error> {
+        let library = match shader_code {
+            crate::InstrumentedShader::Source(source) => {
+                let options = probe_compile_options(capture, shader, false, source)?;
+                let source = NSString::from_str(source);
+                self.device
+                    .newLibraryWithSource_options_error(&source, options.as_deref())
+                    .map_err(|error| {
+                        metal(format!(
+                            "Metal {label} compilation failed: {}",
+                            ns_error(&error)
+                        ))
+                    })?
+            }
+            crate::InstrumentedShader::Metallib(data) => {
+                let path = temp_path();
+                std::fs::write(&path, data)?;
+                let path_text = path
+                    .to_str()
+                    .ok_or_else(|| metal("Metal instrumented library path is not UTF-8"))?;
+                let path_ns = NSString::from_str(path_text);
+                let url = NSURL::fileURLWithPath(&path_ns);
+                let result = self.device.newLibraryWithURL_error(&url);
+                let _ = std::fs::remove_file(&path);
+                result.map_err(|error| {
+                    metal(format!(
+                        "Metal {label} library load failed: {}",
+                        ns_error(&error)
+                    ))
+                })?
+            }
+        };
+        let captured = capture.functions.get(&shader).ok_or_else(|| {
+            metal(format!(
+                "Metal {label} references missing function {}",
+                shader.raw()
+            ))
+        })?;
+        let name = NSString::from_str(&captured.name);
+        let function = library.newFunctionWithName(&name).ok_or_else(|| {
+            metal(format!(
+                "Metal {label} library has no function {:?}",
+                captured.name
+            ))
+        })?;
+        let pipeline_desc = capture.render_pipelines.get(&pipeline_id).ok_or_else(|| {
+            metal(format!(
+                "Metal {label} references missing render pipeline {}",
+                pipeline_id.raw()
+            ))
+        })?;
+        let render_pipeline = self
+            .create_render_pipeline(
+                pipeline_id,
+                pipeline_desc,
+                Some((TraceStage::Fragment, &*function)),
+            )
+            .map_err(|error| {
+                metal(format!(
+                    "Metal {label} pipeline {} could not be recreated: {error}",
+                    pipeline_id.raw()
+                ))
+            })?;
+        Ok(CompiledProbe {
+            library,
+            function,
+            render_pipeline,
+        })
+    }
+
+    fn prepare_overdraw_batch(
+        &self,
+        capture: &file::Capture,
+        plans: &[crate::instrumentation::OverdrawBatchPlan],
+        total_bytes: u64,
+    ) -> Result<(), file::Error> {
+        let total = usize::try_from(total_bytes)
+            .map_err(|_| metal("Metal overdraw batch buffer size exceeds addressable memory"))?;
+        let length = total.max(16);
+        let buffer = self
+            .device
+            .newBufferWithLength_options(length, MTLResourceOptions(0))
+            .ok_or_else(|| metal("Metal overdraw batch could not allocate its output buffer"))?;
+        let pointer = buffer.contents().as_ptr() as *mut u8;
+        if pointer.is_null() {
+            return Err(metal(
+                "Metal overdraw batch output buffer has no CPU contents",
+            ));
+        }
+        unsafe {
+            std::ptr::write_bytes(pointer, 0, length);
+        }
+        let mut compiled = BTreeMap::new();
+        let mut probes = Vec::with_capacity(plans.len());
+        for plan in plans {
+            let key = (
+                plan.pipeline,
+                plan.shader,
+                plan.buffer_index,
+                plan.width,
+                plan.height,
+            );
+            let probe = match compiled.entry(key) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(self.compile_probe_shader(
+                        capture,
+                        &plan.instrumented,
+                        plan.shader,
+                        plan.pipeline,
+                        "overdraw",
+                    )?)
+                }
+            };
+            let offset = usize::try_from(plan.offset)
+                .map_err(|_| metal("Metal overdraw batch offset exceeds addressable memory"))?;
+            probes.push(ProbeState {
+                event: plan.event,
+                pipeline: plan.pipeline,
+                stage: TraceStage::Fragment,
+                buffer_index: plan.buffer_index as usize,
+                buffer: buffer.clone(),
+                buffer_length: length,
+                offset,
+                library: probe.library.clone(),
+                function: probe.function.clone(),
+                render_pipeline: Some(probe.render_pipeline.clone()),
+                compute_pipeline: None,
+                indirect: None,
+                label: "overdraw",
+            });
+        }
+        *self.batch_probes.borrow_mut() = probes;
         Ok(())
     }
 
@@ -5557,13 +5720,16 @@ impl Replay {
         event: u32,
         _command: &md::Command,
     ) -> Result<(), file::Error> {
-        let probe = self.probe.borrow();
-        let Some(probe) = probe.as_ref() else {
+        let single = self.probe.borrow();
+        let batch = self.batch_probes.borrow();
+        let probe = if let Some(probe) = single.as_ref() {
+            (probe.event == event).then_some(probe)
+        } else {
+            batch.iter().find(|probe| probe.event == event)
+        };
+        let Some(probe) = probe else {
             return Ok(());
         };
-        if probe.event != event {
-            return Ok(());
-        }
         match (encoder, probe.stage) {
             (
                 ReplayEncoder::Render(encoder),
@@ -5585,32 +5751,48 @@ impl Replay {
                     match probe.stage {
                         TraceStage::Vertex => encoder.setVertexBuffer_offset_atIndex(
                             Some(&*probe.buffer),
-                            0,
+                            probe.offset,
                             probe.buffer_index,
                         ),
                         TraceStage::Fragment => encoder.setFragmentBuffer_offset_atIndex(
                             Some(&*probe.buffer),
-                            0,
+                            probe.offset,
                             probe.buffer_index,
                         ),
                         TraceStage::Object => encoder.setObjectBuffer_offset_atIndex(
                             Some(&*probe.buffer),
-                            0,
+                            probe.offset,
                             probe.buffer_index,
                         ),
                         TraceStage::Mesh => encoder.setMeshBuffer_offset_atIndex(
                             Some(&*probe.buffer),
-                            0,
+                            probe.offset,
                             probe.buffer_index,
                         ),
                         TraceStage::Tile => encoder.setTileBuffer_offset_atIndex(
                             Some(&*probe.buffer),
-                            0,
+                            probe.offset,
                             probe.buffer_index,
                         ),
                         _ => unreachable!("render probe stage matched above"),
                     }
                 }
+                let fragment_buffer = if probe.stage == TraceStage::Fragment {
+                    let previous = self
+                        .fragment_buffers
+                        .borrow()
+                        .get(&probe.buffer_index)
+                        .cloned()
+                        .unwrap_or((None, 0));
+                    Some((probe.buffer_index, previous.0, previous.1))
+                } else {
+                    None
+                };
+                *self.probe_restore.borrow_mut() = Some(ProbeRestore {
+                    render_pipeline: Some(probe.pipeline),
+                    compute_pipeline: None,
+                    fragment_buffer,
+                });
             }
             (ReplayEncoder::Compute(encoder), TraceStage::Compute) => {
                 let pipeline = probe.compute_pipeline.as_ref().ok_or_else(|| {
@@ -5618,8 +5800,17 @@ impl Replay {
                 })?;
                 encoder.setComputePipelineState(pipeline);
                 unsafe {
-                    encoder.setBuffer_offset_atIndex(Some(&*probe.buffer), 0, probe.buffer_index);
+                    encoder.setBuffer_offset_atIndex(
+                        Some(&*probe.buffer),
+                        probe.offset,
+                        probe.buffer_index,
+                    );
                 }
+                *self.probe_restore.borrow_mut() = Some(ProbeRestore {
+                    render_pipeline: None,
+                    compute_pipeline: Some(probe.pipeline),
+                    fragment_buffer: None,
+                });
             }
             _ => {
                 return Err(metal(format!(
@@ -5628,6 +5819,36 @@ impl Replay {
                     probe.stage.name()
                 )));
             }
+        }
+        Ok(())
+    }
+
+    fn restore_probe(&self, encoder: &ReplayEncoder) -> Result<(), file::Error> {
+        let restore = self.probe_restore.borrow_mut().take();
+        let Some(restore) = restore else {
+            return Ok(());
+        };
+        match encoder {
+            ReplayEncoder::Render(encoder) => {
+                if let Some(id) = restore.render_pipeline {
+                    encoder.setRenderPipelineState(self.render_pipeline(id)?);
+                }
+                if let Some((index, resource, offset)) = restore.fragment_buffer {
+                    let buffer = match resource {
+                        Some(id) => Some(self.buffer(id)?),
+                        None => None,
+                    };
+                    unsafe {
+                        encoder.setFragmentBuffer_offset_atIndex(buffer, offset, index);
+                    }
+                }
+            }
+            ReplayEncoder::Compute(encoder) => {
+                if let Some(id) = restore.compute_pipeline {
+                    encoder.setComputePipelineState(self.compute_pipeline(id)?);
+                }
+            }
+            ReplayEncoder::Blit(_) | ReplayEncoder::Acceleration(_) => {}
         }
         Ok(())
     }
@@ -8160,6 +8381,13 @@ impl Replay {
                         *index as usize,
                     );
                 }
+                let tracked_resource = match resource {
+                    Some(id) if !id.is_none() => Some(*id),
+                    _ => None,
+                };
+                self.fragment_buffers
+                    .borrow_mut()
+                    .insert(*index as usize, (tracked_resource, *offset as usize));
             }
             (ReplayEncoder::Render(encoder), md::Command::SetVertexBytes { index, data }) => {
                 let pointer =
@@ -9511,6 +9739,7 @@ impl Replay {
                 ));
             }
         }
+        self.restore_probe(encoder)?;
         Ok(())
     }
 
@@ -10711,6 +10940,7 @@ impl Replay {
             ));
         }
         if self.probe.borrow().is_some()
+            || !self.batch_probes.borrow().is_empty()
             || self.mesh_mirror.borrow().is_some()
             || self.meshstage_mirror.borrow().is_some()
             || self.traced_indirect.borrow().is_some()
@@ -12584,6 +12814,42 @@ pub fn shader_instrumentation(
     if pointer.is_null() {
         return Err(metal(
             "Metal shader instrumentation output buffer has no CPU contents",
+        ));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(pointer, state.buffer_length) }.to_vec();
+    Ok(bytes)
+}
+
+pub fn shader_instrumentation_batch(
+    capture: &file::Capture,
+    frame: u32,
+    plans: &[crate::instrumentation::OverdrawBatchPlan],
+    total_bytes: u64,
+) -> Result<Vec<u8>, file::Error> {
+    capture.check_replayable(frame)?;
+    let frame_data = capture
+        .frames
+        .get(&frame)
+        .ok_or(file::Error::MissingFrame { frame })?;
+    let replay = Replay::create(capture, frame)?;
+    replay.prepare_overdraw_batch(capture, plans, total_bytes)?;
+    replay.upload(capture, frame)?;
+    replay.apply_indirect_commands(capture, frame)?;
+    let max_event = plans
+        .iter()
+        .map(|plan| plan.event)
+        .max()
+        .ok_or_else(|| metal("Metal overdraw batch is empty"))?;
+    replay.execute(capture, frame, &frame_data.commands, Some(max_event))?;
+    let probes = replay.batch_probes.borrow();
+    let state = probes
+        .first()
+        .ok_or_else(|| metal("Metal overdraw batch buffer was not prepared"))?;
+    let _keepalive = (&state.library, &state.function);
+    let pointer = state.buffer.contents().as_ptr() as *const u8;
+    if pointer.is_null() {
+        return Err(metal(
+            "Metal overdraw batch output buffer has no CPU contents",
         ));
     }
     let bytes = unsafe { std::slice::from_raw_parts(pointer, state.buffer_length) }.to_vec();

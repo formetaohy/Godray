@@ -68,6 +68,7 @@ pub fn instrument(
                 spirv: instrumented.spirv,
                 spec_id: instrumented.spec_id,
                 patch: target.patch,
+                offset: 0,
             }],
             size: plan.buffer_bytes(),
             mesh_output: None,

@@ -316,6 +316,7 @@ pub fn extract_cage(
             spirv: forwarded.spirv,
             spec_id: 0,
             patch: crate::instrument::ModulePatch::Stage,
+            offset: 0,
         });
     }
     let control_code = crate::shader_probe::stage_code(capture, &plan.stage)?;
@@ -343,6 +344,7 @@ pub fn extract_cage(
         spirv: instrumented.spirv.clone(),
         spec_id: instrumented.spec_id,
         patch: crate::instrument::ModulePatch::Stage,
+        offset: 0,
     });
     let instrumentation = Instrumentation {
         modules,

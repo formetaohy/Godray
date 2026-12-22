@@ -1,4 +1,4 @@
-﻿use std::collections::BTreeSet;
+use std::collections::BTreeSet;
 
 use lampas_core::ObjectId;
 use lampas_model::ContentStage;
@@ -301,6 +301,106 @@ fn indirect_pipeline(
             inherit_buffers: resource_inherit_buffers(capture, *buffer),
         }),
     ))
+}
+
+pub(crate) struct FragmentDrawTarget {
+    pub pipeline: ObjectId,
+    pub function: ObjectId,
+}
+
+type FragmentDrawTargetResolution = Result<Option<FragmentDrawTarget>, Error>;
+
+pub(crate) fn resolve_fragment_draw_targets(
+    capture: &Capture,
+    frame: u32,
+    events: &[u32],
+) -> Result<Vec<FragmentDrawTargetResolution>, Error> {
+    let frame_entry = capture.check_replayable(frame)?;
+    let commands = &frame_entry.commands;
+    let mut results: Vec<Option<FragmentDrawTargetResolution>> =
+        events.iter().map(|_| None).collect();
+    let mut indexed: Vec<(usize, u32)> = events.iter().copied().enumerate().collect();
+    indexed.sort_by_key(|entry| entry.1);
+    let mut cursor = 0usize;
+    let mut kind = EncoderKind::None;
+    let mut render_pipeline = None;
+    for (index, command) in commands.iter().enumerate() {
+        let event = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        while cursor < indexed.len() && indexed[cursor].1 == event {
+            let (original, _) = indexed[cursor];
+            results[original] = Some(resolve_fragment_draw_target(
+                capture,
+                commands,
+                event,
+                kind,
+                render_pipeline,
+            ));
+            cursor += 1;
+        }
+        match command {
+            md::Command::BeginRenderPass(_) => {
+                kind = EncoderKind::Render;
+                render_pipeline = None;
+            }
+            md::Command::BeginCompute => {
+                kind = EncoderKind::Compute;
+            }
+            md::Command::BeginBlit
+            | md::Command::BeginAccelerationStructure
+            | md::Command::BeginMachineLearning => {
+                kind = EncoderKind::Other;
+            }
+            md::Command::EndEncoding => kind = EncoderKind::None,
+            md::Command::SetRenderPipelineState(pipeline) if kind == EncoderKind::Render => {
+                render_pipeline = *pipeline;
+            }
+            _ => {}
+        }
+    }
+    while cursor < indexed.len() {
+        let (original, requested) = indexed[cursor];
+        results[original] = Some(Err(Error::InvalidOverride(format!(
+            "event {requested} does not exist in frame {frame} with {} event(s)",
+            commands.len()
+        ))));
+        cursor += 1;
+    }
+    Ok(results
+        .into_iter()
+        .map(|result| {
+            result.expect("Metal fragment target resolution assigns every requested event")
+        })
+        .collect())
+}
+
+fn resolve_fragment_draw_target(
+    capture: &Capture,
+    commands: &[md::Command],
+    event: u32,
+    kind: EncoderKind,
+    render_pipeline: Option<ObjectId>,
+) -> FragmentDrawTargetResolution {
+    let target = &commands[event as usize - 1];
+    if matches!(target, md::Command::ExecuteIndirect { .. }) {
+        return Ok(None);
+    }
+    if !is_render_draw(target) && !is_mesh_draw(target) {
+        return Err(Error::Metal(format!(
+            "event {event} is not a draw for a fragment shader trace"
+        )));
+    }
+    if kind != EncoderKind::Render {
+        return Err(Error::Metal(format!(
+            "event {event} is not inside a render command encoder"
+        )));
+    }
+    let pipeline_id = render_pipeline
+        .ok_or_else(|| Error::Metal(format!("event {event} has no render pipeline bound")))?;
+    let function = render_pipeline_function(capture, pipeline_id, TraceStage::Fragment)?;
+    Ok(Some(FragmentDrawTarget {
+        pipeline: pipeline_id,
+        function,
+    }))
 }
 
 pub(crate) fn resource_inherit_pipeline(capture: &Capture, buffer: ObjectId) -> bool {

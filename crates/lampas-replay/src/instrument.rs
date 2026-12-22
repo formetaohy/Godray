@@ -30,6 +30,7 @@ pub struct InstrumentedModule {
     pub spirv: Vec<u32>,
     pub spec_id: u32,
     pub patch: ModulePatch,
+    pub offset: u64,
 }
 
 pub struct Instrumentation {
@@ -65,6 +66,18 @@ pub struct ShaderProbe {
     pub start: u32,
     pub end: u32,
     pub command: (u32, u32),
+    pub instrumentation: Instrumentation,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShaderProbeWindow {
+    pub binding: ShaderProbeBinding,
+    pub start: u32,
+    pub end: u32,
+}
+
+pub struct ShaderProbeBatch {
+    pub windows: Vec<ShaderProbeWindow>,
     pub instrumentation: Instrumentation,
 }
 
@@ -188,6 +201,7 @@ pub(crate) fn apply_instrumentation(
             Object::GraphicsPipeline(pipeline) => {
                 let mut patched: GraphicsPipeline = pipeline.as_ref().clone();
                 for module in &modules {
+                    let address = module_address(address, module)?;
                     for stage in patched.stages.iter_mut() {
                         if stage.stage == module.stage && stage.module == module.original {
                             stage.module = module.module;
@@ -210,6 +224,7 @@ pub(crate) fn apply_instrumentation(
             Object::ComputePipeline(pipeline) => {
                 let mut patched: ComputePipeline = pipeline.clone();
                 for module in &modules {
+                    let address = module_address(address, module)?;
                     if patched.stage.stage == module.stage
                         && patched.stage.module == module.original
                     {
@@ -234,9 +249,10 @@ pub(crate) fn apply_instrumentation(
                     lampas_frame::raytracing::flatten(capture, pipeline)
                         .map_err(|error| Error::UnsupportedCapture(error.to_string()))?;
                 for module in &modules {
+                    let module_address = module_address(address, module)?;
                     match module.patch {
                         ModulePatch::Stage => {
-                            patch_matching_stage(&mut patched, module, address);
+                            patch_matching_stage(&mut patched, module, module_address);
                         }
                         ModulePatch::RayTracingStage { stage_index } => {
                             let stage = patched.stages.get_mut(stage_index as usize).ok_or_else(
@@ -249,7 +265,7 @@ pub(crate) fn apply_instrumentation(
                             )?;
                             verify_ray_stage(pipeline_id, stage_index, stage, module)?;
                             stage.module = module.module;
-                            merge_spec_constant(stage, module.spec_id, address);
+                            merge_spec_constant(stage, module.spec_id, module_address);
                         }
                         ModulePatch::RayTracingGroup { group, stage_index } => {
                             let original = patched
@@ -265,7 +281,7 @@ pub(crate) fn apply_instrumentation(
                             verify_ray_stage(pipeline_id, stage_index, &original, module)?;
                             let mut cloned = original;
                             cloned.module = module.module;
-                            merge_spec_constant(&mut cloned, module.spec_id, address);
+                            merge_spec_constant(&mut cloned, module.spec_id, module_address);
                             let new_index = u32::try_from(patched.stages.len()).map_err(|_| {
                                 Error::UnsupportedCapture(
                                     "ray tracing pipeline has too many stages to clone one"
@@ -376,7 +392,11 @@ pub(crate) fn apply_instrumentation(
                 .iter()
                 .flat_map(|word| word.to_le_bytes())
                 .collect();
-            merge_specialization(&mut patched.specialization, module.spec_id, address);
+            merge_specialization(
+                &mut patched.specialization,
+                module.spec_id,
+                module_address(address, module)?,
+            );
             if patches.insert(module.pipeline, patched).is_some() {
                 return Err(Error::UnsupportedCapture(format!(
                     "shader object {} received more than one instrumented replacement",
@@ -412,6 +432,12 @@ pub(crate) fn apply_instrumentation(
         }
     }
     Ok(state)
+}
+
+fn module_address(address: u64, module: &InstrumentedModule) -> Result<u64, Error> {
+    address.checked_add(module.offset).ok_or_else(|| {
+        Error::UnsupportedCapture("instrumentation output address overflows".to_owned())
+    })
 }
 
 pub(crate) fn merge_spec_constant(stage: &mut PipelineStage, spec_id: u32, address: u64) {

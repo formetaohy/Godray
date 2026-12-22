@@ -2479,6 +2479,50 @@ pub fn draw_report(capture: &Capture, frame: &Frame, event_id: u32) -> Option<cr
     draw_report_cached(capture, frame, event_id, &mut cache)
 }
 
+pub fn overdraw_target_candidates(frame: &Frame, events: &[u32]) -> Vec<Vec<ObjectId>> {
+    let indices: BTreeMap<u32, usize> = frame
+        .events
+        .iter()
+        .enumerate()
+        .map(|(index, event)| (event.id.raw(), index))
+        .collect();
+    events
+        .iter()
+        .map(|event_id| {
+            let mut candidates = Vec::new();
+            let Some(&index) = indices.get(event_id) else {
+                return candidates;
+            };
+            let event = &frame.events[index];
+            let color: Vec<ObjectId> = event
+                .attachments
+                .iter()
+                .filter(|attachment| {
+                    attachment
+                        .usage
+                        .contains(lampas_frame::AttachmentUsage::COLOR)
+                })
+                .map(|attachment| attachment.image)
+                .collect();
+            if color.is_empty() {
+                candidates.extend(event.targets.iter().copied());
+            } else {
+                candidates.extend(color);
+            }
+            if let Some(depth) = event.attachments.iter().find(|attachment| {
+                attachment
+                    .usage
+                    .contains(lampas_frame::AttachmentUsage::DEPTH_STENCIL)
+            }) {
+                candidates.push(depth.image);
+            } else if let Some(depth) = event.depth_target {
+                candidates.push(depth);
+            }
+            candidates
+        })
+        .collect()
+}
+
 pub fn draw_report_cached(
     capture: &Capture,
     frame: &Frame,

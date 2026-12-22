@@ -1584,6 +1584,41 @@ pub fn event_image(capture: &Capture, frame: u32, event: u32) -> Result<Option<O
         .or(state.stencil_target))
 }
 
+pub fn overdraw_target_candidates(
+    capture: &Capture,
+    frame: u32,
+    events: &[u32],
+) -> Vec<Vec<ObjectId>> {
+    let mut result = vec![Vec::new(); events.len()];
+    let mut by_event: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (index, event) in events.iter().copied().enumerate() {
+        by_event.entry(event).or_default().push(index);
+    }
+    let Some(entry) = capture.frames.get(&frame) else {
+        return result;
+    };
+    let mut state = MetalState::new();
+    for (index, command) in entry.commands.iter().enumerate() {
+        state.apply(capture, command);
+        let event = index as u32 + 1;
+        if let Some(indices) = by_event.get(&event) {
+            let mut candidates = Vec::new();
+            for target in state.render_targets.iter().flatten() {
+                candidates.push(*target);
+            }
+            if let Some(depth) = state.depth_target.or(state.stencil_target)
+                && !depth.is_none()
+            {
+                candidates.push(depth);
+            }
+            for &index in indices {
+                result[index] = candidates.clone();
+            }
+        }
+    }
+    result
+}
+
 pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::DrawReport, Error> {
     let (state, command) = metal_state(capture, frame, event)?;
     draw_report_with_state(capture, frame, event, command, &state)

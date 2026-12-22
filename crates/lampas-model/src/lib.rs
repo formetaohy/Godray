@@ -23,7 +23,10 @@ pub use crate::stage::{
 pub use annotation::{Annotation, AnnotationRecord, AnnotationTarget, Annotations};
 pub use diagnostic::{DiagnosticMessage, DiagnosticSeverity, d3d_category_name};
 pub use error::{Error, Result};
-pub use overdraw::OverdrawCoverage;
+pub use overdraw::{
+    OVERDRAW_BATCH_ALIGNMENT, OVERDRAW_BATCH_BUDGET, OVERDRAW_BATCH_MAX_EVENTS, OverdrawBatch,
+    OverdrawBatchPlacement, OverdrawCoverage, OverdrawRequest, plan_overdraw_batches,
+};
 pub use record::{
     COMMAND_BLOCK_TARGET_BYTES, CommandBlockDecoder, CommandBlockEncoder, CommandBlockScanner,
     CommandRun, Record,

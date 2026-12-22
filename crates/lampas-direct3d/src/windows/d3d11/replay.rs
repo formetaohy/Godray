@@ -421,6 +421,8 @@ struct BoundState {
     blend_factor: [f32; 4],
     sample_mask: u32,
     stencil_ref: u32,
+    pixel_shader: Option<ObjectId>,
+    pixel_instances: Vec<Option<ObjectId>>,
 }
 
 impl Default for BoundState {
@@ -432,6 +434,8 @@ impl Default for BoundState {
             blend_factor: [1.0; 4],
             sample_mask: u32::MAX,
             stencil_ref: 0,
+            pixel_shader: None,
+            pixel_instances: Vec::new(),
         }
     }
 }
@@ -458,6 +462,24 @@ pub(super) struct SceneProbe {
     pub(super) uav: ID3D11UnorderedAccessView,
     pub(super) slot: u32,
     pub(super) event: usize,
+}
+
+pub(super) struct SceneOverdrawBatchProbe {
+    pub(super) shader: ObjectId,
+    pub(super) alternate: *mut c_void,
+    pub(super) slot: u32,
+}
+
+pub(super) struct SceneOverdrawBatch {
+    pub(super) uav: ID3D11UnorderedAccessView,
+    pub(super) probes: BTreeMap<u32, SceneOverdrawBatchProbe>,
+}
+
+struct OverdrawBatchRestore {
+    slot: u32,
+    old_uav: Option<ID3D11UnorderedAccessView>,
+    original_shader: *mut c_void,
+    instance_pointers: Vec<*mut c_void>,
 }
 
 pub(super) struct SceneStatistics {
@@ -674,6 +696,7 @@ pub(super) struct Scene {
     state_override: lampas_model::StateOverride,
     variant_states: Vec<StateHandle>,
     pub(super) probe: Option<SceneProbe>,
+    pub(super) overdraw_batch: Option<SceneOverdrawBatch>,
     pub(super) hull_mirror: Option<SceneHullMirror>,
     pub(super) vertex_mirror: Option<SceneVertexMirror>,
     pub(super) statistics: Option<SceneStatistics>,
@@ -757,6 +780,7 @@ impl Scene {
             state_override: lampas_model::StateOverride::default(),
             variant_states: Vec::new(),
             probe: None,
+            overdraw_batch: None,
             hull_mirror: None,
             vertex_mirror: None,
             statistics: None,
@@ -4048,6 +4072,73 @@ impl Scene {
             }
             let event = index as u32 + 1;
             let is_main_context = context_raw == Interface::as_raw(&self.context);
+            let mut overdraw_restore: Option<OverdrawBatchRestore> = None;
+            if is_main_context
+                && let Some((shader, alternate, slot, uav_raw)) =
+                    self.overdraw_batch.as_ref().and_then(|batch| {
+                        batch.probes.get(&event).map(|probe| {
+                            (
+                                probe.shader,
+                                probe.alternate,
+                                probe.slot,
+                                Interface::as_raw(&batch.uav),
+                            )
+                        })
+                    })
+            {
+                let mut old_uav_raw: *mut c_void = std::ptr::null_mut();
+                unsafe {
+                    (vtable.OMGetRenderTargetsAndUnorderedAccessViews)(
+                        context_raw,
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        slot,
+                        1,
+                        &mut old_uav_raw,
+                    );
+                }
+                let old_uav = (!old_uav_raw.is_null())
+                    .then(|| unsafe { ID3D11UnorderedAccessView::from_raw(old_uav_raw) });
+                unsafe {
+                    (vtable.OMSetRenderTargetsAndUnorderedAccessViews)(
+                        context_raw,
+                        D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        slot,
+                        1,
+                        &uav_raw,
+                        std::ptr::null(),
+                    );
+                }
+                let original_shader = self.shader_raw(shader, md::ShaderStage::Pixel)?;
+                let mut instance_pointers = Vec::with_capacity(self.bound.pixel_instances.len());
+                for instance in &self.bound.pixel_instances {
+                    instance_pointers.push(match instance {
+                        Some(id) => self.class_instance_raw(*id)?,
+                        None => std::ptr::null_mut(),
+                    });
+                }
+                unsafe {
+                    (vtable.PSSetShader)(
+                        context_raw,
+                        alternate,
+                        if instance_pointers.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            instance_pointers.as_ptr()
+                        },
+                        instance_pointers.len() as u32,
+                    );
+                }
+                overdraw_restore = Some(OverdrawBatchRestore {
+                    slot,
+                    old_uav,
+                    original_shader,
+                    instance_pointers,
+                });
+            }
             if is_main_context
                 && let Some(hull) = self.hull_mirror.as_ref()
                 && index + 1 == hull.event
@@ -5502,6 +5593,35 @@ impl Scene {
             drop(profile_counter_guard);
             drop(profile_guard);
             drop(statistics_guard);
+            if let Some(restore) = overdraw_restore {
+                let restore_uav = restore
+                    .old_uav
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), Interface::as_raw);
+                unsafe {
+                    (vtable.OMSetRenderTargetsAndUnorderedAccessViews)(
+                        context_raw,
+                        D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        restore.slot,
+                        1,
+                        &restore_uav,
+                        std::ptr::null(),
+                    );
+                    (vtable.PSSetShader)(
+                        context_raw,
+                        restore.original_shader,
+                        if restore.instance_pointers.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            restore.instance_pointers.as_ptr()
+                        },
+                        restore.instance_pointers.len() as u32,
+                    );
+                }
+                drop(restore.old_uav);
+            }
             if let Some(applied) = applied {
                 Self::restore_variant(context, applied)?;
             }
@@ -5593,6 +5713,14 @@ fn update_bound_state(
             bound.stencil_ref = *stencil_ref;
         }
         md::Command::SetRasterizerState(state) => bound.rasterizer = *state,
+        md::Command::SetShader {
+            stage: md::ShaderStage::Pixel,
+            shader,
+            class_instances,
+        } => {
+            bound.pixel_shader = *shader;
+            bound.pixel_instances = class_instances.clone();
+        }
         md::Command::ClearState | md::Command::SwapDeviceContextState { .. } => {
             *bound = BoundState::default();
         }

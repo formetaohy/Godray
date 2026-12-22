@@ -247,6 +247,7 @@ pub fn probe(
             spirv: instrumented.spirv,
             spec_id: instrumented.spec_id,
             patch,
+            offset: 0,
         });
     }
     let mut access = DynamicAccess::default();

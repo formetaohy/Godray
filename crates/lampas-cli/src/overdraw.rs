@@ -72,7 +72,27 @@ pub(crate) fn dispatch(
     }
     let mut prepared = Vec::new();
     let mut diagnostics = Vec::new();
-    for event_id in selected {
+    let candidates: Vec<Vec<lampas_core::ObjectId>> = match api {
+        GraphicsApi::Vulkan => {
+            let entry = session.load(capture)?;
+            let model = session.frame(capture, index)?;
+            drop(entry);
+            lampas_query::adapter::vulkan::overdraw_target_candidates(&model, &selected)
+        }
+        GraphicsApi::Direct3D12 => {
+            let data = session.direct3d(capture)?;
+            lampas_query::adapter::direct3d::overdraw_target_candidates(&data, index, &selected)
+        }
+        GraphicsApi::Direct3D11 => {
+            let data = session.direct3d11(capture)?;
+            lampas_query::adapter::direct3d11::overdraw_target_candidates(&data, index, &selected)
+        }
+        GraphicsApi::Metal => {
+            let data = session.metal(capture)?;
+            lampas_query::adapter::metal::overdraw_target_candidates(&data, index, &selected)
+        }
+    };
+    for (event_id, event_candidates) in selected.into_iter().zip(candidates) {
         let Some(query_event) = query.event(event_id) else {
             continue;
         };
@@ -87,18 +107,7 @@ pub(crate) fn dispatch(
             });
             continue;
         }
-        let draw = match crate::views::query::draw_view(capture, Some(index), event_id, session) {
-            Ok(draw) => draw,
-            Err(error) => {
-                diagnostics.push(OverdrawDiagnostic {
-                    event: Some(event_id),
-                    code: "state".to_owned(),
-                    message: error.to_string(),
-                });
-                continue;
-            }
-        };
-        let Some((width, height)) = target_size(&query, &draw) else {
+        let Some((width, height)) = target_size(&query, &event_candidates) else {
             diagnostics.push(OverdrawDiagnostic {
                 event: Some(event_id),
                 code: "no-color-target".to_owned(),
@@ -125,17 +134,48 @@ pub(crate) fn dispatch(
     let mut inputs = Vec::new();
     let mut single_coverage = None;
     let mut event_files = 0usize;
-    if api == GraphicsApi::Direct3D12 && prepared.len() > 1 {
-        let data = session.direct3d(capture)?;
-        let requests: Vec<lampas_direct3d::windows::OverdrawRequest> = prepared
+    let outcomes = if prepared.len() > 1 {
+        let requests: Vec<lampas_model::OverdrawRequest> = prepared
             .iter()
-            .map(|entry| lampas_direct3d::windows::OverdrawRequest {
+            .map(|entry| lampas_model::OverdrawRequest {
                 event: entry.event,
                 width: entry.width,
                 height: entry.height,
             })
             .collect();
-        let outcomes = lampas_direct3d::windows::overdraw_batch(&data, index, &requests, *validate);
+        match api {
+            GraphicsApi::Vulkan => {
+                let entry = session.load(capture)?;
+                let _model = session.frame(capture, index)?;
+                let mut data = entry.borrow_mut();
+                data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
+                Some(lampas_replay::overdraw::probe_batch(
+                    &data, index, &requests, *validate,
+                ))
+            }
+            GraphicsApi::Direct3D12 => {
+                let data = session.direct3d(capture)?;
+                Some(lampas_direct3d::windows::overdraw_batch(
+                    &data, index, &requests, *validate,
+                ))
+            }
+            GraphicsApi::Direct3D11 => {
+                let data = session.direct3d11(capture)?;
+                Some(lampas_direct3d::windows::overdraw_d3d11_batch(
+                    &data, index, &requests, *validate,
+                ))
+            }
+            GraphicsApi::Metal => {
+                let data = session.metal(capture)?;
+                Some(lampas_metal::instrumentation::overdraw_batch(
+                    &data, index, &requests, *validate,
+                ))
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(outcomes) = outcomes {
         for (entry, outcome) in prepared.into_iter().zip(outcomes) {
             match outcome {
                 Ok(coverage) => record_event(
@@ -247,23 +287,20 @@ fn record_event(
     Ok(())
 }
 
-fn target_size(query: &lampas_query::Frame, draw: &lampas_query::DrawReport) -> Option<(u32, u32)> {
-    let extent = |resource: Option<lampas_core::ObjectId>| {
-        let resource = resource?;
+fn target_size(
+    query: &lampas_query::Frame,
+    candidates: &[lampas_core::ObjectId],
+) -> Option<(u32, u32)> {
+    let extent = |resource: lampas_core::ObjectId| {
         let pixel = query.resources.get(&resource)?.pixel.as_ref()?;
         (pixel.extent[0] > 0 && pixel.extent[1] > 0).then_some((pixel.extent[0], pixel.extent[1]))
     };
-    for target in &draw.render_targets {
-        if let Some(size) = extent(target.resource) {
+    for resource in candidates {
+        if let Some(size) = extent(*resource) {
             return Some(size);
         }
     }
-    if let Some(depth) = &draw.depth
-        && let Some(size) = extent(depth.resource)
-    {
-        return Some(size);
-    }
-    extent(query.presented)
+    query.presented.and_then(extent)
 }
 
 fn pass_for(passes: &PassesView, event: u32) -> (Option<usize>, Option<String>) {

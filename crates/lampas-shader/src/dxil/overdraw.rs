@@ -16,6 +16,16 @@ pub fn instrument(
     height: u32,
     reserved_uav_slots: &UavRanges,
 ) -> Result<Instrumented> {
+    instrument_with_base(ir, width, height, reserved_uav_slots, 0)
+}
+
+pub fn instrument_with_base(
+    ir: &str,
+    width: u32,
+    height: u32,
+    reserved_uav_slots: &UavRanges,
+    base_offset: u32,
+) -> Result<Instrumented> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;
     let module = ModuleText::parse(&lines[start..])?;
@@ -35,7 +45,14 @@ pub fn instrument(
             "overdraw instrumentation requires a pixel shader".to_owned(),
         ));
     }
-    instrument_module(module, entry, reserved_uav_slots, width, height)
+    instrument_module(
+        module,
+        entry,
+        reserved_uav_slots,
+        width,
+        height,
+        base_offset,
+    )
 }
 
 pub fn instrument_library(
@@ -55,7 +72,7 @@ pub fn instrument_library(
     let start = module_start(&lines)?;
     let module = ModuleText::parse(&lines[start..])?;
     let entry = module.library_entry(export, stage)?;
-    instrument_module(module, entry, reserved_uav_slots, width, height)
+    instrument_module(module, entry, reserved_uav_slots, width, height, 0)
 }
 
 fn instrument_module(
@@ -64,6 +81,7 @@ fn instrument_module(
     reserved_uav_slots: &UavRanges,
     width: u32,
     height: u32,
+    base_offset: u32,
 ) -> Result<Instrumented> {
     let buffer_bytes = crate::overdraw::buffer_bytes(width, height)?;
     let (major, minor) = module.shader_model();
@@ -152,10 +170,18 @@ fn instrument_module(
     body.push(format!("  %ob.row = mul i32 %ob.my, {width}"));
     body.push("  %ob.index = add i32 %ob.row, %ob.mx".to_owned());
     body.push("  %ob.offset = mul i32 %ob.index, 4".to_owned());
-    body.push(
-        "  %ob.count = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %tr.h, i32 0, i32 %ob.offset, i32 undef, i32 undef, i32 1)"
-            .to_owned(),
-    );
+    if base_offset == 0 {
+        body.push(
+            "  %ob.count = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %tr.h, i32 0, i32 %ob.offset, i32 undef, i32 undef, i32 1)"
+                .to_owned(),
+        );
+    } else {
+        body.push(format!("  %ob.base = add i32 %ob.offset, {base_offset}"));
+        body.push(
+            "  %ob.count = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %tr.h, i32 0, i32 %ob.base, i32 undef, i32 undef, i32 1)"
+                .to_owned(),
+        );
+    }
     body.extend(code);
     super::text::renumber_body(&mut body);
     module.body.splice(start + 1..end, body);

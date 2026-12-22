@@ -718,6 +718,7 @@ fn extract_vertex_with_stage(
             spirv: instrumented.spirv.clone(),
             spec_id: instrumented.output.spec_id,
             patch: crate::instrument::ModulePatch::Stage,
+            offset: 0,
         }],
         size: size.max(1),
         mesh_output: None,

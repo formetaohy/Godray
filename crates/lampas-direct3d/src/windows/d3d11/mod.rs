@@ -20,7 +20,7 @@ pub(crate) use capture::{
     create_device_and_swap_chain_hook, create_device_hook, device_owner, is_foreign_device,
     register_foreign_device,
 };
-pub use instrumentation::{instrumentation, overdraw, shader_instrumentation};
+pub use instrumentation::{instrumentation, overdraw, overdraw_batch, shader_instrumentation};
 pub use mesh::{capture_mesh, capture_meshes};
 pub use message::messages;
 pub use replay::{profile, read_stream_output_vertices, replay, stream_output_vertices};

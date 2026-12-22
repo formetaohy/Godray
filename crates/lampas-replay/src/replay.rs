@@ -494,6 +494,19 @@ pub(crate) fn execute_probed(
     Ok(execute_probed_with_addresses(capture, options, probe)?.0)
 }
 
+pub(crate) fn execute_probed_batch(
+    capture: &Capture,
+    options: &Options,
+    probe: &crate::instrument::ShaderProbeBatch,
+) -> Result<ProbeResult<Vec<u8>>, Error> {
+    let (replayer, _, bytes) = execute_core(capture, options, Some(Probe::ShaderBatch(probe)))?;
+    let validation = validation_report(&replayer.federation);
+    let value = bytes.ok_or(Error::UnsupportedCapture(
+        "shader probe replay produced no output".to_owned(),
+    ))?;
+    Ok(ProbeResult { value, validation })
+}
+
 pub(crate) type BufferAddressRanges = Vec<(ObjectId, u64, u64)>;
 
 pub(crate) fn execute_probed_with_addresses(
@@ -517,6 +530,7 @@ enum Probe<'a> {
         Option<&'a crate::mesh::MeshPatch>,
     ),
     Shader(&'a crate::instrument::ShaderProbe),
+    ShaderBatch(&'a crate::instrument::ShaderProbeBatch),
 }
 
 impl<'a> Probe<'a> {
@@ -524,6 +538,7 @@ impl<'a> Probe<'a> {
         match self {
             Self::Mesh(instrumentation, _) => instrumentation,
             Self::Shader(probe) => &probe.instrumentation,
+            Self::ShaderBatch(probe) => &probe.instrumentation,
         }
     }
 }
@@ -886,7 +901,7 @@ fn execute_core_with(
         host_joined: BTreeSet::new(),
         cross_joined: BTreeSet::new(),
         cross_signals: BTreeMap::new(),
-        shader_window: None,
+        shader_windows: Vec::new(),
         trace_sbt: None,
         temporary_buffers: Vec::new(),
         edits: BTreeMap::new(),
@@ -912,14 +927,27 @@ fn execute_core_with(
                 capture,
                 instrumentation,
             )?;
-            if let Probe::Shader(probe) = probe {
-                replayer.shader_window = Some(ShaderWindow {
-                    binding: probe.binding.clone(),
-                    start: probe.start,
-                    end: probe.end,
-                    active: false,
-                });
-                replayer.prepare_shader_sbt(capture, probe)?;
+            match probe {
+                Probe::Shader(probe) => {
+                    replayer.shader_windows.push(ShaderWindow {
+                        binding: probe.binding.clone(),
+                        start: probe.start,
+                        end: probe.end,
+                        active: false,
+                    });
+                    replayer.prepare_shader_sbt(capture, probe)?;
+                }
+                Probe::ShaderBatch(probe) => {
+                    replayer
+                        .shader_windows
+                        .extend(probe.windows.iter().map(|window| ShaderWindow {
+                            binding: window.binding.clone(),
+                            start: window.start,
+                            end: window.end,
+                            active: false,
+                        }));
+                }
+                Probe::Mesh(..) => {}
             }
             (Some(instrumentation), Some(state))
         }
@@ -1308,7 +1336,7 @@ struct Replayer {
     descriptor_sequence: u64,
     remaining: Option<Remaining>,
     variant: Option<VariantWindow>,
-    shader_window: Option<ShaderWindow>,
+    shader_windows: Vec<ShaderWindow>,
     truncated: bool,
     patcher: crate::patch::Patcher,
     active_attachments: BTreeSet<ObjectId>,
@@ -1845,10 +1873,7 @@ impl Replayer {
     }
 
     fn nv_trace_regions(&self, regions: &[SbtRegion; 4]) -> Result<[NvSbtRegion; 4], Error> {
-        if self
-            .shader_window
-            .as_ref()
-            .is_some_and(|window| window.active)
+        if self.shader_windows.iter().any(|window| window.active)
             && let Some(sbt) = &self.trace_sbt
         {
             return Ok(sbt.nv_regions);
@@ -1879,10 +1904,7 @@ impl Replayer {
         hit: &SbtRegion,
         callable: &SbtRegion,
     ) -> Result<[vk::StridedDeviceAddressRegionKHR; 4], Error> {
-        if self
-            .shader_window
-            .as_ref()
-            .is_some_and(|window| window.active)
+        if self.shader_windows.iter().any(|window| window.active)
             && let Some(sbt) = &self.trace_sbt
         {
             return Ok(sbt.regions);
@@ -1899,10 +1921,7 @@ impl Replayer {
         &self,
         dispatch: lampas_model::vulkan::BufferSlice,
     ) -> Result<vk::DeviceAddress, Error> {
-        if self
-            .shader_window
-            .as_ref()
-            .is_some_and(|window| window.active)
+        if self.shader_windows.iter().any(|window| window.active)
             && let Some(sbt) = &self.trace_sbt
         {
             return sbt.indirect2.ok_or_else(|| {
@@ -3228,60 +3247,61 @@ impl Replayer {
         Ok(Some(handle))
     }
 
-    fn apply_shader_window(
+    fn shader_pipeline_handle(&self, id: ObjectId, bind_point: u32) -> Result<vk::Pipeline, Error> {
+        match bind_point {
+            raw if raw == vk::PipelineBindPoint::GRAPHICS.as_raw() as u32 => self
+                .scene
+                .graphics_pipelines
+                .get(&id)
+                .copied()
+                .ok_or(Error::MissingObject(id.raw())),
+            raw if raw == vk::PipelineBindPoint::COMPUTE.as_raw() as u32 => self
+                .scene
+                .compute_pipelines
+                .get(&id)
+                .copied()
+                .ok_or(Error::MissingObject(id.raw())),
+            raw if raw == RAY_TRACING_BIND_POINT => self
+                .scene
+                .ray_tracing_pipelines
+                .get(&id)
+                .copied()
+                .ok_or(Error::MissingObject(id.raw())),
+            _ => Err(Error::UnsupportedCommand("shader trace bind point")),
+        }
+    }
+
+    fn enter_shader_window(
         &mut self,
         buffer: vk::CommandBuffer,
-        ordinal: u32,
-    ) -> Result<(), Error> {
-        let Some(window) = self.shader_window.as_ref() else {
-            return Ok(());
-        };
-        if ordinal != window.start || window.active {
-            return Ok(());
-        }
-        let binding = window.binding.clone();
+        binding: &crate::instrument::ShaderProbeBinding,
+    ) -> Result<bool, Error> {
         match binding {
             crate::instrument::ShaderProbeBinding::Pipeline {
                 original,
                 alternate,
                 bind_point,
             } => {
-                if self.bound_pipelines.get(&(buffer, bind_point)).copied() != Some(original) {
-                    return Ok(());
+                if self.bound_pipelines.get(&(buffer, *bind_point)).copied() != Some(*original) {
+                    return Ok(false);
                 }
-                let handle = match bind_point {
-                    raw if raw == vk::PipelineBindPoint::GRAPHICS.as_raw() as u32 => *self
-                        .scene
-                        .graphics_pipelines
-                        .get(&alternate)
-                        .ok_or(Error::MissingObject(alternate.raw()))?,
-                    raw if raw == vk::PipelineBindPoint::COMPUTE.as_raw() as u32 => *self
-                        .scene
-                        .compute_pipelines
-                        .get(&alternate)
-                        .ok_or(Error::MissingObject(alternate.raw()))?,
-                    raw if raw == RAY_TRACING_BIND_POINT => *self
-                        .scene
-                        .ray_tracing_pipelines
-                        .get(&alternate)
-                        .ok_or(Error::MissingObject(alternate.raw()))?,
-                    _ => return Err(Error::UnsupportedCommand("shader trace bind point")),
-                };
+                let handle = self.shader_pipeline_handle(*alternate, *bind_point)?;
                 unsafe {
                     self.realm().device.cmd_bind_pipeline(
                         buffer,
-                        vk::PipelineBindPoint::from_raw(bind_point as i32),
+                        vk::PipelineBindPoint::from_raw(*bind_point as i32),
                         handle,
                     )
                 };
                 self.apply_bound_pipeline_state_override(
                     buffer,
-                    vk::PipelineBindPoint::from_raw(bind_point as i32),
+                    vk::PipelineBindPoint::from_raw(*bind_point as i32),
                 )?;
+                Ok(true)
             }
             crate::instrument::ShaderProbeBinding::ShaderObjects(bindings) => {
                 if bindings.is_empty() {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let bind = self
                     .realm()
@@ -3310,10 +3330,98 @@ impl Replayer {
                         shaders.as_ptr(),
                     )
                 };
+                Ok(true)
             }
         }
-        if let Some(window) = self.shader_window.as_mut() {
-            window.active = true;
+    }
+
+    fn restore_shader_window(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        binding: &crate::instrument::ShaderProbeBinding,
+    ) -> Result<(), Error> {
+        match binding {
+            crate::instrument::ShaderProbeBinding::Pipeline {
+                original,
+                bind_point,
+                ..
+            } => {
+                if self.bound_pipelines.get(&(buffer, *bind_point)).copied() != Some(*original) {
+                    return Ok(());
+                }
+                let handle = self.shader_pipeline_handle(*original, *bind_point)?;
+                unsafe {
+                    self.realm().device.cmd_bind_pipeline(
+                        buffer,
+                        vk::PipelineBindPoint::from_raw(*bind_point as i32),
+                        handle,
+                    )
+                };
+                self.apply_bound_pipeline_state_override(
+                    buffer,
+                    vk::PipelineBindPoint::from_raw(*bind_point as i32),
+                )?;
+            }
+            crate::instrument::ShaderProbeBinding::ShaderObjects(bindings) => {
+                if bindings.is_empty() {
+                    return Ok(());
+                }
+                let bind = self
+                    .realm()
+                    .optional
+                    .bind_shaders
+                    .ok_or(Error::UnsupportedCommand("shader object binding"))?;
+                let stages: Vec<vk::ShaderStageFlags> = bindings
+                    .iter()
+                    .map(|binding| vk::ShaderStageFlags::from_raw(binding.stage))
+                    .collect();
+                let shaders: Vec<vk::ShaderEXT> = bindings
+                    .iter()
+                    .map(|binding| {
+                        self.scene
+                            .shader_objects
+                            .get(&binding.original)
+                            .copied()
+                            .ok_or(Error::MissingObject(binding.original.raw()))
+                    })
+                    .collect::<Result<_, _>>()?;
+                unsafe {
+                    bind(
+                        buffer,
+                        stages.len() as u32,
+                        stages.as_ptr(),
+                        shaders.as_ptr(),
+                    )
+                };
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_shader_windows(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        ordinal: u32,
+    ) -> Result<(), Error> {
+        while let Some(index) = self
+            .shader_windows
+            .iter()
+            .position(|window| window.active && ordinal >= window.end)
+        {
+            let binding = self.shader_windows[index].binding.clone();
+            self.shader_windows[index].active = false;
+            self.restore_shader_window(buffer, &binding)?;
+        }
+        while let Some(index) = self
+            .shader_windows
+            .iter()
+            .position(|window| !window.active && ordinal == window.start)
+        {
+            let binding = self.shader_windows[index].binding.clone();
+            if !self.enter_shader_window(buffer, &binding)? {
+                break;
+            }
+            self.shader_windows[index].active = true;
         }
         Ok(())
     }
@@ -3330,7 +3438,7 @@ impl Replayer {
         ordinal: u32,
     ) -> Result<(), Error> {
         self.apply_variant(capture, buffer, ordinal)?;
-        self.apply_shader_window(buffer, ordinal)?;
+        self.apply_shader_windows(buffer, ordinal)?;
         if self.suspended.is_some()
             && !matches!(
                 command,
@@ -3515,27 +3623,24 @@ impl Replayer {
                 bind_point,
                 pipeline,
             } => {
-                let trace_handle =
-                    self.shader_window
-                        .as_ref()
-                        .and_then(|window| match &window.binding {
-                            crate::instrument::ShaderProbeBinding::Pipeline {
-                                original,
-                                alternate,
-                                bind_point: window_bind_point,
-                            } if *original == *pipeline
-                                && *window_bind_point == *bind_point
-                                && ordinal >= window.start
-                                && ordinal < window.end =>
-                            {
-                                Some(*alternate)
-                            }
-                            _ => None,
-                        });
-                let handle = if let Some(alternate) = trace_handle {
-                    if let Some(window) = self.shader_window.as_mut() {
-                        window.active = true;
-                    }
+                let trace_handle = self.shader_windows.iter().enumerate().find_map(
+                    |(index, window)| match &window.binding {
+                        crate::instrument::ShaderProbeBinding::Pipeline {
+                            original,
+                            alternate,
+                            bind_point: window_bind_point,
+                        } if *original == *pipeline
+                            && *window_bind_point == *bind_point
+                            && ordinal >= window.start
+                            && ordinal < window.end =>
+                        {
+                            Some((index, *alternate))
+                        }
+                        _ => None,
+                    },
+                );
+                let handle = if let Some((index, alternate)) = trace_handle {
+                    self.shader_windows[index].active = true;
                     match *bind_point {
                         raw if raw == vk::PipelineBindPoint::GRAPHICS.as_raw() as u32 => *self
                             .scene

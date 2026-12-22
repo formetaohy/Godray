@@ -11669,10 +11669,6 @@ fn create_trace_buffer(device: &ID3D12Device, size: u64) -> Result<ID3D12Resourc
     })
 }
 
-const OVERDRAW_BATCH_READBACK_BUDGET: u64 = 256 * 1024 * 1024;
-const OVERDRAW_BATCH_MAX_EVENTS: usize = 512;
-const OVERDRAW_BATCH_ALIGNMENT: u64 = 512;
-
 pub fn shader_overdraw_batch(
     capture: &Capture,
     frame: u32,
@@ -11752,31 +11748,29 @@ pub fn shader_overdraw_batch(
         }
     }
     planned.sort_by_key(|entry| entry.event);
-    let mut start = 0usize;
-    while start < planned.len() {
-        let mut end = start;
-        let mut readback = 0u64;
-        while end < planned.len() {
-            let size = planned[end].plan.instrumented.buffer_bytes;
-            let slot = size
-                .checked_add(OVERDRAW_BATCH_ALIGNMENT - 1)
-                .map(|value| value & !(OVERDRAW_BATCH_ALIGNMENT - 1))
-                .unwrap_or(u64::MAX);
-            let count = end - start;
-            if count > 0
-                && (count >= OVERDRAW_BATCH_MAX_EVENTS
-                    || readback.saturating_add(slot) > OVERDRAW_BATCH_READBACK_BUDGET)
-            {
-                break;
+    let sizes: Vec<u64> = planned
+        .iter()
+        .map(|entry| entry.plan.instrumented.buffer_bytes)
+        .collect();
+    let batches = match lampas_model::plan_overdraw_batches(&sizes) {
+        Ok(batches) => batches,
+        Err(message) => {
+            for entry in &planned {
+                results[entry.index] = Some(Err(message.clone()));
             }
-            readback = readback.saturating_add(slot);
-            end += 1;
+            Vec::new()
         }
-        let batch = run_overdraw_batch(capture, frame, &planned[start..end], validate);
-        for (entry, outcome) in planned[start..end].iter().zip(batch) {
+    };
+    for batch in batches {
+        let (Some(first), Some(last)) = (batch.slots.first(), batch.slots.last()) else {
+            continue;
+        };
+        let start = first.index;
+        let end = last.index + 1;
+        let outcomes = run_overdraw_batch(capture, frame, &planned[start..end], validate);
+        for (entry, outcome) in planned[start..end].iter().zip(outcomes) {
             results[entry.index] = Some(outcome);
         }
-        start = end;
     }
     results
         .into_iter()
@@ -11814,8 +11808,8 @@ fn run_overdraw_batch_inner(
     for planned in plans {
         let size = planned.plan.instrumented.buffer_bytes;
         let aligned = size
-            .checked_add(OVERDRAW_BATCH_ALIGNMENT - 1)
-            .map(|value| value & !(OVERDRAW_BATCH_ALIGNMENT - 1))
+            .checked_add(lampas_model::OVERDRAW_BATCH_ALIGNMENT - 1)
+            .map(|value| value & !(lampas_model::OVERDRAW_BATCH_ALIGNMENT - 1))
             .ok_or_else(|| {
                 Error::Windows("Direct3D 12 overdraw readback size overflows".to_owned())
             })?;

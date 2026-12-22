@@ -63,6 +63,7 @@ pub fn trace(
                 spirv: instrumented.spirv,
                 spec_id: instrumented.spec_id,
                 patch: target.patch,
+                offset: 0,
             }],
             size: (u64::from(capacity)
                 + if matches!(scope, TraceScope::Workgroup { .. }) {

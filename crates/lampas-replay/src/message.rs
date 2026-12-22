@@ -204,6 +204,7 @@ pub fn collect(
             spirv: instrumented.spirv,
             spec_id: instrumented.spec_id,
             patch,
+            offset: 0,
         });
     }
     if modules.is_empty() {

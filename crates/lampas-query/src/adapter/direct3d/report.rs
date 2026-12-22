@@ -4282,6 +4282,48 @@ fn d3d12_state(capture: &Capture, frame: u32, event: u32) -> Result<D3d12State, 
     D3d12State::state_at(capture, frame, event)
 }
 
+pub fn overdraw_target_candidates(
+    capture: &Capture,
+    frame: u32,
+    events: &[u32],
+) -> Vec<Vec<ObjectId>> {
+    let mut result = vec![Vec::new(); events.len()];
+    let mut by_event: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (index, event) in events.iter().copied().enumerate() {
+        by_event.entry(event).or_default().push(index);
+    }
+    let Some(entry) = capture.frames.get(&frame) else {
+        return result;
+    };
+    let mut state = D3d12State::new(capture, frame);
+    for (index, command) in entry.commands().enumerate() {
+        let event = index as u32 + 1;
+        if let Some(indices) = by_event.get(&event) {
+            let mut candidates = Vec::new();
+            for target in &state.render_targets {
+                if let Some(resource) = state
+                    .descriptor(*target)
+                    .and_then(super::model::descriptor_resource_id)
+                {
+                    candidates.push(resource);
+                }
+            }
+            if let Some(depth) = state.depth_stencil
+                && let Some(resource) = state
+                    .descriptor(depth)
+                    .and_then(super::model::descriptor_resource_id)
+            {
+                candidates.push(resource);
+            }
+            for &index in indices {
+                result[index] = candidates.clone();
+            }
+        }
+        state.apply(command);
+    }
+    result
+}
+
 pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::DrawReport, Error> {
     let state = d3d12_state(capture, frame, event)?;
     let command = frame_commands(capture, frame)[event as usize - 1];
