@@ -8,6 +8,28 @@ use lampas_shader::access::{AccessSet, BindingClass};
 
 use crate::windows::root_signature::{RootParameterBody, RootSignatureDesc, parse_root_signature};
 
+use super::DescriptorHeaps;
+
+fn descriptor(descriptors: &DescriptorHeaps, heap: u32, index: u32) -> Option<&md::Descriptor> {
+    descriptors.get(heap)?.descriptors.get(index)
+}
+
+fn visit_descriptor_range(
+    descriptors: &DescriptorHeaps,
+    heap: u32,
+    start: u32,
+    end: Option<u32>,
+    visit: impl FnMut(u32, &md::Descriptor),
+) {
+    let Some(live) = descriptors.get(heap) else {
+        return;
+    };
+    let end = end
+        .unwrap_or(live.desc.num_descriptors)
+        .min(live.desc.num_descriptors);
+    live.descriptors.visit_range(start, end, visit);
+}
+
 fn insert_access(
     out: &mut BTreeMap<ObjectId, ResourceAccess>,
     resource: ObjectId,
@@ -64,11 +86,11 @@ fn descriptor_resources(descriptor: &md::Descriptor, out: &mut BTreeMap<ObjectId
 }
 
 fn add_descriptor(
-    descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
+    descriptors: &DescriptorHeaps,
     reference: md::DescriptorRef,
     out: &mut BTreeMap<ObjectId, ResourceAccess>,
 ) {
-    if let Some(descriptor) = descriptors.get(&(reference.heap.raw(), reference.index)) {
+    if let Some(descriptor) = descriptor(descriptors, reference.heap.raw(), reference.index) {
         descriptor_resources(descriptor, out);
     }
 }
@@ -210,7 +232,7 @@ fn descriptor_uav_access(
 }
 
 fn add_descriptor_range(
-    descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
+    descriptors: &DescriptorHeaps,
     reference: md::DescriptorRef,
     start: u32,
     end: Option<u32>,
@@ -220,14 +242,9 @@ fn add_descriptor_range(
         return;
     }
     let heap = reference.heap.raw();
-    for (&(candidate_heap, index), descriptor) in
-        descriptors.range((heap, start)..=(heap, u32::MAX))
-    {
-        if candidate_heap != heap || end.is_some_and(|end| index >= end) {
-            break;
-        }
+    visit_descriptor_range(descriptors, heap, start, end, |_, descriptor| {
         descriptor_resources(descriptor, out);
-    }
+    });
 }
 
 struct RootCache<'a> {
@@ -257,7 +274,7 @@ impl<'a> RootCache<'a> {
 }
 
 fn add_table(
-    descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
+    descriptors: &DescriptorHeaps,
     roots: &mut RootCache<'_>,
     root: Option<ObjectId>,
     parameter: u32,
@@ -281,15 +298,10 @@ fn add_table(
                 continue;
             }
             let heap = base.heap.raw();
-            for (&(candidate_heap, index), descriptor) in
-                descriptors.range((heap, start)..=(heap, u32::MAX))
-            {
-                if candidate_heap != heap || end.is_some_and(|end| index >= end) {
-                    break;
-                }
+            visit_descriptor_range(descriptors, heap, start, end, |index, descriptor| {
                 if range.range_type != 1 {
                     descriptor_resources(descriptor, out);
-                    continue;
+                    return;
                 }
                 let register = range
                     .base_register
@@ -302,7 +314,7 @@ fn add_table(
                 if let Some(access) = access {
                     descriptor_uav_access(descriptor, access, out);
                 }
-            }
+            });
         }
         return;
     }
@@ -349,14 +361,12 @@ struct RootSlot {
     views: BTreeMap<u32, (ObjectId, ResourceAccess)>,
 }
 
-fn heap_kind(
-    descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
-    heap: ObjectId,
-) -> Option<HeapKind> {
-    let raw = heap.raw();
+fn heap_kind(descriptors: &DescriptorHeaps, heap: ObjectId) -> Option<HeapKind> {
     descriptors
+        .get(heap.raw())?
+        .descriptors
         .iter()
-        .find(|((candidate, _), _)| *candidate == raw)
+        .next()
         .map(|(_, descriptor)| match descriptor {
             md::Descriptor::Sampler(_) => HeapKind::Sampler,
             _ => HeapKind::Resource,
@@ -428,7 +438,7 @@ fn heap_descriptor_access(
 }
 
 fn resolve_heap_binding(
-    descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
+    descriptors: &DescriptorHeaps,
     heaps: &[ObjectId],
     heap: HeapKind,
     index: Option<u32>,
@@ -448,13 +458,13 @@ fn resolve_heap_binding(
     };
     match index {
         Some(index) => {
-            if let Some(descriptor) = descriptors.get(&(bound.raw(), index)) {
+            if let Some(descriptor) = descriptor(descriptors, bound.raw(), index) {
                 heap_descriptor_access(descriptor, read, write, out);
             }
         }
         None => {
-            for (&(candidate, _), descriptor) in descriptors {
-                if candidate == bound.raw() {
+            if let Some(live) = descriptors.get(bound.raw()) {
+                for (_, descriptor) in live.descriptors.iter() {
                     heap_descriptor_access(descriptor, read, write, out);
                 }
             }
@@ -476,7 +486,7 @@ impl RootSlot {
 
     fn resolve_heaps(
         &self,
-        descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
+        descriptors: &DescriptorHeaps,
         heaps: &[ObjectId],
         pipeline_access: &BTreeMap<u32, Option<AccessSet>>,
         out: &mut BTreeMap<ObjectId, ResourceAccess>,
@@ -527,7 +537,7 @@ impl RootSlot {
 
     fn resolve(
         &self,
-        descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
+        descriptors: &DescriptorHeaps,
         roots: &mut RootCache<'_>,
         pipeline_access: &BTreeMap<u32, Option<AccessSet>>,
         out: &mut BTreeMap<ObjectId, ResourceAccess>,
@@ -583,11 +593,7 @@ impl BoundTargets {
         self.depth_stencil = None;
     }
 
-    fn write(
-        &self,
-        descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
-        out: &mut BTreeMap<ObjectId, ResourceAccess>,
-    ) {
+    fn write(&self, descriptors: &DescriptorHeaps, out: &mut BTreeMap<ObjectId, ResourceAccess>) {
         for target in &self.render_targets {
             add_descriptor(descriptors, *target, out);
         }
@@ -640,7 +646,7 @@ fn skip_direct_references(command: &md::Command) -> bool {
 }
 
 pub(super) fn collect_submission_accesses(
-    descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
+    descriptors: &DescriptorHeaps,
     root_blobs: &BTreeMap<u32, Vec<u8>>,
     command_signatures: &BTreeMap<u32, md::CommandSignature>,
     pipeline_access: &BTreeMap<u32, Option<AccessSet>>,

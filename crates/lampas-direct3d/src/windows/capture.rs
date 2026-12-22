@@ -1,9 +1,11 @@
 mod database;
+mod descriptor;
 mod dxgi;
 mod query;
 mod references;
 mod video;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, c_void};
 use std::fs;
@@ -52,11 +54,58 @@ static RECORDING: AtomicBool = AtomicBool::new(false);
 static RECORDING_SESSION: AtomicU64 = AtomicU64::new(0);
 static FINISHED: AtomicBool = AtomicBool::new(false);
 type WrapperEntry = (usize, Kind, u32);
-static WRAPPERS: OnceLock<Mutex<BTreeMap<usize, WrapperEntry>>> = OnceLock::new();
+#[derive(Default)]
+struct WrapperRegistry {
+    entries: BTreeMap<usize, WrapperEntry>,
+    objects: BTreeMap<u32, u32>,
+}
+impl WrapperRegistry {
+    fn insert(&mut self, pointer: usize, entry: WrapperEntry) {
+        if let Some(previous) = self.entries.insert(pointer, entry)
+            && previous.2 != 0
+        {
+            self.decrement(previous.2);
+        }
+        if entry.2 != 0 {
+            *self.objects.entry(entry.2).or_insert(0) += 1;
+        }
+    }
+    fn remove(&mut self, pointer: usize) -> Option<WrapperEntry> {
+        let entry = self.entries.remove(&pointer)?;
+        if entry.2 != 0 {
+            self.decrement(entry.2);
+        }
+        Some(entry)
+    }
+    fn decrement(&mut self, object_id: u32) {
+        if let Some(count) = self.objects.get_mut(&object_id) {
+            *count -= 1;
+            if *count == 0 {
+                self.objects.remove(&object_id);
+            }
+        }
+    }
+    fn find_inner(&self, inner: usize, kind: Kind) -> Option<usize> {
+        self.entries
+            .iter()
+            .find(|(_, entry)| entry.0 == inner && entry.1 == kind)
+            .map(|(pointer, _)| *pointer)
+    }
+    fn get(&self, pointer: &usize) -> Option<&WrapperEntry> {
+        self.entries.get(pointer)
+    }
+    fn values(&self) -> impl Iterator<Item = &WrapperEntry> {
+        self.entries.values()
+    }
+    fn iter(&self) -> impl Iterator<Item = (&usize, &WrapperEntry)> {
+        self.entries.iter()
+    }
+}
+static WRAPPERS: OnceLock<Mutex<WrapperRegistry>> = OnceLock::new();
 
-fn wrapper_registry() -> MutexGuard<'static, BTreeMap<usize, WrapperEntry>> {
+fn wrapper_registry() -> MutexGuard<'static, WrapperRegistry> {
     WRAPPERS
-        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .get_or_init(|| Mutex::new(WrapperRegistry::default()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -468,7 +517,7 @@ impl SubmittedList {
         } else {
             &self.state_ops
         };
-        apply_descriptor_copies(&mut guard.descriptors, ops);
+        apply_descriptor_copies(&mut guard.descriptor_heaps, ops);
         apply_states(guard, ops);
     }
 }
@@ -505,6 +554,102 @@ struct LiveDescriptorHeap {
     cpu_start: usize,
     gpu_start: u64,
     increment: u32,
+    descriptors: descriptor::Slots,
+}
+
+#[derive(Clone, Copy)]
+struct GpuBufferEntry {
+    id: u32,
+    size: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CpuHeapCache {
+    slot: usize,
+    id: u32,
+    start: usize,
+    increment: u32,
+    num_descriptors: u32,
+}
+
+#[derive(Clone, Copy)]
+struct GpuBufferCache {
+    generation: u64,
+    base: u64,
+    size: u64,
+    id: u32,
+}
+
+const CPU_HEAP_CACHE_SLOTS: usize = 8;
+const GPU_BUFFER_CACHE_SLOTS: usize = 8;
+const STACK_COPY_DESCRIPTORS: usize = 8;
+
+#[derive(Default)]
+struct DescriptorHeaps {
+    slots: Vec<Option<LiveDescriptorHeap>>,
+    by_id: BTreeMap<u32, usize>,
+    free: Vec<usize>,
+}
+
+impl DescriptorHeaps {
+    fn insert(&mut self, id: u32, heap: LiveDescriptorHeap) -> usize {
+        let slot = match self.free.pop() {
+            Some(slot) => slot,
+            None => {
+                self.slots.push(None);
+                self.slots.len() - 1
+            }
+        };
+        self.slots[slot] = Some(heap);
+        self.by_id.insert(id, slot);
+        slot
+    }
+
+    fn remove(&mut self, id: u32) -> Option<LiveDescriptorHeap> {
+        let slot = self.by_id.remove(&id)?;
+        let heap = self.slots[slot].take();
+        if heap.is_some() {
+            self.free.push(slot);
+        }
+        heap
+    }
+
+    fn get(&self, id: u32) -> Option<&LiveDescriptorHeap> {
+        self.slots.get(*self.by_id.get(&id)?)?.as_ref()
+    }
+
+    fn get_mut(&mut self, id: u32) -> Option<&mut LiveDescriptorHeap> {
+        let slot = *self.by_id.get(&id)?;
+        self.slots.get_mut(slot)?.as_mut()
+    }
+
+    fn get_slot(&self, slot: usize) -> Option<&LiveDescriptorHeap> {
+        self.slots.get(slot)?.as_ref()
+    }
+
+    fn get_slot_mut(&mut self, slot: usize) -> Option<&mut LiveDescriptorHeap> {
+        self.slots.get_mut(slot)?.as_mut()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &LiveDescriptorHeap> {
+        self.slots.iter().filter_map(Option::as_ref)
+    }
+
+    fn values_sorted(&self) -> impl Iterator<Item = &LiveDescriptorHeap> {
+        self.by_id
+            .values()
+            .filter_map(|slot| self.slots[*slot].as_ref())
+    }
+
+    fn ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.by_id.keys().copied()
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.by_id.clear();
+        self.free.clear();
+    }
 }
 
 struct Internal {
@@ -558,19 +703,25 @@ struct State {
     mode: FrameMode,
     records: Vec<md::Record>,
     resources: BTreeMap<u32, LiveResource>,
+    gpu_buffers: BTreeMap<u64, Vec<GpuBufferEntry>>,
+    gpu_interval_overlap: bool,
+    gpu_buffer_generation: u64,
+    gpu_buffer_cache: [Cell<Option<GpuBufferCache>>; GPU_BUFFER_CACHE_SLOTS],
+    gpu_buffer_cache_next: Cell<usize>,
     root_signatures: BTreeMap<u32, usize>,
     root_signature_blobs: BTreeMap<u32, Vec<u8>>,
     command_signatures: BTreeMap<u32, md::CommandSignature>,
     pipeline_access: BTreeMap<u32, Option<lampas_shader::access::AccessSet>>,
     state_objects: BTreeMap<u32, usize>,
     recorded_identifiers: BTreeSet<(u32, u8, String)>,
-    descriptor_heaps: BTreeMap<u32, LiveDescriptorHeap>,
+    descriptor_heaps: DescriptorHeaps,
+    cpu_heap_cache: [Cell<Option<CpuHeapCache>>; CPU_HEAP_CACHE_SLOTS],
+    cpu_heap_cache_next: Cell<usize>,
     heaps: BTreeMap<u32, LiveHeap>,
     queues: BTreeMap<u32, LiveQueue>,
     fences: BTreeMap<u32, LiveFence>,
     query_heaps: BTreeMap<u32, LiveQueryHeap>,
     query_types: BTreeMap<u32, u32>,
-    descriptors: BTreeMap<(u32, u32), md::Descriptor>,
     descriptor_writes: Vec<md::DescriptorWrite>,
     meta_commands: BTreeMap<u32, LiveMetaCommand>,
     shader_cache_sessions: BTreeMap<u32, usize>,
@@ -626,21 +777,59 @@ impl State {
         id
     }
 
-    fn resolve_cpu_handle(
+    fn invalidate_descriptor_caches(&self) {
+        for slot in &self.cpu_heap_cache {
+            slot.set(None);
+        }
+    }
+
+    fn cache_cpu_heap(&self, entry: CpuHeapCache) {
+        let index = self.cpu_heap_cache_next.get() % CPU_HEAP_CACHE_SLOTS;
+        self.cpu_heap_cache[index].set(Some(entry));
+        self.cpu_heap_cache_next
+            .set((index + 1) % CPU_HEAP_CACHE_SLOTS);
+    }
+
+    fn resolve_cpu_slot(
         &self,
         handle: D3D12_CPU_DESCRIPTOR_HANDLE,
-    ) -> Result<(u32, u32), String> {
-        for heap in self.descriptor_heaps.values() {
-            if heap.increment == 0 || handle.ptr < heap.cpu_start {
+    ) -> Result<(usize, u32, u32), String> {
+        let pointer = handle.ptr;
+        for entry in self.cpu_heap_cache.iter().filter_map(|slot| slot.get()) {
+            if pointer < entry.start || entry.increment == 0 {
                 continue;
             }
-            let offset = handle.ptr - heap.cpu_start;
+            let offset = pointer - entry.start;
+            if !offset.is_multiple_of(entry.increment as usize) {
+                continue;
+            }
+            let index = offset / entry.increment as usize;
+            if index < entry.num_descriptors as usize {
+                return Ok((entry.slot, entry.id, index as u32));
+            }
+        }
+        for (slot, heap) in self.descriptor_heaps.slots.iter().enumerate() {
+            let Some(heap) = heap.as_ref() else {
+                continue;
+            };
+            if heap.increment == 0 || pointer < heap.cpu_start {
+                continue;
+            }
+            let offset = pointer - heap.cpu_start;
             if !offset.is_multiple_of(heap.increment as usize) {
                 continue;
             }
             let index = offset / heap.increment as usize;
             if index < heap.desc.num_descriptors as usize {
-                return Ok((heap.id.raw(), index as u32));
+                let id = heap.id.raw();
+                self.cache_cpu_heap(CpuHeapCache {
+                    slot,
+                    id,
+                    start: heap.cpu_start,
+                    increment: heap.increment,
+                    num_descriptors: heap.desc.num_descriptors,
+                });
+                return Ok((slot, id, index as u32));
             }
         }
         foreign_mark();
@@ -650,12 +839,20 @@ impl State {
         ))
     }
 
+    fn resolve_cpu_handle(
+        &self,
+        handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> Result<(u32, u32), String> {
+        let (_, id, index) = self.resolve_cpu_slot(handle)?;
+        Ok((id, index))
+    }
+
     fn resolve_gpu_handle(
         &self,
         handle: D3D12_GPU_DESCRIPTOR_HANDLE,
     ) -> Result<md::DescriptorRef, String> {
         let address = handle.ptr;
-        for heap in self.descriptor_heaps.values() {
+        for heap in self.descriptor_heaps.iter() {
             if heap.increment == 0 || address < heap.gpu_start {
                 continue;
             }
@@ -677,19 +874,66 @@ impl State {
         ))
     }
 
+    fn cache_gpu_buffer(&self, entry: GpuBufferCache) {
+        let index = self.gpu_buffer_cache_next.get() % GPU_BUFFER_CACHE_SLOTS;
+        self.gpu_buffer_cache[index].set(Some(entry));
+        self.gpu_buffer_cache_next
+            .set((index + 1) % GPU_BUFFER_CACHE_SLOTS);
+    }
+
     fn resolve_gpu_address(&self, address: u64) -> Result<(ObjectId, u64), String> {
+        if !self.gpu_interval_overlap {
+            for entry in self.gpu_buffer_cache.iter().filter_map(|slot| slot.get()) {
+                if entry.generation != self.gpu_buffer_generation {
+                    continue;
+                }
+                let in_range = if entry.size == 0 {
+                    address == entry.base
+                } else {
+                    address >= entry.base && address - entry.base < entry.size
+                };
+                if in_range {
+                    return Ok((ObjectId::from_raw(entry.id), address - entry.base));
+                }
+            }
+            if let Some((&base, entries)) = self.gpu_buffers.range(..=address).next_back() {
+                let offset = address - base;
+                let mut matched = None;
+                for entry in entries {
+                    let in_range = if entry.size == 0 {
+                        offset == 0
+                    } else {
+                        offset < entry.size
+                    };
+                    if in_range && matched.is_none_or(|id| entry.id < id) {
+                        matched = Some(entry.id);
+                    }
+                }
+                if let Some(id) = matched {
+                    if entries.len() == 1 {
+                        self.cache_gpu_buffer(GpuBufferCache {
+                            generation: self.gpu_buffer_generation,
+                            base,
+                            size: entries[0].size,
+                            id,
+                        });
+                    }
+                    return Ok((ObjectId::from_raw(id), offset));
+                }
+            }
+        }
         for resource in self.resources.values() {
-            let md::ResourceKind::Buffer { size } = resource.desc.kind else {
+            let md::ResourceKind::Buffer { size } = &resource.desc.kind else {
                 continue;
             };
             if resource.gpu_base == 0 || address < resource.gpu_base {
                 continue;
             }
             let offset = address - resource.gpu_base;
-            let in_range = if size == 0 {
+            let in_range = if *size == 0 {
                 offset == 0
             } else {
-                offset < size
+                offset < *size
             };
             if in_range {
                 return Ok((resource.id, offset));
@@ -699,6 +943,58 @@ impl State {
         Err(format!(
             "Direct3D 12 GPU virtual address 0x{address:x} does not belong to a captured buffer"
         ))
+    }
+
+    fn insert_gpu_buffer(&mut self, id: u32, base: u64, size: u64) {
+        if base == 0 {
+            return;
+        }
+        if !self.gpu_interval_overlap {
+            if let Some((&previous_base, entries)) = self.gpu_buffers.range(..base).next_back()
+                && entries
+                    .iter()
+                    .any(|entry| entry.size != 0 && base < previous_base.saturating_add(entry.size))
+            {
+                self.gpu_interval_overlap = true;
+            }
+            if !self.gpu_interval_overlap
+                && size != 0
+                && let Some((&next_base, _)) = self
+                    .gpu_buffers
+                    .range((std::ops::Bound::Excluded(base), std::ops::Bound::Unbounded))
+                    .next()
+                && next_base < base.saturating_add(size)
+            {
+                self.gpu_interval_overlap = true;
+            }
+        }
+        self.gpu_buffers
+            .entry(base)
+            .or_default()
+            .push(GpuBufferEntry { id, size });
+        self.gpu_buffer_generation = self.gpu_buffer_generation.wrapping_add(1);
+    }
+
+    fn remove_gpu_buffer(&mut self, base: u64, id: u32) {
+        if base == 0 {
+            return;
+        }
+        let Some(entries) = self.gpu_buffers.get_mut(&base) else {
+            return;
+        };
+        if let Some(position) = entries.iter().position(|entry| entry.id == id) {
+            entries.swap_remove(position);
+        }
+        if entries.is_empty() {
+            self.gpu_buffers.remove(&base);
+        }
+        self.gpu_buffer_generation = self.gpu_buffer_generation.wrapping_add(1);
+    }
+
+    fn remove_live_resource(&mut self, object_id: u32) -> Option<LiveResource> {
+        let resource = self.resources.remove(&object_id)?;
+        self.remove_gpu_buffer(resource.gpu_base, object_id);
+        Some(resource)
     }
 }
 
@@ -803,19 +1099,25 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         mode: FrameMode::Legacy,
         records: Vec::new(),
         resources: BTreeMap::new(),
+        gpu_buffers: BTreeMap::new(),
+        gpu_interval_overlap: false,
+        gpu_buffer_generation: 0,
+        gpu_buffer_cache: std::array::from_fn(|_| Cell::new(None)),
+        gpu_buffer_cache_next: Cell::new(0),
         root_signatures: BTreeMap::new(),
         root_signature_blobs: BTreeMap::new(),
         command_signatures: BTreeMap::new(),
         pipeline_access: BTreeMap::new(),
         state_objects: BTreeMap::new(),
         recorded_identifiers: BTreeSet::new(),
-        descriptor_heaps: BTreeMap::new(),
+        descriptor_heaps: DescriptorHeaps::default(),
+        cpu_heap_cache: std::array::from_fn(|_| Cell::new(None)),
+        cpu_heap_cache_next: Cell::new(0),
         heaps: BTreeMap::new(),
         queues: BTreeMap::new(),
         fences: BTreeMap::new(),
         query_heaps: BTreeMap::new(),
         query_types: BTreeMap::new(),
-        descriptors: BTreeMap::new(),
         descriptor_writes: Vec::new(),
         meta_commands: BTreeMap::new(),
         shader_cache_sessions: BTreeMap::new(),
@@ -2421,9 +2723,11 @@ fn reject_incomplete_frame(guard: &mut State, frame: u32) {
 
 fn clear_capture_state(guard: &mut State) {
     guard.resources.clear();
+    guard.gpu_buffers.clear();
+    guard.gpu_interval_overlap = false;
     guard.root_signature_blobs.clear();
     guard.descriptor_heaps.clear();
-    guard.descriptors.clear();
+    guard.invalidate_descriptor_caches();
     guard.descriptor_writes.clear();
     guard.queues.clear();
     guard.fences.clear();
@@ -2918,11 +3222,11 @@ unsafe fn finalize_wrapper(wrapper_ptr: *mut Wrapper) -> u32 {
     );
     let still_shared = {
         let mut registry = wrapper_registry();
-        registry.remove(&self_pointer);
+        registry.remove(self_pointer);
         for pointer in &proxy_pointers {
-            registry.remove(pointer);
+            registry.remove(*pointer);
         }
-        object_id != 0 && registry.values().any(|entry| entry.2 == object_id)
+        object_id != 0 && registry.objects.get(&object_id).copied().unwrap_or(0) != 0
     };
     if !still_shared {
         if kind == Kind::Resource {
@@ -2932,18 +3236,18 @@ unsafe fn finalize_wrapper(wrapper_ptr: *mut Wrapper) -> u32 {
                 .get(&object_id)
                 .is_some_and(|resource| resource.inner == inner as usize && !resource.resident)
             {
-                guard.resources.remove(&object_id);
+                guard.remove_live_resource(object_id);
             }
         } else if kind == Kind::DescriptorHeap {
             let mut guard = state();
-            if guard.descriptor_heaps.remove(&object_id).is_some() {
-                guard.descriptors.retain(|(heap, _), _| *heap != object_id);
+            if guard.descriptor_heaps.remove(object_id).is_some() {
+                guard.invalidate_descriptor_caches();
             }
         } else if kind == Kind::Swapchain {
             let mut guard = state();
             if let Some(swapchain) = guard.dxgi.swapchains.remove(&object_id) {
                 for resource in swapchain.buffers.values() {
-                    guard.resources.remove(resource);
+                    guard.remove_live_resource(*resource);
                 }
             }
         } else if kind == Kind::StateObject {
@@ -4100,9 +4404,8 @@ unsafe fn wrap_returned_root_signature(
     let existing = {
         let registry = wrapper_registry();
         registry
-            .iter()
-            .find(|(_, entry)| entry.0 == raw as usize && entry.1 == Kind::RootSignature)
-            .map(|(pointer, _)| *pointer as *mut c_void)
+            .find_inner(raw as usize, Kind::RootSignature)
+            .map(|pointer| pointer as *mut c_void)
     };
     if let Some(existing) = existing {
         unsafe { wrapper_add_ref(existing) };
@@ -4810,15 +5113,19 @@ fn reset_command_list_recording(wrapper: &Wrapper, pipeline: Option<ObjectId>) {
         .push(stack);
 }
 
+fn record_command_disabled(wrapper: &Wrapper) -> bool {
+    if FINISHED.load(Ordering::Acquire) {
+        foreign_take();
+        return true;
+    }
+    !RECORDING.load(Ordering::Acquire) && !wrapper.always_record
+}
+
 fn record_command(
     wrapper: &Wrapper,
     build: impl FnOnce(&mut State) -> Result<md::Command, String>,
 ) {
-    if FINISHED.load(Ordering::Acquire) {
-        foreign_take();
-        return;
-    }
-    if !RECORDING.load(Ordering::Acquire) && !wrapper.always_record {
+    if record_command_disabled(wrapper) {
         return;
     }
     record_full_command(wrapper, build);
@@ -5609,8 +5916,10 @@ unsafe extern "system" fn device_create_descriptor_heap(
             cpu_start,
             gpu_start,
             increment,
+            descriptors: descriptor::Slots::default(),
         },
     );
+    guard.invalidate_descriptor_caches();
     let slots = std::mem::size_of::<ID3D12DescriptorHeap_Vtbl>() / 8;
     let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
     set_common(&mut table);
@@ -7873,6 +8182,10 @@ unsafe fn register_resource(
     }
     unsafe { raw_add_ref(raw) };
     let owned = unsafe { ID3D12Resource::from_raw(raw) };
+    let buffer_range = match &model_desc.kind {
+        md::ResourceKind::Buffer { size } => Some((gpu_base, *size)),
+        md::ResourceKind::Texture(_) => None,
+    };
     guard.resources.insert(
         id,
         LiveResource {
@@ -7889,6 +8202,9 @@ unsafe fn register_resource(
             _owned: owned,
         },
     );
+    if let Some((base, size)) = buffer_range {
+        guard.insert_gpu_buffer(id, base, size);
+    }
     if let Some(active) = guard.active.as_mut() {
         active.states.insert(id, states.clone());
         active.layouts.insert(id, layouts.clone());
@@ -9737,28 +10053,24 @@ unsafe extern "system" fn device_evict(
     unsafe { (vtable.Evict)(wrapper.inner, pointers.len() as u32, pointers.as_ptr()) }
 }
 
-fn write_descriptor_slot(
+fn write_descriptor_at(
     state: &mut State,
-    heap: u32,
+    heap_slot: usize,
+    heap_id: u32,
     index: u32,
     descriptor: Option<md::Descriptor>,
 ) {
-    match &descriptor {
-        Some(descriptor) => {
-            state.descriptors.insert((heap, index), descriptor.clone());
-        }
-        None => {
-            state.descriptors.remove(&(heap, index));
-        }
-    }
     if RECORDING.load(Ordering::Acquire) {
         state.descriptor_writes.push(md::DescriptorWrite {
             reference: md::DescriptorRef {
-                heap: ObjectId::from_raw(heap),
+                heap: ObjectId::from_raw(heap_id),
                 index,
             },
-            descriptor,
+            descriptor: descriptor.clone(),
         });
+    }
+    if let Some(live) = state.descriptor_heaps.get_slot_mut(heap_slot) {
+        live.descriptors.set(index, descriptor);
     }
 }
 
@@ -9767,9 +10079,9 @@ fn store_descriptor(
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
     descriptor: md::Descriptor,
 ) -> Result<(), String> {
-    match state.resolve_cpu_handle(dest) {
-        Ok((heap, index)) => {
-            write_descriptor_slot(state, heap, index, Some(descriptor));
+    match state.resolve_cpu_slot(dest) {
+        Ok((slot, heap_id, index)) => {
+            write_descriptor_at(state, slot, heap_id, index, Some(descriptor));
             Ok(())
         }
         Err(_) if foreign_take() => {
@@ -10052,16 +10364,24 @@ fn copy_descriptor_range(
     dest_count: u32,
     source: &[Option<md::Descriptor>],
 ) -> Result<(), String> {
-    let (heap, index) = state.resolve_cpu_handle(dest_start)?;
-    let heap_info = state
+    let (slot, heap_id, index) = state.resolve_cpu_slot(dest_start)?;
+    let num_descriptors = state
         .descriptor_heaps
-        .get(&heap)
-        .ok_or_else(|| "Direct3D 12 descriptor target heap is missing".to_owned())?;
-    if index.saturating_add(dest_count) > heap_info.desc.num_descriptors {
+        .get_slot(slot)
+        .ok_or_else(|| "Direct3D 12 descriptor target heap is missing".to_owned())?
+        .desc
+        .num_descriptors;
+    if index.saturating_add(dest_count) > num_descriptors {
         return Err("Direct3D 12 descriptor copy exceeds the target heap".to_owned());
     }
-    for (offset, value) in source.iter().enumerate() {
-        write_descriptor_slot(state, heap, index + offset as u32, value.clone());
+    if RECORDING.load(Ordering::Acquire) {
+        for (offset, value) in source.iter().enumerate() {
+            write_descriptor_at(state, slot, heap_id, index + offset as u32, value.clone());
+        }
+    } else if let Some(heap) = state.descriptor_heaps.get_slot_mut(slot) {
+        for (offset, value) in source.iter().enumerate() {
+            heap.descriptors.set(index + offset as u32, value.clone());
+        }
     }
     Ok(())
 }
@@ -10104,21 +10424,21 @@ unsafe extern "system" fn device_copy_descriptors(
         let mut values = Vec::new();
         for range in 0..num_src_ranges as usize {
             let start = unsafe { *src_starts.add(range) };
-            let (heap, index) = guard.resolve_cpu_handle(start)?;
-            let heap_info = guard
-                .descriptor_heaps
-                .get(&heap)
-                .ok_or_else(|| "Direct3D 12 descriptor source heap is missing".to_owned())?;
+            let (slot, _, index) = guard.resolve_cpu_slot(start)?;
             let size = if src_sizes.is_null() {
                 1
             } else {
                 unsafe { *src_sizes.add(range) }
             };
+            let heap_info = guard
+                .descriptor_heaps
+                .get_slot(slot)
+                .ok_or_else(|| "Direct3D 12 descriptor source heap is missing".to_owned())?;
             if index.saturating_add(size) > heap_info.desc.num_descriptors {
                 return Err("Direct3D 12 descriptor copy exceeds the source heap".to_owned());
             }
             for offset in 0..size {
-                values.push(guard.descriptors.get(&(heap, index + offset)).cloned());
+                values.push(heap_info.descriptors.get(index + offset).cloned());
             }
         }
         let mut cursor = 0usize;
@@ -10174,24 +10494,40 @@ unsafe extern "system" fn device_copy_descriptors_simple(
         return;
     }
     let result = (|| -> Result<(), String> {
-        let (source_heap, source_index) = guard.resolve_cpu_handle(src_start)?;
-        let source_info = guard
-            .descriptor_heaps
-            .get(&source_heap)
-            .ok_or_else(|| "Direct3D 12 descriptor source heap is missing".to_owned())?;
-        if source_index.saturating_add(count) > source_info.desc.num_descriptors {
-            return Err("Direct3D 12 descriptor copy exceeds the source heap".to_owned());
-        }
-        let mut values = Vec::with_capacity(count as usize);
-        for offset in 0..count {
-            values.push(
-                guard
+        let (source_slot, _, source_index) = guard.resolve_cpu_slot(src_start)?;
+        let mut stack: [Option<md::Descriptor>; STACK_COPY_DESCRIPTORS] =
+            std::array::from_fn(|_| None);
+        let mut spill = Vec::new();
+        let values: &[Option<md::Descriptor>] = if count as usize <= stack.len() {
+            let source_info = guard
+                .descriptor_heaps
+                .get_slot(source_slot)
+                .ok_or_else(|| "Direct3D 12 descriptor source heap is missing".to_owned())?;
+            if source_index.saturating_add(count) > source_info.desc.num_descriptors {
+                return Err("Direct3D 12 descriptor copy exceeds the source heap".to_owned());
+            }
+            for (offset, slot) in stack.iter_mut().enumerate().take(count as usize) {
+                *slot = source_info
                     .descriptors
-                    .get(&(source_heap, source_index + offset))
-                    .cloned(),
-            );
-        }
-        copy_descriptor_range(&mut guard, dest_start, count, &values)
+                    .get(source_index + offset as u32)
+                    .cloned();
+            }
+            &stack[..count as usize]
+        } else {
+            let source_info = guard
+                .descriptor_heaps
+                .get_slot(source_slot)
+                .ok_or_else(|| "Direct3D 12 descriptor source heap is missing".to_owned())?;
+            if source_index.saturating_add(count) > source_info.desc.num_descriptors {
+                return Err("Direct3D 12 descriptor copy exceeds the source heap".to_owned());
+            }
+            spill.reserve(count as usize);
+            for offset in 0..count {
+                spill.push(source_info.descriptors.get(source_index + offset).cloned());
+            }
+            &spill
+        };
+        copy_descriptor_range(&mut guard, dest_start, count, values)
     })();
     match result {
         Ok(()) => {}
@@ -10205,10 +10541,7 @@ unsafe extern "system" fn device_copy_descriptors_simple(
     }
 }
 
-fn apply_descriptor_copies(
-    descriptors: &mut BTreeMap<(u32, u32), md::Descriptor>,
-    commands: &[md::Command],
-) {
+fn apply_descriptor_copies(heaps: &mut DescriptorHeaps, commands: &[md::Command]) {
     for command in commands {
         let md::Command::CopyDescriptors { ranges, .. } = command else {
             continue;
@@ -10217,23 +10550,17 @@ fn apply_descriptor_copies(
             let mut values = Vec::with_capacity(range.num_descriptors as usize);
             for offset in 0..range.num_descriptors {
                 values.push(
-                    descriptors
-                        .get(&(range.source.heap.raw(), range.source.index + offset))
+                    heaps
+                        .get(range.source.heap.raw())
+                        .and_then(|heap| heap.descriptors.get(range.source.index + offset))
                         .cloned(),
                 );
             }
-            for (offset, value) in values.into_iter().enumerate() {
-                let key = (
-                    range.destination.heap.raw(),
-                    range.destination.index + offset as u32,
-                );
-                match value {
-                    Some(value) => {
-                        descriptors.insert(key, value);
-                    }
-                    None => {
-                        descriptors.remove(&key);
-                    }
+            if let Some(destination) = heaps.get_mut(range.destination.heap.raw()) {
+                for (offset, value) in values.into_iter().enumerate() {
+                    destination
+                        .descriptors
+                        .set(range.destination.index + offset as u32, value);
                 }
             }
         }
@@ -10807,15 +11134,15 @@ unsafe extern "system" fn command_list_set_graphics_root_32bit_constants(
     unsafe {
         (vtable.SetGraphicsRoot32BitConstants)(wrapper.inner, root_parameter, count, data, offset)
     };
-    let values = if count == 0 {
-        Vec::new()
-    } else {
-        if data.is_null() {
-            abort_capture("Direct3D 12 SetGraphicsRoot32BitConstants received null data");
-        }
-        unsafe { std::slice::from_raw_parts(data.cast::<u32>(), count as usize) }.to_vec()
-    };
     record_command(wrapper, |_| {
+        let values = if count == 0 {
+            Vec::new()
+        } else {
+            if data.is_null() {
+                abort_capture("Direct3D 12 SetGraphicsRoot32BitConstants received null data");
+            }
+            unsafe { std::slice::from_raw_parts(data.cast::<u32>(), count as usize) }.to_vec()
+        };
         Ok(md::Command::SetGraphicsRoot32BitConstants {
             root_parameter,
             values,
@@ -10836,15 +11163,15 @@ unsafe extern "system" fn command_list_set_compute_root_32bit_constants(
     unsafe {
         (vtable.SetComputeRoot32BitConstants)(wrapper.inner, root_parameter, count, data, offset)
     };
-    let values = if count == 0 {
-        Vec::new()
-    } else {
-        if data.is_null() {
-            abort_capture("Direct3D 12 SetComputeRoot32BitConstants received null data");
-        }
-        unsafe { std::slice::from_raw_parts(data.cast::<u32>(), count as usize) }.to_vec()
-    };
     record_command(wrapper, |_| {
+        let values = if count == 0 {
+            Vec::new()
+        } else {
+            if data.is_null() {
+                abort_capture("Direct3D 12 SetComputeRoot32BitConstants received null data");
+            }
+            unsafe { std::slice::from_raw_parts(data.cast::<u32>(), count as usize) }.to_vec()
+        };
         Ok(md::Command::SetComputeRoot32BitConstants {
             root_parameter,
             values,
@@ -11079,26 +11406,25 @@ unsafe extern "system" fn command_list_rs_set_viewports(
     let wrapper = unsafe { wrapper_from(this) };
     let vtable = unsafe { list_vtable(wrapper.inner) };
     unsafe { (vtable.RSSetViewports)(wrapper.inner, count, viewports) };
-    let source = if count == 0 {
-        &[][..]
-    } else {
-        if viewports.is_null() {
-            abort_capture("Direct3D 12 RSSetViewports received a null viewport array");
-        }
-        unsafe { std::slice::from_raw_parts(viewports, count as usize) }
-    };
-    let model: Vec<md::Viewport> = source
-        .iter()
-        .map(|viewport| md::Viewport {
-            top_left_x: viewport.TopLeftX,
-            top_left_y: viewport.TopLeftY,
-            width: viewport.Width,
-            height: viewport.Height,
-            min_depth: viewport.MinDepth,
-            max_depth: viewport.MaxDepth,
-        })
-        .collect();
     record_command(wrapper, |_| {
+        let model: Vec<md::Viewport> = if count == 0 {
+            Vec::new()
+        } else {
+            if viewports.is_null() {
+                abort_capture("Direct3D 12 RSSetViewports received a null viewport array");
+            }
+            unsafe { std::slice::from_raw_parts(viewports, count as usize) }
+                .iter()
+                .map(|viewport| md::Viewport {
+                    top_left_x: viewport.TopLeftX,
+                    top_left_y: viewport.TopLeftY,
+                    width: viewport.Width,
+                    height: viewport.Height,
+                    min_depth: viewport.MinDepth,
+                    max_depth: viewport.MaxDepth,
+                })
+                .collect()
+        };
         Ok(md::Command::RSSetViewports { viewports: model })
     });
 }
@@ -11111,24 +11437,23 @@ unsafe extern "system" fn command_list_rs_set_scissor_rects(
     let wrapper = unsafe { wrapper_from(this) };
     let vtable = unsafe { list_vtable(wrapper.inner) };
     unsafe { (vtable.RSSetScissorRects)(wrapper.inner, count, rects) };
-    let source = if count == 0 {
-        &[][..]
-    } else {
-        if rects.is_null() {
-            abort_capture("Direct3D 12 RSSetScissorRects received a null rect array");
-        }
-        unsafe { std::slice::from_raw_parts(rects, count as usize) }
-    };
-    let model: Vec<md::Rect> = source
-        .iter()
-        .map(|rect| md::Rect {
-            left: rect.left,
-            top: rect.top,
-            right: rect.right,
-            bottom: rect.bottom,
-        })
-        .collect();
     record_command(wrapper, |_| {
+        let model: Vec<md::Rect> = if count == 0 {
+            Vec::new()
+        } else {
+            if rects.is_null() {
+                abort_capture("Direct3D 12 RSSetScissorRects received a null rect array");
+            }
+            unsafe { std::slice::from_raw_parts(rects, count as usize) }
+                .iter()
+                .map(|rect| md::Rect {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                })
+                .collect()
+        };
         Ok(md::Command::RSSetScissorRects { rects: model })
     });
 }
@@ -11163,21 +11488,15 @@ unsafe extern "system" fn command_list_om_set_render_targets(
     unsafe {
         (vtable.OMSetRenderTargets)(wrapper.inner, count, targets, single_handle, depth_stencil)
     };
-    let handles = if count == 0 {
-        Vec::new()
-    } else {
-        if targets.is_null() {
-            abort_capture("Direct3D 12 OMSetRenderTargets received a null target array");
-        }
-        unsafe { std::slice::from_raw_parts(targets, count as usize) }.to_vec()
-    };
-    let depth = if depth_stencil.is_null() {
-        None
-    } else {
-        let handle = unsafe { *depth_stencil };
-        if handle.ptr == 0 { None } else { Some(handle) }
-    };
     record_command(wrapper, |guard| {
+        let handles = if count == 0 {
+            Vec::new()
+        } else {
+            if targets.is_null() {
+                abort_capture("Direct3D 12 OMSetRenderTargets received a null target array");
+            }
+            unsafe { std::slice::from_raw_parts(targets, count as usize) }.to_vec()
+        };
         let render_targets = if single_handle.0 != 0 && handles.len() > 1 {
             let (heap, index) = guard.resolve_cpu_handle(handles[0])?;
             let mut model = Vec::with_capacity(handles.len());
@@ -11199,15 +11518,19 @@ unsafe extern "system" fn command_list_om_set_render_targets(
             }
             model
         };
-        let depth_stencil = match depth {
-            Some(handle) => {
+        let depth_stencil = if depth_stencil.is_null() {
+            None
+        } else {
+            let handle = unsafe { *depth_stencil };
+            if handle.ptr == 0 {
+                None
+            } else {
                 let (heap, index) = guard.resolve_cpu_handle(handle)?;
                 Some(md::DescriptorRef {
                     heap: ObjectId::from_raw(heap),
                     index,
                 })
             }
-            None => None,
         };
         Ok(md::Command::OMSetRenderTargets {
             render_targets,
@@ -11230,24 +11553,23 @@ unsafe extern "system" fn command_list_clear_depth_stencil_view(
     unsafe {
         (vtable.ClearDepthStencilView)(wrapper.inner, view, flags, depth, stencil, count, rects)
     };
-    let source = if count == 0 {
-        &[][..]
-    } else {
-        if rects.is_null() {
-            abort_capture("Direct3D 12 ClearDepthStencilView received a null rect array");
-        }
-        unsafe { std::slice::from_raw_parts(rects, count as usize) }
-    };
-    let model_rects: Vec<md::Rect> = source
-        .iter()
-        .map(|rect| md::Rect {
-            left: rect.left,
-            top: rect.top,
-            right: rect.right,
-            bottom: rect.bottom,
-        })
-        .collect();
     record_command(wrapper, |guard| {
+        let model_rects: Vec<md::Rect> = if count == 0 {
+            Vec::new()
+        } else {
+            if rects.is_null() {
+                abort_capture("Direct3D 12 ClearDepthStencilView received a null rect array");
+            }
+            unsafe { std::slice::from_raw_parts(rects, count as usize) }
+                .iter()
+                .map(|rect| md::Rect {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                })
+                .collect()
+        };
         let (heap, index) = guard.resolve_cpu_handle(view)?;
         Ok(md::Command::ClearDepthStencilView {
             view: md::DescriptorRef {
@@ -11272,28 +11594,27 @@ unsafe extern "system" fn command_list_clear_render_target_view(
     let wrapper = unsafe { wrapper_from(this) };
     let vtable = unsafe { list_vtable(wrapper.inner) };
     unsafe { (vtable.ClearRenderTargetView)(wrapper.inner, view, color, count, rects) };
-    if color.is_null() {
-        abort_capture("Direct3D 12 ClearRenderTargetView received a null color");
-    }
-    let color = unsafe { *(color as *const [f32; 4]) };
-    let source = if count == 0 {
-        &[][..]
-    } else {
-        if rects.is_null() {
-            abort_capture("Direct3D 12 ClearRenderTargetView received a null rect array");
-        }
-        unsafe { std::slice::from_raw_parts(rects, count as usize) }
-    };
-    let model_rects: Vec<md::Rect> = source
-        .iter()
-        .map(|rect| md::Rect {
-            left: rect.left,
-            top: rect.top,
-            right: rect.right,
-            bottom: rect.bottom,
-        })
-        .collect();
     record_command(wrapper, |guard| {
+        if color.is_null() {
+            abort_capture("Direct3D 12 ClearRenderTargetView received a null color");
+        }
+        let color = unsafe { *(color as *const [f32; 4]) };
+        let model_rects: Vec<md::Rect> = if count == 0 {
+            Vec::new()
+        } else {
+            if rects.is_null() {
+                abort_capture("Direct3D 12 ClearRenderTargetView received a null rect array");
+            }
+            unsafe { std::slice::from_raw_parts(rects, count as usize) }
+                .iter()
+                .map(|rect| md::Rect {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                })
+                .collect()
+        };
         let (heap, index) = guard.resolve_cpu_handle(view)?;
         Ok(md::Command::ClearRenderTargetView {
             view: md::DescriptorRef {
@@ -11318,38 +11639,22 @@ unsafe fn clear_uav_common(
 ) {
     let wrapper = unsafe { wrapper_from(this) };
     let (resource_id, resource_inner) = unsafe { resolve_resource(resource) };
-    let source = if count == 0 {
-        &[][..]
-    } else {
-        if rects.is_null() {
-            abort_capture("Direct3D 12 ClearUnorderedAccessView received a null rect array");
-        }
-        unsafe { std::slice::from_raw_parts(rects, count as usize) }
-    };
-    let model_rects: Vec<md::Rect> = source
-        .iter()
-        .map(|rect| md::Rect {
-            left: rect.left,
-            top: rect.top,
-            right: rect.right,
-            bottom: rect.bottom,
-        })
-        .collect();
     let vtable = unsafe { list_vtable(wrapper.inner) };
     if float {
-        let values = unsafe { *(values as *const [f32; 4]) };
+        let values = values.cast::<f32>();
         unsafe {
             (vtable.ClearUnorderedAccessViewFloat)(
                 wrapper.inner,
                 gpu_view,
                 cpu_view,
                 resource_inner,
-                values.as_ptr(),
+                values,
                 count,
                 rects,
             )
         };
         record_command(wrapper, |guard| {
+            let model_rects = clear_uav_rects(count, rects);
             Ok(md::Command::ClearUnorderedAccessViewFloat {
                 gpu_view: guard.resolve_gpu_handle(gpu_view)?,
                 cpu_view: {
@@ -11360,24 +11665,25 @@ unsafe fn clear_uav_common(
                     }
                 },
                 resource: resource_id,
-                values,
+                values: unsafe { *(values as *const [f32; 4]) },
                 rects: model_rects,
             })
         });
     } else {
-        let values = unsafe { *(values as *const [u32; 4]) };
+        let values = values.cast::<u32>();
         unsafe {
             (vtable.ClearUnorderedAccessViewUint)(
                 wrapper.inner,
                 gpu_view,
                 cpu_view,
                 resource_inner,
-                values.as_ptr(),
+                values,
                 count,
                 rects,
             )
         };
         record_command(wrapper, |guard| {
+            let model_rects = clear_uav_rects(count, rects);
             Ok(md::Command::ClearUnorderedAccessViewUint {
                 gpu_view: guard.resolve_gpu_handle(gpu_view)?,
                 cpu_view: {
@@ -11388,11 +11694,29 @@ unsafe fn clear_uav_common(
                     }
                 },
                 resource: resource_id,
-                values,
+                values: unsafe { *(values as *const [u32; 4]) },
                 rects: model_rects,
             })
         });
     }
+}
+
+fn clear_uav_rects(count: u32, rects: *const windows::Win32::Foundation::RECT) -> Vec<md::Rect> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if rects.is_null() {
+        abort_capture("Direct3D 12 ClearUnorderedAccessView received a null rect array");
+    }
+    unsafe { std::slice::from_raw_parts(rects, count as usize) }
+        .iter()
+        .map(|rect| md::Rect {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        })
+        .collect()
 }
 
 unsafe extern "system" fn command_list_clear_unordered_access_view_uint(
@@ -11450,11 +11774,11 @@ unsafe extern "system" fn command_list_set_marker(
     let wrapper = unsafe { wrapper_from(this) };
     let vtable = unsafe { list_vtable(wrapper.inner) };
     unsafe { (vtable.SetMarker)(wrapper.inner, metadata, data, size) };
-    let bytes = match marker_bytes(data, size) {
-        Ok(bytes) => bytes,
-        Err(message) => abort_capture(&message),
-    };
     record_command(wrapper, |_| {
+        let bytes = match marker_bytes(data, size) {
+            Ok(bytes) => bytes,
+            Err(message) => abort_capture(&message),
+        };
         Ok(md::Command::Marker(md::Marker {
             kind: md::MarkerKind::Set,
             metadata,
@@ -11472,11 +11796,11 @@ unsafe extern "system" fn command_list_begin_event(
     let wrapper = unsafe { wrapper_from(this) };
     let vtable = unsafe { list_vtable(wrapper.inner) };
     unsafe { (vtable.BeginEvent)(wrapper.inner, metadata, data, size) };
-    let bytes = match marker_bytes(data, size) {
-        Ok(bytes) => bytes,
-        Err(message) => abort_capture(&message),
-    };
     record_command(wrapper, |_| {
+        let bytes = match marker_bytes(data, size) {
+            Ok(bytes) => bytes,
+            Err(message) => abort_capture(&message),
+        };
         Ok(md::Command::Marker(md::Marker {
             kind: md::MarkerKind::Begin,
             metadata,
@@ -14061,7 +14385,7 @@ unsafe extern "system" fn queue_execute_command_lists(
             &mut pending_diagnostics,
         );
         record_pending_diagnostics(&mut guard, frame, &pending_diagnostics);
-        apply_descriptor_copies(&mut guard.descriptors, &commands);
+        apply_descriptor_copies(&mut guard.descriptor_heaps, &commands);
         let referenced = submission_references(&mut guard, &commands);
         let start_ids: BTreeSet<ObjectId> = referenced.keys().copied().collect();
         flush_mapped_buffers(&mut guard, Some(&start_ids));
@@ -14162,7 +14486,7 @@ unsafe extern "system" fn queue_execute_command_lists(
         let frame = guard.frames.saturating_add(1);
         record_pending_diagnostics(&mut guard, frame, &pending_diagnostics);
     }
-    apply_descriptor_copies(&mut guard.descriptors, &commands);
+    apply_descriptor_copies(&mut guard.descriptor_heaps, &commands);
     let mut capture_list = None;
     if guard.active.is_some() {
         let referenced = submission_references(&mut guard, &commands);
@@ -14207,6 +14531,10 @@ unsafe extern "system" fn queue_signal(
     let (fence_id, fence_inner) = unsafe { resolve_fence(fence) };
     let fence_foreign = fence_id.is_none();
     let _ = foreign_take();
+    if !RECORDING.load(Ordering::Acquire) {
+        let vtable = unsafe { queue_vtable(wrapper.inner) };
+        return unsafe { (vtable.Signal)(wrapper.inner, fence_inner, value) };
+    }
     {
         let mut guard = state();
         if guard.finished {
@@ -14241,6 +14569,10 @@ unsafe extern "system" fn queue_wait(this: *mut c_void, fence: *mut c_void, valu
     let (fence_id, fence_inner) = unsafe { resolve_fence(fence) };
     let fence_foreign = fence_id.is_none();
     let _ = foreign_take();
+    if !RECORDING.load(Ordering::Acquire) {
+        let vtable = unsafe { queue_vtable(wrapper.inner) };
+        return unsafe { (vtable.Wait)(wrapper.inner, fence_inner, value) };
+    }
     {
         let mut guard = state();
         if guard.finished {
@@ -14284,6 +14616,9 @@ unsafe fn queue_marker(
             (vtable.BeginEvent)(wrapper.inner, metadata, data, size)
         },
         md::MarkerKind::End => unsafe { (vtable.EndEvent)(wrapper.inner) },
+    }
+    if !RECORDING.load(Ordering::Acquire) {
+        return;
     }
     let bytes = match marker_bytes(data, size) {
         Ok(bytes) => bytes,
@@ -15027,6 +15362,7 @@ fn descriptor_resources_valid(descriptor: &md::Descriptor, valid: &BTreeSet<u32>
 
 fn compact_records(guard: &mut State) {
     let mut live_ids: BTreeSet<u32> = wrapper_registry()
+        .entries
         .values()
         .filter(|entry| entry.2 != 0)
         .map(|entry| entry.2)
@@ -15034,7 +15370,7 @@ fn compact_records(guard: &mut State) {
     live_ids.extend(guard.resources.keys().copied());
     live_ids.extend(guard.root_signatures.keys().copied());
     live_ids.extend(guard.state_objects.keys().copied());
-    live_ids.extend(guard.descriptor_heaps.keys().copied());
+    live_ids.extend(guard.descriptor_heaps.ids());
     live_ids.extend(guard.heaps.keys().copied());
     live_ids.extend(guard.queues.keys().copied());
     live_ids.extend(guard.fences.keys().copied());
@@ -15190,12 +15526,14 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     guard.records.push(md::Record::FrameBegin(frame));
     let record_start = guard.records.len() - 1;
     let valid_resources: BTreeSet<u32> = live.iter().map(|resource| resource.id).collect();
-    let descriptors: Vec<(u32, u32, md::Descriptor)> = guard
-        .descriptors
-        .iter()
-        .filter(|(_, descriptor)| descriptor_resources_valid(descriptor, &valid_resources))
-        .map(|((heap, index), descriptor)| (*heap, *index, descriptor.clone()))
-        .collect();
+    let mut descriptors = Vec::new();
+    for heap in guard.descriptor_heaps.values_sorted() {
+        for (index, descriptor) in heap.descriptors.iter() {
+            if descriptor_resources_valid(descriptor, &valid_resources) {
+                descriptors.push((heap.id.raw(), index, descriptor.clone()));
+            }
+        }
+    }
     for (heap, index, descriptor) in descriptors {
         guard.records.push(md::Record::Descriptor {
             frame,
@@ -15316,7 +15654,7 @@ fn submission_references(
 ) -> BTreeMap<ObjectId, lampas_model::ResourceAccess> {
     ensure_pipeline_access(guard, commands);
     references::collect_submission_accesses(
-        &guard.descriptors,
+        &guard.descriptor_heaps,
         &guard.root_signature_blobs,
         &guard.command_signatures,
         &guard.pipeline_access,

@@ -694,7 +694,7 @@ unsafe fn release_swapchain_buffers(wrapper: &Wrapper) {
         abort_capture(&message);
     }
     for id in removed {
-        guard.resources.remove(&id);
+        guard.remove_live_resource(id);
     }
     if let Some(swapchain) = guard.dxgi.swapchains.get_mut(&wrapper.object_id) {
         swapchain.buffers.clear();
