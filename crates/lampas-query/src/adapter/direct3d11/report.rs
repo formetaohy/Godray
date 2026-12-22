@@ -950,7 +950,7 @@ pub fn fault_view(capture: &Capture) -> crate::adapter::direct3d::fault::FaultsV
 
 fn resource_format_name(capture: &Capture, resource: ObjectId) -> Option<String> {
     let entry = capture.resources.get(&resource)?;
-    resource_format(&entry.resource.kind).map(|format| format.name().to_owned())
+    resource_format(&entry.resource.kind).map(|format| format.bare_name().to_owned())
 }
 
 fn resource_view_attachment(

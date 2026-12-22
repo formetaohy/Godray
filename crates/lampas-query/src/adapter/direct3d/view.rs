@@ -46,7 +46,7 @@ fn format_of(capture: &Capture, resource: ObjectId) -> Option<String> {
         .resources
         .get(&resource)
         .and_then(|entry| entry.resource.pixel_format())
-        .map(|format| format.name().to_owned())
+        .map(|format| format.bare_name().to_owned())
 }
 
 fn descriptor_resource(state: &D3d12State, reference: md::DescriptorRef) -> Option<ObjectId> {
