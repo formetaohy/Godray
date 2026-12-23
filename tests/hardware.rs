@@ -4445,6 +4445,211 @@ fn d3d11_texture_flags(desc: &md11::ResourceDesc) -> Option<u32> {
 }
 
 #[test]
+fn direct3d12_constant_buffer_array_probe_captures_replays_hardware() {
+    let directory = support::TempDir::new("d3d12-cbuffer-hardware");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let mut tested = 0usize;
+    for mode in ["fixed", "unbounded", "readonly"] {
+        let name = format!("cbuffer-{mode}");
+        let Some(target) = support::launch_or_skip(
+            &registry,
+            "direct3d",
+            &name,
+            "d3d12_cbuffer",
+            &[],
+            &[("GODRAY_PROBE_MODE", mode)],
+        ) else {
+            continue;
+        };
+        let capture_path = directory.path().join(format!("{mode}.lcap"));
+        let capture_arg = capture_path.to_string_lossy().into_owned();
+        if !target.capture_or_skip(&capture_path, 1, 30) {
+            continue;
+        }
+        drop(target);
+        support::run_ok(&registry, &["validate", &capture_arg], mode);
+        let replay = support::run_ok(
+            &registry,
+            &["replay", &capture_arg, "--validate"],
+            &format!("{mode} cbuffer replay"),
+        );
+        assert!(
+            replay.contains("compare identical") && replay.contains("validation errors 0"),
+            "{mode} cbuffer replay is not clean:\n{replay}"
+        );
+        let reflection = support::run_ok(
+            &registry,
+            &["reflection", &capture_arg],
+            &format!("{mode} cbuffer reflection"),
+        );
+        match mode {
+            "fixed" => assert!(
+                reflection.contains("name=params") && reflection.contains("array=2"),
+                "fixed cbuffer reflection omits the fixed-size array:\n{reflection}"
+            ),
+            "unbounded" => assert!(
+                reflection.contains("name=params") && reflection.contains("array=4294967295"),
+                "unbounded cbuffer reflection omits the runtime array:\n{reflection}"
+            ),
+            "readonly" => assert!(
+                reflection.contains("kind=\"storage buffer\"")
+                    && reflection.contains("name=input")
+                    && reflection.contains("name=output"),
+                "readonly probe reflection omits the storage buffers:\n{reflection}"
+            ),
+            _ => {}
+        }
+        if matches!(mode, "fixed" | "unbounded") {
+            let events = support::run_ok(
+                &registry,
+                &["events", &capture_arg],
+                &format!("{mode} cbuffer events"),
+            );
+            let event = event_id(&events, "dispatch")
+                .unwrap_or_else(|| panic!("{mode} cbuffer capture omits the dispatch:\n{events}"));
+            let constants = support::run_ok(
+                &registry,
+                &["constants", &capture_arg, event, "--stage", "compute"],
+                &format!("{mode} cbuffer constants"),
+            );
+            assert!(
+                constants.contains("name=params[0]")
+                    && constants.contains("name=params[1]")
+                    && constants.contains("value={v=(1.5,0,0,0),n=10}")
+                    && constants.contains("value={v=(2.5,0,0,0),n=20}"),
+                "{mode} cbuffer constants omit the array elements:\n{constants}"
+            );
+        }
+        tested += 1;
+    }
+    if let Some(target) = support::launch_or_skip(
+        &registry,
+        "direct3d",
+        "cbuffer-linalg",
+        "d3d12_cbuffer",
+        &[],
+        &[("GODRAY_PROBE_MODE", "linalg")],
+    ) {
+        let capture_path = directory.path().join("linalg.lcap");
+        let capture_arg = capture_path.to_string_lossy().into_owned();
+        if target.capture_or_skip(&capture_path, 1, 30) {
+            drop(target);
+            support::run_ok(&registry, &["validate", &capture_arg], "linalg validation");
+            let replay = support::run_ok(
+                &registry,
+                &["replay", &capture_arg, "--validate"],
+                "linalg replay",
+            );
+            assert!(
+                replay.contains("compare identical") && replay.contains("validation errors 0"),
+                "linalg replay is not clean:\n{replay}"
+            );
+            let reflection = support::run_ok(
+                &registry,
+                &["reflection", &capture_arg],
+                "linalg reflection",
+            );
+            assert!(
+                reflection.contains("shaderModel") && reflection.contains("version=6.10"),
+                "linalg reflection omits shader model 6.10:\n{reflection}"
+            );
+            tested += 1;
+        }
+    }
+    if tested == 0 {
+        eprintln!("skipping Direct3D 12 constant buffer hardware test: no mode supported");
+    }
+}
+
+#[test]
+fn direct3d12_dynamic_access_frame_batch_matches_single_hardware() {
+    let directory = support::TempDir::new("d3d12-dynamic-access-batch");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let mut tested = 0usize;
+    for probe in ["d3d12_state", "d3d12_work_graph", "d3d12_ray_tracing"] {
+        let name = format!("access-batch-{probe}");
+        let Some(target) = support::launch_or_skip(&registry, "direct3d", &name, probe, &[], &[])
+        else {
+            continue;
+        };
+        let capture_path = directory.path().join(format!("{probe}.lcap"));
+        if !target.capture_or_skip(&capture_path, 1, 30) {
+            continue;
+        }
+        drop(target);
+        let capture = godray_direct3d::file::Capture::load(
+            &capture_path,
+            godray_format::Verification::Complete,
+        )
+        .expect("dynamic access capture loads");
+        let frame = *capture
+            .frame_indices()
+            .first()
+            .expect("dynamic access capture holds a frame");
+        let batched =
+            godray_direct3d::windows::dynamic_access_frame(&capture, frame, false, 1 << 12)
+                .expect("frame dynamic access batch");
+        let commands: Vec<u32> = capture.frames[&frame]
+            .commands()
+            .enumerate()
+            .filter(|(_, command)| {
+                matches!(
+                    command,
+                    md::Command::DrawInstanced { .. }
+                        | md::Command::DrawIndexedInstanced { .. }
+                        | md::Command::Dispatch { .. }
+                        | md::Command::DispatchMesh { .. }
+                        | md::Command::DispatchRays { .. }
+                        | md::Command::DispatchGraph { .. }
+                        | md::Command::ExecuteIndirect { .. }
+                )
+            })
+            .map(|(index, _)| index as u32 + 1)
+            .collect();
+        let mut traced = 0usize;
+        for &event in &commands {
+            let single =
+                godray_direct3d::windows::dynamic_access(&capture, frame, event, false, 1 << 12);
+            let Ok(single) = single else {
+                continue;
+            };
+            assert_eq!(
+                batched.get(&event),
+                Some(&single),
+                "{probe}: dynamic access batch diverged for event {event}"
+            );
+            traced += 1;
+        }
+        assert!(
+            traced > 0,
+            "{probe}: dynamic access probe traced no action events"
+        );
+        if let Some(&selected) = commands.iter().find(|event| batched.contains_key(event)) {
+            let selected_events = [selected];
+            let subset = godray_direct3d::windows::dynamic_access_frame_events(
+                &capture,
+                frame,
+                &selected_events,
+                false,
+                1 << 12,
+            )
+            .expect("selected dynamic access batch");
+            assert_eq!(
+                subset.get(&selected),
+                batched.get(&selected),
+                "{probe}: selected dynamic access batch diverged for event {selected}"
+            );
+        }
+        tested += 1;
+    }
+    if tested == 0 {
+        eprintln!("skipping Direct3D 12 dynamic access batch test: no capture supported");
+    }
+}
+
+#[test]
 fn direct3d11_sparse_and_reuse_probe_capture_replay_hardware() {
     let directory = support::TempDir::new("d3d11-content-hardware");
     let registry = directory.path().join("registry");

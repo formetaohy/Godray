@@ -464,6 +464,28 @@ fn replay_ignored_device_extension(name: &str) -> bool {
     )
 }
 
+fn replay_ignored_feature(structure: u32) -> Option<(&'static str, &'static str)> {
+    Some(match structure {
+        1_000_208_000 => ("present-timing", "VK_EXT_present_timing"),
+        1_000_248_000 => ("present-wait", "VK_KHR_present_wait"),
+        1_000_275_000 => ("swapchain-maintenance", "VK_KHR_swapchain_maintenance1"),
+        1_000_294_001 => ("present-id", "VK_KHR_present_id"),
+        1_000_361_000 => (
+            "present-mode-fifo-latest-ready",
+            "VK_KHR_present_mode_fifo_latest_ready",
+        ),
+        1_000_476_000 => ("anti-lag", "VK_AMD_anti_lag"),
+        1_000_479_002 => ("present-id2", "VK_KHR_present_id2"),
+        1_000_480_001 => ("present-wait2", "VK_KHR_present_wait2"),
+        1_000_613_001 => ("present-metering", "VK_NV_present_metering"),
+        1_000_616_000 => (
+            "multisampled-render-to-swapchain",
+            "VK_EXT_multisampled_render_to_swapchain",
+        ),
+        _ => return None,
+    })
+}
+
 const ASTC_HDR_FEATURES: u32 = 1_000_066_000;
 const ASTC_DECODE_FEATURES: u32 = 1_000_067_001;
 const ACCELERATION_STRUCTURE_FEATURES: u32 = 1_000_150_013;
@@ -1308,12 +1330,49 @@ impl Profile {
         }
     }
 
+    fn drop_ignored_presentation_features(
+        &mut self,
+        warnings: &mut Vec<String>,
+        diagnostics: &mut Vec<CapabilityDiagnostic>,
+    ) {
+        self.enabled_extensions
+            .retain(|name| !replay_ignored_device_extension(name));
+        let mut active = Vec::new();
+        for block in &self.blocks {
+            if let Some((capability, extension)) = replay_ignored_feature(block.structure_type)
+                && block.values.iter().any(|value| *value != 0)
+                && !active.contains(&(capability, extension))
+            {
+                active.push((capability, extension));
+            }
+        }
+        self.blocks
+            .retain(|block| replay_ignored_feature(block.structure_type).is_none());
+        for (capability, extension) in active {
+            let message = format!(
+                "the replay device does not enable {extension} during replay, so replay drops its captured presentation features"
+            );
+            Self::degrade(
+                warnings,
+                diagnostics,
+                CapabilityDiagnostic::degraded(
+                    godray_core::GraphicsApi::Vulkan,
+                    capability,
+                    extension,
+                    godray_model::capability::CapabilityAction::ClearFeature,
+                    message,
+                ),
+            );
+        }
+    }
+
     pub fn relax_extensions(
         &mut self,
         available: &[String],
         warnings: &mut Vec<String>,
         diagnostics: &mut Vec<CapabilityDiagnostic>,
     ) {
+        self.drop_ignored_presentation_features(warnings, diagnostics);
         let available_extension = |name: &str| available.iter().any(|candidate| candidate == name);
         if self
             .enabled_extensions
@@ -2224,5 +2283,145 @@ mod tests {
                 .iter()
                 .any(|name| name == "VK_EXT_image_tiling_control")
         );
+    }
+
+    #[test]
+    fn shader_and_presentation_capability_rules_negotiate_support() {
+        let mut tile = profile(
+            API_VERSION_1_4,
+            &["VK_EXT_shader_tile_image"],
+            vec![FeatureBlock::of(
+                1_000_395_000,
+                "shader tile image",
+                vec![1, 0, 0],
+            )],
+        );
+        tile.used_features
+            .push("TileImageColorReadAccessEXT".to_owned());
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        tile.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "shader-tile-image"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_REQUIRED
+        }));
+        assert!(
+            !tile
+                .enabled_extensions
+                .iter()
+                .any(|name| name == "VK_EXT_shader_tile_image")
+        );
+        assert!(
+            !tile
+                .blocks
+                .iter()
+                .any(|block| block.structure_type == 1_000_395_000)
+        );
+
+        let mut unused_tile = profile(
+            API_VERSION_1_4,
+            &["VK_EXT_shader_tile_image"],
+            vec![FeatureBlock::of(
+                1_000_395_000,
+                "shader tile image",
+                vec![1, 0, 0],
+            )],
+        );
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        unused_tile.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "shader-tile-image"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_DEGRADED
+        }));
+
+        let mut reorder = profile(
+            API_VERSION_1_4,
+            &[
+                "VK_KHR_ray_tracing_pipeline",
+                "VK_EXT_ray_tracing_invocation_reorder",
+            ],
+            vec![FeatureBlock::of(
+                1_000_581_000,
+                "invocation reorder",
+                vec![1],
+            )],
+        );
+        reorder
+            .used_features
+            .push("ShaderInvocationReorderEXT".to_owned());
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        reorder.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "ray-tracing-invocation-reorder-ext"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_REQUIRED
+        }));
+        assert!(
+            !reorder
+                .enabled_extensions
+                .iter()
+                .any(|name| name == "VK_EXT_ray_tracing_invocation_reorder")
+        );
+        assert!(
+            !reorder
+                .blocks
+                .iter()
+                .any(|block| block.structure_type == 1_000_581_000)
+        );
+
+        let mut vertex = profile(
+            API_VERSION_1_4,
+            &[
+                "VK_KHR_device_address_commands",
+                "VK_EXT_vertex_address_binding_unrestricted",
+            ],
+            vec![FeatureBlock::of(
+                1_000_679_000,
+                "vertex address binding unrestricted",
+                vec![1],
+            )],
+        );
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        vertex.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "vertex-address-binding-unrestricted"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_DEGRADED
+        }));
+        assert!(
+            !vertex
+                .enabled_extensions
+                .iter()
+                .any(|name| name == "VK_EXT_vertex_address_binding_unrestricted")
+        );
+        assert!(
+            !vertex
+                .blocks
+                .iter()
+                .any(|block| block.structure_type == 1_000_679_000)
+        );
+
+        let mut presentation = profile(
+            API_VERSION_1_4,
+            &["VK_EXT_present_timing", "VK_KHR_present_id"],
+            vec![
+                FeatureBlock::of(1_000_208_000, "present timing", vec![1, 0, 0]),
+                FeatureBlock::of(1_000_294_001, "present id", vec![1]),
+            ],
+        );
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        presentation.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "present-timing"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_DEGRADED
+        }));
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "present-id"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_DEGRADED
+        }));
+        assert!(presentation.enabled_extensions.is_empty());
+        assert!(presentation.blocks.is_empty());
     }
 }

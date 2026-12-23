@@ -291,6 +291,10 @@ const SHADER_SUBGROUP_PARTITIONED_FEATURES: i32 = 1_000_662_000;
 const MULTI_LEVEL_ACCELERATION_STRUCTURE_FEATURES: i32 = 1_000_648_000;
 const PIPELINE_LIBRARY_GROUP_HANDLES_FEATURES: i32 = 1_000_498_000;
 const IMAGE_TILING_CONTROL_FEATURES: i32 = 1_000_687_000;
+const SHADER_TILE_IMAGE_FEATURES: i32 = 1_000_395_000;
+const RAY_TRACING_INVOCATION_REORDER_NV_FEATURES: i32 = 1_000_490_000;
+const RAY_TRACING_INVOCATION_REORDER_EXT_FEATURES: i32 = 1_000_581_000;
+const VERTEX_ADDRESS_BINDING_UNRESTRICTED_FEATURES: i32 = 1_000_679_000;
 
 pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
     VulkanCapabilityRule {
@@ -617,6 +621,46 @@ pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
         action: CapabilityAction::ClearFeature,
         message: "the replay device does not support VK_EXT_image_tiling_control, so replay creates captured images with the default tiling arrangement",
         requires: &[],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-tile-image",
+        extension: "VK_EXT_shader_tile_image",
+        feature_structure: SHADER_TILE_IMAGE_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_EXT_shader_tile_image, so replay clears shader tile image features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[
+            requirement("TileImageColorReadAccessEXT", &[0]),
+            requirement("TileImageDepthReadAccessEXT", &[1]),
+            requirement("TileImageStencilReadAccessEXT", &[2]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "ray-tracing-invocation-reorder-ext",
+        extension: "VK_EXT_ray_tracing_invocation_reorder",
+        feature_structure: RAY_TRACING_INVOCATION_REORDER_EXT_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_EXT_ray_tracing_invocation_reorder, so replay clears invocation reorder features that the captured shaders do not use",
+        requires: &["VK_KHR_ray_tracing_pipeline"],
+        requirements: &[requirement("ShaderInvocationReorderEXT", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "ray-tracing-invocation-reorder-nv",
+        extension: "VK_NV_ray_tracing_invocation_reorder",
+        feature_structure: RAY_TRACING_INVOCATION_REORDER_NV_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_NV_ray_tracing_invocation_reorder, so replay clears invocation reorder features that the captured shaders do not use",
+        requires: &["VK_NV_ray_tracing"],
+        requirements: &[requirement("ShaderInvocationReorderNV", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "vertex-address-binding-unrestricted",
+        extension: "VK_EXT_vertex_address_binding_unrestricted",
+        feature_structure: VERTEX_ADDRESS_BINDING_UNRESTRICTED_FEATURES,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_EXT_vertex_address_binding_unrestricted, so replay drops unrestricted vertex buffer address binding",
+        requires: &["VK_KHR_device_address_commands"],
         requirements: &[],
     },
 ];

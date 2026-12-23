@@ -161,4 +161,41 @@ fn shader_feature_scan_recognizes_shader_clock_and_early_late_extensions() {
             .iter()
             .any(|feature| feature == "ShaderUniformBufferUnsizedArrayEXT")
     );
+    let mut tile_image = instruction(17, &[4166]);
+    tile_image.extend(instruction(17, &[4167]));
+    tile_image.extend(instruction(17, &[4168]));
+    tile_image.extend(instruction(10, &string_words("SPV_EXT_shader_tile_image")));
+    let features = scan_features(&module(&tile_image)).expect("tile image features");
+    for feature in [
+        "TileImageColorReadAccessEXT",
+        "TileImageDepthReadAccessEXT",
+        "TileImageStencilReadAccessEXT",
+    ] {
+        assert!(
+            features.iter().any(|candidate| candidate == feature),
+            "missing tile image feature {feature}: {features:?}"
+        );
+    }
+    let mut reorder_ext = instruction(17, &[5388]);
+    reorder_ext.extend(instruction(
+        10,
+        &string_words("SPV_EXT_shader_invocation_reorder"),
+    ));
+    let features = scan_features(&module(&reorder_ext)).expect("invocation reorder EXT features");
+    assert!(
+        features
+            .iter()
+            .any(|feature| feature == "ShaderInvocationReorderEXT")
+    );
+    let mut reorder_nv = instruction(17, &[5383]);
+    reorder_nv.extend(instruction(
+        10,
+        &string_words("SPV_NV_shader_invocation_reorder"),
+    ));
+    let features = scan_features(&module(&reorder_nv)).expect("invocation reorder NV features");
+    assert!(
+        features
+            .iter()
+            .any(|feature| feature == "ShaderInvocationReorderNV")
+    );
 }

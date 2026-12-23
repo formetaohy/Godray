@@ -1,5 +1,5 @@
 use crate::d3d12_support::{
-    create_buffer, create_command_queue, create_compute_pipeline, create_device, create_factory,
+    create_buffer, create_command_queue, create_compute_pipeline, create_factory,
     create_runtime_device, create_swapchain, serialize_root_signature, upload_buffer,
 };
 use crate::shader;
@@ -142,13 +142,7 @@ fn run() -> Result<(), String> {
     let bytecode = load_shader(&mode)?;
     let window = Window::create()?;
     let factory = create_factory()?;
-    let device = if std::env::var_os("GODRAY_PROBE_D3D12_RUNTIME").is_some()
-        || std::env::var_os("GODRAY_D3D12_RUNTIME").is_some()
-    {
-        create_runtime_device()?
-    } else {
-        create_device()?
-    };
+    let device = create_runtime_device()?;
     let required_model = if mode == "linalg" {
         D3D_SHADER_MODEL(0x6a)
     } else {
