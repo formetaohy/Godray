@@ -224,7 +224,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 None => None,
             };
             let data = entry.borrow();
-            report::resources(&data, index, kind.as_deref(), filter.as_ref())
+            report::resources(&data, index, &kind, filter.as_ref())?
         }
         Command::Content {
             capture,

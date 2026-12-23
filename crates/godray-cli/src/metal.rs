@@ -105,7 +105,7 @@ pub(crate) fn dispatch(
             }
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(resources_text(&data, index, kind.as_deref(), *event)))
+            Ok(Some(resources_text(&data, index, kind, *event)?))
         }
         Command::Stack {
             capture,
@@ -1829,41 +1829,12 @@ pub(crate) fn calls_view(capture: &Capture, frame: u32) -> godray_query::view::C
     view
 }
 
-fn kind_matches(kind: Option<&str>, resource: &md::ResourceDesc) -> bool {
-    match kind {
-        None => true,
-        Some(kind) => match &resource.kind {
-            md::ResourceKind::Buffer(_) => kind == "buffer",
-            md::ResourceKind::Texture(texture) => {
-                kind == "texture" || kind == layout::texture_type_name(texture.texture_type)
-            }
-            md::ResourceKind::IndirectCommandBuffer(_) => {
-                kind == "indirect-command-buffer" || kind == "icb"
-            }
-            md::ResourceKind::AccelerationStructure(_) => {
-                kind == "acceleration-structure" || kind == "acceleration"
-            }
-            md::ResourceKind::VisibleFunctionTable(_) => {
-                kind == "visible-function-table" || kind == "function-table"
-            }
-            md::ResourceKind::IntersectionFunctionTable(_) => {
-                kind == "intersection-function-table" || kind == "function-table"
-            }
-            md::ResourceKind::Tensor(_) => kind == "tensor",
-            md::ResourceKind::Heap(_) => kind == "heap",
-            md::ResourceKind::Fence => kind == "fence",
-            md::ResourceKind::Event(_) => kind == "event",
-        },
-    }
-}
-
 fn resources_text(
     capture: &Capture,
     frame: u32,
-    kind: Option<&str>,
+    kind: &[String],
     used_by: Option<u32>,
-) -> String {
-    use std::fmt::Write as _;
+) -> Result<String, Error> {
     let selected_resources: Option<std::collections::BTreeSet<ObjectId>> =
         used_by.and_then(|event| {
             if event == 0 {
@@ -1882,57 +1853,48 @@ fn resources_text(
                         .collect()
                 })
         });
-    let mut out = String::new();
+    let mut resources = godray_query::Resources::new();
     for resource in capture.resources.values() {
-        if !kind_matches(kind, &resource.resource) {
-            continue;
-        }
         if selected_resources
             .as_ref()
             .is_some_and(|selected| !selected.contains(&resource.id))
         {
             continue;
         }
-        let name = if resource.resource.name.is_empty() {
-            String::new()
-        } else {
-            format!(" name {}", crate::format::quote(&resource.resource.name))
-        };
-        match &resource.resource.kind {
-            md::ResourceKind::Buffer(buffer) => {
-                let _ = writeln!(
-                    out,
-                    "resource {} kind buffer size {} options {:#x}{name}",
-                    resource.id.raw(),
+        let name = resource.resource.name.as_str();
+        let (kind, detail) = match &resource.resource.kind {
+            md::ResourceKind::Buffer(buffer) => (
+                "buffer".to_owned(),
+                format!(
+                    "size={} options={:#x}",
                     crate::format::bytes(buffer.length),
                     buffer.options
-                );
-            }
+                ),
+            ),
             md::ResourceKind::Texture(texture) => {
                 let extent = if texture.texture_type == layout::TEXTURE_TYPE_3D {
                     format!("{}x{}x{}", texture.width, texture.height, texture.depth)
                 } else {
                     format!("{}x{}", texture.width, texture.height)
                 };
-                let _ = writeln!(
-                    out,
-                    "resource {} kind {} extent {extent} array {} mips {} samples {} format {} ({:#x}) usage {:#x} options {:#x}{name}",
-                    resource.id.raw(),
-                    layout::texture_type_name(texture.texture_type),
-                    texture.array_length,
-                    texture.mipmap_level_count,
-                    texture.sample_count,
-                    layout::pixel_format_name(texture.pixel_format),
-                    texture.pixel_format,
-                    texture.usage,
-                    texture.options
-                );
+                (
+                    layout::texture_type_name(texture.texture_type).to_owned(),
+                    format!(
+                        "extent={extent} array={} mips={} samples={} format={} ({:#x}) usage={:#x} options={:#x}",
+                        texture.array_length,
+                        texture.mipmap_level_count,
+                        texture.sample_count,
+                        layout::pixel_format_name(texture.pixel_format),
+                        texture.pixel_format,
+                        texture.usage,
+                        texture.options
+                    ),
+                )
             }
-            md::ResourceKind::IndirectCommandBuffer(buffer) => {
-                let _ = writeln!(
-                    out,
-                    "resource {} kind indirect-command-buffer commands {} types {:#x} vertexBinds {} fragmentBinds {} kernelBinds {} threadgroupBinds {} options {:#x}{name}",
-                    resource.id.raw(),
+            md::ResourceKind::IndirectCommandBuffer(buffer) => (
+                "indirect-command-buffer".to_owned(),
+                format!(
+                    "commands={} types={:#x} vertexBinds={} fragmentBinds={} kernelBinds={} threadgroupBinds={} options={:#x}",
                     buffer.max_command_count,
                     buffer.command_types,
                     buffer.max_vertex_buffer_bind_count,
@@ -1940,155 +1902,144 @@ fn resources_text(
                     buffer.max_kernel_buffer_bind_count,
                     buffer.max_kernel_threadgroup_memory_bind_count,
                     buffer.options
-                );
-            }
-            md::ResourceKind::AccelerationStructure(acceleration) => {
-                let (descriptor, detail) = match &acceleration.descriptor {
-                    Some(md::AccelerationStructureDescriptor::Primitive(primitive)) => (
-                        "primitive",
-                        format!(
-                            "geometries {} triangles {} boxes {}{}",
-                            primitive.geometries.len(),
-                            primitive
-                                .geometries
-                                .iter()
-                                .filter_map(|geometry| match &geometry.geometry {
-                                    md::GeometryKind::Triangles(triangles) =>
-                                        Some(triangles.triangle_count),
-                                    md::GeometryKind::BoundingBoxes(_) => None,
-                                })
-                                .sum::<u64>(),
-                            primitive
-                                .geometries
-                                .iter()
-                                .filter_map(|geometry| match &geometry.geometry {
-                                    md::GeometryKind::BoundingBoxes(boxes) => Some(boxes.count),
-                                    md::GeometryKind::Triangles(_) => None,
-                                })
-                                .sum::<u64>(),
-                            if primitive.motion_keyframe_count > 1 {
-                                format!(" keyframes {}", primitive.motion_keyframe_count)
-                            } else {
-                                String::new()
-                            },
-                        ),
-                    ),
-                    Some(md::AccelerationStructureDescriptor::Instance(instance)) => (
-                        "instance",
-                        format!(
-                            "instances {} structures {}{}",
-                            match instance.count {
-                                md::InstanceCount::Direct { count } => count.to_string(),
-                                md::InstanceCount::Indirect { max_count, .. } =>
-                                    format!("max {max_count}"),
-                            },
-                            instance
-                                .instanced_acceleration_structures
-                                .len()
-                                .max(instance.resource_structures.len()),
-                            if let Some(motion) = &instance.motion_transforms {
-                                format!(" motion {}", motion.count)
-                            } else {
-                                String::new()
-                            },
-                        ),
-                    ),
-                    None => ("size", String::new()),
-                };
-                let detail = if detail.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {detail}")
-                };
-                let _ = writeln!(
-                    out,
-                    "resource {} kind acceleration-structure size {} descriptor {descriptor}{detail}{name}",
-                    resource.id.raw(),
-                    crate::format::bytes(acceleration.size)
-                );
-            }
-            md::ResourceKind::VisibleFunctionTable(table) => {
-                let _ = writeln!(
-                    out,
-                    "resource {} kind visible-function-table functions {} pipeline {} stage {} {name}",
-                    resource.id.raw(),
+                ),
+            ),
+            md::ResourceKind::AccelerationStructure(acceleration) => (
+                "acceleration-structure".to_owned(),
+                format!(
+                    "size={}{}",
+                    crate::format::bytes(acceleration.size),
+                    acceleration_detail(acceleration)
+                ),
+            ),
+            md::ResourceKind::VisibleFunctionTable(table) => (
+                "visible-function-table".to_owned(),
+                format!(
+                    "functions={} pipeline={} stage={}",
                     table.function_count,
                     table.pipeline.raw(),
                     table.stage
-                );
-            }
-            md::ResourceKind::IntersectionFunctionTable(table) => {
-                let _ = writeln!(
-                    out,
-                    "resource {} kind intersection-function-table functions {} pipeline {} stage {} {name}",
-                    resource.id.raw(),
+                ),
+            ),
+            md::ResourceKind::IntersectionFunctionTable(table) => (
+                "intersection-function-table".to_owned(),
+                format!(
+                    "functions={} pipeline={} stage={}",
                     table.function_count,
                     table.pipeline.raw(),
                     table.stage
-                );
-            }
-            md::ResourceKind::Tensor(tensor) => {
-                let dimensions = if tensor.dimensions.is_empty() {
-                    "scalar".to_owned()
-                } else {
-                    tensor
-                        .dimensions
-                        .iter()
-                        .map(u64::to_string)
-                        .collect::<Vec<_>>()
-                        .join("x")
-                };
-                let effective_strides = tensor
-                    .strides
-                    .clone()
-                    .or_else(|| tensor.effective_strides());
-                let strides = match effective_strides.as_deref() {
-                    Some(strides) if !strides.is_empty() => strides
-                        .iter()
-                        .map(u64::to_string)
-                        .collect::<Vec<_>>()
-                        .join("x"),
-                    Some(_) => "scalar".to_owned(),
-                    None => "invalid".to_owned(),
-                };
-                let backing = match tensor.buffer {
-                    Some(buffer) => format!(" buffer {}@{}", buffer.buffer.raw(), buffer.offset),
-                    None => String::new(),
-                };
-                let _ = writeln!(
-                    out,
-                    "resource {} kind tensor dimensions {dimensions} strides {strides} dataType {} ({}) usage {:#x} options {:#x}{backing}{name}",
-                    resource.id.raw(),
+                ),
+            ),
+            md::ResourceKind::Tensor(tensor) => (
+                "tensor".to_owned(),
+                format!(
+                    "dimensions={} strides={} dataType={} ({}) usage={:#x} options={:#x}{}",
+                    tensor_dimensions(tensor),
+                    tensor_strides(tensor),
                     md::tensor_data_type_name(tensor.data_type),
                     tensor.data_type,
                     tensor.usage,
-                    tensor.resource_options
-                );
-            }
-            md::ResourceKind::Heap(heap) => {
-                let _ = writeln!(
-                    out,
-                    "resource {} kind heap size {} type {} options {:#x} sparsePageSize {} maxCompatiblePlacementSparsePageSize {}{name}",
-                    resource.id.raw(),
+                    tensor.resource_options,
+                    tensor
+                        .buffer
+                        .as_ref()
+                        .map(|buffer| format!(" buffer={}@{}", buffer.buffer.raw(), buffer.offset))
+                        .unwrap_or_default()
+                ),
+            ),
+            md::ResourceKind::Heap(heap) => (
+                "heap".to_owned(),
+                format!(
+                    "size={} type={} options={:#x} sparsePageSize={} maxCompatiblePlacementSparsePageSize={}",
                     crate::format::bytes(heap.size),
                     heap.heap_type,
                     heap.resource_options,
                     heap.sparse_page_size,
                     heap.max_compatible_placement_sparse_page_size
-                );
-            }
-            md::ResourceKind::Fence => {
-                let _ = writeln!(out, "resource {} kind fence{name}", resource.id.raw());
-            }
+                ),
+            ),
+            md::ResourceKind::Fence => ("fence".to_owned(), String::new()),
             md::ResourceKind::Event(event) => {
-                let _ = writeln!(
-                    out,
-                    "resource {} kind event shared {}{name}",
-                    resource.id.raw(),
-                    event.shared
-                );
+                ("event".to_owned(), format!("shared={}", event.shared))
             }
-        }
+        };
+        resources.push(resource.id, kind, name, detail);
     }
-    out
+    resources.text(kind).map_err(Error::ResourceKind)
+}
+
+fn acceleration_detail(acceleration: &md::AccelerationStructureDesc) -> String {
+    match &acceleration.descriptor {
+        Some(md::AccelerationStructureDescriptor::Primitive(primitive)) => format!(
+            " descriptor=primitive geometries={} triangles={} boxes={}{}",
+            primitive.geometries.len(),
+            primitive
+                .geometries
+                .iter()
+                .filter_map(|geometry| match &geometry.geometry {
+                    md::GeometryKind::Triangles(triangles) => Some(triangles.triangle_count),
+                    md::GeometryKind::BoundingBoxes(_) => None,
+                })
+                .sum::<u64>(),
+            primitive
+                .geometries
+                .iter()
+                .filter_map(|geometry| match &geometry.geometry {
+                    md::GeometryKind::BoundingBoxes(boxes) => Some(boxes.count),
+                    md::GeometryKind::Triangles(_) => None,
+                })
+                .sum::<u64>(),
+            if primitive.motion_keyframe_count > 1 {
+                format!(" keyframes={}", primitive.motion_keyframe_count)
+            } else {
+                String::new()
+            }
+        ),
+        Some(md::AccelerationStructureDescriptor::Instance(instance)) => format!(
+            " descriptor=instance instances={} structures={}{}",
+            match instance.count {
+                md::InstanceCount::Direct { count } => count.to_string(),
+                md::InstanceCount::Indirect { max_count, .. } => format!("max {max_count}"),
+            },
+            instance
+                .instanced_acceleration_structures
+                .len()
+                .max(instance.resource_structures.len()),
+            instance
+                .motion_transforms
+                .as_ref()
+                .map(|motion| format!(" motion={}", motion.count))
+                .unwrap_or_default()
+        ),
+        None => String::new(),
+    }
+}
+
+fn tensor_dimensions(tensor: &md::TensorDesc) -> String {
+    if tensor.dimensions.is_empty() {
+        return "scalar".to_owned();
+    }
+    tensor
+        .dimensions
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join("x")
+}
+
+fn tensor_strides(tensor: &md::TensorDesc) -> String {
+    match tensor
+        .strides
+        .clone()
+        .or_else(|| tensor.effective_strides())
+        .as_deref()
+    {
+        Some(strides) if !strides.is_empty() => strides
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join("x"),
+        Some(_) => "scalar".to_owned(),
+        None => "invalid".to_owned(),
+    }
 }

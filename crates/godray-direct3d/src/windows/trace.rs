@@ -1188,7 +1188,7 @@ fn select_named_export(
     eligible: impl Fn(&ExportCandidate) -> bool,
     stage: TraceStage,
     export: Option<&str>,
-) -> Result<ExportCandidate, Error> {
+) -> Result<Option<ExportCandidate>, Error> {
     if let Some(name) = export {
         let matching: Vec<&ExportCandidate> = candidates
             .iter()
@@ -1204,7 +1204,7 @@ fn select_named_export(
                         stage.name()
                     )))
                 } else {
-                    Ok((*candidate).clone())
+                    Ok(Some((*candidate).clone()))
                 }
             }
             [] => Err(windows_error(format!(
@@ -1222,12 +1222,8 @@ fn select_named_export(
         .filter(|candidate| eligible(candidate) && candidate.stage == stage)
         .collect();
     match matching.as_slice() {
-        [candidate] => Ok((*candidate).clone()),
-        [] => Err(windows_error(format!(
-            "Direct3D 12 {context} state object {} has no {} shader export",
-            state_object.raw(),
-            stage.name()
-        ))),
+        [candidate] => Ok(Some((*candidate).clone())),
+        [] => Ok(None),
         _ => {
             let names = matching
                 .iter()
@@ -1252,7 +1248,7 @@ fn plan_work_graph_trace(
     export: Option<&str>,
     input: &md::DispatchGraphInput,
     mode: PlanMode,
-) -> Result<TracePlan, Error> {
+) -> Result<Option<TracePlan>, Error> {
     if matches!(input, md::DispatchGraphInput::MlirProgram(_)) {
         return Err(windows_error(format!(
             "Direct3D 12 MLIR programs are compiled by the driver and cannot be instrumented for {}",
@@ -1309,7 +1305,7 @@ fn plan_work_graph_trace(
     })?;
     let mut cache = BTreeMap::new();
     let candidates = collect_exports(capture, state_object, 0, &mut cache)?;
-    let candidate = select_named_export(
+    let Some(candidate) = select_named_export(
         &format!("work graph {program_name:?}"),
         state_object,
         &candidates,
@@ -1321,7 +1317,10 @@ fn plan_work_graph_trace(
         },
         stage,
         export,
-    )?;
+    )?
+    else {
+        return Ok(None);
+    };
     let data = prepare_state_object_data(capture, state_object, &candidate, stage, mode)?;
     if captured_program_identifier.len() != 32 {
         return Err(windows_error(format!(
@@ -1330,7 +1329,7 @@ fn plan_work_graph_trace(
         )));
     }
     let (scope, capacity) = mode.parameters();
-    Ok(TracePlan {
+    Ok(Some(TracePlan {
         event,
         stage,
         pipeline: state_object,
@@ -1348,7 +1347,7 @@ fn plan_work_graph_trace(
             root_node_mask: data.root_node_mask,
             root_parameter: data.root_parameter,
         },
-    })
+    }))
 }
 
 fn prepare_state_object_data(
@@ -1569,7 +1568,7 @@ fn plan_generic_program_trace(
     stage: TraceStage,
     export: Option<&str>,
     mode: PlanMode,
-) -> Result<TracePlan, Error> {
+) -> Result<Option<TracePlan>, Error> {
     let object = capture
         .state_objects
         .get(&state_object)
@@ -1584,14 +1583,17 @@ fn plan_generic_program_trace(
     }
     let (_, _, captured_program_identifier) = find_captured_program(capture, program_identifier)?;
     let candidates = generic_program_candidates(capture, state_object, program_name)?;
-    let candidate = select_named_export(
+    let Some(candidate) = select_named_export(
         &format!("generic program {program_name:?}"),
         state_object,
         &candidates,
         |_| true,
         stage,
         export,
-    )?;
+    )?
+    else {
+        return Ok(None);
+    };
     let data = prepare_state_object_data(capture, state_object, &candidate, stage, mode)?;
     if captured_program_identifier.len() != 32 {
         return Err(windows_error(format!(
@@ -1600,7 +1602,7 @@ fn plan_generic_program_trace(
         )));
     }
     let (scope, capacity) = mode.parameters();
-    Ok(TracePlan {
+    Ok(Some(TracePlan {
         event,
         stage,
         pipeline: state_object,
@@ -1617,7 +1619,7 @@ fn plan_generic_program_trace(
             root_node_mask: data.root_node_mask,
             root_parameter: data.root_parameter,
         },
-    })
+    }))
 }
 
 fn plan_instrumented(
@@ -1664,7 +1666,15 @@ fn plan_instrumented(
             export,
             input,
             mode,
-        );
+        )
+        .and_then(|plan| {
+            plan.ok_or_else(|| {
+                windows_error(format!(
+                    "Direct3D 12 work graph has no {} shader export to run {word}",
+                    stage.name()
+                ))
+            })
+        });
     }
     if supports_ray_stage(stage) {
         let md::Command::DispatchRays { desc } = command else {
@@ -1716,14 +1726,15 @@ fn plan_instrumented(
             stage.name()
         )));
     }
-    let (pipeline, root_signature) =
-        match scan_binding_mode(capture, &commands, index, stage, word)? {
-            ShaderBinding::GenericProgram {
-                state_object,
-                program_name,
-                program_identifier,
-            } => {
-                return plan_generic_program_trace(
+    let (pipeline, root_signature) = match scan_binding_mode(
+        capture, &commands, index, stage, word,
+    )? {
+        ShaderBinding::GenericProgram {
+            state_object,
+            program_name,
+            program_identifier,
+        } => {
+            return plan_generic_program_trace(
                     capture,
                     event,
                     state_object,
@@ -1732,13 +1743,22 @@ fn plan_instrumented(
                     stage,
                     export,
                     mode,
-                );
-            }
-            ShaderBinding::Pipeline {
-                pipeline,
-                root_signature,
-            } => (pipeline, root_signature),
-        };
+                )
+                .and_then(|plan| {
+                    plan.ok_or_else(|| {
+                        windows_error(format!(
+                            "Direct3D 12 generic program {program_name:?} has no {} shader export to run {} {word}",
+                            stage.name(),
+                            stage.name()
+                        ))
+                    })
+                });
+        }
+        ShaderBinding::Pipeline {
+            pipeline,
+            root_signature,
+        } => (pipeline, root_signature),
+    };
     if export.is_some() {
         return Err(windows_error(
             "--export requires a Direct3D 12 state object or work graph event",
@@ -3112,7 +3132,7 @@ pub(super) fn plan_messages(
                 program_name,
                 program_identifier,
             } => {
-                let plan = plan_generic_program_trace(
+                let Some(plan) = plan_generic_program_trace(
                     capture,
                     event,
                     state_object,
@@ -3125,7 +3145,13 @@ pub(super) fn plan_messages(
                         site_base,
                         capacity,
                     },
-                )?;
+                )?
+                else {
+                    return Ok(MessagePlan {
+                        pipeline: state_object,
+                        trace: None,
+                    });
+                };
                 let pipeline = plan.pipeline;
                 if plan.instrumented.message_sites.is_empty() {
                     return Ok(MessagePlan {

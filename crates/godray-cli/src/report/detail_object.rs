@@ -1,4 +1,5 @@
 use super::*;
+use crate::Error;
 
 pub fn events(
     capture: &Capture,
@@ -33,7 +34,6 @@ pub fn events(
         if let Some(limit) = limit
             && shown >= limit
         {
-            out.push_str(&format!("more {}\n", total.saturating_sub(shown)));
             break;
         }
         let mut line = format!(
@@ -75,8 +75,12 @@ pub fn events(
         out.push('\n');
         shown += 1;
     }
-    if frame.events.is_empty() {
+    if total == 0 {
         out.push_str("events 0\n");
+    } else if shown < total {
+        out.push_str(&format!("more {}\nevents {total}\n", total - shown));
+    } else {
+        out.push_str(&format!("events {total}\n"));
     }
     out
 }
@@ -84,29 +88,20 @@ pub fn events(
 pub fn resources(
     capture: &Capture,
     frame: u32,
-    kind: Option<&str>,
+    kind: &[String],
     filter: Option<&BTreeSet<godray_core::ObjectId>>,
-) -> String {
-    let mut out = String::from("id kind label detail\n");
-    let mut rows = 0usize;
+) -> Result<String, Error> {
+    let mut resources = godray_query::Resources::new();
     for entry in capture.objects.iter() {
-        if let Some(kind) = kind
-            && !kind_matches(entry, kind)
-        {
-            continue;
-        }
         if let Some(allowed) = filter
             && !allowed.contains(&entry.id)
         {
             continue;
         }
-        let name = if entry.name.is_empty() {
-            "-".to_owned()
-        } else {
-            quote(&entry.name)
-        };
-        let state = if entry.destroyed { " destroyed" } else { "" };
         let mut text = detail(capture, frame, entry);
+        if entry.destroyed {
+            text.push_str(" destroyed");
+        }
         if capture.devices.len() > 1 {
             text.push_str(&format!(
                 " device={}",
@@ -116,20 +111,14 @@ pub fn resources(
                     .unwrap_or_else(|| "-".to_owned())
             ));
         }
-        out.push_str(&format!(
-            "{} {} {}{} {}\n",
-            entry.id.raw(),
-            entry.object.kind().name().replace(' ', "_"),
-            name,
-            state,
-            text
-        ));
-        rows += 1;
+        resources.push(
+            entry.id,
+            entry.object.kind().name(),
+            entry.name.clone(),
+            text,
+        );
     }
-    if rows == 0 {
-        out.push_str("resources 0\n");
-    }
-    out
+    resources.text(kind).map_err(Error::ResourceKind)
 }
 
 pub fn layout_summary(capture: &Capture, id: godray_core::ObjectId) -> String {
@@ -191,46 +180,6 @@ fn sparse_image_detail(memory: &godray_model::vulkan::SparseImageMemory) -> Stri
         ));
     }
     text
-}
-
-pub fn kind_matches(entry: &ObjectEntry, filter: &str) -> bool {
-    let filter = filter.to_lowercase();
-    let kind = entry.object.kind().name().to_lowercase();
-    if kind.contains(&filter) {
-        return true;
-    }
-    match filter.as_str() {
-        "image" => matches!(entry.object, Object::Image(_) | Object::ImageView(_)),
-        "buffer" => matches!(entry.object, Object::Buffer(_)),
-        "shader" => matches!(entry.object, Object::Shader(_)),
-        "pipeline" => matches!(
-            entry.object,
-            Object::GraphicsPipeline(_)
-                | Object::ComputePipeline(_)
-                | Object::RayTracingPipeline(_)
-                | Object::DataGraphPipeline(_)
-                | Object::ExecutionGraphPipeline(_)
-        ),
-        "acceleration" => matches!(entry.object, Object::AccelerationStructure(_)),
-        "micromap" => matches!(entry.object, Object::Micromap(_)),
-        "indirect" | "generated" => matches!(
-            entry.object,
-            Object::IndirectCommandsLayoutExt(_)
-                | Object::IndirectCommandsLayoutNv(_)
-                | Object::IndirectExecutionSet(_)
-        ),
-        "descriptor" => matches!(
-            entry.object,
-            Object::DescriptorSet(_) | Object::DescriptorSetLayout(_)
-        ),
-        "pass" => matches!(entry.object, Object::RenderPass(_)),
-        "framebuffer" => matches!(entry.object, Object::Framebuffer(_)),
-        "sampler" => matches!(entry.object, Object::Sampler(_)),
-        "swapchain" => matches!(entry.object, Object::Swapchain(_)),
-        "memory" => matches!(entry.object, Object::Memory(_)),
-        "semaphore" => matches!(entry.object, Object::Semaphore(_)),
-        _ => false,
-    }
 }
 
 fn memory_label(capture: &Capture, binding: &MemoryBinding) -> String {

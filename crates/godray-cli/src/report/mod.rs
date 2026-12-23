@@ -21,7 +21,7 @@ mod shader;
 mod summary;
 mod validate;
 
-pub use detail_object::{detail, events, kind_matches, layout_summary, resources, shader_usage};
+pub use detail_object::{detail, events, layout_summary, resources, shader_usage};
 pub use diff::diff;
 pub(crate) use diff::image_lines;
 pub use minimize::minimize;

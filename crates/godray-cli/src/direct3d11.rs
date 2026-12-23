@@ -83,7 +83,7 @@ pub(crate) fn dispatch(
             }
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(resources_text(&data, index, kind.as_deref(), *event)))
+            Ok(Some(resources_text(&data, index, kind, *event)?))
         }
         Command::Stack {
             capture,
@@ -1228,25 +1228,12 @@ fn calls_view(capture: &d3d11::Capture, frame: u32) -> godray_query::view::Calls
     view
 }
 
-fn kind_matches(kind: Option<&str>, resource: &md::ResourceDesc) -> bool {
-    match kind {
-        None => true,
-        Some(kind) => match &resource.kind {
-            md::ResourceKind::Buffer(_) => kind == "buffer",
-            md::ResourceKind::Texture1D(_) => kind == "texture" || kind == "texture1d",
-            md::ResourceKind::Texture2D(_) => kind == "texture" || kind == "texture2d",
-            md::ResourceKind::Texture3D(_) => kind == "texture" || kind == "texture3d",
-        },
-    }
-}
-
 fn resources_text(
     capture: &d3d11::Capture,
     frame: u32,
-    kind: Option<&str>,
+    kind: &[String],
     used_by: Option<u32>,
-) -> String {
-    use std::fmt::Write as _;
+) -> Result<String, Error> {
     let selected_resources: Option<std::collections::BTreeSet<ObjectId>> =
         used_by.and_then(|event| {
             if event == 0 {
@@ -1265,86 +1252,70 @@ fn resources_text(
                         .collect()
                 })
         });
-    let mut out = String::new();
-    let mut count = 0usize;
+    let mut resources = godray_query::Resources::new();
     for resource in capture.resources.values() {
-        if !kind_matches(kind, &resource.resource) {
-            continue;
-        }
         if selected_resources
             .as_ref()
             .is_some_and(|selected| !selected.contains(&resource.id))
         {
             continue;
         }
-        let name = capture
+        let mut detail = match &resource.resource.kind {
+            md::ResourceKind::Buffer(buffer) => format!(
+                "size={} usage={} bind={:#x} misc={:#x}",
+                crate::format::bytes(u64::from(buffer.byte_width)),
+                buffer.usage,
+                buffer.bind_flags,
+                buffer.misc_flags
+            ),
+            md::ResourceKind::Texture1D(texture) => format!(
+                "extent={} array={} mips={} format=0x{:x} usage={} bind={:#x} misc={:#x}",
+                texture.width,
+                texture.array_size,
+                texture.mip_levels,
+                texture.format,
+                texture.usage,
+                texture.bind_flags,
+                texture.misc_flags
+            ),
+            md::ResourceKind::Texture2D(texture) => format!(
+                "extent={}x{} array={} mips={} format=0x{:x} usage={} bind={:#x} misc={:#x}",
+                texture.width,
+                texture.height,
+                texture.array_size,
+                texture.mip_levels,
+                texture.format,
+                texture.usage,
+                texture.bind_flags,
+                texture.misc_flags
+            ),
+            md::ResourceKind::Texture3D(texture) => format!(
+                "extent={}x{}x{} mips={} format=0x{:x} usage={} bind={:#x} misc={:#x}",
+                texture.width,
+                texture.height,
+                texture.depth,
+                texture.mip_levels,
+                texture.format,
+                texture.usage,
+                texture.bind_flags,
+                texture.misc_flags
+            ),
+        };
+        if let Some(name) = capture
             .names
             .get(&resource.id)
             .filter(|name| !name.is_empty())
-            .map_or_else(String::new, |name| {
-                format!(" name {}", crate::format::quote(name))
-            });
-        match &resource.resource.kind {
-            md::ResourceKind::Buffer(buffer) => {
-                let _ = writeln!(
-                    out,
-                    "resource {} kind buffer size {} usage {} bind {:#x} misc {:#x}{name}",
-                    resource.id.raw(),
-                    crate::format::bytes(u64::from(buffer.byte_width)),
-                    buffer.usage,
-                    buffer.bind_flags,
-                    buffer.misc_flags
-                );
-            }
-            md::ResourceKind::Texture1D(texture) => {
-                let _ = writeln!(
-                    out,
-                    "resource {} kind texture1d extent {} array {} mips {} format 0x{:x} usage {} bind {:#x} misc {:#x}{name}",
-                    resource.id.raw(),
-                    texture.width,
-                    texture.array_size,
-                    texture.mip_levels,
-                    texture.format,
-                    texture.usage,
-                    texture.bind_flags,
-                    texture.misc_flags
-                );
-            }
-            md::ResourceKind::Texture2D(texture) => {
-                let _ = writeln!(
-                    out,
-                    "resource {} kind texture2d extent {}x{} array {} mips {} format 0x{:x} usage {} bind {:#x} misc {:#x}{name}",
-                    resource.id.raw(),
-                    texture.width,
-                    texture.height,
-                    texture.array_size,
-                    texture.mip_levels,
-                    texture.format,
-                    texture.usage,
-                    texture.bind_flags,
-                    texture.misc_flags
-                );
-            }
-            md::ResourceKind::Texture3D(texture) => {
-                let _ = writeln!(
-                    out,
-                    "resource {} kind texture3d extent {}x{}x{} mips {} format 0x{:x} usage {} bind {:#x} misc {:#x}{name}",
-                    resource.id.raw(),
-                    texture.width,
-                    texture.height,
-                    texture.depth,
-                    texture.mip_levels,
-                    texture.format,
-                    texture.usage,
-                    texture.bind_flags,
-                    texture.misc_flags
-                );
-            }
+        {
+            detail.push_str(&format!(" name={}", crate::format::quote(name)));
         }
-        count += 1;
+        resources.push(
+            resource.id,
+            resource.resource.kind.kind_name(),
+            String::new(),
+            detail,
+        );
     }
-    out.push_str(&format!("resources {count}\n"));
-    out
+    resources.text(kind).map_err(Error::ResourceKind)
 }
 
 type SelectedTexture<'a> = (&'a [u8], PixelFormat, ImageAspect, [u32; 3], u32);

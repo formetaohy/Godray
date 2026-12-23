@@ -826,8 +826,13 @@ pub(crate) enum Command {
         #[command(flatten)]
         frame: FrameArg,
         capture: PathBuf,
-        #[arg(long, help = "Filter by resource kind")]
-        kind: Option<String>,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            value_name = "KIND",
+            help = "Only list resources of this kind or family (buffer, texture, shader, pipeline, acceleration, ...); repeatable or comma separated"
+        )]
+        kind: Vec<String>,
         #[arg(long, help = "Only list resources read or written by this event")]
         event: Option<u32>,
     },

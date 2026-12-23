@@ -90,7 +90,7 @@ pub(crate) fn dispatch(
             }
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(resources_text(&data, index, kind.as_deref(), *event)))
+            Ok(Some(resources_text(&data, index, kind, *event)?))
         }
         Command::Content {
             capture,
@@ -1375,17 +1375,6 @@ pub(crate) fn calls_view(capture: &Capture, frame: u32) -> godray_query::view::C
     view
 }
 
-fn kind_matches(kind: Option<&str>, resource: &md::ResourceDesc) -> bool {
-    let Some(kind) = kind else {
-        return true;
-    };
-    match kind {
-        "buffer" => resource.is_buffer(),
-        "image" | "texture" => resource.is_texture(),
-        other => resource.kind.kind_name() == other,
-    }
-}
-
 fn guid_text(bytes: [u8; 16]) -> String {
     format!(
         "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
@@ -1406,10 +1395,9 @@ fn guid_text(bytes: [u8; 16]) -> String {
 fn resources_text(
     capture: &Capture,
     frame: u32,
-    kind: Option<&str>,
+    kind: &[String],
     used_by: Option<u32>,
-) -> String {
-    use std::fmt::Write as _;
+) -> Result<String, Error> {
     let selected_resources: Option<std::collections::BTreeSet<ObjectId>> =
         used_by.and_then(|event| {
             if event == 0 {
@@ -1428,40 +1416,24 @@ fn resources_text(
                         .collect()
                 })
         });
-    let mut out = String::new();
-    let mut count = 0usize;
+    let mut resources = godray_query::Resources::new();
     for resource in capture.resources.values() {
-        if !kind_matches(kind, &resource.resource) {
-            continue;
-        }
         if selected_resources
             .as_ref()
             .is_some_and(|selected| !selected.contains(&resource.id))
         {
             continue;
         }
-        let name = if resource.name.is_empty() {
-            String::new()
-        } else {
-            format!(" name {}", crate::format::quote(&resource.name))
-        };
-        match &resource.resource.kind {
-            md::ResourceKind::Buffer { size } => {
-                let _ = writeln!(
-                    out,
-                    "resource {} kind buffer size {} heap {} state {:#x}{name}",
-                    resource.id.raw(),
-                    crate::format::bytes(*size),
-                    resource.resource.heap.name(),
-                    resource.resource.initial_state
-                );
-            }
+        let mut detail = match &resource.resource.kind {
+            md::ResourceKind::Buffer { size } => format!(
+                "size={} heap={} state={:#x}",
+                crate::format::bytes(*size),
+                resource.resource.heap.name(),
+                resource.resource.initial_state
+            ),
             md::ResourceKind::Texture(texture) => {
-                let _ = writeln!(
-                    out,
-                    "resource {} kind {} extent {}x{}x{} mips {} format 0x{:x} heap {} state {:#x}{name}",
-                    resource.id.raw(),
-                    texture.dimension.name(),
+                let mut detail = format!(
+                    "extent={}x{}x{} mips={} format=0x{:x} heap={} state={:#x}",
                     texture.width,
                     texture.height,
                     texture.depth_or_array_size,
@@ -1471,27 +1443,26 @@ fn resources_text(
                     resource.resource.initial_state
                 );
                 if let Some(guid) = texture.guid_layout() {
-                    let _ = writeln!(
-                        out,
-                        "resource {} layout guid {}",
-                        resource.id.raw(),
-                        guid_text(guid)
-                    );
+                    detail.push_str(&format!(" guid={}", guid_text(guid)));
                 }
                 if let Some(region) = texture.mip_region() {
-                    let _ = writeln!(
-                        out,
-                        "resource {} sampler-feedback-mip-region {}x{}x{}",
-                        resource.id.raw(),
-                        region[0],
-                        region[1],
-                        region[2]
-                    );
+                    detail.push_str(&format!(
+                        " samplerFeedbackMipRegion={}x{}x{}",
+                        region[0], region[1], region[2]
+                    ));
                 }
+                detail
             }
+        };
+        if !resource.name.is_empty() {
+            detail.push_str(&format!(" name={}", crate::format::quote(&resource.name)));
         }
-        count += 1;
+        resources.push(
+            resource.id,
+            resource.resource.kind.kind_name(),
+            String::new(),
+            detail,
+        );
     }
-    out.push_str(&format!("resources {count}\n"));
-    out
+    resources.text(kind).map_err(Error::ResourceKind)
 }

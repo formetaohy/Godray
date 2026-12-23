@@ -161,24 +161,26 @@ pub fn events_text(
     limit: Option<usize>,
 ) -> String {
     use std::fmt::Write as _;
+    let matching: Vec<&Event> = frame
+        .events
+        .iter()
+        .filter(|event| !only_draws || event.is_draw_like())
+        .filter(|event| filter.matches(event))
+        .collect();
+    let total = matching.len();
     let mut out = String::new();
     let mut written = 0usize;
-    for event in &frame.events {
-        if only_draws && !event.is_draw_like() {
-            continue;
-        }
-        if !filter.matches(event) {
-            continue;
-        }
+    for event in &matching {
         if limit.is_some_and(|limit| written >= limit) {
             break;
         }
         written += 1;
         let _ = writeln!(out, "event {} {}", event.id, event.label);
     }
-    if limit.is_none_or(|limit| written < limit) {
-        out.push_str(&format!("events {written}\n"));
+    if written < total {
+        let _ = writeln!(out, "more {}", total - written);
     }
+    out.push_str(&format!("events {total}\n"));
     out
 }
 

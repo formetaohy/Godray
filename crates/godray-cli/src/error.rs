@@ -200,6 +200,8 @@ pub enum Error {
     DiagnosticFilter(String),
     #[error("sync filter: {0}")]
     SyncFilter(String),
+    #[error("{0}")]
+    ResourceKind(String),
     #[error("shader instrumentation selection: {0}")]
     ShaderInstrumentationSelection(&'static str),
     #[error("shader message limit must be between 1 and {max}")]

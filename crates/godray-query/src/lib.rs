@@ -16,6 +16,7 @@ pub mod overlap;
 pub mod pass_graph;
 pub mod pipeline;
 pub mod reflection;
+pub mod resource;
 pub mod sbt;
 mod serde_support;
 pub mod shader_interface;
@@ -60,6 +61,7 @@ pub use pass_graph::{
     pass_graph_dot, pass_graph_text, unused_targets, unused_text,
 };
 pub use pipeline::{PipelineIssue, dedupe_pipeline_issues};
+pub use resource::{ResourceRow, Resources};
 pub use shader_interface::{
     InterfaceFinding, dedupe_interface_findings, interface_findings, query_interfaces,
 };
