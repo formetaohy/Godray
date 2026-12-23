@@ -181,8 +181,8 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
                     "format={format} type={} tiling={} usage={} flags={} pnext={} multiLevelViews={} multiLevelYcbcrConversion={} preciseLevelDimensions={}",
                     names::image_type(entry.image_type).unwrap_or("?"),
                     names::image_tiling(entry.tiling).unwrap_or("?"),
-                    names::image_usage(entry.usage),
-                    names::image_create(entry.flags),
+                    names::image_usage(u64::from(entry.usage)),
+                    names::image_create(u64::from(entry.flags)),
                     if pnext.is_empty() {
                         "-".to_owned()
                     } else {

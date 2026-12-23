@@ -80,29 +80,193 @@ fn attachment_image_info<'a>(
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
 }
 
-fn safe_image_usage<'a>(
+struct ImageCreateChain {
+    nodes: Vec<Box<[u64]>>,
+}
+
+impl ImageCreateChain {
+    fn clone_and_patch(
+        mut next: *const std::ffi::c_void,
+        usage: Option<u64>,
+        flags: Option<u64>,
+    ) -> Option<Self> {
+        let mut sources = Vec::new();
+        while !next.is_null() {
+            let header = unsafe { &*next.cast::<StructureHeader>() };
+            let size = image_create_chain_node_size(header.s_type)?;
+            sources.push((next.cast::<u8>(), header.s_type, size));
+            next = header.p_next;
+        }
+        let mut nodes = Vec::with_capacity(sources.len());
+        for (source, structure_type, size) in sources {
+            let words = size.div_ceil(size_of::<u64>());
+            let mut storage = vec![0u64; words].into_boxed_slice();
+            unsafe {
+                std::ptr::copy_nonoverlapping(source, storage.as_mut_ptr().cast::<u8>(), size);
+            }
+            let base = storage.as_mut_ptr().cast::<u8>();
+            if structure_type
+                == godray_model::vulkan::extended_flags::IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR
+                && let Some(usage) = usage
+            {
+                unsafe {
+                    (*base
+                        .cast::<godray_model::vulkan::extended_flags::ImageUsageFlags2CreateInfoKhr>(
+                    ))
+                    .usage = usage;
+                }
+            }
+            if structure_type
+                == godray_model::vulkan::extended_flags::IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR
+                && let Some(flags) = flags
+            {
+                unsafe {
+                    (*base
+                        .cast::<godray_model::vulkan::extended_flags::ImageCreateFlags2CreateInfoKhr>(
+                    ))
+                    .flags = flags;
+                }
+            }
+            nodes.push(storage);
+        }
+        for index in 0..nodes.len() {
+            let next = nodes.get(index + 1).map_or(std::ptr::null(), |node| {
+                node.as_ptr().cast::<std::ffi::c_void>()
+            });
+            let base = nodes[index].as_mut_ptr().cast::<u8>();
+            unsafe {
+                *base
+                    .add(std::mem::offset_of!(StructureHeader, p_next))
+                    .cast::<*const std::ffi::c_void>() = next;
+            }
+        }
+        Some(Self { nodes })
+    }
+
+    fn head(&self) -> *const std::ffi::c_void {
+        self.nodes
+            .first()
+            .map_or(std::ptr::null(), |node| node.as_ptr().cast())
+    }
+}
+
+fn image_create_chain_node_size(structure_type: i32) -> Option<usize> {
+    Some(match structure_type {
+        value if value == vk::StructureType::EXTERNAL_MEMORY_IMAGE_CREATE_INFO.as_raw() => {
+            size_of::<vk::ExternalMemoryImageCreateInfo<'static>>()
+        }
+        value if value == vk::StructureType::EXTERNAL_FORMAT_ANDROID.as_raw() => {
+            size_of::<vk::ExternalFormatANDROID>()
+        }
+        value if value == vk::StructureType::IMAGE_FORMAT_LIST_CREATE_INFO.as_raw() => {
+            size_of::<vk::ImageFormatListCreateInfo<'static>>()
+        }
+        value if value == vk::StructureType::IMAGE_STENCIL_USAGE_CREATE_INFO.as_raw() => {
+            size_of::<vk::ImageStencilUsageCreateInfo<'static>>()
+        }
+        value if value == crate::video::ST_VIDEO_PROFILE_LIST_INFO => {
+            size_of::<vk::VideoProfileListInfoKHR<'static>>()
+        }
+        value if value == vk::StructureType::OPTICAL_FLOW_IMAGE_FORMAT_INFO_NV.as_raw() => {
+            size_of::<vk::OpticalFlowImageFormatInfoNV>()
+        }
+        value
+            if value == crate::translate::VIDEO_ENCODE_DOWNSAMPLED_PICTURE_IMAGE_CREATE_INFO_NV =>
+        {
+            size_of::<crate::translate::VideoEncodeDownsampledPictureImageCreateInfoRaw>()
+        }
+        value if value == crate::translate::IMAGE_TILING_CONTROL_CREATE_INFO_EXT => {
+            size_of::<crate::translate::ImageTilingControlCreateInfoExtRaw>()
+        }
+        value if value == vk::StructureType::IMAGE_COMPRESSION_CONTROL_EXT.as_raw() => {
+            size_of::<vk::ImageCompressionControlEXT>()
+        }
+        value
+            if value
+                == godray_model::vulkan::extended_flags::IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR =>
+        {
+            size_of::<godray_model::vulkan::extended_flags::ImageCreateFlags2CreateInfoKhr>()
+        }
+        value
+            if value
+                == godray_model::vulkan::extended_flags::IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR =>
+        {
+            size_of::<godray_model::vulkan::extended_flags::ImageUsageFlags2CreateInfoKhr>()
+        }
+        value
+            if value
+                == godray_model::vulkan::extended_flags::IMAGE_STENCIL_USAGE_2_CREATE_INFO_KHR =>
+        {
+            size_of::<godray_model::vulkan::extended_flags::ImageStencilUsage2CreateInfoKhr>()
+        }
+        _ => return None,
+    })
+}
+
+fn effective_image_usage(info: &vk::ImageCreateInfo<'_>) -> (u64, bool) {
+    let usage2 =
+        unsafe {
+            crate::ffi::chain_find::<
+                godray_model::vulkan::extended_flags::ImageUsageFlags2CreateInfoKhr,
+            >(
+                info.p_next,
+                godray_model::vulkan::extended_flags::IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR,
+            )
+        }
+        .map(|pointer| unsafe { (*pointer).usage });
+    (
+        usage2.unwrap_or_else(|| u64::from(info.usage.as_raw())),
+        usage2.is_some(),
+    )
+}
+
+fn effective_image_create_flags(info: &vk::ImageCreateInfo<'_>) -> (u64, bool) {
+    let flags2 =
+        unsafe {
+            crate::ffi::chain_find::<
+                godray_model::vulkan::extended_flags::ImageCreateFlags2CreateInfoKhr,
+            >(
+                info.p_next,
+                godray_model::vulkan::extended_flags::IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR,
+            )
+        }
+        .map(|pointer| unsafe { (*pointer).flags });
+    (
+        flags2.unwrap_or_else(|| u64::from(info.flags.as_raw())),
+        flags2.is_some(),
+    )
+}
+
+fn safe_image_usage(
     device: vk::Device,
-    info: &vk::ImageCreateInfo<'a>,
-) -> vk::ImageCreateInfo<'a> {
-    let mut patched = *info;
-    if transient_attachment(patched.usage) {
-        return patched;
+    info: &vk::ImageCreateInfo<'_>,
+    usage: u64,
+    flags: u64,
+) -> (u64, u64) {
+    if transient_attachment(vk::ImageUsageFlags::from_raw(usage as u32)) {
+        return (usage, flags);
     }
-    let mut wanted = patched.usage | IMAGE_TRANSFER_USAGE;
-    if patched.samples != vk::SampleCountFlags::TYPE_1 {
-        wanted |= vk::ImageUsageFlags::SAMPLED;
+    let mut wanted = usage | u64::from(IMAGE_TRANSFER_USAGE.as_raw());
+    if info.samples != vk::SampleCountFlags::TYPE_1 {
+        wanted |= u64::from(vk::ImageUsageFlags::SAMPLED.as_raw());
     }
-    patched.usage = if state::image_format_supports_shared(device, info, wanted) {
+    let usage = if state::image_format_supports_shared(
+        device,
+        info,
+        vk::ImageUsageFlags::from_raw(wanted as u32),
+    ) {
         wanted
     } else {
-        patched.usage
+        usage
     };
-    if patched.samples != vk::SampleCountFlags::TYPE_1
-        && patched.usage.contains(vk::ImageUsageFlags::SAMPLED)
+    let flags = if info.samples != vk::SampleCountFlags::TYPE_1
+        && usage & u64::from(vk::ImageUsageFlags::SAMPLED.as_raw()) != 0
     {
-        patched.flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
-    }
-    patched
+        flags | u64::from(vk::ImageCreateFlags::MUTABLE_FORMAT.as_raw())
+    } else {
+        flags
+    };
+    (usage, flags)
 }
 
 pub unsafe extern "system" fn create_buffer(
@@ -254,12 +418,45 @@ pub unsafe extern "system" fn create_image(
     }
     let original = unsafe { *create_info };
     let capturing = state::tables().capturing();
-    let patches = if capturing {
-        safe_image_usage(device, &original)
-    } else {
-        original
-    };
-    let patched = capturing && patches.usage != original.usage;
+    let (original_usage, usage_flags2) = effective_image_usage(&original);
+    let (original_flags, create_flags2) = effective_image_create_flags(&original);
+    let mut used_usage = original_usage;
+    let mut used_flags = original_flags;
+    let mut chain = None;
+    let mut patches = original;
+    let mut patched = false;
+    if capturing {
+        let (usage, flags) = safe_image_usage(device, &original, original_usage, original_flags);
+        if usage != original_usage || flags != original_flags {
+            let mut patched_chain = true;
+            if usage_flags2 || create_flags2 {
+                match ImageCreateChain::clone_and_patch(
+                    original.p_next,
+                    usage_flags2.then_some(usage),
+                    create_flags2.then_some(flags),
+                ) {
+                    Some(cloned) => chain = Some(cloned),
+                    None => {
+                        state::warning_now(
+                            "the captured image creation carried an unknown pNext structure together with extended flags, so godray keeps the captured usage and flags without injecting transfer usage"
+                                .to_owned(),
+                        );
+                        patched_chain = false;
+                    }
+                }
+            }
+            if patched_chain {
+                patches.usage = vk::ImageUsageFlags::from_raw(usage as u32);
+                patches.flags = vk::ImageCreateFlags::from_raw(flags as u32);
+                if let Some(chain) = chain.as_ref() {
+                    patches.p_next = chain.head();
+                }
+                patched = true;
+                used_usage = usage;
+                used_flags = flags;
+            }
+        }
+    }
     let mut info = create_info;
     if patched {
         info = &patches;
@@ -268,10 +465,12 @@ pub unsafe extern "system" fn create_image(
     if !capturing {
         return result;
     }
-    let mut used = patches;
+    let mut used = if patched { patches } else { original };
     if patched && result != vk::Result::SUCCESS {
         result = unsafe { (next.create_image)(device, create_info, allocator, image) };
         used = original;
+        used_usage = original_usage;
+        used_flags = original_flags;
     }
     if result != vk::Result::SUCCESS {
         return result;
@@ -279,7 +478,7 @@ pub unsafe extern "system" fn create_image(
     let created = unsafe { *image };
     let external_format = translate::image_external_format(&used);
     let route = external_format
-        .map(|external| crate::android::migration_route(external, used.usage.as_raw()));
+        .map(|external| crate::android::migration_route(external, used_usage as u32));
     let migration_sampled = matches!(route, Some(crate::android::MigrationRoute::Sampled { .. }));
     let migration_format = match route {
         Some(crate::android::MigrationRoute::Copy { format })
@@ -291,10 +490,10 @@ pub unsafe extern "system" fn create_image(
     {
         state::blocker_now(crate::android::external_format_blocker(
             format,
-            used.usage.as_raw(),
+            used_usage as u32,
         ));
     }
-    let readable = used.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+    let readable = used_usage & u64::from(vk::ImageUsageFlags::TRANSFER_SRC.as_raw()) != 0;
     let effective_format = migration_format.unwrap_or(used.format.as_raw() as u32);
     let pixel_format = translate::pixel_format(vk::Format::from_raw(effective_format as i32));
     let aspects = pixel_format.map_or(godray_model::vulkan::layout::ALL_ASPECTS, |format| {
@@ -303,7 +502,7 @@ pub unsafe extern "system" fn create_image(
     let joint = state::device_features_shared(device)
         .is_some_and(|features| !features.separate_depth_stencil_layouts)
         && pixel_format.is_some_and(godray_image::PixelFormat::combines_depth_stencil);
-    let sparse = used.flags.contains(vk::ImageCreateFlags::SPARSE_BINDING);
+    let sparse = used_flags & u64::from(godray_model::vulkan::object::SPARSE_BINDING_FLAG) != 0;
     let entry = ResourceEntry::Image {
         device: device.as_raw() as usize,
         format: effective_format,
@@ -312,15 +511,15 @@ pub unsafe extern "system" fn create_image(
         mip_levels: used.mip_levels,
         array_layers: used.array_layers,
         samples: used.samples.as_raw(),
-        usage: used.usage.as_raw(),
+        usage: used_usage as u32,
         linear: used.tiling == vk::ImageTiling::LINEAR,
         sparse,
         layouts: tracked_layouts(
             used.mip_levels,
             if used.image_type == vk::ImageType::TYPE_3D
-                && used.flags.contains(vk::ImageCreateFlags::from_raw(
-                    godray_model::vulkan::object::IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT,
-                ))
+                && used_flags
+                    & u64::from(godray_model::vulkan::object::IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT)
+                    != 0
             {
                 used.extent.depth.max(1)
             } else {
@@ -332,8 +531,8 @@ pub unsafe extern "system" fn create_image(
         ),
         swapchain: false,
         readable,
-        sampled: used.usage.contains(vk::ImageUsageFlags::SAMPLED),
-        mutable: used.flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT),
+        sampled: used_usage & u64::from(vk::ImageUsageFlags::SAMPLED.as_raw()) != 0,
+        mutable: used_flags & u64::from(vk::ImageCreateFlags::MUTABLE_FORMAT.as_raw()) != 0,
         owner: crate::state::Ownership::of(used.sharing_mode),
         android: None,
         sampled_migration: if migration_sampled {
@@ -3244,14 +3443,17 @@ pub unsafe extern "system" fn get_swapchain_images(
             mip_levels: 1,
             array_layers: template.array_layers,
             samples: 1,
-            usage: template.usage,
-            flags: godray_model::vulkan::swapchain_image_flags(template.flags),
+            usage: u64::from(template.usage),
+            usage_flags2: false,
+            flags: u64::from(godray_model::vulkan::swapchain_image_flags(template.flags)),
+            create_flags2: false,
             tiling: vk::ImageTiling::OPTIMAL.as_raw() as u32,
             image_type: vk::ImageType::TYPE_2D.as_raw() as u32,
             sharing_mode: vk::SharingMode::EXCLUSIVE.as_raw() as u32,
             queue_families: Vec::new(),
             view_formats: Vec::new(),
             stencil_usage: None,
+            stencil_usage_flags2: false,
             external_handle_types: 0,
             downsample_factors: None,
             optical_flow_usage: None,
@@ -7309,4 +7511,65 @@ pub unsafe extern "system" fn destroy_video_session_parameters(
     };
     unsafe { destroy(device, parameters, allocator) };
     state::destroy_object_shared(ObjectKind::VideoSessionParameters, handle_of(parameters));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use godray_model::vulkan::extended_flags::{
+        IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR, IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR,
+        IMAGE_VIEW_USAGE_2_CREATE_INFO_KHR, ImageCreateFlags2CreateInfoKhr,
+        ImageUsageFlags2CreateInfoKhr, ImageViewUsage2CreateInfoKhr,
+    };
+
+    #[test]
+    fn extended_flag_chains_patch_and_translate_image_metadata() {
+        let usage2 = ImageUsageFlags2CreateInfoKhr {
+            s_type: IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR,
+            p_next: std::ptr::null(),
+            usage: 0x1_0000_0005,
+        };
+        let flags2 = ImageCreateFlags2CreateInfoKhr {
+            s_type: IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR,
+            p_next: (&raw const usage2).cast(),
+            flags: 0x1_0000_0008,
+        };
+        let mut info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D {
+                width: 4,
+                height: 4,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL);
+        info.p_next = (&raw const flags2).cast();
+        let parsed = translate::image(&info);
+        assert_eq!(parsed.usage, 0x1_0000_0005);
+        assert!(parsed.usage_flags2);
+        assert_eq!(parsed.flags, 0x1_0000_0008);
+        assert!(parsed.create_flags2);
+
+        let chain = ImageCreateChain::clone_and_patch(info.p_next, Some(7), Some(9)).unwrap();
+        info.p_next = chain.head();
+        let patched = translate::image(&info);
+        assert_eq!(patched.usage, 7);
+        assert_eq!(patched.flags, 9);
+
+        let view_usage = ImageViewUsage2CreateInfoKhr {
+            s_type: IMAGE_VIEW_USAGE_2_CREATE_INFO_KHR,
+            p_next: std::ptr::null(),
+            usage: 0x1_0000_0006,
+        };
+        let view = vk::ImageViewCreateInfo {
+            p_next: (&raw const view_usage).cast(),
+            ..Default::default()
+        };
+        let view = translate::image_view(&view);
+        assert_eq!(view.usage, Some(0x1_0000_0006));
+        assert!(view.usage_flags2);
+    }
 }

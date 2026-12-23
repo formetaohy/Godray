@@ -20,9 +20,9 @@ const RGBA8_UNORM: PixelFormat = PixelFormat::R8G8B8A8Unorm;
 const RGBA8_SRGB: PixelFormat = PixelFormat::R8G8B8A8Srgb;
 const RGBA32_SFLOAT: PixelFormat = PixelFormat::R32G32B32A32Sfloat;
 
-const EMULATED_USAGE: u32 = vk::ImageUsageFlags::TRANSFER_SRC.as_raw()
-    | vk::ImageUsageFlags::TRANSFER_DST.as_raw()
-    | vk::ImageUsageFlags::SAMPLED.as_raw();
+const EMULATED_USAGE: u64 = vk::ImageUsageFlags::TRANSFER_SRC.as_raw() as u64
+    | vk::ImageUsageFlags::TRANSFER_DST.as_raw() as u64
+    | vk::ImageUsageFlags::SAMPLED.as_raw() as u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EmulationKind {
@@ -381,35 +381,35 @@ fn native_format_usable(
             .all(|raw| PixelFormat::from_vulkan_raw(*raw).is_some_and(&usable))
 }
 
-fn required_format_features(usage: u32) -> Result<vk::FormatFeatureFlags, Error> {
-    const KNOWN: u32 = vk::ImageUsageFlags::TRANSFER_SRC.as_raw()
-        | vk::ImageUsageFlags::TRANSFER_DST.as_raw()
-        | vk::ImageUsageFlags::SAMPLED.as_raw()
-        | vk::ImageUsageFlags::STORAGE.as_raw()
-        | vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw()
-        | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT.as_raw();
+fn required_format_features(usage: u64) -> Result<vk::FormatFeatureFlags, Error> {
+    const KNOWN: u64 = vk::ImageUsageFlags::TRANSFER_SRC.as_raw() as u64
+        | vk::ImageUsageFlags::TRANSFER_DST.as_raw() as u64
+        | vk::ImageUsageFlags::SAMPLED.as_raw() as u64
+        | vk::ImageUsageFlags::STORAGE.as_raw() as u64
+        | vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw() as u64
+        | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT.as_raw() as u64;
     if usage & !KNOWN != 0 {
         return Err(Error::UnsupportedCapture(format!(
             "image usage 0x{usage:x} carries flags replay cannot validate for compressed formats"
         )));
     }
     let mut required = vk::FormatFeatureFlags::empty();
-    if usage & vk::ImageUsageFlags::TRANSFER_SRC.as_raw() != 0 {
+    if usage & vk::ImageUsageFlags::TRANSFER_SRC.as_raw() as u64 != 0 {
         required |= vk::FormatFeatureFlags::TRANSFER_SRC;
     }
-    if usage & vk::ImageUsageFlags::TRANSFER_DST.as_raw() != 0 {
+    if usage & vk::ImageUsageFlags::TRANSFER_DST.as_raw() as u64 != 0 {
         required |= vk::FormatFeatureFlags::TRANSFER_DST;
     }
-    if usage & vk::ImageUsageFlags::SAMPLED.as_raw() != 0 {
+    if usage & vk::ImageUsageFlags::SAMPLED.as_raw() as u64 != 0 {
         required |= vk::FormatFeatureFlags::SAMPLED_IMAGE;
     }
-    if usage & vk::ImageUsageFlags::STORAGE.as_raw() != 0 {
+    if usage & vk::ImageUsageFlags::STORAGE.as_raw() as u64 != 0 {
         required |= vk::FormatFeatureFlags::STORAGE_IMAGE;
     }
-    if usage & vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw() != 0 {
+    if usage & vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw() as u64 != 0 {
         required |= vk::FormatFeatureFlags::COLOR_ATTACHMENT;
     }
-    if usage & vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT.as_raw() != 0 {
+    if usage & vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT.as_raw() as u64 != 0 {
         required |= vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT;
     }
     Ok(required)

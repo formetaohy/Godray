@@ -21,6 +21,9 @@ pub(crate) const CAPABILITY_TILE_IMAGE_STENCIL_READ_ACCESS_EXT: u32 = 4168;
 pub(crate) const CAPABILITY_SHADER_INVOCATION_REORDER_NV: u32 = 5383;
 pub(crate) const CAPABILITY_SHADER_INVOCATION_REORDER_EXT: u32 = 5388;
 pub(crate) const CAPABILITY_COOPERATIVE_MATRIX_CONVERSION_QCOM: u32 = 4496;
+pub(crate) const CAPABILITY_MULTIPLE_WAIT_QUEUES_QCOM: u32 = 4539;
+pub(crate) const CAPABILITY_IMAGE_GATHER_LINEAR_QCOM: u32 = 4543;
+pub(crate) const CAPABILITY_IMAGE_GATHER_EXTENDED_MODES_QCOM: u32 = 4544;
 pub(crate) const CAPABILITY_DOT_PRODUCT_FLOAT16_ACC_FLOAT32_VALVE: u32 = 6912;
 pub(crate) const CAPABILITY_DOT_PRODUCT_FLOAT16_ACC_FLOAT16_VALVE: u32 = 6913;
 pub(crate) const CAPABILITY_DOT_PRODUCT_BFLOAT16_ACC_VALVE: u32 = 6914;
@@ -42,6 +45,7 @@ const OP_BIT_CAST_ARRAY_QCOM: u16 = 4497;
 const OP_COMPOSITE_CONSTRUCT_COOP_MAT_QCOM: u16 = 4540;
 const OP_COMPOSITE_EXTRACT_COOP_MAT_QCOM: u16 = 4541;
 const OP_EXTRACT_SUB_ARRAY_QCOM: u16 = 4542;
+const OP_IMAGE_GATHER_QCOM: u16 = 4545;
 const OP_FDOT2_MIX_ACC32_VALVE: u16 = 6916;
 const OP_FDOT2_MIX_ACC16_VALVE: u16 = 6917;
 const OP_FDOT4_MIX_ACC32_VALVE: u16 = 6918;
@@ -182,6 +186,12 @@ const RAW_OPCODES: &[RawOpcode] = &[
     RawOpcode {
         opcode: OP_EXTRACT_SUB_ARRAY_QCOM,
         name: Some("OpExtractSubArrayQCOM"),
+        shape: RawShape::Result,
+        write_pointer_word: None,
+    },
+    RawOpcode {
+        opcode: OP_IMAGE_GATHER_QCOM,
+        name: Some("OpImageGatherQCOM"),
         shape: RawShape::Result,
         write_pointer_word: None,
     },
@@ -795,6 +805,9 @@ pub(crate) fn capability_feature(
         CAPABILITY_SHADER_INVOCATION_REORDER_NV => "ShaderInvocationReorderNV",
         CAPABILITY_SHADER_INVOCATION_REORDER_EXT => "ShaderInvocationReorderEXT",
         CAPABILITY_COOPERATIVE_MATRIX_CONVERSION_QCOM => "CooperativeMatrixConversionQCOM",
+        CAPABILITY_MULTIPLE_WAIT_QUEUES_QCOM => "MultipleWaitQueuesQCOM",
+        CAPABILITY_IMAGE_GATHER_LINEAR_QCOM => "ImageGatherLinearQCOM",
+        CAPABILITY_IMAGE_GATHER_EXTENDED_MODES_QCOM => "ImageGatherExtendedModesQCOM",
         CAPABILITY_DOT_PRODUCT_FLOAT16_ACC_FLOAT32_VALVE => "DotProductFloat16AccFloat32VALVE",
         CAPABILITY_DOT_PRODUCT_FLOAT16_ACC_FLOAT16_VALVE => "DotProductFloat16AccFloat16VALVE",
         CAPABILITY_DOT_PRODUCT_BFLOAT16_ACC_VALVE => "DotProductBFloat16AccVALVE",

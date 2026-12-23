@@ -39,6 +39,7 @@ mod vk_device_address_commands;
 mod vk_device_group;
 mod vk_dgc;
 mod vk_execution_graph;
+mod vk_extended_flags;
 mod vk_external_compute_queue;
 mod vk_host_write;
 mod vk_image_tiling_control;
@@ -111,6 +112,7 @@ const PROBES: &[Probe] = &[
     ("vk_external_compute_queue", vk_external_compute_queue::main),
     ("vk_host_write", vk_host_write::main),
     ("vk_image_tiling_control", vk_image_tiling_control::main),
+    ("vk_extended_flags", vk_extended_flags::main),
     (
         "vk_internally_synchronized_queues",
         vk_internally_synchronized_queues::main,

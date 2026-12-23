@@ -1748,6 +1748,26 @@ impl Capture {
             .unwrap_or(0)
     }
 
+    fn any_command(
+        &self,
+        test: impl Fn(&godray_model::vulkan::Command) -> bool,
+    ) -> Result<bool, Error> {
+        for recording in self.command_runs.keys() {
+            let mut stream = self.command_stream(*recording)?;
+            while let Some(command) = stream.next_command() {
+                let command = command?;
+                if test(&command) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn uses_primitive_restart_index(&self) -> Result<bool, Error> {
+        self.any_command(godray_model::vulkan::Command::uses_primitive_restart_index)
+    }
+
     pub fn uses_device_address_commands(&self) -> Result<bool, Error> {
         if self.objects.iter().any(|entry| {
             matches!(
@@ -1759,15 +1779,7 @@ impl Capture {
         }) {
             return Ok(true);
         }
-        for recording in self.command_runs.keys() {
-            let mut stream = self.command_stream(*recording)?;
-            while let Some(command) = stream.next_command() {
-                if command?.uses_device_address_commands() {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+        self.any_command(godray_model::vulkan::Command::uses_device_address_commands)
     }
 
     pub fn recording_buffer(&self, recording: u32) -> Option<ObjectId> {

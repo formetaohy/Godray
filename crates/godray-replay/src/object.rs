@@ -3303,13 +3303,16 @@ impl Scene {
         if let Some(profiles) = video_profiles.as_mut() {
             info.p_next = profiles.attach(info.p_next);
         }
-        let mut alignment = buffer.device_address_alignment.map(|alignment| {
-            BufferDeviceAddressAlignmentAllocateInfoValve {
+        let mut alignment = buffer
+            .device_address_alignment
+            .filter(|_| {
+                context.has_extension("VK_VALVE_buffer_device_address_allocation_alignment")
+            })
+            .map(|alignment| BufferDeviceAddressAlignmentAllocateInfoValve {
                 s_type: BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE,
                 p_next: std::ptr::null(),
                 alignment,
-            }
-        });
+            });
         if let Some(raw) = alignment.as_mut() {
             raw.p_next = info.p_next;
             info.p_next = (raw as *const BufferDeviceAddressAlignmentAllocateInfoValve).cast();
@@ -4174,15 +4177,15 @@ impl Scene {
     ) -> Result<(), Error> {
         let sharing = vk::SharingMode::from_raw(image.sharing_mode as i32);
         let emulated = self.format_plan.emulated(id).cloned();
-        let mut flags = vk::ImageCreateFlags::from_raw(image.flags);
+        let extended = context.has_extension("VK_KHR_extended_flags");
+        let mut flags = image.flags;
         if let Some(emulated) = &emulated {
-            flags = if emulated.mutable() {
-                flags | vk::ImageCreateFlags::MUTABLE_FORMAT
+            let mutable = u64::from(vk::ImageCreateFlags::MUTABLE_FORMAT.as_raw());
+            if emulated.mutable() {
+                flags |= mutable;
             } else {
-                vk::ImageCreateFlags::from_raw(
-                    flags.as_raw() & !vk::ImageCreateFlags::MUTABLE_FORMAT.as_raw(),
-                )
-            };
+                flags &= !mutable;
+            }
         }
         let android_import = image.external_handle_types
             & godray_model::vulkan::ANDROID_HARDWARE_BUFFER_HANDLE_TYPE
@@ -4196,11 +4199,30 @@ impl Scene {
             })
         };
         let migrated = migrated.map(|format| vk::Format::from_raw(format as i32));
-        let mut usage =
-            vk::ImageUsageFlags::from_raw(image.usage) | vk::ImageUsageFlags::TRANSFER_DST;
+        let mut usage = image.usage | u64::from(vk::ImageUsageFlags::TRANSFER_DST.as_raw());
         if migrated.is_some() || emulated.is_some() {
-            usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+            usage |= u64::from(vk::ImageUsageFlags::TRANSFER_SRC.as_raw());
         }
+        if !extended && (image.usage_flags2 && usage >> 32 != 0) {
+            return Err(Error::UnsupportedCapture(format!(
+                "image #{} uses image usage flags beyond 32 bits, but the replay device does not support VK_KHR_extended_flags",
+                id.raw()
+            )));
+        }
+        if !extended && (image.create_flags2 && flags >> 32 != 0) {
+            return Err(Error::UnsupportedCapture(format!(
+                "image #{} uses image creation flags beyond 32 bits, but the replay device does not support VK_KHR_extended_flags",
+                id.raw()
+            )));
+        }
+        let initial_layout = if image.initial_layout
+            == godray_model::vulkan::layout::ZERO_INITIALIZED_LAYOUT_EXT
+            && !context.has_extension("VK_EXT_zero_initialize_device_memory")
+        {
+            godray_model::vulkan::layout::UNDEFINED_LAYOUT
+        } else {
+            image.initial_layout
+        };
         let format = if let Some(emulated) = &emulated {
             vk::Format::from_raw(emulated.storage().vulkan_code() as i32)
         } else {
@@ -4217,12 +4239,12 @@ impl Scene {
             .mip_levels(image.mip_levels.max(1))
             .array_layers(image.array_layers)
             .samples(vk::SampleCountFlags::from_raw(image.samples))
-            .flags(flags)
+            .flags(vk::ImageCreateFlags::from_raw(flags as u32))
             .tiling(vk::ImageTiling::from_raw(image.tiling as i32))
-            .usage(usage)
+            .usage(vk::ImageUsageFlags::from_raw(usage as u32))
             .sharing_mode(sharing)
             .queue_family_indices(&image.queue_families)
-            .initial_layout(vk::ImageLayout::from_raw(image.initial_layout as i32));
+            .initial_layout(vk::ImageLayout::from_raw(initial_layout as i32));
         let view_formats: Vec<vk::Format> = match &emulated {
             Some(emulated) if emulated.mutable() => emulated.create_view_formats(),
             Some(_) => Vec::new(),
@@ -4234,6 +4256,7 @@ impl Scene {
         };
         let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
         let mut stencil_usage = vk::ImageStencilUsageCreateInfo::default();
+        let extended_stencil = image.stencil_usage_flags2 && extended;
         let mut external_memory = vk::ExternalMemoryImageCreateInfo::default().handle_types(
             vk::ExternalMemoryHandleTypeFlags::from_raw(image.external_handle_types),
         );
@@ -4244,9 +4267,15 @@ impl Scene {
         if !view_formats.is_empty() {
             create = create.push_next(&mut format_list);
         }
-        if let Some(aspect_usage) = image.stencil_usage {
+        if !extended_stencil && let Some(aspect_usage) = image.stencil_usage {
+            if aspect_usage >> 32 != 0 {
+                return Err(Error::UnsupportedCapture(format!(
+                    "image #{} uses stencil usage flags beyond 32 bits, but the replay device does not support VK_KHR_extended_flags",
+                    id.raw()
+                )));
+            }
             stencil_usage =
-                stencil_usage.stencil_usage(vk::ImageUsageFlags::from_raw(aspect_usage));
+                stencil_usage.stencil_usage(vk::ImageUsageFlags::from_raw(aspect_usage as u32));
             create = create.push_next(&mut stencil_usage);
         }
         if image.external_handle_types != 0 && migrated.is_none() && emulated.is_none() {
@@ -4318,6 +4347,45 @@ impl Scene {
             control.p_next = create.p_next;
             create.p_next = (control as *const vk::ImageCompressionControlEXT<'_>).cast();
         }
+        let mut usage_flags2 = (image.usage_flags2 && extended).then_some(
+            godray_model::vulkan::extended_flags::ImageUsageFlags2CreateInfoKhr {
+                s_type: godray_model::vulkan::extended_flags::IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR,
+                p_next: std::ptr::null(),
+                usage,
+            },
+        );
+        if let Some(raw) = usage_flags2.as_mut() {
+            raw.p_next = create.p_next;
+            create.p_next = (raw
+                as *const godray_model::vulkan::extended_flags::ImageUsageFlags2CreateInfoKhr)
+                .cast();
+        }
+        let mut create_flags2 = (image.create_flags2 && extended).then_some(
+            godray_model::vulkan::extended_flags::ImageCreateFlags2CreateInfoKhr {
+                s_type: godray_model::vulkan::extended_flags::IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR,
+                p_next: std::ptr::null(),
+                flags,
+            },
+        );
+        if let Some(raw) = create_flags2.as_mut() {
+            raw.p_next = create.p_next;
+            create.p_next = (raw
+                as *const godray_model::vulkan::extended_flags::ImageCreateFlags2CreateInfoKhr)
+                .cast();
+        }
+        let mut stencil_usage2 = extended_stencil.then_some(
+            godray_model::vulkan::extended_flags::ImageStencilUsage2CreateInfoKhr {
+                s_type: godray_model::vulkan::extended_flags::IMAGE_STENCIL_USAGE_2_CREATE_INFO_KHR,
+                p_next: std::ptr::null(),
+                stencil_usage: image.stencil_usage.unwrap_or(0),
+            },
+        );
+        if let Some(raw) = stencil_usage2.as_mut() {
+            raw.p_next = create.p_next;
+            create.p_next = (raw
+                as *const godray_model::vulkan::extended_flags::ImageStencilUsage2CreateInfoKhr)
+                .cast();
+        }
         let planar_format = godray_image::PixelFormat::from_vulkan_raw(format.as_raw() as u32)
             .is_some_and(godray_image::PixelFormat::requires_ycbcr_conversion);
         let ycbcr_mipmapped = planar_format && image.mip_levels > 1;
@@ -4366,7 +4434,7 @@ impl Scene {
                 effective_mips,
                 image.layout_layers(),
                 aspects,
-                image.initial_layout,
+                initial_layout,
                 joint,
             )?,
         );
@@ -4418,9 +4486,30 @@ impl Scene {
             b: vk::ComponentSwizzle::from_raw(view.components[2] as i32),
             a: vk::ComponentSwizzle::from_raw(view.components[3] as i32),
         };
-        let mut usage_info = view.usage.map(|usage| {
-            vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::from_raw(usage))
-        });
+        let mut usage_info = None;
+        let mut usage2_info = None;
+        if let Some(usage) = view.usage {
+            if view.usage_flags2 && context.has_extension("VK_KHR_extended_flags") {
+                usage2_info = Some(
+                    godray_model::vulkan::extended_flags::ImageViewUsage2CreateInfoKhr {
+                        s_type:
+                            godray_model::vulkan::extended_flags::IMAGE_VIEW_USAGE_2_CREATE_INFO_KHR,
+                        p_next: std::ptr::null(),
+                        usage,
+                    },
+                );
+            } else if usage >> 32 == 0 {
+                usage_info = Some(
+                    vk::ImageViewUsageCreateInfo::default()
+                        .usage(vk::ImageUsageFlags::from_raw(usage as u32)),
+                );
+            } else {
+                return Err(Error::UnsupportedCapture(format!(
+                    "image view #{} uses image usage flags beyond 32 bits, but the replay device does not support VK_KHR_extended_flags",
+                    id.raw()
+                )));
+            }
+        }
         let mut min_lod = view
             .min_lod
             .map(|value| vk::ImageViewMinLodCreateInfoEXT::default().min_lod(value));
@@ -4453,6 +4542,12 @@ impl Scene {
             .subresource_range(range);
         if let Some(usage) = usage_info.as_mut() {
             info = info.push_next(usage);
+        }
+        if let Some(usage) = usage2_info.as_mut() {
+            usage.p_next = info.p_next;
+            info.p_next = (usage
+                as *const godray_model::vulkan::extended_flags::ImageViewUsage2CreateInfoKhr)
+                .cast();
         }
         if let Some(min_lod) = min_lod.as_mut() {
             info = info.push_next(min_lod);
@@ -6155,6 +6250,7 @@ impl Scene {
     ) -> Result<(), Error> {
         if layout == vk::ImageLayout::UNDEFINED.as_raw() as u32
             || layout == vk::ImageLayout::PREINITIALIZED.as_raw() as u32
+            || layout == godray_model::vulkan::layout::ZERO_INITIALIZED_LAYOUT_EXT
         {
             return Ok(());
         }

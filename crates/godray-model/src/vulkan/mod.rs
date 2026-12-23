@@ -5,6 +5,7 @@ pub mod content;
 pub mod data_graph;
 pub mod deferred;
 pub mod execution_graph;
+pub mod extended_flags;
 pub mod external_compute;
 pub mod fault;
 pub mod gpa;

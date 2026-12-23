@@ -693,6 +693,30 @@ impl Profile {
         {
             used_features.push("RayTracingMultiLevelAccelerationStructureAMDX".to_owned());
         }
+        if device
+            .enabled_extensions
+            .iter()
+            .any(|name| name == "VK_EXT_primitive_restart_index")
+            && capture.uses_primitive_restart_index()?
+        {
+            used_features.push("PrimitiveRestartIndex".to_owned());
+        }
+        if device
+            .enabled_extensions
+            .iter()
+            .any(|name| name == "VK_VALVE_buffer_device_address_allocation_alignment")
+            && capture.objects.iter().any(|entry| {
+                matches!(
+                    &entry.object,
+                    Object::Buffer(buffer) if buffer.device_address_alignment.is_some()
+                ) || matches!(
+                    &entry.object,
+                    Object::Memory(memory) if memory.device_address_alignment.is_some()
+                )
+            })
+        {
+            used_features.push("BufferDeviceAddressAllocationAlignmentVALVE".to_owned());
+        }
         used_features.sort();
         used_features.dedup();
         let mut profile = Self {
@@ -1842,6 +1866,19 @@ impl Profile {
         &self.queues
     }
 
+    pub fn queue_priorities(&self, queue: &DeviceQueue) -> Vec<f32> {
+        if queue.priorities.is_empty()
+            && !self
+                .enabled_extensions
+                .iter()
+                .any(|name| name == "VK_KHR_maintenance12")
+        {
+            vec![1.0; queue.queue_count() as usize]
+        } else {
+            queue.priorities.clone()
+        }
+    }
+
     fn clear_internally_synchronized_queues(&mut self) {
         const INTERNALLY_SYNCHRONIZED_BIT_KHR: u32 = 4;
         for queue in &mut self.queues {
@@ -2321,6 +2358,114 @@ mod tests {
                 .iter()
                 .any(|name| name == "VK_EXT_image_tiling_control")
         );
+
+        let mut conversion_zero = profile(
+            API_VERSION_1_4,
+            &[
+                "VK_EXT_zero_initialize_device_memory",
+                "VK_KHR_extended_flags",
+                "VK_KHR_maintenance12",
+            ],
+            vec![
+                FeatureBlock::of(1_000_620_000, "zero initialize device memory", vec![1]),
+                FeatureBlock::of(1_000_668_004, "extended flags", vec![1]),
+                FeatureBlock::of(1_000_680_000, "maintenance12", vec![1]),
+            ],
+        );
+        conversion_zero.queues = vec![DeviceQueue {
+            index: 0,
+            flags: 0,
+            count: 1,
+            priorities: Vec::new(),
+        }];
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        conversion_zero.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        for capability in [
+            "zero-initialize-device-memory",
+            "extended-flags",
+            "maintenance12",
+        ] {
+            assert!(
+                diagnostics.iter().any(|diagnostic| {
+                    diagnostic.capability == capability
+                        && diagnostic.code == godray_model::capability::CODE_REPLAY_DEGRADED
+                }),
+                "missing degraded diagnostic for {capability}: {diagnostics:?}"
+            );
+        }
+        assert!(conversion_zero.enabled_extensions.is_empty());
+        assert_eq!(
+            conversion_zero.queue_priorities(&conversion_zero.queues[0]),
+            vec![1.0]
+        );
+
+        let mut primitive = profile(
+            API_VERSION_1_4,
+            &["VK_EXT_primitive_restart_index"],
+            vec![FeatureBlock::of(
+                1_000_678_000,
+                "primitive restart index",
+                vec![1],
+            )],
+        );
+        primitive
+            .used_features
+            .push("PrimitiveRestartIndex".to_owned());
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        primitive.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "primitive-restart-index"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_REQUIRED
+        }));
+
+        let mut alignment = profile(
+            API_VERSION_1_4,
+            &["VK_VALVE_buffer_device_address_allocation_alignment"],
+            vec![FeatureBlock::of(
+                1_000_709_000,
+                "buffer device address allocation alignment",
+                vec![1],
+            )],
+        );
+        alignment
+            .used_features
+            .push("BufferDeviceAddressAllocationAlignmentVALVE".to_owned());
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        alignment.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "buffer-device-address-allocation-alignment"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_REQUIRED
+        }));
+
+        let mut image_processing = profile(
+            API_VERSION_1_4,
+            &[
+                "VK_QCOM_image_processing3",
+                "VK_QCOM_shader_multiple_wait_queues",
+            ],
+            vec![
+                FeatureBlock::of(1_000_303_000, "image processing3", vec![1, 0, 0]),
+                FeatureBlock::of(1_000_304_000, "multiple wait queues", vec![1]),
+            ],
+        );
+        image_processing
+            .used_features
+            .push("ImageGatherLinearQCOM".to_owned());
+        image_processing
+            .used_features
+            .push("MultipleWaitQueuesQCOM".to_owned());
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        image_processing.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        for capability in ["image-processing3", "shader-multiple-wait-queues"] {
+            assert!(diagnostics.iter().any(|diagnostic| {
+                diagnostic.capability == capability
+                    && diagnostic.code == godray_model::capability::CODE_REPLAY_REQUIRED
+            }));
+        }
     }
 
     #[test]

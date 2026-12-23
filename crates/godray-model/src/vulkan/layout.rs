@@ -7,6 +7,7 @@ use crate::error::Result;
 use crate::vulkan::command::SubresourceRange;
 
 pub const UNDEFINED_LAYOUT: u32 = 0;
+pub const ZERO_INITIALIZED_LAYOUT_EXT: u32 = 1_000_620_000;
 pub const REMAINING_MIP_LEVELS: u32 = u32::MAX;
 pub const REMAINING_ARRAY_LAYERS: u32 = u32::MAX;
 

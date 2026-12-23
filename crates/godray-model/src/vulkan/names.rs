@@ -527,37 +527,56 @@ pub fn vertex_input_rate(value: u32) -> Option<&'static str> {
     }
 }
 
-pub fn image_usage(value: u32) -> String {
-    combine(
-        &[
-            (1, "TRANSFER_SRC"),
-            (2, "TRANSFER_DST"),
-            (4, "SAMPLED"),
-            (8, "STORAGE"),
-            (16, "COLOR_ATTACHMENT"),
-            (32, "DEPTH_STENCIL_ATTACHMENT"),
-            (64, "TRANSIENT_ATTACHMENT"),
-            (128, "INPUT_ATTACHMENT"),
-            (256, "FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR"),
-            (512, "FRAGMENT_DENSITY_MAP_BIT_EXT"),
-            (1024, "VIDEO_DECODE_DST_BIT_KHR"),
-            (2048, "VIDEO_DECODE_SRC_BIT_KHR"),
-            (4096, "VIDEO_DECODE_DPB_BIT_KHR"),
-            (8192, "VIDEO_ENCODE_DST_BIT_KHR"),
-            (16384, "VIDEO_ENCODE_SRC_BIT_KHR"),
-            (32768, "VIDEO_ENCODE_DPB_BIT_KHR"),
-            (262144, "INVOCATION_MASK_BIT_HUAWEI"),
-            (524288, "ATTACHMENT_FEEDBACK_LOOP_BIT_EXT"),
-            (1048576, "SAMPLE_WEIGHT_BIT_QCOM"),
-            (2097152, "SAMPLE_BLOCK_MATCH_BIT_QCOM"),
-            (4194304, "HOST_TRANSFER"),
-            (8388608, "TENSOR_ALIASING_BIT_ARM"),
-            (33554432, "VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_BIT_KHR"),
-            (67108864, "VIDEO_ENCODE_EMPHASIS_MAP_BIT_KHR"),
-            (134217728, "TILE_MEMORY_BIT_QCOM"),
-        ],
-        value,
-    )
+pub fn image_usage(value: u64) -> String {
+    let flags: &[(u64, &'static str)] = &[
+        (1, "TRANSFER_SRC"),
+        (2, "TRANSFER_DST"),
+        (4, "SAMPLED"),
+        (8, "STORAGE"),
+        (16, "COLOR_ATTACHMENT"),
+        (32, "DEPTH_STENCIL_ATTACHMENT"),
+        (64, "TRANSIENT_ATTACHMENT"),
+        (128, "INPUT_ATTACHMENT"),
+        (256, "FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR"),
+        (512, "FRAGMENT_DENSITY_MAP_BIT_EXT"),
+        (1024, "VIDEO_DECODE_DST_BIT_KHR"),
+        (2048, "VIDEO_DECODE_SRC_BIT_KHR"),
+        (4096, "VIDEO_DECODE_DPB_BIT_KHR"),
+        (8192, "VIDEO_ENCODE_DST_BIT_KHR"),
+        (16384, "VIDEO_ENCODE_SRC_BIT_KHR"),
+        (32768, "VIDEO_ENCODE_DPB_BIT_KHR"),
+        (262144, "INVOCATION_MASK_BIT_HUAWEI"),
+        (524288, "ATTACHMENT_FEEDBACK_LOOP_BIT_EXT"),
+        (1048576, "SAMPLE_WEIGHT_BIT_QCOM"),
+        (2097152, "SAMPLE_BLOCK_MATCH_BIT_QCOM"),
+        (4194304, "HOST_TRANSFER"),
+        (8388608, "TENSOR_ALIASING_BIT_ARM"),
+        (33554432, "VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_BIT_KHR"),
+        (67108864, "VIDEO_ENCODE_EMPHASIS_MAP_BIT_KHR"),
+        (134217728, "TILE_MEMORY_BIT_QCOM"),
+    ];
+    combine64(flags, value)
+}
+
+fn combine64(flags: &[(u64, &'static str)], value: u64) -> String {
+    if let Some((_, name)) = flags.iter().find(|(mask, _)| *mask == value) {
+        return (*name).to_owned();
+    }
+    let mut remaining = value;
+    let mut parts: Vec<&str> = Vec::new();
+    for (bit, name) in flags {
+        if remaining & bit == *bit {
+            parts.push(name);
+            remaining &= !bit;
+        }
+    }
+    if remaining != 0 {
+        parts.push("unknown");
+    }
+    if parts.is_empty() {
+        return "none".to_owned();
+    }
+    parts.join("|")
 }
 
 pub fn buffer_usage(value: u64) -> String {
@@ -694,33 +713,31 @@ pub fn queue_flag(value: u32) -> String {
     )
 }
 
-pub fn image_create(value: u32) -> String {
-    combine(
-        &[
-            (1, "SPARSE_BINDING"),
-            (2, "SPARSE_RESIDENCY"),
-            (4, "SPARSE_ALIASED"),
-            (8, "MUTABLE_FORMAT"),
-            (16, "CUBE_COMPATIBLE"),
-            (32, "2D_ARRAY_COMPATIBLE"),
-            (64, "SPLIT_INSTANCE_BIND_REGIONS"),
-            (128, "BLOCK_TEXEL_VIEW_COMPATIBLE"),
-            (256, "EXTENDED_USAGE"),
-            (512, "DISJOINT"),
-            (1024, "ALIAS"),
-            (2048, "PROTECTED"),
-            (4096, "SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT"),
-            (8192, "CORNER_SAMPLED_BIT_NV"),
-            (16384, "SUBSAMPLED_BIT_EXT"),
-            (32768, "FRAGMENT_DENSITY_MAP_OFFSET_BIT_EXT"),
-            (65536, "DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT"),
-            (131072, "2D_VIEW_COMPATIBLE_BIT_EXT"),
-            (262144, "MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT"),
-            (1048576, "VIDEO_PROFILE_INDEPENDENT_BIT_KHR"),
-            (0x400000, "ALIAS_SINGLE_LAYER_DESCRIPTOR_BIT_KHR"),
-        ],
-        value,
-    )
+pub fn image_create(value: u64) -> String {
+    let flags: &[(u64, &'static str)] = &[
+        (1, "SPARSE_BINDING"),
+        (2, "SPARSE_RESIDENCY"),
+        (4, "SPARSE_ALIASED"),
+        (8, "MUTABLE_FORMAT"),
+        (16, "CUBE_COMPATIBLE"),
+        (32, "2D_ARRAY_COMPATIBLE"),
+        (64, "SPLIT_INSTANCE_BIND_REGIONS"),
+        (128, "BLOCK_TEXEL_VIEW_COMPATIBLE"),
+        (256, "EXTENDED_USAGE"),
+        (512, "DISJOINT"),
+        (1024, "ALIAS"),
+        (2048, "PROTECTED"),
+        (4096, "SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT"),
+        (8192, "CORNER_SAMPLED_BIT_NV"),
+        (16384, "SUBSAMPLED_BIT_EXT"),
+        (32768, "FRAGMENT_DENSITY_MAP_OFFSET_BIT_EXT"),
+        (65536, "DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT"),
+        (131072, "2D_VIEW_COMPATIBLE_BIT_EXT"),
+        (262144, "MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT"),
+        (1048576, "VIDEO_PROFILE_INDEPENDENT_BIT_KHR"),
+        (0x400000, "ALIAS_SINGLE_LAYER_DESCRIPTOR_BIT_KHR"),
+    ];
+    combine64(flags, value)
 }
 
 pub fn swapchain_create(value: u32) -> String {

@@ -756,6 +756,13 @@ fn collect_features(module: &Module, edits: &PreservedEdits, types: &TypeIndex) 
             "SPV_NV_cooperative_vector" => {
                 features.insert("CooperativeVectorNV");
             }
+            "SPV_QCOM_multiple_wait_queues" => {
+                features.insert("MultipleWaitQueuesQCOM");
+            }
+            "SPV_QCOM_image_processing3" => {
+                features.insert("ImageGatherLinearQCOM");
+                features.insert("ImageGatherExtendedModesQCOM");
+            }
             _ => {}
         }
     }

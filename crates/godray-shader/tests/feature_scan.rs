@@ -243,4 +243,25 @@ fn shader_feature_scan_recognizes_shader_clock_and_early_late_extensions() {
         !text.contains("OpUndef"),
         "raw result opcode stayed opaque:\n{text}"
     );
+    let mut image_gather = instruction(17, &[4543]);
+    image_gather.extend(instruction(17, &[4544]));
+    image_gather.extend(instruction(10, &string_words("SPV_QCOM_image_processing3")));
+    let features = scan_features(&module(&image_gather)).expect("image gathering features");
+    for feature in ["ImageGatherLinearQCOM", "ImageGatherExtendedModesQCOM"] {
+        assert!(
+            features.iter().any(|candidate| candidate == feature),
+            "missing image processing3 feature {feature}: {features:?}"
+        );
+    }
+    let mut wait_queues = instruction(17, &[4539]);
+    wait_queues.extend(instruction(
+        10,
+        &string_words("SPV_QCOM_multiple_wait_queues"),
+    ));
+    let features = scan_features(&module(&wait_queues)).expect("multiple wait queue features");
+    assert!(
+        features
+            .iter()
+            .any(|feature| feature == "MultipleWaitQueuesQCOM")
+    );
 }

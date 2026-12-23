@@ -298,6 +298,13 @@ const VERTEX_ADDRESS_BINDING_UNRESTRICTED_FEATURES: i32 = 1_000_679_000;
 const COOPERATIVE_MATRIX_CONVERSION_FEATURES: i32 = 1_000_172_000;
 const SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES: i32 = 1_000_673_000;
 const INTERNALLY_SYNCHRONIZED_QUEUES_FEATURES: i32 = 1_000_504_000;
+const IMAGE_PROCESSING_3_FEATURES: i32 = 1_000_303_000;
+const SHADER_MULTIPLE_WAIT_QUEUES_FEATURES: i32 = 1_000_304_000;
+const ZERO_INITIALIZE_DEVICE_MEMORY_FEATURES: i32 = 1_000_620_000;
+const EXTENDED_FLAGS_FEATURES: i32 = 1_000_668_004;
+const PRIMITIVE_RESTART_INDEX_FEATURES: i32 = 1_000_678_000;
+const MAINTENANCE_12_FEATURES: i32 = 1_000_680_000;
+const BUFFER_DEVICE_ADDRESS_ALIGNMENT_FEATURES: i32 = 1_000_709_000;
 
 pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
     VulkanCapabilityRule {
@@ -697,6 +704,75 @@ pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
         message: "the replay device does not support VK_KHR_internally_synchronized_queues, so replay creates captured queues with external synchronization",
         requires: &[],
         requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "image-processing3",
+        extension: "VK_QCOM_image_processing3",
+        feature_structure: IMAGE_PROCESSING_3_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_QCOM_image_processing3, so replay clears image gather features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[
+            requirement("ImageGatherLinearQCOM", &[0]),
+            requirement("ImageGatherExtendedModesQCOM", &[1]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-multiple-wait-queues",
+        extension: "VK_QCOM_shader_multiple_wait_queues",
+        feature_structure: SHADER_MULTIPLE_WAIT_QUEUES_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_QCOM_shader_multiple_wait_queues, so replay clears shader multiple wait queue features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[requirement("MultipleWaitQueuesQCOM", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "zero-initialize-device-memory",
+        extension: "VK_EXT_zero_initialize_device_memory",
+        feature_structure: ZERO_INITIALIZE_DEVICE_MEMORY_FEATURES,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_EXT_zero_initialize_device_memory, so replay clears zero-initialize allocation flags and treats zero-initialized image layouts as undefined",
+        requires: &[],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "extended-flags",
+        extension: "VK_KHR_extended_flags",
+        feature_structure: EXTENDED_FLAGS_FEATURES,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_KHR_extended_flags, so replay converts captured extended flag structures to legacy 32-bit flags",
+        requires: &[],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "primitive-restart-index",
+        extension: "VK_EXT_primitive_restart_index",
+        feature_structure: PRIMITIVE_RESTART_INDEX_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_EXT_primitive_restart_index, so replay clears the captured custom primitive restart index feature",
+        requires: &[],
+        requirements: &[requirement("PrimitiveRestartIndex", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "maintenance12",
+        extension: "VK_KHR_maintenance12",
+        feature_structure: MAINTENANCE_12_FEATURES,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_KHR_maintenance12, so replay supplies explicit queue priorities and cannot preserve single-aspect depth/stencil transfer behavior",
+        requires: &[],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "buffer-device-address-allocation-alignment",
+        extension: "VK_VALVE_buffer_device_address_allocation_alignment",
+        feature_structure: BUFFER_DEVICE_ADDRESS_ALIGNMENT_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_VALVE_buffer_device_address_allocation_alignment, so replay clears the captured buffer device address allocation alignment feature",
+        requires: &[],
+        requirements: &[requirement(
+            "BufferDeviceAddressAllocationAlignmentVALVE",
+            &[0],
+        )],
     },
 ];
 

@@ -194,14 +194,20 @@ impl Realm {
                 });
             }
         }
+        let enabled_extensions = profile.extensions(&available)?;
         let format_capabilities = profile.format_capabilities();
         let family_properties =
             unsafe { instance.get_physical_device_queue_family_properties(physical) };
+        let queue_priorities: Vec<Vec<f32>> = profile
+            .queues()
+            .iter()
+            .map(|queue| profile.queue_priorities(queue))
+            .collect();
         let mut create_infos: Vec<vk::DeviceQueueCreateInfo<'_>> =
             Vec::with_capacity(profile.queues().len());
         let mut families: BTreeMap<u32, u32> = BTreeMap::new();
         let mut queue_flags: BTreeMap<(u32, u32), u32> = BTreeMap::new();
-        for queue in profile.queues() {
+        for (queue_index, queue) in profile.queues().iter().enumerate() {
             let available = family_properties
                 .get(queue.index as usize)
                 .map(|properties| properties.queue_count);
@@ -218,13 +224,13 @@ impl Realm {
             for local in 0..queue.queue_count() {
                 queue_flags.insert((queue.index, previous + local), queue.flags);
             }
+            let priorities = &queue_priorities[queue_index];
             let mut create = vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(queue.index)
-                .flags(vk::DeviceQueueCreateFlags::from_raw(queue.flags))
-                .queue_priorities(&queue.priorities);
+                .flags(vk::DeviceQueueCreateFlags::from_raw(queue.flags));
             create.queue_count = queue.queue_count();
-            if queue.priorities.is_empty() {
-                create.p_queue_priorities = std::ptr::null();
+            if !priorities.is_empty() {
+                create.p_queue_priorities = priorities.as_ptr();
             }
             create_infos.push(create);
             families.insert(queue.index, total);
@@ -245,7 +251,6 @@ impl Realm {
                 .queue_flags
                 .contains(vk::QueueFlags::GRAPHICS)
         });
-        let enabled_extensions = profile.extensions(&available)?;
         let host_pointer_alignment = if enabled_extensions
             .iter()
             .any(|name| name == "VK_EXT_external_memory_host")
@@ -876,6 +881,16 @@ impl Realm {
         allocation_flags: u32,
         device_mask: u32,
     ) -> Result<vk::DeviceMemory, Error> {
+        let mut allocation_flags = allocation_flags;
+        if allocation_flags & godray_model::vulkan::object::MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT
+            != 0
+            && !self.has_extension("VK_EXT_zero_initialize_device_memory")
+        {
+            allocation_flags &=
+                !godray_model::vulkan::object::MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT;
+        }
+        let address_alignment = address_alignment
+            .filter(|_| self.has_extension("VK_VALVE_buffer_device_address_allocation_alignment"));
         let needs_device_address = device_address || address_alignment.is_some();
         let effective_flags = allocation_flags
             | if needs_device_address {

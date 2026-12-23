@@ -2875,6 +2875,13 @@ impl DynamicState {
 }
 
 impl Command {
+    pub fn uses_primitive_restart_index(&self) -> bool {
+        matches!(
+            self,
+            Self::SetDynamic(DynamicState::PrimitiveRestartIndex(_))
+        )
+    }
+
     pub fn uses_device_address_commands(&self) -> bool {
         match self {
             Self::BindVertexBuffers { buffers, .. } => {

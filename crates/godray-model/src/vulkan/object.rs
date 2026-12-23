@@ -22,6 +22,7 @@ use crate::vulkan::video::{VideoProfile, VideoSession, VideoSessionParameters};
 
 pub const MAX_SUBRESOURCES: u64 = 1 << 16;
 pub const MAX_IMAGE_SUBRESOURCES: u64 = 1 << 20;
+pub const MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT: u32 = 0x8;
 
 pub const SPARSE_BINDING_FLAG: u32 = 1;
 
@@ -666,14 +667,17 @@ pub struct Image {
     pub mip_levels: u32,
     pub array_layers: u32,
     pub samples: u32,
-    pub usage: u32,
-    pub flags: u32,
+    pub usage: u64,
+    pub usage_flags2: bool,
+    pub flags: u64,
+    pub create_flags2: bool,
     pub tiling: u32,
     pub image_type: u32,
     pub sharing_mode: u32,
     pub queue_families: Vec<u32>,
     pub view_formats: Vec<u32>,
-    pub stencil_usage: Option<u32>,
+    pub stencil_usage: Option<u64>,
+    pub stencil_usage_flags2: bool,
     pub external_handle_types: u32,
     pub downsample_factors: Option<u32>,
     pub optical_flow_usage: Option<u32>,
@@ -696,7 +700,7 @@ impl Image {
     }
 
     pub fn sparse(&self) -> bool {
-        self.flags & SPARSE_BINDING_FLAG != 0
+        self.flags & u64::from(SPARSE_BINDING_FLAG) != 0
     }
 
     pub fn mutable_format(&self) -> bool {
@@ -704,7 +708,8 @@ impl Image {
     }
 
     pub fn layout_layers(&self) -> u32 {
-        if self.image_type == 2 && self.flags & IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT != 0 {
+        if self.image_type == 2 && self.flags & u64::from(IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0
+        {
             self.extent[2].max(1)
         } else {
             self.array_layers
@@ -729,8 +734,10 @@ impl Image {
         writer.u32(self.mip_levels);
         writer.u32(self.array_layers);
         writer.u32(self.samples);
-        writer.u32(self.usage);
-        writer.u32(self.flags);
+        writer.u64(self.usage);
+        writer.bool(self.usage_flags2);
+        writer.u64(self.flags);
+        writer.bool(self.create_flags2);
         writer.u32(self.tiling);
         writer.u32(self.image_type);
         writer.u32(self.sharing_mode);
@@ -745,7 +752,8 @@ impl Image {
         match self.stencil_usage {
             Some(usage) => {
                 writer.u8(1);
-                writer.u32(usage);
+                writer.u64(usage);
+                writer.bool(self.stencil_usage_flags2);
             }
             None => writer.u8(0),
         }
@@ -805,6 +813,43 @@ impl Image {
                 limit: MAX_IMAGE_SUBRESOURCES,
             });
         }
+        let samples = reader.u32()?;
+        let usage = reader.u64()?;
+        let usage_flags2 = reader.bool()?;
+        let flags = reader.u64()?;
+        let create_flags2 = reader.bool()?;
+        let tiling = reader.u32()?;
+        let image_type = reader.u32()?;
+        let sharing_mode = reader.u32()?;
+        let queue_families = get_vec(reader, |reader| Ok(reader.u32()?))?;
+        let view_formats = get_vec(reader, |reader| Ok(reader.u32()?))?;
+        let (stencil_usage, stencil_usage_flags2) = match reader.u8()? {
+            0 => (None, false),
+            1 => (Some(reader.u64()?), reader.bool()?),
+            tag => {
+                return Err(Error::OutOfRange {
+                    kind: "image stencil usage tag",
+                    value: u64::from(tag),
+                    limit: 1,
+                });
+            }
+        };
+        let external_handle_types = reader.u32()?;
+        let downsample_factors = get_option_u32(reader)?;
+        let optical_flow_usage = get_option_u32(reader)?;
+        let tiling_control = get_option_u32(reader)?;
+        let compression = if reader.bool()? {
+            Some(ImageCompressionControl::decode(reader)?)
+        } else {
+            None
+        };
+        let initial_layout = reader.u32()?;
+        let memory = MemoryBinding::decode(reader)?;
+        let memory_group = match reader.bool()? {
+            true => Some(MemoryDeviceGroup::decode(reader)?),
+            false => None,
+        };
+        let video_profiles = get_vec(reader, VideoProfile::decode)?;
         Ok(Self {
             extent,
             format,
@@ -814,41 +859,27 @@ impl Image {
             migration_sampled,
             mip_levels,
             array_layers,
-            samples: reader.u32()?,
-            usage: reader.u32()?,
-            flags: reader.u32()?,
-            tiling: reader.u32()?,
-            image_type: reader.u32()?,
-            sharing_mode: reader.u32()?,
-            queue_families: get_vec(reader, |reader| Ok(reader.u32()?))?,
-            view_formats: get_vec(reader, |reader| Ok(reader.u32()?))?,
-            stencil_usage: match reader.u8()? {
-                0 => None,
-                1 => Some(reader.u32()?),
-                tag => {
-                    return Err(Error::OutOfRange {
-                        kind: "image stencil usage tag",
-                        value: u64::from(tag),
-                        limit: 1,
-                    });
-                }
-            },
-            external_handle_types: reader.u32()?,
-            downsample_factors: get_option_u32(reader)?,
-            optical_flow_usage: get_option_u32(reader)?,
-            tiling_control: get_option_u32(reader)?,
-            compression: if reader.bool()? {
-                Some(ImageCompressionControl::decode(reader)?)
-            } else {
-                None
-            },
-            initial_layout: reader.u32()?,
-            memory: MemoryBinding::decode(reader)?,
-            memory_group: match reader.bool()? {
-                true => Some(MemoryDeviceGroup::decode(reader)?),
-                false => None,
-            },
-            video_profiles: get_vec(reader, VideoProfile::decode)?,
+            samples,
+            usage,
+            usage_flags2,
+            flags,
+            create_flags2,
+            tiling,
+            image_type,
+            sharing_mode,
+            queue_families,
+            view_formats,
+            stencil_usage,
+            stencil_usage_flags2,
+            external_handle_types,
+            downsample_factors,
+            optical_flow_usage,
+            tiling_control,
+            compression,
+            initial_layout,
+            memory,
+            memory_group,
+            video_profiles,
         })
     }
 }
@@ -905,7 +936,8 @@ pub struct ImageView {
     pub layer_count: u32,
     pub components: [u32; 4],
     pub flags: u32,
-    pub usage: Option<u32>,
+    pub usage: Option<u64>,
+    pub usage_flags2: bool,
     pub min_lod: Option<f32>,
     pub slice: Option<[u32; 2]>,
     pub ycbcr_conversion: Option<ObjectId>,
@@ -926,7 +958,8 @@ impl ImageView {
             writer.u32(component);
         }
         writer.u32(self.flags);
-        put_option_u32(writer, self.usage);
+        put_option_u64(writer, self.usage);
+        writer.bool(self.usage_flags2);
         match self.min_lod {
             Some(min_lod) => {
                 writer.bool(true);
@@ -959,7 +992,8 @@ impl ImageView {
             layer_count: reader.u32()?,
             components: [reader.u32()?, reader.u32()?, reader.u32()?, reader.u32()?],
             flags: reader.u32()?,
-            usage: get_option_u32(reader)?,
+            usage: get_option_u64(reader)?,
+            usage_flags2: reader.bool()?,
             min_lod: if reader.bool()? {
                 Some(reader.f32()?)
             } else {

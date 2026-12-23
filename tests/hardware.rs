@@ -2510,6 +2510,71 @@ fn vulkan_image_tiling_control_probe_captures_replays_hardware() {
 }
 
 #[test]
+fn vulkan_extended_flags_and_zero_initialize_probe_captures_replays_hardware() {
+    let directory = support::TempDir::new("vulkan-extended-flags");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "vulkan",
+        "extended-flags",
+        "vk_extended_flags",
+        &[],
+        &[],
+    ) else {
+        return;
+    };
+    let capture_path = directory.path().join("extended-flags.dray");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if !target.capture_or_skip(&capture_path, 1, 30) {
+        return;
+    }
+    drop(target);
+    support::run_ok(
+        &registry,
+        &["validate", &capture_arg],
+        "extended flags validation",
+    );
+    let capture = Capture::load_verified(&capture_path).unwrap();
+    let mut extended_image = false;
+    let mut zero_initialized_image = false;
+    let mut zero_initialized_memory = false;
+    for entry in capture.objects.iter() {
+        match &entry.object {
+            Object::Image(image) => {
+                if image.usage_flags2 && image.create_flags2 && image.usage & 1 != 0 {
+                    extended_image = true;
+                }
+                if image.initial_layout == 1_000_620_000 {
+                    zero_initialized_image = true;
+                }
+            }
+            Object::Memory(memory) if memory.allocation_flags & 0x8 != 0 => {
+                zero_initialized_memory = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        extended_image,
+        "capture omits the extended-flag image with injected transfer usage"
+    );
+    assert!(
+        zero_initialized_image && zero_initialized_memory,
+        "capture omits the zero-initialized image layout or memory allocation flag"
+    );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &capture_arg, "--validate"],
+        "extended flags replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validate active messages=0"),
+        "extended flags replay is not clean:\n{replay}"
+    );
+}
+
+#[test]
 fn vulkan_internally_synchronized_queues_probe_captures_replays_hardware() {
     let directory = support::TempDir::new("vulkan-internally-synchronized-queues");
     let registry = directory.path().join("registry");

@@ -363,21 +363,20 @@ fn sharing_queue_families(
     unsafe { std::slice::from_raw_parts(indices, count as usize) }.to_vec()
 }
 
-const IMAGE_TILING_CONTROL_CREATE_INFO_EXT: i32 = 1_000_687_001;
 const BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE: i32 = 1_000_709_002;
 
 #[repr(C)]
-struct VideoEncodeDownsampledPictureImageCreateInfoRaw {
-    s_type: i32,
-    p_next: *const std::ffi::c_void,
-    downsample_factors: u32,
+pub(crate) struct VideoEncodeDownsampledPictureImageCreateInfoRaw {
+    pub s_type: i32,
+    pub p_next: *const std::ffi::c_void,
+    pub downsample_factors: u32,
 }
 
 #[repr(C)]
-struct ImageTilingControlCreateInfoExtRaw {
-    s_type: i32,
-    p_next: *const std::ffi::c_void,
-    tiling_control: u32,
+pub(crate) struct ImageTilingControlCreateInfoExtRaw {
+    pub s_type: i32,
+    pub p_next: *const std::ffi::c_void,
+    pub tiling_control: u32,
 }
 
 #[repr(C)]
@@ -387,7 +386,8 @@ struct BufferDeviceAddressAlignmentAllocateInfoValveRaw {
     alignment: u32,
 }
 
-const VIDEO_ENCODE_DOWNSAMPLED_PICTURE_IMAGE_CREATE_INFO_NV: i32 = 1_000_715_006;
+pub(crate) const VIDEO_ENCODE_DOWNSAMPLED_PICTURE_IMAGE_CREATE_INFO_NV: i32 = 1_000_715_006;
+pub(crate) const IMAGE_TILING_CONTROL_CREATE_INFO_EXT: i32 = 1_000_687_001;
 
 fn push_u64(words: &mut Vec<u32>, value: u64) {
     words.push(value as u32);
@@ -439,6 +439,40 @@ pub(crate) fn image_format_query_pnext_key(p_next: *const std::ffi::c_void) -> V
         let info = unsafe { &*info };
         key.push(vk::StructureType::IMAGE_STENCIL_USAGE_CREATE_INFO.as_raw() as u32);
         key.push(info.stencil_usage.as_raw());
+    }
+    if let Some(info) = unsafe {
+        crate::ffi::chain_find::<godray_model::vulkan::extended_flags::ImageCreateFlags2CreateInfoKhr>(
+            p_next,
+            godray_model::vulkan::extended_flags::IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR,
+        )
+    } {
+        let info = unsafe { &*info };
+        key.push(godray_model::vulkan::extended_flags::IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR as u32);
+        push_u64(&mut key, info.flags);
+    }
+    if let Some(info) = unsafe {
+        crate::ffi::chain_find::<godray_model::vulkan::extended_flags::ImageUsageFlags2CreateInfoKhr>(
+            p_next,
+            godray_model::vulkan::extended_flags::IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR,
+        )
+    } {
+        let info = unsafe { &*info };
+        key.push(godray_model::vulkan::extended_flags::IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR as u32);
+        push_u64(&mut key, info.usage);
+    }
+    if let Some(info) = unsafe {
+        crate::ffi::chain_find::<
+            godray_model::vulkan::extended_flags::ImageStencilUsage2CreateInfoKhr,
+        >(
+            p_next,
+            godray_model::vulkan::extended_flags::IMAGE_STENCIL_USAGE_2_CREATE_INFO_KHR,
+        )
+    } {
+        let info = unsafe { &*info };
+        key.push(
+            godray_model::vulkan::extended_flags::IMAGE_STENCIL_USAGE_2_CREATE_INFO_KHR as u32,
+        );
+        push_u64(&mut key, info.stencil_usage);
     }
     if let Some(info) = unsafe {
         crate::ffi::chain_find::<vk::ImageCompressionControlEXT<'_>>(
@@ -646,8 +680,31 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
             VIDEO_ENCODE_DOWNSAMPLED_PICTURE_IMAGE_CREATE_INFO_NV,
             IMAGE_TILING_CONTROL_CREATE_INFO_EXT,
             vk::StructureType::IMAGE_COMPRESSION_CONTROL_EXT.as_raw(),
+            godray_model::vulkan::extended_flags::IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR,
+            godray_model::vulkan::extended_flags::IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR,
+            godray_model::vulkan::extended_flags::IMAGE_STENCIL_USAGE_2_CREATE_INFO_KHR,
         ],
     );
+    let usage2 =
+        unsafe {
+            crate::ffi::chain_find::<
+                godray_model::vulkan::extended_flags::ImageUsageFlags2CreateInfoKhr,
+            >(
+                info.p_next,
+                godray_model::vulkan::extended_flags::IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR,
+            )
+        }
+        .map(|pointer| unsafe { (*pointer).usage });
+    let flags2 =
+        unsafe {
+            crate::ffi::chain_find::<
+                godray_model::vulkan::extended_flags::ImageCreateFlags2CreateInfoKhr,
+            >(
+                info.p_next,
+                godray_model::vulkan::extended_flags::IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR,
+            )
+        }
+        .map(|pointer| unsafe { (*pointer).flags });
     let view_formats = unsafe {
         crate::ffi::chain_find::<vk::ImageFormatListCreateInfo<'_>>(
             info.p_next,
@@ -665,12 +722,25 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
     })
     .unwrap_or_default();
     let stencil_usage = unsafe {
-        crate::ffi::chain_find::<vk::ImageStencilUsageCreateInfo<'_>>(
+        crate::ffi::chain_find::<
+            godray_model::vulkan::extended_flags::ImageStencilUsage2CreateInfoKhr,
+        >(
             info.p_next,
-            vk::StructureType::IMAGE_STENCIL_USAGE_CREATE_INFO.as_raw(),
+            godray_model::vulkan::extended_flags::IMAGE_STENCIL_USAGE_2_CREATE_INFO_KHR,
         )
     }
-    .map(|pointer| unsafe { (*pointer).stencil_usage.as_raw() });
+    .map(|pointer| unsafe { ((*pointer).stencil_usage, true) })
+    .or_else(|| {
+        unsafe {
+            crate::ffi::chain_find::<vk::ImageStencilUsageCreateInfo<'_>>(
+                info.p_next,
+                vk::StructureType::IMAGE_STENCIL_USAGE_CREATE_INFO.as_raw(),
+            )
+        }
+        .map(|pointer| unsafe { (u64::from((*pointer).stencil_usage.as_raw()), false) })
+    });
+    let (stencil_usage, stencil_usage_flags2) =
+        stencil_usage.map_or((None, false), |(usage, wide)| (Some(usage), wide));
     let external_handle_types = unsafe {
         crate::ffi::chain_find::<vk::ExternalMemoryImageCreateInfo<'_>>(
             info.p_next,
@@ -711,8 +781,10 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
         mip_levels: info.mip_levels,
         array_layers: info.array_layers,
         samples: info.samples.as_raw(),
-        usage: info.usage.as_raw(),
-        flags: info.flags.as_raw(),
+        usage: usage2.unwrap_or(u64::from(info.usage.as_raw())),
+        usage_flags2: usage2.is_some(),
+        flags: flags2.unwrap_or(u64::from(info.flags.as_raw())),
+        create_flags2: flags2.is_some(),
         tiling: info.tiling.as_raw() as u32,
         image_type: info.image_type.as_raw() as u32,
         sharing_mode: info.sharing_mode.as_raw() as u32,
@@ -723,6 +795,7 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
         ),
         view_formats,
         stencil_usage,
+        stencil_usage_flags2,
         external_handle_types,
         downsample_factors,
         optical_flow_usage,
@@ -760,13 +833,27 @@ pub fn buffer_view(info: &vk::BufferViewCreateInfo<'_>, buffer: ObjectId) -> Buf
 }
 
 pub fn image_view(info: &vk::ImageViewCreateInfo<'_>) -> ImageView {
+    let usage2 =
+        unsafe {
+            crate::ffi::chain_find::<
+                godray_model::vulkan::extended_flags::ImageViewUsage2CreateInfoKhr,
+            >(
+                info.p_next,
+                godray_model::vulkan::extended_flags::IMAGE_VIEW_USAGE_2_CREATE_INFO_KHR,
+            )
+        }
+        .map(|pointer| unsafe { (*pointer).usage });
     let usage = unsafe {
         crate::ffi::chain_find::<vk::ImageViewUsageCreateInfo<'_>>(
             info.p_next,
             vk::StructureType::IMAGE_VIEW_USAGE_CREATE_INFO.as_raw(),
         )
     }
-    .map(|pointer| unsafe { (*pointer).usage.as_raw() });
+    .map(|pointer| unsafe { u64::from((*pointer).usage.as_raw()) });
+    let (usage, usage_flags2) = match usage2 {
+        Some(usage) => (Some(usage), true),
+        None => (usage, false),
+    };
     let min_lod = unsafe {
         crate::ffi::chain_find::<vk::ImageViewMinLodCreateInfoEXT<'_>>(
             info.p_next,
@@ -805,6 +892,7 @@ pub fn image_view(info: &vk::ImageViewCreateInfo<'_>) -> ImageView {
         info.p_next,
         &[
             vk::StructureType::IMAGE_VIEW_USAGE_CREATE_INFO.as_raw(),
+            godray_model::vulkan::extended_flags::IMAGE_VIEW_USAGE_2_CREATE_INFO_KHR,
             vk::StructureType::IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT.as_raw(),
             vk::StructureType::IMAGE_VIEW_SLICED_CREATE_INFO_EXT.as_raw(),
             vk::StructureType::SAMPLER_YCBCR_CONVERSION_INFO.as_raw(),
@@ -828,6 +916,7 @@ pub fn image_view(info: &vk::ImageViewCreateInfo<'_>) -> ImageView {
         ],
         flags: info.flags.as_raw(),
         usage,
+        usage_flags2,
         min_lod,
         slice,
         ycbcr_conversion,

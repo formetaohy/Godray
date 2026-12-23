@@ -1521,7 +1521,7 @@ impl Replayer {
                     (kind, staging.buffer)
                 }
                 Object::Image(image) => {
-                    if image.usage & vk::ImageUsageFlags::TRANSFER_DST.as_raw() == 0 {
+                    if image.usage & u64::from(vk::ImageUsageFlags::TRANSFER_DST.as_raw()) == 0 {
                         return Err(Error::InvalidOverride(format!(
                             "image {} lacks TRANSFER_DST usage, so replay cannot inject content at event {event}",
                             resource.raw()
@@ -7291,7 +7291,7 @@ impl Replayer {
                                     .dst_access_mask(vk::AccessFlags::from_raw(
                                         barrier.destination_access as u32,
                                     ))
-                                    .old_layout(image_layout(transition.from))
+                                    .old_layout(self.recorded_image_layout(transition.from))
                                     .new_layout(image_layout(barrier.new_layout))
                                     .src_queue_family_index(if concurrent {
                                         vk::QUEUE_FAMILY_IGNORED
@@ -9524,7 +9524,7 @@ impl Replayer {
                     )
                 })
                 .unwrap_or_default();
-            let recorded_old = image_layout(barrier.old_layout);
+            let recorded_old = self.recorded_image_layout(barrier.old_layout);
             if runs.is_empty() {
                 let entry =
                     self.image_barrier(barrier, &barrier.range, recorded_old, concurrent)?;
@@ -9607,6 +9607,18 @@ impl Replayer {
             tensor_barriers: raw_tensors,
             tensor_dependency,
         })
+    }
+
+    fn recorded_image_layout(&self, raw: u32) -> vk::ImageLayout {
+        if raw == godray_model::vulkan::layout::ZERO_INITIALIZED_LAYOUT_EXT
+            && !self
+                .realm()
+                .has_extension("VK_EXT_zero_initialize_device_memory")
+        {
+            vk::ImageLayout::UNDEFINED
+        } else {
+            image_layout(raw)
+        }
     }
 
     fn image_barrier(
