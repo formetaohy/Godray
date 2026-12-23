@@ -1,26 +1,185 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="-17 -18 160 160" width="512" height="512">
-  <rect x="-17" y="-18" width="160" height="160" rx="37" fill="#FFE7D0"/>
-  <g transform="rotate(-15 64 64)">
-    <path fill="#BD4436" d="
-      M14 69
-      C7.6 69 6.8 60.8 12.3 56.7
-      L19.6 51.3 Q21.4 50 20.6 47.9
-      L17.6 39.7 C15 32.4 20.7 27.6 27.6 29.4
-      L36.8 31.8 Q39.1 32.4 39.5 30
-      L41.3 20.6 C42.7 13 49 11.5 54.5 16.5
-      L61.2 22.6 Q63 24.3 64.4 22.2
-      L70.2 13.6 C74.3 7.5 81 9.1 82.8 16.2
-      L85.1 25.5 Q85.7 27.9 88.1 27.1
-      L97.8 24.2 C104.9 22.1 109.8 27.9 106.9 34.9
-      L103.3 43.3 Q102.3 45.7 104.8 46.4
-      L113.8 49 C121.1 51.1 121.7 58.7 115.7 62.9
-      L108.2 68 Q106.7 69 104.8 69 Z"/>
-    <path fill="#FFB676" d="M40 69a25 25 0 0 1 50 0Z"/>
-    <path fill="#692E40" d="
-      M20 77.5H107.5
-      C111.2 77.5 112.8 80 110.8 83.8
-      C100.4 103.6 84.7 115 65.2 115
-      C45.5 115 28.5 103 16.9 84
-      C14.7 80.4 15.9 77.5 20 77.5Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="slate" x2="0" y2="1">
+      <stop offset="0" stop-color="#333436" stop-opacity="1" />
+      <stop offset="0.46" stop-color="#222225" stop-opacity="1" />
+      <stop offset="0.91" stop-color="#19191b" stop-opacity="1" />
+      <stop offset="1" stop-color="#1e1e20" stop-opacity="1" />
+    </linearGradient>
+    <linearGradient id="frame" x2="0" y2="1">
+      <stop offset="0" stop-color="#979797" stop-opacity="1" />
+      <stop offset="0.09" stop-color="#474749" stop-opacity="1" />
+      <stop offset="0.43" stop-color="#242427" stop-opacity="1" />
+      <stop offset="0.84" stop-color="#151518" stop-opacity="1" />
+      <stop offset="1" stop-color="#66666a" stop-opacity="1" />
+    </linearGradient>
+    <linearGradient id="foil" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="1" />
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0.65" />
+      <stop offset="0.83" stop-color="#637181" stop-opacity="0.3" />
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.9" />
+    </linearGradient>
+    <radialGradient id="fresnel" r=".5">
+      <stop offset="0" stop-color="#11121b" stop-opacity="0" />
+      <stop offset="0.8" stop-color="#11121b" stop-opacity="0" />
+      <stop offset="0.942" stop-color="#0c0d15" stop-opacity="0.28" />
+      <stop offset="0.98" stop-color="#161720" stop-opacity="0.09" />
+      <stop offset="1" stop-color="#fffffe" stop-opacity="0.52" />
+    </radialGradient>
+    <linearGradient id="silver" x1=".8" y1=".08" x2=".2" y2=".92">
+      <stop offset="0" stop-color="#fff" stop-opacity="1" />
+      <stop offset="0.095" stop-color="#f8faff" stop-opacity="0.94" />
+      <stop offset="0.28" stop-color="#9ca0ad" stop-opacity="0.66" />
+      <stop offset="0.47" stop-color="#101014" stop-opacity="0.96" />
+      <stop offset="0.61" stop-color="#15161b" stop-opacity="0.86" />
+      <stop offset="0.86" stop-color="#bbbcc2" stop-opacity="0.94" />
+      <stop offset="1" stop-color="#fff" stop-opacity="1" />
+    </linearGradient>
+    <radialGradient id="white" gradientUnits="userSpaceOnUse" cx="8" cy="0" r="132">
+      <stop offset="0" stop-color="#fff" stop-opacity="1" />
+      <stop offset="0.29" stop-color="#fffefa" stop-opacity="1" />
+      <stop offset="0.54" stop-color="#fffefa" stop-opacity="0.93" />
+      <stop offset="0.76" stop-color="#fffdf9" stop-opacity="0.45" />
+      <stop offset="1" stop-color="#fff" stop-opacity="0" />
+    </radialGradient>
+    <filter id="blur1" x="-70%" y="-80%" width="240%" height="260%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="2.3" />
+    </filter>
+    <filter id="blur2" x="-70%" y="-80%" width="240%" height="260%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="5" />
+    </filter>
+    <filter id="blur3" x="-70%" y="-80%" width="240%" height="260%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="10" />
+    </filter>
+    <filter id="blur4" x="-70%" y="-80%" width="240%" height="260%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="17" />
+    </filter>
+    <path id="star" d="M0 -118 C10.56 -118.00 14.08 -112.00 18.00 -101.00 37.00 -39.00 39.00 -37.00 101.00 -18.00 112.00 -14.08 118.00 -10.56 118.00 0.00 C118.00 10.56 112.00 14.08 101.00 18.00 39.00 37.00 37.00 39.00 18.00 101.00 14.08 112.00 10.56 118.00 -0.00 118.00 C-10.56 118.00 -14.08 112.00 -18.00 101.00 -37.00 39.00 -39.00 37.00 -101.00 18.00 -112.00 14.08 -118.00 10.56 -118.00 -0.00 C-118.00 -10.56 -112.00 -14.08 -101.00 -18.00 -39.00 -37.00 -37.00 -39.00 -18.00 -101.00 -14.08 -112.00 -10.56 -118.00 0.00 -118.00Z" />
+    <linearGradient id="body" x1=".3" y1=".2" x2=".55" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="1" />
+      <stop offset="0.4" stop-color="#f7f8fc" stop-opacity="1" />
+      <stop offset="0.77" stop-color="#dee3ec" stop-opacity="1" />
+      <stop offset="1" stop-color="#abb6c7" stop-opacity="1" />
+    </linearGradient>
+    <radialGradient id="orb" cx=".48" cy=".43" r=".56">
+      <stop offset="0" stop-color="#54555a" stop-opacity="1" />
+      <stop offset="0.65" stop-color="#38393e" stop-opacity="1" />
+      <stop offset="0.93" stop-color="#24252b" stop-opacity="1" />
+      <stop offset="1" stop-color="#111218" stop-opacity="1" />
+    </radialGradient>
+    <radialGradient id="veil" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="143">
+      <stop offset="0" stop-color="#fff" stop-opacity="1" />
+      <stop offset="0.36" stop-color="#fff" stop-opacity="1" />
+      <stop offset="0.6" stop-color="#fffdf7" stop-opacity="0.93" />
+      <stop offset="0.82" stop-color="#fffaf7" stop-opacity="0.3" />
+      <stop offset="1" stop-color="#fff" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="glaze" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity="0.21" />
+      <stop offset="0.5" stop-color="#fff" stop-opacity="0.05" />
+      <stop offset="1" stop-color="#fff" stop-opacity="0" />
+    </linearGradient>
+    <filter id="soft" x="-50%" y="-50%" width="200%" height="200%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="1.75" />
+    </filter>
+    <clipPath id="disc">
+      <circle r="120" />
+    </clipPath>
+    <g id="fan">
+      <path fill="#ff3921" d="M-36 -45.00 C68 -9.00 128 -67.68 268 -112.80 V-105.95 C128 -63.57 68 -8.45 -36 -42.27Z" />
+      <path fill="#ff4120" d="M-36 -43.39 C68 -8.68 128 -65.26 268 -108.77 V-101.92 C128 -61.15 68 -8.13 -36 -40.66Z" />
+      <path fill="#ff4a1f" d="M-36 -41.79 C68 -8.36 128 -62.85 268 -104.74 V-97.89 C128 -58.74 68 -7.81 -36 -39.05Z" />
+      <path fill="#ff521e" d="M-36 -40.18 C68 -8.04 128 -60.43 268 -100.71 V-93.87 C128 -56.32 68 -7.49 -36 -37.45Z" />
+      <path fill="#ff5a1d" d="M-36 -38.57 C68 -7.71 128 -58.01 268 -96.69 V-89.84 C128 -53.90 68 -7.17 -36 -35.84Z" />
+      <path fill="#ff631c" d="M-36 -36.96 C68 -7.39 128 -55.59 268 -92.66 V-85.81 C128 -51.49 68 -6.85 -36 -34.23Z" />
+      <path fill="#ff6b1b" d="M-36 -35.36 C68 -7.07 128 -53.18 268 -88.63 V-81.78 C128 -49.07 68 -6.52 -36 -32.62Z" />
+      <path fill="#ff741a" d="M-36 -33.75 C68 -6.75 128 -50.76 268 -84.60 V-77.75 C128 -46.65 68 -6.20 -36 -31.02Z" />
+      <path fill="#ff7c19" d="M-36 -32.14 C68 -6.43 128 -48.34 268 -80.57 V-73.72 C128 -44.23 68 -5.88 -36 -29.41Z" />
+      <path fill="#ff891f" d="M-36 -30.54 C68 -6.11 128 -45.93 268 -76.54 V-69.69 C128 -41.82 68 -5.56 -36 -27.80Z" />
+      <path fill="#ff9625" d="M-36 -28.93 C68 -5.79 128 -43.51 268 -72.51 V-65.67 C128 -39.40 68 -5.24 -36 -26.20Z" />
+      <path fill="#ffa32b" d="M-36 -27.32 C68 -5.46 128 -41.09 268 -68.49 V-61.64 C128 -36.98 68 -4.92 -36 -24.59Z" />
+      <path fill="#ffb032" d="M-36 -25.71 C68 -5.14 128 -38.67 268 -64.46 V-57.61 C128 -34.57 68 -4.60 -36 -22.98Z" />
+      <path fill="#ffbd38" d="M-36 -24.11 C68 -4.82 128 -36.26 268 -60.43 V-53.58 C128 -32.15 68 -4.27 -36 -21.38Z" />
+      <path fill="#ffca3e" d="M-36 -22.50 C68 -4.50 128 -33.84 268 -56.40 V-49.55 C128 -29.73 68 -3.95 -36 -19.77Z" />
+      <path fill="#ffd744" d="M-36 -20.89 C68 -4.18 128 -31.42 268 -52.37 V-45.52 C128 -27.31 68 -3.63 -36 -18.16Z" />
+      <path fill="#ffe44a" d="M-36 -19.29 C68 -3.86 128 -29.01 268 -48.34 V-41.49 C128 -24.90 68 -3.31 -36 -16.55Z" />
+      <path fill="#f2e754" d="M-36 -17.68 C68 -3.54 128 -26.59 268 -44.31 V-37.47 C128 -22.48 68 -2.99 -36 -14.95Z" />
+      <path fill="#e5eb5d" d="M-36 -16.07 C68 -3.21 128 -24.17 268 -40.29 V-33.44 C128 -20.06 68 -2.67 -36 -13.34Z" />
+      <path fill="#d8ee67" d="M-36 -14.46 C68 -2.89 128 -21.75 268 -36.26 V-29.41 C128 -17.65 68 -2.35 -36 -11.73Z" />
+      <path fill="#cbf270" d="M-36 -12.86 C68 -2.57 128 -19.34 268 -32.23 V-25.38 C128 -15.23 68 -2.02 -36 -10.12Z" />
+      <path fill="#bef57a" d="M-36 -11.25 C68 -2.25 128 -16.92 268 -28.20 V-21.35 C128 -12.81 68 -1.70 -36 -8.52Z" />
+      <path fill="#b1f884" d="M-36 -9.64 C68 -1.93 128 -14.50 268 -24.17 V-17.32 C128 -10.39 68 -1.38 -36 -6.91Z" />
+      <path fill="#a4fc8d" d="M-36 -8.04 C68 -1.61 128 -12.09 268 -20.14 V-13.29 C128 -7.98 68 -1.06 -36 -5.30Z" />
+      <path fill="#97ff97" d="M-36 -6.43 C68 -1.29 128 -9.67 268 -16.11 V-9.27 C128 -5.56 68 -0.74 -36 -3.70Z" />
+      <path fill="#88fea0" d="M-36 -4.82 C68 -0.96 128 -7.25 268 -12.09 V-5.24 C128 -3.14 68 -0.42 -36 -2.09Z" />
+      <path fill="#79fda8" d="M-36 -3.21 C68 -0.64 128 -4.83 268 -8.06 V-1.21 C128 -0.73 68 -0.10 -36 -0.48Z" />
+      <path fill="#6afcb1" d="M-36 -1.61 C68 -0.32 128 -2.42 268 -4.03 V2.82 C128 1.69 68 0.22 -36 1.12Z" />
+      <path fill="#5cfcba" d="M-36 0.00 C68 0.00 128 0.00 268 0.00 V6.85 C128 4.11 68 0.55 -36 2.73Z" />
+      <path fill="#4dfbc2" d="M-36 1.61 C68 0.32 128 2.42 268 4.03 V10.88 C128 6.53 68 0.87 -36 4.34Z" />
+      <path fill="#3efacb" d="M-36 3.21 C68 0.64 128 4.83 268 8.06 V14.91 C128 8.94 68 1.19 -36 5.95Z" />
+      <path fill="#2ff9d3" d="M-36 4.82 C68 0.96 128 7.25 268 12.09 V18.93 C128 11.36 68 1.51 -36 7.55Z" />
+      <path fill="#20f8dc" d="M-36 6.43 C68 1.29 128 9.67 268 16.11 V22.96 C128 13.78 68 1.83 -36 9.16Z" />
+      <path fill="#20f2e0" d="M-36 8.04 C68 1.61 128 12.09 268 20.14 V26.99 C128 16.19 68 2.15 -36 10.77Z" />
+      <path fill="#20ece5" d="M-36 9.64 C68 1.93 128 14.50 268 24.17 V31.02 C128 18.61 68 2.48 -36 12.38Z" />
+      <path fill="#21e5e9" d="M-36 11.25 C68 2.25 128 16.92 268 28.20 V35.05 C128 21.03 68 2.80 -36 13.98Z" />
+      <path fill="#21dfee" d="M-36 12.86 C68 2.57 128 19.34 268 32.23 V39.08 C128 23.45 68 3.12 -36 15.59Z" />
+      <path fill="#21d9f2" d="M-36 14.46 C68 2.89 128 21.75 268 36.26 V43.11 C128 25.86 68 3.44 -36 17.20Z" />
+      <path fill="#22d2f6" d="M-36 16.07 C68 3.21 128 24.17 268 40.29 V47.13 C128 28.28 68 3.76 -36 18.80Z" />
+      <path fill="#22ccfb" d="M-36 17.68 C68 3.54 128 26.59 268 44.31 V51.16 C128 30.70 68 4.08 -36 20.41Z" />
+      <path fill="#22c6ff" d="M-36 19.29 C68 3.86 128 29.01 268 48.34 V55.19 C128 33.11 68 4.40 -36 22.02Z" />
+      <path fill="#28b9ff" d="M-36 20.89 C68 4.18 128 31.42 268 52.37 V59.22 C128 35.53 68 4.73 -36 23.63Z" />
+      <path fill="#2eabff" d="M-36 22.50 C68 4.50 128 33.84 268 56.40 V63.25 C128 37.95 68 5.05 -36 25.23Z" />
+      <path fill="#349eff" d="M-36 24.11 C68 4.82 128 36.26 268 60.43 V67.28 C128 40.37 68 5.37 -36 26.84Z" />
+      <path fill="#3a90ff" d="M-36 25.71 C68 5.14 128 38.67 268 64.46 V71.31 C128 42.78 68 5.69 -36 28.45Z" />
+      <path fill="#4183ff" d="M-36 27.32 C68 5.46 128 41.09 268 68.49 V75.33 C128 45.20 68 6.01 -36 30.05Z" />
+      <path fill="#4776ff" d="M-36 28.93 C68 5.79 128 43.51 268 72.51 V79.36 C128 47.62 68 6.33 -36 31.66Z" />
+      <path fill="#4d68ff" d="M-36 30.54 C68 6.11 128 45.93 268 76.54 V83.39 C128 50.03 68 6.65 -36 33.27Z" />
+      <path fill="#535bff" d="M-36 32.14 C68 6.43 128 48.34 268 80.57 V87.42 C128 52.45 68 6.98 -36 34.88Z" />
+      <path fill="#615bff" d="M-36 33.75 C68 6.75 128 50.76 268 84.60 V91.45 C128 54.87 68 7.30 -36 36.48Z" />
+      <path fill="#6e5cff" d="M-36 35.36 C68 7.07 128 53.18 268 88.63 V95.48 C128 57.29 68 7.62 -36 38.09Z" />
+      <path fill="#7c5cff" d="M-36 36.96 C68 7.39 128 55.59 268 92.66 V99.51 C128 59.70 68 7.94 -36 39.70Z" />
+      <path fill="#8a5cff" d="M-36 38.57 C68 7.71 128 58.01 268 96.69 V103.53 C128 62.12 68 8.26 -36 41.30Z" />
+      <path fill="#985cff" d="M-36 40.18 C68 8.04 128 60.43 268 100.71 V107.56 C128 64.54 68 8.58 -36 42.91Z" />
+      <path fill="#a65cff" d="M-36 41.79 C68 8.36 128 62.85 268 104.74 V111.59 C128 66.95 68 8.90 -36 44.52Z" />
+      <path fill="#b35dff" d="M-36 43.39 C68 8.68 128 65.26 268 108.77 V112.80 C128 67.68 68 9.00 -36 45.00Z" />
+    </g>
+    <path id="whiteBeam" d="M-36 -45.00 C68 -9.00 128 -67.68 268 -112.80 V112.80 C128 67.68 68 9.00 -36 45.00Z" fill="url(#veil)" />
+  </defs>
+  <rect x="12" y="12" width="488" height="488" rx="115" fill="url(#frame)" />
+  <rect x="14" y="14" width="484" height="484" rx="113" fill="url(#slate)" />
+  <rect x="17" y="17" width="478" height="478" rx="110" fill="none" stroke="#fff" opacity=".072" stroke-width="4" filter="url(#blur1)" />
+  <g transform="translate(306 279) scale(1.0)">
+    <g transform="translate(0 10)" filter="url(#blur3)" opacity=".7">
+      <use xlink:href="#star" transform="translate(-114 -60) rotate(10) scale(1.07)" />
+      <circle r="122" />
+    </g>
+    <g transform="translate(-114 -60) rotate(10) scale(1.07)">
+      <use xlink:href="#star" y="2.5" fill="#929baa" />
+      <use xlink:href="#star" fill="url(#body)" stroke="url(#foil)" stroke-width="1.55" />
+    </g>
+    <circle r="124" fill="black" opacity=".42" filter="url(#blur2)" />
+    <circle r="121.8" fill="#121216" />
+    <g clip-path="url(#disc)">
+      <circle r="120" fill="url(#orb)" />
+      <g transform="translate(-104 -52) rotate(29)">
+        <use xlink:href="#fan" opacity=".68" filter="url(#blur4)" />
+        <use xlink:href="#fan" opacity=".72" filter="url(#blur2)" />
+        <use xlink:href="#fan" filter="url(#soft)" />
+        <use xlink:href="#whiteBeam" filter="url(#soft)" />
+        <use xlink:href="#whiteBeam" opacity=".6" filter="url(#blur2)" />
+      </g>
+      <circle r="120" fill="url(#fresnel)" />
+      <path d="M-119 21 Q-44 -51 124 -41 V-127 H-119Z" fill="url(#glaze)" filter="url(#blur2)" />
+      <path d="M-83 -77 Q-2 -162 83 -73 Q35 -101 -4 -95 Q-61 -89 -83 -77Z" fill="white" opacity=".095" filter="url(#blur2)" />
+      <path d="M114 -29 Q127 67 26 114 Q112 67 114 -29Z" fill="#fffee8" opacity=".53" filter="url(#blur1)" />
+      <path d="M-114 19 Q-94 106 -12 111 Q-96 114 -114 19Z" fill="#e0eaff" opacity=".4" filter="url(#blur1)" />
+      <path d="M-110 32 Q-72 127 56 95 Q-51 150 -110 32Z" fill="#e3eaff" opacity=".35" filter="url(#blur2)" />
+      <circle r="119" fill="none" stroke="url(#silver)" opacity=".54" stroke-width="9" filter="url(#blur1)" />
+      <path d="M-57 -102 A117 117 0 0 1 114 25 A129 129 0 0 0 -57 -102Z" fill="white" opacity=".29" filter="url(#blur2)" />
+    </g>
+    <circle r="120" fill="none" stroke="url(#silver)" stroke-width="2.2" />
+    <path id="shine" d="M-32 -115 A119.4 119.4 0 0 1 118 18 A123 123 0 0 0 -32 -115Z" fill="#fff" />
+    <use xlink:href="#shine" filter="url(#blur1)" opacity=".8" />
+    <path d="M-118 -16 A119 119 0 0 0 32 115 A122 122 0 0 1 -118 -16Z" fill="white" opacity=".73" />
   </g>
 </svg>

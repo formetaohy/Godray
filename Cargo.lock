@@ -966,6 +966,316 @@ dependencies = [
 ]
 
 [[package]]
+name = "godray"
+version = "0.3.0"
+dependencies = [
+ "ash",
+ "godray-cli",
+ "godray-control",
+ "godray-core",
+ "godray-direct3d",
+ "godray-environment",
+ "godray-format",
+ "godray-frame",
+ "godray-model",
+ "godray-provision",
+ "godray-query",
+ "godray-replay",
+ "godray-shader",
+ "serde_json",
+ "windows",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "godray-android"
+version = "0.3.0"
+dependencies = [
+ "godray-cli",
+ "jni-sys 0.3.1",
+ "ndk-sys",
+]
+
+[[package]]
+name = "godray-android-pack"
+version = "0.3.0"
+dependencies = [
+ "clap",
+ "godray-environment",
+ "godray-provision",
+ "rcgen",
+ "rsa",
+ "rust-apk",
+]
+
+[[package]]
+name = "godray-capture"
+version = "0.3.0"
+dependencies = [
+ "ash",
+ "godray-control",
+ "godray-core",
+ "godray-format",
+ "godray-image",
+ "godray-model",
+ "godray-multisample",
+ "godray-shader",
+ "libc",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "godray-cli"
+version = "0.3.0"
+dependencies = [
+ "addr2line",
+ "clap",
+ "gimli",
+ "godray-capture",
+ "godray-compile",
+ "godray-control",
+ "godray-core",
+ "godray-direct3d",
+ "godray-environment",
+ "godray-format",
+ "godray-frame",
+ "godray-image",
+ "godray-metal",
+ "godray-minimize",
+ "godray-model",
+ "godray-provision",
+ "godray-query",
+ "godray-replay",
+ "godray-shader",
+ "godray-update",
+ "libc",
+ "object",
+ "pdb",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "time",
+ "windows-sys 0.61.2",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "godray-compile"
+version = "0.3.0"
+dependencies = [
+ "godray-environment",
+ "godray-shader",
+ "naga",
+ "thiserror 2.0.21",
+ "windows",
+]
+
+[[package]]
+name = "godray-control"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "godray-core"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "godray-direct3d"
+version = "0.3.0"
+dependencies = [
+ "godray-control",
+ "godray-core",
+ "godray-environment",
+ "godray-format",
+ "godray-image",
+ "godray-model",
+ "godray-shader",
+ "thiserror 2.0.21",
+ "windows",
+]
+
+[[package]]
+name = "godray-environment"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+ "toml",
+]
+
+[[package]]
+name = "godray-format"
+version = "0.3.0"
+dependencies = [
+ "godray-core",
+ "thiserror 2.0.21",
+ "xxhash-rust",
+ "zstd",
+]
+
+[[package]]
+name = "godray-frame"
+version = "0.3.0"
+dependencies = [
+ "godray-core",
+ "godray-format",
+ "godray-image",
+ "godray-model",
+ "godray-shader",
+ "thiserror 2.0.21",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "godray-image"
+version = "0.3.0"
+dependencies = [
+ "bcdec_rs",
+ "exr",
+ "png",
+ "rusty_dds",
+ "texture2ddecoder",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "godray-metal"
+version = "0.3.0"
+dependencies = [
+ "block2",
+ "godray-control",
+ "godray-core",
+ "godray-format",
+ "godray-image",
+ "godray-model",
+ "godray-shader",
+ "libc",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "objc2-quartz-core",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "godray-minimize"
+version = "0.3.0"
+dependencies = [
+ "godray-core",
+ "godray-direct3d",
+ "godray-format",
+ "godray-frame",
+ "godray-metal",
+ "godray-model",
+ "godray-query",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "godray-model"
+version = "0.3.0"
+dependencies = [
+ "godray-core",
+ "godray-format",
+ "godray-image",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "godray-multisample"
+version = "0.3.0"
+dependencies = [
+ "ash",
+ "godray-image",
+ "naga",
+]
+
+[[package]]
+name = "godray-provision"
+version = "0.3.0"
+dependencies = [
+ "godray-environment",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "ureq",
+ "windows-sys 0.61.2",
+ "zip",
+]
+
+[[package]]
+name = "godray-query"
+version = "0.3.0"
+dependencies = [
+ "godray-core",
+ "godray-direct3d",
+ "godray-format",
+ "godray-frame",
+ "godray-image",
+ "godray-metal",
+ "godray-model",
+ "godray-replay",
+ "godray-shader",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "godray-replay"
+version = "0.3.0"
+dependencies = [
+ "ash",
+ "godray-core",
+ "godray-format",
+ "godray-frame",
+ "godray-image",
+ "godray-model",
+ "godray-multisample",
+ "godray-shader",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "godray-shader"
+version = "0.3.0"
+dependencies = [
+ "godray-core",
+ "pdb",
+ "rspirv",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "godray-update"
+version = "0.3.0"
+dependencies = [
+ "flate2",
+ "godray-capture",
+ "godray-direct3d",
+ "godray-metal",
+ "semver",
+ "serde",
+ "sha2 0.10.9",
+ "tar",
+ "thiserror 2.0.21",
+ "toml",
+ "ureq",
+]
+
+[[package]]
 name = "group"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1223,316 +1533,6 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "godray"
-version = "0.2.2"
-dependencies = [
- "ash",
- "godray-cli",
- "godray-control",
- "godray-core",
- "godray-direct3d",
- "godray-environment",
- "godray-format",
- "godray-frame",
- "godray-model",
- "godray-provision",
- "godray-query",
- "godray-replay",
- "godray-shader",
- "serde_json",
- "windows",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "godray-android"
-version = "0.2.2"
-dependencies = [
- "jni-sys 0.3.1",
- "godray-cli",
- "ndk-sys",
-]
-
-[[package]]
-name = "godray-android-pack"
-version = "0.2.2"
-dependencies = [
- "clap",
- "godray-environment",
- "godray-provision",
- "rcgen",
- "rsa",
- "rust-apk",
-]
-
-[[package]]
-name = "godray-capture"
-version = "0.2.2"
-dependencies = [
- "ash",
- "godray-control",
- "godray-core",
- "godray-format",
- "godray-image",
- "godray-model",
- "godray-multisample",
- "godray-shader",
- "libc",
- "thiserror 2.0.21",
- "windows-sys 0.61.2",
- "xxhash-rust",
-]
-
-[[package]]
-name = "godray-cli"
-version = "0.2.2"
-dependencies = [
- "addr2line",
- "clap",
- "gimli",
- "godray-capture",
- "godray-compile",
- "godray-control",
- "godray-core",
- "godray-direct3d",
- "godray-environment",
- "godray-format",
- "godray-frame",
- "godray-image",
- "godray-metal",
- "godray-minimize",
- "godray-model",
- "godray-provision",
- "godray-query",
- "godray-replay",
- "godray-shader",
- "godray-update",
- "libc",
- "object",
- "pdb",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "time",
- "windows-sys 0.61.2",
- "xxhash-rust",
-]
-
-[[package]]
-name = "godray-compile"
-version = "0.2.2"
-dependencies = [
- "godray-environment",
- "godray-shader",
- "naga",
- "thiserror 2.0.21",
- "windows",
-]
-
-[[package]]
-name = "godray-control"
-version = "0.2.2"
-dependencies = [
- "libc",
- "thiserror 2.0.21",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "godray-core"
-version = "0.2.2"
-dependencies = [
- "libc",
- "thiserror 2.0.21",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "godray-direct3d"
-version = "0.2.2"
-dependencies = [
- "godray-control",
- "godray-core",
- "godray-environment",
- "godray-format",
- "godray-image",
- "godray-model",
- "godray-shader",
- "thiserror 2.0.21",
- "windows",
-]
-
-[[package]]
-name = "godray-environment"
-version = "0.2.2"
-dependencies = [
- "serde",
- "thiserror 2.0.21",
- "toml",
-]
-
-[[package]]
-name = "godray-format"
-version = "0.2.2"
-dependencies = [
- "godray-core",
- "thiserror 2.0.21",
- "xxhash-rust",
- "zstd",
-]
-
-[[package]]
-name = "godray-frame"
-version = "0.2.2"
-dependencies = [
- "godray-core",
- "godray-format",
- "godray-image",
- "godray-model",
- "godray-shader",
- "thiserror 2.0.21",
- "xxhash-rust",
-]
-
-[[package]]
-name = "godray-image"
-version = "0.2.2"
-dependencies = [
- "bcdec_rs",
- "exr",
- "png",
- "rusty_dds",
- "texture2ddecoder",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "godray-metal"
-version = "0.2.2"
-dependencies = [
- "block2",
- "godray-control",
- "godray-core",
- "godray-format",
- "godray-image",
- "godray-model",
- "godray-shader",
- "libc",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
- "objc2-quartz-core",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "godray-minimize"
-version = "0.2.2"
-dependencies = [
- "godray-core",
- "godray-direct3d",
- "godray-format",
- "godray-frame",
- "godray-metal",
- "godray-model",
- "godray-query",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "godray-model"
-version = "0.2.2"
-dependencies = [
- "godray-core",
- "godray-format",
- "godray-image",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "godray-multisample"
-version = "0.2.2"
-dependencies = [
- "ash",
- "godray-image",
- "naga",
-]
-
-[[package]]
-name = "godray-provision"
-version = "0.2.2"
-dependencies = [
- "godray-environment",
- "sha1 0.10.7",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "ureq",
- "windows-sys 0.61.2",
- "zip",
-]
-
-[[package]]
-name = "godray-query"
-version = "0.2.2"
-dependencies = [
- "godray-core",
- "godray-direct3d",
- "godray-format",
- "godray-frame",
- "godray-image",
- "godray-metal",
- "godray-model",
- "godray-replay",
- "godray-shader",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "godray-replay"
-version = "0.2.2"
-dependencies = [
- "ash",
- "godray-core",
- "godray-format",
- "godray-frame",
- "godray-image",
- "godray-model",
- "godray-multisample",
- "godray-shader",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "godray-shader"
-version = "0.2.2"
-dependencies = [
- "godray-core",
- "pdb",
- "rspirv",
- "sha2 0.10.9",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "godray-update"
-version = "0.2.2"
-dependencies = [
- "flate2",
- "godray-capture",
- "godray-direct3d",
- "godray-metal",
- "semver",
- "serde",
- "sha2 0.10.9",
- "tar",
- "thiserror 2.0.21",
- "toml",
- "ureq",
 ]
 
 [[package]]
