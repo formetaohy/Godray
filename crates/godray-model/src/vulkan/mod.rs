@@ -19,6 +19,7 @@ pub mod mapping;
 pub mod metadata;
 pub mod names;
 pub mod object;
+pub mod performance_counters;
 pub mod present_timing;
 pub mod push_bank;
 pub mod query;
@@ -49,9 +50,10 @@ pub use command::{
     ImageResolve, Indirect2Dispatch, IndirectBuild, MemoryBarrier, MemoryCopy,
     MemoryDecompressionRegion, MemoryImageCopy, MicromapBuild, MicromapGeometry,
     MicromapUsageCount, MultiDraw, MultiDrawIndexed, Offset2D, PassSampleLocations,
-    RENDERING_RESUMING, RENDERING_SUSPENDING, RateAttachment, Rect, ResolveImageMode, SbtRegion,
-    ShaderBinding, ShadingRateAttachment, SubresourceLayers, SubresourceRange, TensorBarrier,
-    TensorCopy, TransformFeedbackBuffer, TransformFeedbackCounter, VertexBufferBinding, Viewport,
+    RENDERING_RESUMING, RENDERING_SUSPENDING, RateAttachment, Rect, RenderPassPerformanceCounters,
+    ResolveImageMode, SbtRegion, ShaderBinding, ShadingRateAttachment, SubresourceLayers,
+    SubresourceRange, TensorBarrier, TensorCopy, TransformFeedbackBuffer, TransformFeedbackCounter,
+    VertexBufferBinding, Viewport,
 };
 pub use content::{
     Completeness, Content, ContentGap, ContentLayer, ContentSamples, ContentSnapshot, ContentStage,

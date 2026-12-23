@@ -3495,6 +3495,7 @@ impl<'a> Walker<'a> {
                 tile_shading: _,
                 multisampled_render_to_single_sampled: _,
                 device_group: _,
+                performance_counters: _,
             } => {
                 self.current_render_pass = None;
                 self.current_framebuffer = None;

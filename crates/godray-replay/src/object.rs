@@ -4008,15 +4008,26 @@ impl Scene {
             p_next: std::ptr::null(),
             handle_types: tensor.external_handle_types,
         };
+        let mut rolling = tensor.rolling_backing.as_ref().map(|wraps| {
+            godray_model::vulkan::tensor::TensorRollingBackingCreateInfoArm {
+                s_type: godray_model::vulkan::tensor::STRUCTURE_TYPE_TENSOR_ROLLING_BACKING_CREATE_INFO_ARM,
+                p_next: std::ptr::null(),
+                wraps: *wraps,
+            }
+        });
+        let mut chain: *const std::ffi::c_void = std::ptr::null();
+        if tensor.external_handle_types != 0 {
+            chain = (&raw const external).cast();
+        }
+        if let Some(rolling) = rolling.as_mut() {
+            rolling.p_next = chain;
+            chain = (rolling
+                as *const godray_model::vulkan::tensor::TensorRollingBackingCreateInfoArm)
+                .cast();
+        }
         let info = godray_model::vulkan::tensor::TensorCreateInfoArm {
             s_type: godray_model::vulkan::tensor::STRUCTURE_TYPE_TENSOR_CREATE_INFO_ARM,
-            p_next: if tensor.external_handle_types != 0 {
-                (&external
-                    as *const godray_model::vulkan::tensor::ExternalMemoryTensorCreateInfoArm)
-                    .cast()
-            } else {
-                std::ptr::null()
-            },
+            p_next: chain,
             flags: tensor.flags,
             p_description: &description,
             sharing_mode: tensor.sharing_mode as i32,

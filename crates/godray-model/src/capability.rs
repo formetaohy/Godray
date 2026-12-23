@@ -305,6 +305,9 @@ const EXTENDED_FLAGS_FEATURES: i32 = 1_000_668_004;
 const PRIMITIVE_RESTART_INDEX_FEATURES: i32 = 1_000_678_000;
 const MAINTENANCE_12_FEATURES: i32 = 1_000_680_000;
 const BUFFER_DEVICE_ADDRESS_ALIGNMENT_FEATURES: i32 = 1_000_709_000;
+const VIDEO_ENCODE_FEEDBACK_2_FEATURES: i32 = 1_000_598_000;
+const VIDEO_ENCODE_RATE_LIMITED_QUANTIZATION_MAP_FEATURES: i32 = 1_000_717_000;
+const PERFORMANCE_COUNTERS_BY_REGION_FEATURES: i32 = 1_000_605_000;
 
 pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
     VulkanCapabilityRule {
@@ -773,6 +776,51 @@ pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
             "BufferDeviceAddressAllocationAlignmentVALVE",
             &[0],
         )],
+    },
+    VulkanCapabilityRule {
+        capability: "tensor-controls",
+        extension: "VK_ARM_tensor_controls",
+        feature_structure: 0,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_ARM_tensor_controls, so replay cannot recreate explicit tensor tilings or rolling backing",
+        requires: &["VK_ARM_tensors"],
+        requirements: &[requirement("TensorControlsARM", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "video-encode-feedback2",
+        extension: "VK_KHR_video_encode_feedback2",
+        feature_structure: VIDEO_ENCODE_FEEDBACK_2_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_KHR_video_encode_feedback2, so replay drops per-partition video encode feedback and the newer feedback bits",
+        requires: &["VK_KHR_video_encode_queue"],
+        requirements: &[requirement("VideoEncodeFeedback2KHR", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "video-encode-rate-limited-quantization-map",
+        extension: "VK_NV_video_encode_rate_limited_quantization_map",
+        feature_structure: VIDEO_ENCODE_RATE_LIMITED_QUANTIZATION_MAP_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_NV_video_encode_rate_limited_quantization_map, so replay drops captured rate-limited quantization map requests",
+        requires: &["VK_KHR_video_encode_quantization_map"],
+        requirements: &[requirement("VideoEncodeRateLimitedQuantizationMapNV", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "img-filter-linear-2d",
+        extension: "VK_IMG_filter_linear_2d",
+        feature_structure: 0,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_IMG_filter_linear_2d, so replay drops its captured 2D linear filter format capability",
+        requires: &[],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "performance-counters-by-region",
+        extension: "VK_ARM_performance_counters_by_region",
+        feature_structure: PERFORMANCE_COUNTERS_BY_REGION_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_ARM_performance_counters_by_region, so replay drops render pass performance counter region outputs",
+        requires: &[],
+        requirements: &[requirement("PerformanceCountersByRegionARM", &[0])],
     },
 ];
 

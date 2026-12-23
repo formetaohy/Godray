@@ -123,6 +123,19 @@ pub fn index_type(value: u32) -> Option<&'static str> {
     }
 }
 
+pub fn tensor_tiling(value: u32) -> Option<&'static str> {
+    match value {
+        0 => Some("optimal"),
+        1 => Some("linear"),
+        1_000_565_000 => Some("brick16"),
+        1_000_565_001 => Some("brick8"),
+        1_000_565_002 => Some("brick4"),
+        1_000_565_003 => Some("blockU"),
+        1_000_565_004 => Some("blockU64K"),
+        _ => None,
+    }
+}
+
 pub fn image_tiling(value: u32) -> Option<&'static str> {
     match value {
         0 => Some("OPTIMAL"),

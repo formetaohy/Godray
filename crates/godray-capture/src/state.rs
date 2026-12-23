@@ -2061,7 +2061,8 @@ pub struct Tables {
 
 #[derive(Default)]
 pub struct StackTable {
-    ids: BTreeMap<godray_core::CallStack, u32>,
+    ids: std::collections::HashMap<godray_core::CallStack, u32>,
+    raw: std::collections::HashMap<godray_core::StackAddresses, u32>,
     next: u32,
 }
 
@@ -2193,20 +2194,31 @@ impl Tables {
         if !self.capturing() {
             return 0;
         }
-        let stack = godray_core::capture(0);
-        if stack.is_empty() {
+        let addresses = godray_core::capture_addresses(0);
+        if addresses.is_empty() {
             return 0;
         }
         let mut table = self
             .stacks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(id) = table.ids.get(&stack) {
+        if let Some(id) = table.raw.get(&addresses) {
             return *id;
+        }
+        let stack = godray_core::resolve_addresses(&addresses);
+        if stack.is_empty() {
+            table.raw.insert(addresses, 0);
+            return 0;
+        }
+        if let Some(id) = table.ids.get(&stack) {
+            let id = *id;
+            table.raw.insert(addresses, id);
+            return id;
         }
         let id = table.next.max(1);
         table.next = id.saturating_add(1);
         table.ids.insert(stack.clone(), id);
+        table.raw.insert(addresses, id);
         drop(table);
         self.push_meta_record(Record::CallStack { id, stack });
         id

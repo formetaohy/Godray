@@ -6526,6 +6526,7 @@ pub unsafe extern "system" fn create_tensor(
         unsafe { std::slice::from_raw_parts(description.p_strides, count) }.to_vec()
     };
     let mut external_handle_types = 0u32;
+    let mut rolling_backing = None;
     if !info.p_next.is_null() {
         let mut known = true;
         unsafe {
@@ -6538,6 +6539,15 @@ pub unsafe extern "system" fn create_tensor(
                     >(info.p_next, structure_type)
                     {
                         external_handle_types = (*external).handle_types;
+                    }
+                } else if structure_type
+                    == godray_model::vulkan::tensor::STRUCTURE_TYPE_TENSOR_ROLLING_BACKING_CREATE_INFO_ARM
+                {
+                    if let Some(rolling) = crate::ffi::chain_find::<
+                        godray_model::vulkan::tensor::TensorRollingBackingCreateInfoArm,
+                    >(info.p_next, structure_type)
+                    {
+                        rolling_backing = Some((*rolling).wraps);
                     }
                 } else {
                     known = false;
@@ -6573,6 +6583,7 @@ pub unsafe extern "system" fn create_tensor(
         sharing_mode: info.sharing_mode as u32,
         queue_families,
         external_handle_types,
+        rolling_backing,
         memory: godray_model::vulkan::MemoryBinding::default(),
     };
     state::register_object_shared(

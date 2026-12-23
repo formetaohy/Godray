@@ -46,10 +46,16 @@ impl FeatureChain {
                     ));
                 }
                 None => {
-                    crate::state::warning_now(format!(
-                        "the device creation chain carries structure type {structure_type}, which godray does not recognize, so replay cannot rebuild the device it describes"
-                    ));
-                    chain.unknown.push(structure_type as u32);
+                    if let Some(name) = ignored_device_create_info(structure_type) {
+                        crate::state::warning_now(format!(
+                            "the device creation chain carries {name}, which godray does not replay, so the replayed device is created without it"
+                        ));
+                    } else {
+                        crate::state::warning_now(format!(
+                            "the device creation chain carries structure type {structure_type}, which godray does not recognize, so replay cannot rebuild the device it describes"
+                        ));
+                        chain.unknown.push(structure_type as u32);
+                    }
                 }
             }
         }
@@ -88,6 +94,22 @@ fn feature_size(structure_type: i32) -> Option<(&'static str, usize)> {
         .find(|(candidate, _, _)| *candidate == structure_type)
         .map(|(_, name, size)| (*name, *size))
         .filter(|(_, size)| size % 4 == 0 && *size > 0)
+}
+
+fn ignored_device_create_info(structure_type: i32) -> Option<&'static str> {
+    Some(match structure_type {
+        1_000_116_007 => "VkPerformanceQueryReservationInfoKHR",
+        1_000_189_000 => "VkDeviceMemoryOverallocationCreateInfoAMD",
+        1_000_284_001 => "VkDeviceDeviceMemoryReportCreateInfoEXT",
+        1_000_295_001 => "VkDevicePrivateDataCreateInfo",
+        1_000_298_002 => "VkDeviceObjectReservationCreateInfo",
+        1_000_298_008 => "VkFaultCallbackInfo",
+        1_000_300_001 => "VkDeviceDiagnosticsConfigCreateInfoNV",
+        1_000_417_000 => "VkDeviceQueueShaderCoreControlCreateInfoARM",
+        1_000_435_000 => "VkApplicationParametersEXT",
+        1_000_483_008 => "VkDevicePipelineBinaryInternalCacheControlKHR",
+        _ => return None,
+    })
 }
 
 fn read_values(header: &Header, bytes: usize) -> Vec<u32> {

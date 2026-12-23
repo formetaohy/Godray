@@ -578,18 +578,23 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             label(capture, function.module),
             quote(&function.name)
         ),
-        Object::Tensor(tensor) => format!(
-            "tiling={} format={} dims={} usage={:#x} mem={}",
-            if tensor.tiling == 1 {
-                "linear"
-            } else {
-                "optimal"
-            },
-            names::format(tensor.format).unwrap_or("?"),
-            tensor.dimensions.len(),
-            tensor.usage,
-            memory_label(capture, &tensor.memory)
-        ),
+        Object::Tensor(tensor) => {
+            let mut text = format!(
+                "tiling={} format={} dims={} usage={:#x} mem={}",
+                names::tensor_tiling(tensor.tiling).unwrap_or("?"),
+                names::format(tensor.format).unwrap_or("?"),
+                tensor.dimensions.len(),
+                tensor.usage,
+                memory_label(capture, &tensor.memory)
+            );
+            if let Some(wraps) = tensor.rolling_backing {
+                text.push_str(&format!(
+                    " rolling={}x{}x{}x{}",
+                    wraps[0], wraps[1], wraps[2], wraps[3]
+                ));
+            }
+            text
+        }
         Object::TensorView(view) => format!(
             "tensor={} format={} flags={:#x}",
             label(capture, view.tensor),

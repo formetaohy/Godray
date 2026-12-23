@@ -46,6 +46,13 @@ pub struct DeviceGroupRenderPass {
     pub render_areas: Vec<Rect>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RenderPassPerformanceCounters {
+    pub counter_addresses: Vec<Option<BufferSlice>>,
+    pub serialize_regions: bool,
+    pub counter_indices: Vec<u32>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Offset2D {
     pub x: i32,
@@ -715,6 +722,7 @@ pub enum Command {
         attachments: Vec<ObjectId>,
         sample_locations: Vec<PassSampleLocations>,
         device_group: Option<DeviceGroupRenderPass>,
+        performance_counters: Option<RenderPassPerformanceCounters>,
     },
     NextSubpass {
         subpass_contents: u32,
@@ -736,6 +744,7 @@ pub enum Command {
         tile_shading: Option<RenderPassTileShading>,
         multisampled_render_to_single_sampled: Option<MultisampledRenderToSingleSampled>,
         device_group: Option<DeviceGroupRenderPass>,
+        performance_counters: Option<RenderPassPerformanceCounters>,
     },
     EndRendering {
         fragment_density_offsets: Vec<Offset2D>,
@@ -1518,6 +1527,41 @@ fn get_device_group_render_pass(reader: &mut Reader<'_>) -> Result<Option<Device
     Ok(Some(DeviceGroupRenderPass {
         device_mask: reader.u32()?,
         render_areas: get_vec(reader, get_rect)?,
+    }))
+}
+
+pub fn put_performance_counters(
+    writer: &mut Writer,
+    counters: &Option<RenderPassPerformanceCounters>,
+) -> Result<()> {
+    match counters {
+        Some(counters) => {
+            writer.bool(true);
+            writer.bool(counters.serialize_regions);
+            put_vec(writer, &counters.counter_addresses, |writer, slice| {
+                put_optional_slice(writer, slice);
+                Ok(())
+            })?;
+            put_vec(writer, &counters.counter_indices, |writer, index| {
+                writer.u32(*index);
+                Ok(())
+            })?;
+        }
+        None => writer.bool(false),
+    }
+    Ok(())
+}
+
+fn get_performance_counters(
+    reader: &mut Reader<'_>,
+) -> Result<Option<RenderPassPerformanceCounters>> {
+    if !reader.bool()? {
+        return Ok(None);
+    }
+    Ok(Some(RenderPassPerformanceCounters {
+        serialize_regions: reader.bool()?,
+        counter_addresses: get_vec(reader, get_optional_slice)?,
+        counter_indices: get_vec(reader, |reader| Ok(reader.u32()?))?,
     }))
 }
 
@@ -2705,6 +2749,12 @@ fn get_dependency(reader: &mut Reader<'_>) -> Result<EventDependency> {
     })
 }
 
+fn performance_counters_bytes(counters: &Option<RenderPassPerformanceCounters>) -> u64 {
+    counters.as_ref().map_or(0, |counters| {
+        heap_vec(&counters.counter_addresses).saturating_add(heap_vec(&counters.counter_indices))
+    })
+}
+
 fn heap_vec<T>(items: &Vec<T>) -> u64 {
     (items.capacity() as u64).saturating_mul(std::mem::size_of::<T>() as u64)
 }
@@ -2938,6 +2988,7 @@ impl Command {
                 attachments,
                 sample_locations,
                 device_group,
+                performance_counters,
                 ..
             } => sample_locations
                 .iter()
@@ -2951,16 +3002,20 @@ impl Command {
                     device_group
                         .as_ref()
                         .map_or(0, |group| heap_vec(&group.render_areas)),
-                ),
+                )
+                .saturating_add(performance_counters_bytes(performance_counters)),
             Self::BeginRendering {
                 colors,
                 device_group,
+                performance_counters,
                 ..
-            } => heap_vec(colors).saturating_add(
-                device_group
-                    .as_ref()
-                    .map_or(0, |group| heap_vec(&group.render_areas)),
-            ),
+            } => heap_vec(colors)
+                .saturating_add(
+                    device_group
+                        .as_ref()
+                        .map_or(0, |group| heap_vec(&group.render_areas)),
+                )
+                .saturating_add(performance_counters_bytes(performance_counters)),
             Self::NextSubpass {
                 fragment_density_offsets,
                 ..
@@ -3279,6 +3334,7 @@ impl Command {
                 attachments: get_vec(reader, get_object)?,
                 sample_locations: get_vec(reader, get_pass_locations)?,
                 device_group: get_device_group_render_pass(reader)?,
+                performance_counters: get_performance_counters(reader)?,
             },
             tag::END_RENDER_PASS => Self::EndRenderPass {
                 fragment_density_offsets: get_fragment_density_offsets(reader)?,
@@ -3300,6 +3356,7 @@ impl Command {
                     None
                 },
                 device_group: get_device_group_render_pass(reader)?,
+                performance_counters: get_performance_counters(reader)?,
             },
             tag::END_RENDERING => Self::EndRendering {
                 fragment_density_offsets: get_fragment_density_offsets(reader)?,
@@ -5187,5 +5244,31 @@ impl std::fmt::Display for Command {
                 ),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use godray_core::binary::{Reader, Writer};
+
+    #[test]
+    fn render_pass_performance_counters_round_trip() {
+        let counters = Some(RenderPassPerformanceCounters {
+            counter_addresses: vec![
+                Some(BufferSlice {
+                    buffer: ObjectId::from_raw(7),
+                    offset: 16,
+                }),
+                None,
+            ],
+            serialize_regions: true,
+            counter_indices: vec![3, 5],
+        });
+        let mut writer = Writer::new();
+        put_performance_counters(&mut writer, &counters).unwrap();
+        let data = writer.finish();
+        let mut reader = Reader::new(&data);
+        assert_eq!(get_performance_counters(&mut reader).unwrap(), counters);
     }
 }

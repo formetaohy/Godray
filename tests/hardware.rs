@@ -7,7 +7,7 @@ use godray_frame::Capture;
 use godray_model::ContentStage;
 use godray_model::direct3d as md;
 use godray_model::direct3d11 as md11;
-use godray_model::vulkan::{Content, Object};
+use godray_model::vulkan::{Command, Content, Object};
 use std::fs;
 
 fn event_id<'a>(events: &'a str, kind: &str) -> Option<&'a str> {
@@ -2571,6 +2571,178 @@ fn vulkan_extended_flags_and_zero_initialize_probe_captures_replays_hardware() {
     assert!(
         replay.contains("compare identical") && replay.contains("validate active messages=0"),
         "extended flags replay is not clean:\n{replay}"
+    );
+}
+
+#[test]
+fn vulkan_remaining_extension_probes_capture_replays_hardware() {
+    let cases = [
+        ("vk_tensor_controls", false),
+        ("vk_img_filter_linear_2d", true),
+        ("vk_arm_performance_counters", false),
+        ("vk_video_encode_rate_limited_quantization_map", true),
+    ];
+    let mut tested = 0;
+    for (probe, compare) in cases {
+        let directory = support::TempDir::new(&format!("vulkan-{probe}"));
+        let registry = directory.path().join("registry");
+        fs::create_dir_all(&registry).unwrap();
+        let Some(target) = support::launch_or_skip(&registry, "vulkan", probe, probe, &[], &[])
+        else {
+            continue;
+        };
+        let capture_path = directory.path().join(format!("{probe}.dray"));
+        let capture_arg = capture_path.to_string_lossy().into_owned();
+        if !target.capture_or_skip(&capture_path, 1, 30) {
+            continue;
+        }
+        drop(target);
+        support::run_ok(&registry, &["validate", &capture_arg], probe);
+        let capture = Capture::load_verified(&capture_path).unwrap();
+        match probe {
+            "vk_tensor_controls" => {
+                let controlled = capture.objects.iter().any(|entry| match &entry.object {
+                    Object::Tensor(tensor) => {
+                        tensor.rolling_backing.is_some() && tensor.tiling != 0 && tensor.tiling != 1
+                    }
+                    _ => false,
+                });
+                assert!(
+                    controlled,
+                    "tensor controls capture omits the explicit tiling or rolling backing"
+                );
+            }
+            "vk_arm_performance_counters" => {
+                let mut found = false;
+                for recording in capture.command_runs.keys() {
+                    let mut stream = capture.command_stream(*recording).unwrap();
+                    while let Some(command) = stream.next_command() {
+                        if matches!(
+                            command.unwrap().as_ref(),
+                            Command::BeginRenderPass {
+                                performance_counters: Some(_),
+                                ..
+                            }
+                        ) {
+                            found = true;
+                        }
+                    }
+                }
+                assert!(
+                    found,
+                    "performance counters by region capture omits the render pass begin info"
+                );
+            }
+            "vk_video_encode_rate_limited_quantization_map" => {
+                let device = &capture.devices[0];
+                assert!(
+                    device
+                        .enabled_extensions
+                        .iter()
+                        .any(|name| name == "VK_NV_video_encode_rate_limited_quantization_map"),
+                    "capture omits the rate limited quantization map extension"
+                );
+                assert!(
+                    device.enabled_features.iter().any(|block| {
+                        block.structure_type == 1_000_717_000 && block.values.first() == Some(&1)
+                    }),
+                    "capture omits the rate limited quantization map feature"
+                );
+            }
+            _ => {
+                assert!(
+                    capture
+                        .objects
+                        .iter()
+                        .any(|entry| matches!(entry.object, Object::Image(_))),
+                    "{probe} capture omits its image object"
+                );
+            }
+        }
+        let arguments: Vec<&str> = if compare {
+            vec!["replay", &capture_arg, "--validate"]
+        } else {
+            vec!["replay", &capture_arg, "--no-compare", "--validate"]
+        };
+        let replay = support::run_ok(&registry, &arguments, probe);
+        assert!(
+            replay.contains("validate active messages=0")
+                && (!compare || replay.contains("compare identical")),
+            "{probe} replay is not clean:\n{replay}"
+        );
+        tested += 1;
+    }
+    if tested == 0 {
+        eprintln!("skipping remaining extension probes: no probe supported");
+    }
+}
+
+#[test]
+fn vulkan_video_encode_feedback2_probe_captures_replays_hardware() {
+    let directory = support::TempDir::new("vulkan-video-encode-feedback2");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "vulkan",
+        "video-encode-feedback2",
+        "vk_video_encode_feedback2",
+        &[],
+        &[],
+    ) else {
+        return;
+    };
+    let capture_path = directory.path().join("feedback2.dray");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if !target.capture_or_skip(&capture_path, 1, 30) {
+        return;
+    }
+    drop(target);
+    support::run_ok(
+        &registry,
+        &["validate", &capture_arg],
+        "video encode feedback2 validation",
+    );
+    let capture = Capture::load_verified(&capture_path).unwrap();
+    let device = &capture.devices[0];
+    assert!(
+        device
+            .enabled_extensions
+            .iter()
+            .any(|name| name == "VK_KHR_video_encode_feedback2"),
+        "capture omits the video encode feedback2 extension"
+    );
+    assert!(
+        device
+            .enabled_features
+            .iter()
+            .any(|block| block.structure_type == 1_000_598_000 && block.values.first() == Some(&1)),
+        "capture omits the video encode feedback2 feature"
+    );
+    let pool = capture
+        .objects
+        .iter()
+        .find_map(|entry| match &entry.object {
+            Object::QueryPool(pool)
+                if pool.kind == godray_model::vulkan::QueryKind::VideoEncodeFeedback =>
+            {
+                Some(pool)
+            }
+            _ => None,
+        });
+    let pool = pool.expect("capture omits the video encode feedback query pool");
+    assert!(
+        pool.video_encode_per_partition_feedback.is_some(),
+        "capture omits the per-partition feedback configuration"
+    );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &capture_arg, "--validate"],
+        "video encode feedback2 replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validate active messages=0"),
+        "video encode feedback2 replay is not clean:\n{replay}"
     );
 }
 

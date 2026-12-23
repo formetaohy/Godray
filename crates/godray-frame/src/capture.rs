@@ -1768,6 +1768,55 @@ impl Capture {
         self.any_command(godray_model::vulkan::Command::uses_primitive_restart_index)
     }
 
+    pub fn uses_tensor_controls(&self) -> bool {
+        self.objects.iter().any(|entry| match &entry.object {
+            godray_model::vulkan::Object::Tensor(tensor) => {
+                (tensor.tiling != godray_model::vulkan::tensor::TENSOR_TILING_OPTIMAL_ARM
+                    && tensor.tiling != godray_model::vulkan::tensor::TENSOR_TILING_LINEAR_ARM)
+                    || tensor.rolling_backing.is_some()
+            }
+            _ => false,
+        })
+    }
+
+    pub fn uses_video_encode_feedback2(&self) -> bool {
+        self.objects.iter().any(|entry| match &entry.object {
+            godray_model::vulkan::Object::QueryPool(pool) => {
+                pool.kind == godray_model::vulkan::QueryKind::VideoEncodeFeedback
+                    && (pool.video_encode_per_partition_feedback.is_some()
+                        || pool
+                            .video_encode_feedback
+                            .is_some_and(|flags| flags & !0x7 != 0))
+            }
+            _ => false,
+        })
+    }
+
+    pub fn uses_video_encode_rate_limited_quantization_map(&self) -> Result<bool, Error> {
+        self.any_command(|command| {
+            matches!(
+                command,
+                godray_model::vulkan::Command::EncodeVideo { info }
+                    if info.rate_limited_quantization_map.is_some()
+            )
+        })
+    }
+
+    pub fn uses_render_pass_performance_counters(&self) -> Result<bool, Error> {
+        self.any_command(|command| {
+            matches!(
+                command,
+                godray_model::vulkan::Command::BeginRenderPass {
+                    performance_counters: Some(_),
+                    ..
+                } | godray_model::vulkan::Command::BeginRendering {
+                    performance_counters: Some(_),
+                    ..
+                }
+            )
+        })
+    }
+
     pub fn uses_device_address_commands(&self) -> Result<bool, Error> {
         if self.objects.iter().any(|entry| {
             matches!(

@@ -4240,6 +4240,8 @@ impl CuFunction {
     }
 }
 
+use crate::vulkan::tensor::MAX_TENSOR_ROLLING_BACKING_WRAPS_ARM;
+
 pub const MAX_TENSOR_DIMENSIONS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4253,6 +4255,7 @@ pub struct Tensor {
     pub sharing_mode: u32,
     pub queue_families: Vec<u32>,
     pub external_handle_types: u32,
+    pub rolling_backing: Option<[u32; MAX_TENSOR_ROLLING_BACKING_WRAPS_ARM]>,
     pub memory: MemoryBinding,
 }
 
@@ -4276,6 +4279,15 @@ impl Tensor {
             Ok(())
         })?;
         writer.u32(self.external_handle_types);
+        match &self.rolling_backing {
+            Some(wraps) => {
+                writer.bool(true);
+                for value in wraps {
+                    writer.u32(*value);
+                }
+            }
+            None => writer.bool(false),
+        }
         self.memory.encode(writer);
         Ok(())
     }
@@ -4305,16 +4317,30 @@ impl Tensor {
                 limit: dimensions.len() as u64,
             });
         }
+        let usage = reader.u64()?;
+        let sharing_mode = reader.u32()?;
+        let queue_families = get_vec(reader, |reader| Ok(reader.u32()?))?;
+        let external_handle_types = reader.u32()?;
+        let rolling_backing = if reader.bool()? {
+            let mut wraps = [0u32; MAX_TENSOR_ROLLING_BACKING_WRAPS_ARM];
+            for value in &mut wraps {
+                *value = reader.u32()?;
+            }
+            Some(wraps)
+        } else {
+            None
+        };
         Ok(Self {
             flags,
             tiling,
             format,
             dimensions,
             strides,
-            usage: reader.u64()?,
-            sharing_mode: reader.u32()?,
-            queue_families: get_vec(reader, |reader| Ok(reader.u32()?))?,
-            external_handle_types: reader.u32()?,
+            usage,
+            sharing_mode,
+            queue_families,
+            external_handle_types,
+            rolling_backing,
             memory: MemoryBinding::decode(reader)?,
         })
     }

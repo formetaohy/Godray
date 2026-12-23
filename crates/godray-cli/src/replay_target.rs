@@ -75,17 +75,7 @@ fn target_args(command: &Command) -> Option<&ReplayTargetArgs> {
 }
 
 fn same_environment(recorded: &CaptureEnvironment, current: &CaptureEnvironment) -> bool {
-    if recorded.os != current.os || recorded.architecture != current.architecture {
-        return false;
-    }
-    if recorded.os == OperatingSystem::Android {
-        return true;
-    }
-    match (&recorded.machine, &current.machine) {
-        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
-        (None, None) => true,
-        _ => false,
-    }
+    recorded.os == current.os && recorded.architecture == current.architecture
 }
 
 fn raw_environment(capture: &Path) -> Result<CaptureEnvironment, Error> {
@@ -135,4 +125,35 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
         recorded: recorded.describe(),
         current: current.describe(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use godray_core::{Architecture, OperatingSystem};
+
+    #[test]
+    fn replay_environment_depends_only_on_platform_and_architecture() {
+        let recorded = CaptureEnvironment {
+            os: OperatingSystem::Windows,
+            architecture: Architecture::X86_64,
+            machine: Some("workstation-a".to_owned()),
+            device: None,
+        };
+        let machine_changed = CaptureEnvironment {
+            machine: Some("workstation-b".to_owned()),
+            ..recorded.clone()
+        };
+        let architecture_changed = CaptureEnvironment {
+            architecture: Architecture::AArch64,
+            ..recorded.clone()
+        };
+        let os_changed = CaptureEnvironment {
+            os: OperatingSystem::Linux,
+            ..recorded.clone()
+        };
+        assert!(same_environment(&recorded, &machine_changed));
+        assert!(!same_environment(&recorded, &architecture_changed));
+        assert!(!same_environment(&recorded, &os_changed));
+    }
 }

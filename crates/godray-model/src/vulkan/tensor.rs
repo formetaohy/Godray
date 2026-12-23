@@ -14,10 +14,19 @@ pub const STRUCTURE_TYPE_TENSOR_DEPENDENCY_INFO_ARM: i32 = 1_000_460_013;
 pub const STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO_TENSOR_ARM: i32 = 1_000_460_014;
 pub const STRUCTURE_TYPE_EXTERNAL_MEMORY_TENSOR_CREATE_INFO_ARM: i32 = 1_000_460_017;
 pub const STRUCTURE_TYPE_DESCRIPTOR_GET_TENSOR_INFO_ARM: i32 = 1_000_460_020;
+pub const STRUCTURE_TYPE_TENSOR_EXPLICIT_TILING_FORMAT_PROPERTIES_ARM: i32 = 1_000_565_000;
+pub const STRUCTURE_TYPE_TENSOR_ROLLING_BACKING_CREATE_INFO_ARM: i32 = 1_000_565_001;
 
 pub const DESCRIPTOR_TYPE_TENSOR_ARM: i32 = 1_000_460_000;
 pub const TENSOR_USAGE_TRANSFER_SRC_ARM: u64 = 0x4;
+pub const TENSOR_TILING_OPTIMAL_ARM: u32 = 0;
 pub const TENSOR_TILING_LINEAR_ARM: u32 = 1;
+pub const TENSOR_TILING_BRICK_16_WIDE_ARM: u32 = 1_000_565_000;
+pub const TENSOR_TILING_BRICK_8_WIDE_ARM: u32 = 1_000_565_001;
+pub const TENSOR_TILING_BRICK_4_WIDE_ARM: u32 = 1_000_565_002;
+pub const TENSOR_TILING_BLOCK_U_INTERLEAVED_ARM: u32 = 1_000_565_003;
+pub const TENSOR_TILING_BLOCK_U_INTERLEAVED_64K_ARM: u32 = 1_000_565_004;
+pub const MAX_TENSOR_ROLLING_BACKING_WRAPS_ARM: usize = 4;
 
 #[repr(C)]
 pub struct TensorDescriptionArm {
@@ -47,6 +56,13 @@ pub struct ExternalMemoryTensorCreateInfoArm {
     pub s_type: i32,
     pub p_next: *const c_void,
     pub handle_types: u32,
+}
+
+#[repr(C)]
+pub struct TensorRollingBackingCreateInfoArm {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub wraps: [u32; MAX_TENSOR_ROLLING_BACKING_WRAPS_ARM],
 }
 
 #[repr(C)]

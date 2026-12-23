@@ -7616,6 +7616,7 @@ impl Replayer {
             attachments,
             sample_locations,
             device_group,
+            performance_counters,
         } = command
         else {
             unreachable!("render pass begin requires a begin render pass command");
@@ -7749,6 +7750,61 @@ impl Replayer {
         if let Some(group) = device_group_info.as_mut() {
             info = info.push_next(group);
         }
+        let counter_addresses: Vec<vk::DeviceAddress> = performance_counters
+            .iter()
+            .flat_map(|counters| counters.counter_addresses.iter())
+            .map(|slice| match slice {
+                Some(slice) => self.scene.slice_address(slice),
+                None => Ok(0),
+            })
+            .collect::<Result<_, _>>()?;
+        let counter_indices: Vec<u32> = performance_counters
+            .as_ref()
+            .map_or_else(Vec::new, |counters| counters.counter_indices.clone());
+        let mut performance = performance_counters
+            .as_ref()
+            .map(
+                |counters| -> Result<
+                    godray_model::vulkan::performance_counters::RenderPassPerformanceCountersByRegionBeginInfoArm,
+                    Error,
+                > {
+                    let address_count = u32::try_from(counter_addresses.len()).map_err(|_| {
+                        Error::UnsupportedCapture(
+                            "render pass performance counter address count exceeds 32 bits"
+                                .to_owned(),
+                        )
+                    })?;
+                    let index_count = u32::try_from(counter_indices.len()).map_err(|_| {
+                        Error::UnsupportedCapture(
+                            "render pass performance counter index count exceeds 32 bits"
+                                .to_owned(),
+                        )
+                    })?;
+                    Ok(godray_model::vulkan::performance_counters::RenderPassPerformanceCountersByRegionBeginInfoArm {
+                        s_type: godray_model::vulkan::performance_counters::STRUCTURE_TYPE_RENDER_PASS_PERFORMANCE_COUNTERS_BY_REGION_BEGIN_INFO_ARM,
+                        p_next: info.p_next,
+                        counter_address_count: address_count,
+                        p_counter_addresses: if counter_addresses.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            counter_addresses.as_ptr()
+                        },
+                        serialize_regions: u32::from(counters.serialize_regions),
+                        counter_index_count: index_count,
+                        p_counter_indices: if counter_indices.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            counter_indices.as_ptr()
+                        },
+                    })
+                },
+            )
+            .transpose()?;
+        if let Some(performance) = performance.as_mut() {
+            info.p_next = (performance
+                as *const godray_model::vulkan::performance_counters::RenderPassPerformanceCountersByRegionBeginInfoArm)
+                .cast();
+        }
         unsafe {
             self.realm().device.cmd_begin_render_pass(
                 buffer,
@@ -7797,6 +7853,7 @@ impl Replayer {
             tile_shading,
             multisampled_render_to_single_sampled,
             device_group,
+            performance_counters,
         } = command
         else {
             unreachable!("dynamic rendering begin requires a begin rendering command");
@@ -7964,6 +8021,61 @@ impl Replayer {
         });
         if let Some(group) = device_group_info.as_mut() {
             info = info.push_next(group);
+        }
+        let counter_addresses: Vec<vk::DeviceAddress> = performance_counters
+            .iter()
+            .flat_map(|counters| counters.counter_addresses.iter())
+            .map(|slice| match slice {
+                Some(slice) => self.scene.slice_address(slice),
+                None => Ok(0),
+            })
+            .collect::<Result<_, _>>()?;
+        let counter_indices: Vec<u32> = performance_counters
+            .as_ref()
+            .map_or_else(Vec::new, |counters| counters.counter_indices.clone());
+        let mut performance = performance_counters
+            .as_ref()
+            .map(
+                |counters| -> Result<
+                    godray_model::vulkan::performance_counters::RenderPassPerformanceCountersByRegionBeginInfoArm,
+                    Error,
+                > {
+                    let address_count = u32::try_from(counter_addresses.len()).map_err(|_| {
+                        Error::UnsupportedCapture(
+                            "render pass performance counter address count exceeds 32 bits"
+                                .to_owned(),
+                        )
+                    })?;
+                    let index_count = u32::try_from(counter_indices.len()).map_err(|_| {
+                        Error::UnsupportedCapture(
+                            "render pass performance counter index count exceeds 32 bits"
+                                .to_owned(),
+                        )
+                    })?;
+                    Ok(godray_model::vulkan::performance_counters::RenderPassPerformanceCountersByRegionBeginInfoArm {
+                        s_type: godray_model::vulkan::performance_counters::STRUCTURE_TYPE_RENDER_PASS_PERFORMANCE_COUNTERS_BY_REGION_BEGIN_INFO_ARM,
+                        p_next: info.p_next,
+                        counter_address_count: address_count,
+                        p_counter_addresses: if counter_addresses.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            counter_addresses.as_ptr()
+                        },
+                        serialize_regions: u32::from(counters.serialize_regions),
+                        counter_index_count: index_count,
+                        p_counter_indices: if counter_indices.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            counter_indices.as_ptr()
+                        },
+                    })
+                },
+            )
+            .transpose()?;
+        if let Some(performance) = performance.as_mut() {
+            info.p_next = (performance
+                as *const godray_model::vulkan::performance_counters::RenderPassPerformanceCountersByRegionBeginInfoArm)
+                .cast();
         }
         unsafe { self.realm().device.cmd_begin_rendering(buffer, &info) };
         self.in_rendering = true;

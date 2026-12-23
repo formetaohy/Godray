@@ -419,8 +419,10 @@ fn replay_ignored_instance_extension(name: &str) -> bool {
             | "VK_EXT_metal_surface"
             | "VK_EXT_headless_surface"
             | "VK_KHR_get_surface_capabilities2"
+            | "VK_KHR_surface_maintenance1"
             | "VK_EXT_surface_maintenance1"
             | "VK_EXT_swapchain_colorspace"
+            | "VK_KHR_portability_enumeration"
             | "VK_KHR_display"
             | "VK_KHR_get_display_properties2"
             | "VK_KHR_display_swapchain"
@@ -429,6 +431,15 @@ fn replay_ignored_instance_extension(name: &str) -> bool {
             | "VK_EXT_acquire_xlib_display"
             | "VK_EXT_acquire_drm_display"
             | "VK_NV_acquire_winrt_display"
+            | "VK_OHOS_surface"
+            | "VK_QNX_screen_surface"
+            | "VK_EXT_directfb_surface"
+            | "VK_MVK_ios_surface"
+            | "VK_GGP_stream_descriptor_surface"
+            | "VK_NN_vi_surface"
+            | "VK_FUCHSIA_imagepipe_surface"
+            | "VK_SEC_ubm_surface"
+            | "VK_GOOGLE_surfaceless_query"
             | "VK_EXT_debug_report"
             | "VK_EXT_debug_utils"
     )
@@ -462,6 +473,7 @@ fn replay_ignored_device_extension(name: &str) -> bool {
             | "VK_ANDROID_external_memory_android_hardware_buffer"
             | "VK_ANDROID_native_buffer"
             | "VK_GOOGLE_hdr_SMPTE_ST_2094_50_metadata"
+            | "VK_GOOGLE_hdr_smpte_st_209450_metadata"
             | "VK_HUAWEI_hdr_vivid"
             | "VK_NV_private_data_base_handle"
             | "VK_EXT_external_semaphore_drm_syncobj"
@@ -494,7 +506,7 @@ fn replay_ignored_feature(structure: u32) -> Option<(&'static str, &'static str)
         1_000_590_000 => ("hdr-vivid", "VK_HUAWEI_hdr_vivid"),
         1_000_718_000 => (
             "hdr-smpte-st-209450",
-            "VK_GOOGLE_hdr_SMPTE_ST_2094_50_metadata",
+            "VK_GOOGLE_hdr_smpte_st_209450_metadata",
         ),
         1_000_707_000 => ("private-data-base-handle", "VK_NV_private_data_base_handle"),
         1_000_677_000 => (
@@ -716,6 +728,38 @@ impl Profile {
             })
         {
             used_features.push("BufferDeviceAddressAllocationAlignmentVALVE".to_owned());
+        }
+        if device
+            .enabled_extensions
+            .iter()
+            .any(|name| name == "VK_ARM_tensor_controls")
+            && capture.uses_tensor_controls()
+        {
+            used_features.push("TensorControlsARM".to_owned());
+        }
+        if device
+            .enabled_extensions
+            .iter()
+            .any(|name| name == "VK_KHR_video_encode_feedback2")
+            && capture.uses_video_encode_feedback2()
+        {
+            used_features.push("VideoEncodeFeedback2KHR".to_owned());
+        }
+        if device
+            .enabled_extensions
+            .iter()
+            .any(|name| name == "VK_NV_video_encode_rate_limited_quantization_map")
+            && capture.uses_video_encode_rate_limited_quantization_map()?
+        {
+            used_features.push("VideoEncodeRateLimitedQuantizationMapNV".to_owned());
+        }
+        if device
+            .enabled_extensions
+            .iter()
+            .any(|name| name == "VK_ARM_performance_counters_by_region")
+            && capture.uses_render_pass_performance_counters()?
+        {
+            used_features.push("PerformanceCountersByRegionARM".to_owned());
         }
         used_features.sort();
         used_features.dedup();
@@ -2711,5 +2755,142 @@ mod tests {
         assert!(queues.enabled_extensions.is_empty());
         assert!(queues.blocks.is_empty());
         assert_eq!(queues.queues[0].flags, 0);
+    }
+
+    #[test]
+    fn remaining_extension_capability_rules_negotiate_support() {
+        let mut tensor_required = profile(
+            API_VERSION_1_4,
+            &["VK_ARM_tensors", "VK_ARM_tensor_controls"],
+            Vec::new(),
+        );
+        tensor_required
+            .used_features
+            .push("TensorControlsARM".to_owned());
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        tensor_required.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "tensor-controls"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_REQUIRED
+        }));
+        assert!(
+            !tensor_required
+                .enabled_extensions
+                .iter()
+                .any(|name| name == "VK_ARM_tensor_controls")
+        );
+
+        let mut tensor_unused = profile(
+            API_VERSION_1_4,
+            &["VK_ARM_tensors", "VK_ARM_tensor_controls"],
+            Vec::new(),
+        );
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        tensor_unused.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "tensor-controls"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_DEGRADED
+        }));
+
+        let mut feedback = profile(
+            API_VERSION_1_4,
+            &["VK_KHR_video_encode_queue", "VK_KHR_video_encode_feedback2"],
+            vec![FeatureBlock::of(
+                1_000_598_000,
+                "video encode feedback2",
+                vec![1],
+            )],
+        );
+        feedback
+            .used_features
+            .push("VideoEncodeFeedback2KHR".to_owned());
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        feedback.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "video-encode-feedback2"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_REQUIRED
+        }));
+        assert!(
+            !feedback
+                .enabled_extensions
+                .iter()
+                .any(|name| name == "VK_KHR_video_encode_feedback2")
+        );
+        assert!(feedback.blocks.is_empty());
+
+        let mut unused_feedback = profile(
+            API_VERSION_1_4,
+            &["VK_KHR_video_encode_queue", "VK_KHR_video_encode_feedback2"],
+            vec![FeatureBlock::of(
+                1_000_598_000,
+                "video encode feedback2",
+                vec![1],
+            )],
+        );
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        unused_feedback.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "video-encode-feedback2"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_DEGRADED
+        }));
+
+        let mut rate_limited = profile(
+            API_VERSION_1_4,
+            &[
+                "VK_KHR_video_encode_quantization_map",
+                "VK_NV_video_encode_rate_limited_quantization_map",
+            ],
+            vec![FeatureBlock::of(
+                1_000_717_000,
+                "video encode rate limited quantization map",
+                vec![1],
+            )],
+        );
+        rate_limited
+            .used_features
+            .push("VideoEncodeRateLimitedQuantizationMapNV".to_owned());
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        rate_limited.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "video-encode-rate-limited-quantization-map"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_REQUIRED
+        }));
+        assert!(rate_limited.blocks.is_empty());
+
+        let mut filter = profile(API_VERSION_1_4, &["VK_IMG_filter_linear_2d"], Vec::new());
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        filter.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "img-filter-linear-2d"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_DEGRADED
+        }));
+        assert!(filter.enabled_extensions.is_empty());
+
+        let mut counters = profile(
+            API_VERSION_1_4,
+            &["VK_ARM_performance_counters_by_region"],
+            vec![FeatureBlock::of(
+                1_000_605_000,
+                "performance counters by region",
+                vec![1],
+            )],
+        );
+        counters
+            .used_features
+            .push("PerformanceCountersByRegionARM".to_owned());
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        counters.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "performance-counters-by-region"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_REQUIRED
+        }));
+        assert!(counters.blocks.is_empty());
     }
 }

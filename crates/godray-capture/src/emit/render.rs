@@ -5,10 +5,11 @@ use godray_model::codec::put_clear;
 use godray_model::vulkan::command::{
     put_attachment, put_device_group_render_pass, put_fragment_density_offsets, put_object,
     put_optional_attachment, put_optional_rate, put_optional_shading_rate,
-    put_optional_tile_shading, put_pass_locations, put_rect, tag,
+    put_optional_tile_shading, put_pass_locations, put_performance_counters, put_rect, tag,
 };
 use godray_model::vulkan::{
-    Attachment, Object, Offset2D, PassSampleLocations, Rect, SampleLocation,
+    Attachment, BufferSlice, Object, Offset2D, PassSampleLocations, Rect,
+    RenderPassPerformanceCounters, SampleLocation,
 };
 
 use crate::emit::{
@@ -175,6 +176,7 @@ pub fn begin_rendering(entry: &crate::state::RecordingEntry, info: &vk::Renderin
     let tile_shading = crate::translate::tile_shading(info.p_next);
     let multisampled = crate::translate::multisampled_render_to_single_sampled(info.p_next);
     let device_group = crate::translate::device_group_render_pass(info.p_next);
+    let performance_counters = performance_counters_chain(info.p_next, "vkCmdBeginRendering");
     let flags = info.flags.as_raw();
     let layer_count = info.layer_count;
     let view_mask = info.view_mask;
@@ -253,6 +255,13 @@ pub fn begin_rendering(entry: &crate::state::RecordingEntry, info: &vk::Renderin
         }
         put_device_group_render_pass(writer, &device_group)
             .expect("godray device group render pass fits the capture format");
+        put_performance_counters(writer, &performance_counters)
+            .expect("godray render pass performance counters fit the capture format");
+        if let Some(counters) = &performance_counters {
+            for slice in counters.counter_addresses.iter().flatten() {
+                state.use_resource(slice.buffer);
+            }
+        }
         state.colors = ColorState::Views(color_views);
     });
 }
@@ -276,6 +285,63 @@ pub fn begin_custom_resolve(entry: &crate::state::RecordingEntry) {
     emit_command(entry, |_state, writer| {
         writer.u8(tag::BEGIN_CUSTOM_RESOLVE);
     });
+}
+
+fn performance_counters_chain(
+    next: *const std::ffi::c_void,
+    subject: &str,
+) -> Option<RenderPassPerformanceCounters> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<
+            godray_model::vulkan::performance_counters::RenderPassPerformanceCountersByRegionBeginInfoArm,
+        >(
+            next,
+            godray_model::vulkan::performance_counters::STRUCTURE_TYPE_RENDER_PASS_PERFORMANCE_COUNTERS_BY_REGION_BEGIN_INFO_ARM,
+        )
+    }?;
+    let info = unsafe { &*pointer };
+    let addresses = if info.counter_address_count == 0 {
+        Vec::new()
+    } else if info.p_counter_addresses.is_null() {
+        state::blocker_now(format!(
+            "{subject} declared performance counter addresses without an address pointer"
+        ));
+        return None;
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                info.p_counter_addresses,
+                info.counter_address_count as usize,
+            )
+        }
+        .iter()
+        .map(|address| {
+            if *address == 0 {
+                None
+            } else {
+                crate::emit::transfer::resolve_slice(*address, subject)
+            }
+        })
+        .collect::<Vec<Option<BufferSlice>>>()
+    };
+    let indices = if info.counter_index_count == 0 {
+        Vec::new()
+    } else if info.p_counter_indices.is_null() {
+        state::blocker_now(format!(
+            "{subject} declared performance counter indices without an index pointer"
+        ));
+        return None;
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(info.p_counter_indices, info.counter_index_count as usize)
+        }
+        .to_vec()
+    };
+    Some(RenderPassPerformanceCounters {
+        counter_addresses: addresses,
+        serialize_regions: info.serialize_regions != 0,
+        counter_indices: indices,
+    })
 }
 
 fn sample_location_chain(
@@ -422,6 +488,7 @@ pub fn begin_render_pass(
     let attachments = attachment_chain(info.p_next);
     let sample_locations = sample_location_chain(info.p_next);
     let device_group = crate::translate::device_group_render_pass(info.p_next);
+    let performance_counters = performance_counters_chain(info.p_next, "vkCmdBeginRenderPass");
     emit_command(entry, |state, writer| {
         writer.u8(tag::BEGIN_RENDER_PASS);
         put_object(writer, framebuffer);
@@ -461,6 +528,13 @@ pub fn begin_render_pass(
         }
         put_device_group_render_pass(writer, &device_group)
             .expect("godray device group render pass fits the capture format");
+        put_performance_counters(writer, &performance_counters)
+            .expect("godray render pass performance counters fit the capture format");
+        if let Some(counters) = &performance_counters {
+            for slice in counters.counter_addresses.iter().flatten() {
+                state.use_resource(slice.buffer);
+            }
+        }
         let views = framebuffer_views_shared(framebuffer, &attachments);
         let (pass_attachment_count, pass_layouts) = {
             let pending = tables().pending_read();

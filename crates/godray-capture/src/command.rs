@@ -291,6 +291,7 @@ fn unsupported_rendering_attachment(next: *const std::ffi::c_void) {
         vk::StructureType::RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR.as_raw(),
         vk::StructureType::RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT.as_raw(),
         crate::address::STRUCTURE_TYPE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT,
+        godray_model::vulkan::performance_counters::STRUCTURE_TYPE_RENDER_PASS_PERFORMANCE_COUNTERS_BY_REGION_BEGIN_INFO_ARM,
     ];
     unsafe {
         crate::ffi::chain_each(next, |structure_type| {

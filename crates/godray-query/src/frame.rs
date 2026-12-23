@@ -392,7 +392,10 @@ pub struct Frame {
 
 impl Frame {
     pub fn event(&self, event: u32) -> Option<&Event> {
-        self.events.iter().find(|candidate| candidate.id == event)
+        self.events
+            .binary_search_by_key(&event, |candidate| candidate.id)
+            .ok()
+            .map(|index| &self.events[index])
     }
 
     pub fn dynamic_candidates(&self, resource: ObjectId, writers_only: bool) -> Vec<u32> {

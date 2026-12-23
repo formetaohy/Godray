@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -214,6 +214,7 @@ pub struct Capturer {
     pub failure: Option<String>,
     pub retained: Vec<RetainedObject>,
     pub stacks: BTreeMap<CallStack, u32>,
+    pub raw_stacks: HashMap<godray_core::StackAddresses, u32>,
     pub argument_table_runtime: BTreeMap<ObjectId, ArgumentTableRuntime>,
     pub render_pipeline_descs: BTreeMap<ObjectId, md::RenderPipelineDesc>,
     pub compute_pipeline_descs: BTreeMap<ObjectId, md::ComputePipelineDesc>,
@@ -290,6 +291,7 @@ impl Capturer {
             failure: None,
             retained: Vec::new(),
             stacks: BTreeMap::new(),
+            raw_stacks: HashMap::new(),
             argument_table_runtime: BTreeMap::new(),
             render_pipeline_descs: BTreeMap::new(),
             compute_pipeline_descs: BTreeMap::new(),
@@ -624,16 +626,27 @@ impl Capturer {
     }
 
     pub fn capture_stack(&mut self) -> u32 {
-        let stack = godray_core::capture(0);
-        if stack.is_empty() {
+        let addresses = godray_core::capture_addresses(0);
+        if addresses.is_empty() {
             return 0;
         }
-        if let Some(id) = self.stacks.get(&stack) {
+        if let Some(id) = self.raw_stacks.get(&addresses) {
             return *id;
         }
-        let id = self.stacks.len() as u32 + 1;
-        self.stacks.insert(stack.clone(), id);
-        self.record(md::Record::CallStack { id, stack });
+        let stack = godray_core::resolve_addresses(&addresses);
+        if stack.is_empty() {
+            self.raw_stacks.insert(addresses, 0);
+            return 0;
+        }
+        let id = if let Some(id) = self.stacks.get(&stack) {
+            *id
+        } else {
+            let id = self.stacks.len() as u32 + 1;
+            self.stacks.insert(stack.clone(), id);
+            self.record(md::Record::CallStack { id, stack });
+            id
+        };
+        self.raw_stacks.insert(addresses, id);
         id
     }
 

@@ -30,6 +30,7 @@ mod d3d12_write;
 mod d3d_mesh;
 mod mesh;
 mod vk_access;
+mod vk_arm_performance_counters;
 mod vk_audit;
 mod vk_cluster_acceleration_structure;
 mod vk_data_graph;
@@ -43,6 +44,7 @@ mod vk_extended_flags;
 mod vk_external_compute_queue;
 mod vk_host_write;
 mod vk_image_tiling_control;
+mod vk_img_filter_linear_2d;
 mod vk_internally_synchronized_queues;
 mod vk_maintenance;
 mod vk_maintenance5;
@@ -56,9 +58,12 @@ mod vk_shader_abort;
 mod vk_shader_object;
 mod vk_shader_object_graphics;
 mod vk_state;
+mod vk_tensor_controls;
 mod vk_timeline;
 mod vk_trace;
 mod vk_unsized_ubo;
+mod vk_video_encode_feedback2;
+mod vk_video_encode_rate_limited_quantization_map;
 
 type Probe = (&'static str, fn() -> ExitCode);
 
@@ -94,6 +99,10 @@ const PROBES: &[Probe] = &[
     ("d3d_mesh", d3d_mesh::main),
     ("mesh", mesh::main),
     ("vk_access", vk_access::main),
+    (
+        "vk_arm_performance_counters",
+        vk_arm_performance_counters::main,
+    ),
     ("vk_audit", vk_audit::main),
     (
         "vk_cluster_acceleration_structure",
@@ -111,6 +120,7 @@ const PROBES: &[Probe] = &[
     ("vk_execution_graph", vk_execution_graph::main),
     ("vk_external_compute_queue", vk_external_compute_queue::main),
     ("vk_host_write", vk_host_write::main),
+    ("vk_img_filter_linear_2d", vk_img_filter_linear_2d::main),
     ("vk_image_tiling_control", vk_image_tiling_control::main),
     ("vk_extended_flags", vk_extended_flags::main),
     (
@@ -129,9 +139,15 @@ const PROBES: &[Probe] = &[
     ("vk_shader_object_graphics", vk_shader_object_graphics::main),
     ("vk_shader_object", vk_shader_object::main),
     ("vk_state", vk_state::main),
+    ("vk_tensor_controls", vk_tensor_controls::main),
     ("vk_timeline", vk_timeline::main),
     ("vk_trace", vk_trace::main),
     ("vk_unsized_ubo", vk_unsized_ubo::main),
+    ("vk_video_encode_feedback2", vk_video_encode_feedback2::main),
+    (
+        "vk_video_encode_rate_limited_quantization_map",
+        vk_video_encode_rate_limited_quantization_map::main,
+    ),
 ];
 
 pub(super) fn run() -> ExitCode {

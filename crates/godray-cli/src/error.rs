@@ -217,7 +217,7 @@ pub enum Error {
     #[error("{0}")]
     Android(String),
     #[error(
-        "capture was recorded in {recorded}; replay must run there, but this host is {current}"
+        "capture was recorded on {recorded}; replay requires the same operating system and architecture, but this host is {current}"
     )]
     EnvironmentMismatch { recorded: String, current: String },
     #[error("{message}")]
