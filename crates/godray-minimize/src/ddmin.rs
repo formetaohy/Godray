@@ -68,7 +68,7 @@ fn run(
     let mut iterations = 0usize;
 
     let full_selection = plan.full();
-    let pruned_input = scratch.join("frame-pruned.lcap");
+    let pruned_input = scratch.join("frame-pruned.dray");
     plan.rewrite(input, &pruned_input, &full_selection, false, None)?;
     iterations += 1;
     if oracle.test(&pruned_input) != Verdict::Holds {
@@ -77,7 +77,7 @@ fn run(
     log.push("frame level pruning preserves the oracle".to_owned());
 
     let mut probe = |selection: &Selection, probe_index: usize| -> Result<Verdict, Error> {
-        let path = scratch.join(format!("candidate-{probe_index}.lcap"));
+        let path = scratch.join(format!("candidate-{probe_index}.dray"));
         plan.rewrite(&pruned_input, &path, selection, true, None)?;
         let verdict = oracle.test(&path);
         let _ = std::fs::remove_file(&path);
@@ -148,7 +148,7 @@ fn run(
         roots: kept_roots.clone(),
         actions: kept_actions.clone(),
     };
-    let final_path = scratch.join("final.lcap");
+    let final_path = scratch.join("final.dray");
     let result = plan.rewrite(
         &pruned_input,
         &final_path,

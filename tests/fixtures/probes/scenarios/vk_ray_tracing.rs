@@ -11,6 +11,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ash::vk;
 use ash::vk::Handle;
 static FIRST_DEFERRED: AtomicBool = AtomicBool::new(false);
+const PIPELINE_LIBRARY_GROUP_HANDLES_FEATURES: i32 = 1_000_498_000;
+const PIPELINE_LIBRARY_GROUP_HANDLES_KHR: &CStr = c"VK_KHR_pipeline_library_group_handles";
+const PIPELINE_LIBRARY_GROUP_HANDLES_EXT: &CStr = c"VK_EXT_pipeline_library_group_handles";
+
+#[repr(C)]
+struct PipelineLibraryGroupHandlesFeatures {
+    s_type: i32,
+    p_next: *mut std::ffi::c_void,
+    pipeline_library_group_handles: u32,
+}
 
 struct Found {
     physical: vk::PhysicalDevice,
@@ -739,24 +749,59 @@ fn run() -> Result<(), String> {
         vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default().ray_tracing_pipeline(true);
     let mut vulkan12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
     let features = vk::PhysicalDeviceFeatures::default().shader_int64(true);
-    let device_extensions = [
+    let group_handles_extension = if has_extension(
+        &instance,
+        found.physical,
+        PIPELINE_LIBRARY_GROUP_HANDLES_KHR,
+    )? {
+        Some(PIPELINE_LIBRARY_GROUP_HANDLES_KHR)
+    } else if has_extension(
+        &instance,
+        found.physical,
+        PIPELINE_LIBRARY_GROUP_HANDLES_EXT,
+    )? {
+        Some(PIPELINE_LIBRARY_GROUP_HANDLES_EXT)
+    } else {
+        None
+    };
+    let mut group_handles = PipelineLibraryGroupHandlesFeatures {
+        s_type: PIPELINE_LIBRARY_GROUP_HANDLES_FEATURES,
+        p_next: std::ptr::null_mut(),
+        pipeline_library_group_handles: 0,
+    };
+    if group_handles_extension.is_some() {
+        let mut query = vk::PhysicalDeviceFeatures2 {
+            p_next: (&mut group_handles as *mut PipelineLibraryGroupHandlesFeatures).cast(),
+            ..Default::default()
+        };
+        unsafe { instance.get_physical_device_features2(found.physical, &mut query) };
+    }
+    let group_handles_supported = group_handles_extension.is_some()
+        && group_handles.pipeline_library_group_handles == vk::TRUE;
+    let mut device_extensions = vec![
         ash::khr::swapchain::NAME.as_ptr(),
         ash::khr::acceleration_structure::NAME.as_ptr(),
         ash::khr::ray_tracing_pipeline::NAME.as_ptr(),
         ash::khr::deferred_host_operations::NAME.as_ptr(),
         vk::KHR_PIPELINE_LIBRARY_NAME.as_ptr(),
     ];
-    let (device, queue) = create_device(
-        &instance,
-        found.physical,
-        found.queue_family,
-        vk::DeviceCreateInfo::default()
-            .enabled_extension_names(&device_extensions)
-            .enabled_features(&features)
-            .push_next(&mut acceleration)
-            .push_next(&mut ray_tracing)
-            .push_next(&mut vulkan12),
-    )?;
+    if group_handles_supported {
+        device_extensions.push(group_handles_extension.expect("checked").as_ptr());
+        group_handles.pipeline_library_group_handles = 1;
+    }
+    let mut device_create = vk::DeviceCreateInfo::default()
+        .enabled_extension_names(&device_extensions)
+        .enabled_features(&features)
+        .push_next(&mut acceleration)
+        .push_next(&mut ray_tracing)
+        .push_next(&mut vulkan12);
+    if group_handles_supported {
+        group_handles.p_next = device_create.p_next.cast_mut();
+        device_create.p_next =
+            (&mut group_handles as *mut PipelineLibraryGroupHandlesFeatures).cast();
+    }
+    let (device, queue) =
+        create_device(&instance, found.physical, found.queue_family, device_create)?;
     let swapchain_device = ash::khr::swapchain::Device::new(&instance, &device);
     let ray_tracing_device = ash::khr::ray_tracing_pipeline::Device::new(&instance, &device);
     let acceleration_device = ash::khr::acceleration_structure::Device::new(&instance, &device);
@@ -970,6 +1015,30 @@ fn run() -> Result<(), String> {
         )
     }
     .map_err(|error| format!("linked shader group handles: {error}"))?;
+    if group_handles_supported {
+        let mut library_handles_bytes = Vec::new();
+        for (library, count) in library_handles
+            .iter()
+            .zip([library_groups.len(), hit_groups.len()])
+        {
+            let handles = unsafe {
+                ray_tracing_device.get_ray_tracing_shader_group_handles(
+                    *library,
+                    0,
+                    count as u32,
+                    handle_size * count,
+                )
+            }
+            .map_err(|error| format!("library shader group handles: {error}"))?;
+            println!("probe library group handles {}", handles.len());
+            library_handles_bytes.push(handles);
+        }
+        if library_handles_bytes[0].as_slice() != &linked_handles[..handle_size * 4]
+            || library_handles_bytes[1].as_slice() != &linked_handles[handle_size * 4..]
+        {
+            return Err("library shader group handles differ from the linked pipeline".to_owned());
+        }
+    }
     let (linked_sbt_buffer, linked_sbt_memory, linked_regions) = create_sbt(
         &instance,
         found.physical,

@@ -68,7 +68,7 @@ pub(crate) fn run_with_transport<T: AdbTransport + ?Sized>(
     let (first_frame, last_frame) = godray_capture::host::parse_frame_range(&args.frames)
         .ok_or_else(|| Error::Android(format!("invalid capture frame range {:?}", args.frames)))?;
     let request = godray_capture::CaptureRequest::new(
-        PathBuf::from("android-capture.lcap"),
+        PathBuf::from("android-capture.dray"),
         first_frame,
         last_frame,
         args.max_output_bytes,
@@ -82,7 +82,7 @@ pub(crate) fn run_with_transport<T: AdbTransport + ?Sized>(
     let output = match &args.out {
         Some(path) => crate::launcher::absolute(path)?,
         None => crate::launcher::absolute(&PathBuf::from(format!(
-            "capture-{}.lcap",
+            "capture-{}.dray",
             crate::launcher::unix_seconds()
         )))?,
     };
@@ -171,7 +171,7 @@ fn capture_remote<T: AdbTransport + ?Sized>(
     shell_checked(
         transport,
         serial,
-        &run_as_shell(package, "rm -f cache/godray.lcap cache/godray.lcap.*"),
+        &run_as_shell(package, "rm -f cache/godray.dray cache/godray.dray.*"),
         "clear the previous Android capture",
     )?;
     let debug_layers = if args.validate {
@@ -239,9 +239,9 @@ fn capture_remote<T: AdbTransport + ?Sized>(
     let deadline =
         Instant::now() + Duration::from_secs(args.timeout.unwrap_or(DEFAULT_TIMEOUT_SECONDS));
     loop {
-        if remote_exists(transport, serial, package, "cache/godray.lcap.failure")? {
+        if remote_exists(transport, serial, package, "cache/godray.dray.failure")? {
             let failure =
-                read_remote_text(transport, serial, package, "cache/godray.lcap.failure")?;
+                read_remote_text(transport, serial, package, "cache/godray.dray.failure")?;
             return Err(Error::CaptureFailed {
                 path: output.to_path_buf(),
                 message: format!("Android capture failed: {}", failure.trim()),
@@ -354,7 +354,7 @@ fn cleanup_remote<T: AdbTransport + ?Sized>(
         serial,
         &run_as_shell(
             package,
-            "rm -f libVkLayer_GODRAY_capture.so cache/godray.lcap cache/godray.lcap.*",
+            "rm -f libVkLayer_GODRAY_capture.so cache/godray.dray cache/godray.dray.*",
         ),
         "remove Android capture files",
     ) {

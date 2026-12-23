@@ -43,7 +43,7 @@ fn direct3d11_persistent_mapped_buffer_changes_between_frames_replay_identically
     ) else {
         return;
     };
-    let capture_path = directory.path().join("mapped.lcap");
+    let capture_path = directory.path().join("mapped.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 2, 30) {
         return;
@@ -105,7 +105,7 @@ fn direct3d12_pipeline_library_unbind_and_enhanced_barrier_range_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("compat.lcap");
+    let capture_path = directory.path().join("compat.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 2, 30) {
         return;
@@ -228,7 +228,7 @@ fn direct3d12_state_object_probe_captures_replays_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("state.lcap");
+    let capture_path = directory.path().join("state.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -275,7 +275,7 @@ fn direct3d12_work_graph_probe_captures_replays_and_audits_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("workgraph.lcap");
+    let capture_path = directory.path().join("workgraph.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 2, 30) {
         return;
@@ -342,7 +342,7 @@ fn direct3d12_work_graph_probe_captures_replays_and_audits_hardware() {
         "work graph sync omits backing or output transitions:\n{sync}"
     );
 
-    let unbound_path = directory.path().join("workgraph-unbound.lcap");
+    let unbound_path = directory.path().join("workgraph-unbound.dray");
     let unbound_arg = unbound_path.to_string_lossy().into_owned();
     let Some(target) = support::launch_or_skip(
         &registry,
@@ -401,7 +401,7 @@ fn direct3d12_depth_uav_probe_captures_replays_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("depth-uav.lcap");
+    let capture_path = directory.path().join("depth-uav.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -452,7 +452,7 @@ fn direct3d12_persistent_mapped_buffer_changes_between_frames_replay_identically
     ) else {
         return;
     };
-    let capture_path = directory.path().join("mapped.lcap");
+    let capture_path = directory.path().join("mapped.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 2, 30) {
         return;
@@ -521,7 +521,7 @@ fn direct3d12_ray_tracing_probe_reports_sbt_and_overlap_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("ray-tracing.lcap");
+    let capture_path = directory.path().join("ray-tracing.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -597,7 +597,7 @@ fn video_decode_p_frame_capture_start_replays_identically_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("video.lcap");
+    let capture_path = directory.path().join("video.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 4, 30) {
         return;
@@ -668,7 +668,7 @@ fn assert_indirect_audit(api: &str, probe: &str) {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("indirect-missing.lcap");
+    let capture_path = directory.path().join("indirect-missing.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -735,7 +735,7 @@ fn direct3d12_generic_program_vertex_input_audit_hardware() {
         ) else {
             continue;
         };
-        let capture_path = directory.path().join(format!("{mode}.lcap"));
+        let capture_path = directory.path().join(format!("{mode}.dray"));
         let capture_arg = capture_path.to_string_lossy().into_owned();
         if !target.capture_or_skip(&capture_path, 1, 30) {
             continue;
@@ -782,7 +782,7 @@ fn assert_probe_overdraw(api: &str, probe: &str, expect_reflection_io: bool) {
     let Some(target) = support::launch_or_skip(&registry, api, probe, probe, &[], &[]) else {
         return;
     };
-    let capture_path = directory.path().join(format!("{probe}.lcap"));
+    let capture_path = directory.path().join(format!("{probe}.dray"));
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -944,7 +944,7 @@ fn vulkan_shader_object_overdraw_batch_matches_single_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("shader-object-graphics.lcap");
+    let capture_path = directory.path().join("shader-object-graphics.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -1033,7 +1033,7 @@ fn vulkan_overdraw_batch_splits_large_captures_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("bulk-overdraw.lcap");
+    let capture_path = directory.path().join("bulk-overdraw.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -1103,7 +1103,7 @@ fn direct3d_overdraw_batch_handles_large_captures_hardware() {
         ) else {
             continue;
         };
-        let capture_path = directory.path().join("bulk-overdraw.lcap");
+        let capture_path = directory.path().join("bulk-overdraw.dray");
         let capture_arg = capture_path.to_string_lossy().into_owned();
         if !target.capture_or_skip(&capture_path, 1, 30) {
             continue;
@@ -1173,8 +1173,8 @@ fn rearm_captures_live_target_repeatedly_hardware() {
         let Some(target) = support::launch_or_skip(&registry, api, name, probe, &[], &[]) else {
             continue;
         };
-        let first = directory.path().join(format!("{name}-first.lcap"));
-        let second = directory.path().join(format!("{name}-second.lcap"));
+        let first = directory.path().join(format!("{name}-first.dray"));
+        let second = directory.path().join(format!("{name}-second.dray"));
         if !target.capture_or_skip(&first, 1, 30) {
             continue;
         }
@@ -1221,7 +1221,7 @@ fn vulkan_pipeline_audit_reports_missing_sampler_array_element_and_vertex_buffer
     else {
         return;
     };
-    let capture_path = directory.path().join("audit.lcap");
+    let capture_path = directory.path().join("audit.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -1266,7 +1266,7 @@ fn vulkan_execution_graph_probe_captures_replays_and_audits_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("execution-graph.lcap");
+    let capture_path = directory.path().join("execution-graph.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 2, 30) {
         return;
@@ -1325,7 +1325,7 @@ fn vulkan_execution_graph_probe_captures_replays_and_audits_hardware() {
         "execution graph sync omits scratch or output barriers:\n{sync}"
     );
 
-    let unbound_path = directory.path().join("execution-graph-unbound.lcap");
+    let unbound_path = directory.path().join("execution-graph-unbound.dray");
     let unbound_arg = unbound_path.to_string_lossy().into_owned();
     let Some(target) = support::launch_or_skip(
         &registry,
@@ -1383,7 +1383,7 @@ fn vulkan_data_graph_probe_captures_replays_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("data-graph.lcap");
+    let capture_path = directory.path().join("data-graph.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -1598,7 +1598,7 @@ fn vulkan_shader_capability_probes_capture_replay_validate_hardware() {
         else {
             continue;
         };
-        let capture_path = directory.path().join(format!("{}.lcap", case.mode));
+        let capture_path = directory.path().join(format!("{}.dray", case.mode));
         let capture_arg = capture_path.to_string_lossy().into_owned();
         if !target.capture_or_skip(&capture_path, 1, 30) {
             continue;
@@ -1728,7 +1728,7 @@ fn vulkan_ycbcr_image_mipmaps_replay_degrades_with_validation_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("ycbcr.lcap");
+    let capture_path = directory.path().join("ycbcr.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -1784,7 +1784,7 @@ fn vulkan_gpa_probe_captures_profile_counters_and_replays_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("gpa.lcap");
+    let capture_path = directory.path().join("gpa.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -1839,7 +1839,7 @@ fn vulkan_performance_query_probe_captures_profile_counters_and_replays_hardware
     ) else {
         return;
     };
-    let capture_path = directory.path().join("performance-query.lcap");
+    let capture_path = directory.path().join("performance-query.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -1895,7 +1895,7 @@ fn vulkan_maintenance_probe_captures_replays_and_reports_extended_sync_hardware(
     ) else {
         return;
     };
-    let capture_path = directory.path().join("maintenance.lcap");
+    let capture_path = directory.path().join("maintenance.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -1953,7 +1953,7 @@ fn vulkan_state_capability_scenarios_capture_replay_hardware() {
     fs::create_dir_all(&registry).unwrap();
     let mut tested = 0usize;
 
-    let capture = directory.path().join("early-late.lcap");
+    let capture = directory.path().join("early-late.dray");
     if capture_state_scenario(&registry, "early-late", "state-early-late", &capture) {
         let capture_arg = capture.to_string_lossy().into_owned();
         support::run_ok(
@@ -1988,7 +1988,7 @@ fn vulkan_state_capability_scenarios_capture_replay_hardware() {
         tested += 1;
     }
 
-    let capture = directory.path().join("restart-index.lcap");
+    let capture = directory.path().join("restart-index.dray");
     if capture_state_scenario(&registry, "restart-index", "state-restart-index", &capture) {
         let capture_arg = capture.to_string_lossy().into_owned();
         support::run_ok(
@@ -2021,7 +2021,7 @@ fn vulkan_state_capability_scenarios_capture_replay_hardware() {
         tested += 1;
     }
 
-    let capture = directory.path().join("push-bank.lcap");
+    let capture = directory.path().join("push-bank.dray");
     if capture_state_scenario(&registry, "push-bank", "state-push-bank", &capture) {
         let capture_arg = capture.to_string_lossy().into_owned();
         support::run_ok(
@@ -2088,7 +2088,7 @@ fn descriptor_heap_host_writes_survive_multi_frame_replay_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("descriptor-heap.lcap");
+    let capture_path = directory.path().join("descriptor-heap.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 2, 30) {
         return;
@@ -2162,7 +2162,7 @@ fn vulkan_host_write_between_frames_capture_replay_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("host-write.lcap");
+    let capture_path = directory.path().join("host-write.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 2, 30) {
         return;
@@ -2326,7 +2326,7 @@ fn vulkan_ray_tracing_probe_reports_sbt_and_overlap_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("ray-tracing.lcap");
+    let capture_path = directory.path().join("ray-tracing.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -2393,6 +2393,15 @@ fn vulkan_ray_tracing_probe_reports_sbt_and_overlap_hardware() {
             && !audit.contains("severity=error"),
         "ray tracing audit reports false positives:\n{audit}"
     );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &capture_arg, "--validate"],
+        "ray tracing replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validate active messages=0"),
+        "ray tracing replay is not clean:\n{replay}"
+    );
 }
 
 #[test]
@@ -2406,7 +2415,7 @@ fn vulkan_extended_feature_probes_replay_and_audit_clean_hardware() {
         else {
             continue;
         };
-        let capture_path = directory.path().join(format!("{probe}.lcap"));
+        let capture_path = directory.path().join(format!("{probe}.dray"));
         let capture_arg = capture_path.to_string_lossy().into_owned();
         if !target.capture_or_skip(&capture_path, 1, 30) {
             continue;
@@ -2459,7 +2468,7 @@ fn vulkan_image_tiling_control_probe_captures_replays_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("image-tiling-control.lcap");
+    let capture_path = directory.path().join("image-tiling-control.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -2501,6 +2510,164 @@ fn vulkan_image_tiling_control_probe_captures_replays_hardware() {
 }
 
 #[test]
+fn vulkan_cluster_acceleration_structure_probe_captures_replays_hardware() {
+    let directory = support::TempDir::new("vulkan-cluster-acceleration-structure");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "vulkan",
+        "cluster-probe",
+        "vk_cluster_acceleration_structure",
+        &[],
+        &[],
+    ) else {
+        return;
+    };
+    let capture_path = directory.path().join("cluster.dray");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if !target.capture_or_skip(&capture_path, 1, 30) {
+        return;
+    }
+    drop(target);
+    support::run_ok(
+        &registry,
+        &["validate", &capture_arg],
+        "cluster acceleration structure validation",
+    );
+    let events = support::run_ok(&registry, &["events", &capture_arg], "cluster events");
+    assert!(
+        events.contains(
+            "BuildClusterAccelerationStructure(build triangle cluster, implicit destinations)"
+        ),
+        "cluster capture omits its build event:\n{events}"
+    );
+    let acceleration = support::run_ok(
+        &registry,
+        &["acceleration", &capture_arg],
+        "cluster acceleration structure query",
+    );
+    assert!(
+        acceleration.contains("structures 1")
+            && acceleration.contains("kind cluster")
+            && acceleration.contains("primitives 1"),
+        "cluster acceleration structure query omits the built cluster:\n{acceleration}"
+    );
+    let audit = support::run_ok(&registry, &["audit", &capture_arg], "cluster audit");
+    assert!(
+        !audit.contains("severity=error") && !audit.contains("category=frame-warning"),
+        "cluster capture audit reports false positives:\n{audit}"
+    );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &capture_arg, "--validate"],
+        "cluster acceleration structure replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validate active messages=0"),
+        "cluster acceleration structure replay is not clean:\n{replay}"
+    );
+}
+
+#[test]
+fn vulkan_dense_geometry_probe_captures_replays_hardware() {
+    let directory = support::TempDir::new("vulkan-dense-geometry");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "vulkan",
+        "dense-geometry-probe",
+        "vk_dense_geometry",
+        &[],
+        &[],
+    ) else {
+        return;
+    };
+    let capture_path = directory.path().join("dense-geometry.dray");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if !target.capture_or_skip(&capture_path, 1, 30) {
+        return;
+    }
+    drop(target);
+    support::run_ok(
+        &registry,
+        &["validate", &capture_arg],
+        "dense geometry validation",
+    );
+    let acceleration = support::run_ok(
+        &registry,
+        &["acceleration", &capture_arg],
+        "dense geometry acceleration query",
+    );
+    assert!(
+        acceleration.contains("structures 1") && acceleration.contains("primitives 4"),
+        "dense geometry acceleration query omits the built structure:\n{acceleration}"
+    );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &capture_arg, "--validate"],
+        "dense geometry replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validate active messages=0"),
+        "dense geometry replay is not clean:\n{replay}"
+    );
+}
+
+#[test]
+fn direct3d12_agility_feature_probes_capture_replay_hardware() {
+    let directory = support::TempDir::new("d3d12-agility-features");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let mut tested = 0usize;
+    for probe in [
+        "d3d12_sm610",
+        "d3d12_debug_break",
+        "d3d12_byte_offset",
+        "d3d12_omm",
+    ] {
+        let Some(target) = support::launch_or_skip(&registry, "direct3d", probe, probe, &[], &[])
+        else {
+            continue;
+        };
+        let capture_path = directory.path().join(format!("{probe}.dray"));
+        let capture_arg = capture_path.to_string_lossy().into_owned();
+        if !target.capture_or_skip(&capture_path, 1, 30) {
+            continue;
+        }
+        drop(target);
+        support::run_ok(
+            &registry,
+            &["validate", &capture_arg],
+            &format!("{probe} capture validation"),
+        );
+        let replay = support::run_ok(
+            &registry,
+            &["replay", &capture_arg, "--validate"],
+            &format!("{probe} replay"),
+        );
+        assert!(
+            replay.contains("compare identical") && replay.contains("validation errors 0"),
+            "{probe} replay is not clean:\n{replay}"
+        );
+        let audit = support::run_ok(
+            &registry,
+            &["audit", &capture_arg],
+            &format!("{probe} capture audit"),
+        );
+        assert!(
+            !audit.contains("severity=error") && !audit.contains("category=frame-warning"),
+            "{probe} capture audit reports false positives:\n{audit}"
+        );
+        tested += 1;
+    }
+    if tested == 0 {
+        eprintln!("skipping Direct3D 12 Agility feature hardware test: no probe supported");
+    }
+}
+
+#[test]
 fn vulkan_device_address_commands_probe_captures_replays_hardware() {
     let directory = support::TempDir::new("vulkan-device-address-commands");
     let registry = directory.path().join("registry");
@@ -2515,7 +2682,7 @@ fn vulkan_device_address_commands_probe_captures_replays_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("device-address-commands.lcap");
+    let capture_path = directory.path().join("device-address-commands.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 2, 30) {
         return;
@@ -2577,7 +2744,7 @@ fn vulkan_unsized_uniform_buffer_probe_captures_replays_and_queries_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("unsized-ubo.lcap");
+    let capture_path = directory.path().join("unsized-ubo.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -2775,7 +2942,7 @@ fn vulkan_access_frame_batch_matches_single_hardware() {
     else {
         return;
     };
-    let capture_path = directory.path().join("vk-access.lcap");
+    let capture_path = directory.path().join("vk-access.dray");
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
     }
@@ -2797,7 +2964,7 @@ fn vulkan_graphics_access_frame_batch_matches_single_hardware() {
     else {
         return;
     };
-    let capture_path = directory.path().join("vk-state.lcap");
+    let capture_path = directory.path().join("vk-state.dray");
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
     }
@@ -2823,7 +2990,7 @@ fn vulkan_shader_object_access_frame_batch_matches_single_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("vk-shader-object.lcap");
+    let capture_path = directory.path().join("vk-shader-object.dray");
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
     }
@@ -2849,7 +3016,7 @@ fn vulkan_access_frame_batch_chunks_large_captures_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("vk-access-bulk.lcap");
+    let capture_path = directory.path().join("vk-access-bulk.dray");
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
     }
@@ -2920,7 +3087,7 @@ fn direct3d12_probes_capture_replay_and_query_hardware() {
         else {
             continue;
         };
-        let capture_path = directory.path().join(format!("{probe}.lcap"));
+        let capture_path = directory.path().join(format!("{probe}.dray"));
         let capture_arg = capture_path.to_string_lossy().into_owned();
         if !target.capture_or_skip(&capture_path, 1, 30) {
             continue;
@@ -3108,7 +3275,7 @@ fn direct3d11_access_and_trace_probes_capture_replay_and_query_hardware() {
     let registry = directory.path().join("registry");
     fs::create_dir_all(&registry).unwrap();
 
-    let access_capture = directory.path().join("access.lcap");
+    let access_capture = directory.path().join("access.dray");
     if capture_d3d11_probe(
         &registry,
         "d3d11-access",
@@ -3431,7 +3598,7 @@ fn direct3d11_access_and_trace_probes_capture_replay_and_query_hardware() {
         );
     }
 
-    let trace_capture = directory.path().join("trace.lcap");
+    let trace_capture = directory.path().join("trace.dray");
     if capture_d3d11_probe(
         &registry,
         "d3d11-trace",
@@ -3604,7 +3771,7 @@ fn direct3d11_geometry_probe_modes_export_query_and_replay_hardware() {
             ("GODRAY_PROBE_MODE", mode),
             ("GODRAY_PROBE_INSTANCES", instances_text.as_str()),
         ];
-        let capture_path = directory.path().join(format!("{mode}.lcap"));
+        let capture_path = directory.path().join(format!("{mode}.dray"));
         if !capture_d3d11_probe(
             &registry,
             &name,
@@ -3735,7 +3902,7 @@ fn direct3d11_geometry_probe_modes_export_query_and_replay_hardware() {
             ("GODRAY_PROBE_MODE", mode),
             ("GODRAY_PROBE_INSTANCES", instances_text.as_str()),
         ];
-        let capture_path = directory.path().join(format!("{mode}.lcap"));
+        let capture_path = directory.path().join(format!("{mode}.dray"));
         if !capture_d3d11_probe(
             &registry,
             &name,
@@ -3834,7 +4001,7 @@ fn direct3d11_geometry_probe_modes_export_query_and_replay_hardware() {
         );
     }
 
-    let markers_path = directory.path().join("markers.lcap");
+    let markers_path = directory.path().join("markers.dray");
     let markers_env = [
         ("GODRAY_PROBE_MODE", "markers"),
         ("GODRAY_PROBE_INSTANCES", "1"),
@@ -3906,7 +4073,7 @@ fn direct3d11_shader_messages_probe_capture_replay_hardware() {
             ("GODRAY_PROBE_INSTANCES", "1"),
             ("GODRAY_PROBE_DEBUG_LAYER", "1"),
         ];
-        let capture_path = directory.path().join(format!("{mode}.lcap"));
+        let capture_path = directory.path().join(format!("{mode}.dray"));
         if !capture_d3d11_probe(
             &registry,
             &name,
@@ -4033,7 +4200,7 @@ fn direct3d11_state_probe_overrides_state_diff_and_msaa_hardware() {
     let directory = support::TempDir::new("d3d11-state-hardware");
     let registry = directory.path().join("registry");
     fs::create_dir_all(&registry).unwrap();
-    let capture_path = directory.path().join("state.lcap");
+    let capture_path = directory.path().join("state.dray");
     if !capture_d3d11_probe(
         &registry,
         "d3d11-state",
@@ -4228,7 +4395,7 @@ fn direct3d11_state_probe_overrides_state_diff_and_msaa_hardware() {
         "different events report no differences:\n{different}"
     );
 
-    let msaa_path = directory.path().join("state-msaa.lcap");
+    let msaa_path = directory.path().join("state-msaa.dray");
     let msaa_env = [("GODRAY_PROBE_SCENARIO", "msaa-mrt")];
     if capture_d3d11_probe(
         &registry,
@@ -4311,7 +4478,7 @@ fn direct3d12_video_encoder_probe_capture_replay_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("encode.lcap");
+    let capture_path = directory.path().join("encode.dray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 2, 30) {
         return;
@@ -4462,7 +4629,7 @@ fn direct3d12_constant_buffer_array_probe_captures_replays_hardware() {
         ) else {
             continue;
         };
-        let capture_path = directory.path().join(format!("{mode}.lcap"));
+        let capture_path = directory.path().join(format!("{mode}.dray"));
         let capture_arg = capture_path.to_string_lossy().into_owned();
         if !target.capture_or_skip(&capture_path, 1, 30) {
             continue;
@@ -4531,7 +4698,7 @@ fn direct3d12_constant_buffer_array_probe_captures_replays_hardware() {
         &[],
         &[("GODRAY_PROBE_MODE", "linalg")],
     ) {
-        let capture_path = directory.path().join("linalg.lcap");
+        let capture_path = directory.path().join("linalg.dray");
         let capture_arg = capture_path.to_string_lossy().into_owned();
         if target.capture_or_skip(&capture_path, 1, 30) {
             drop(target);
@@ -4574,7 +4741,7 @@ fn direct3d12_dynamic_access_frame_batch_matches_single_hardware() {
         else {
             continue;
         };
-        let capture_path = directory.path().join(format!("{probe}.lcap"));
+        let capture_path = directory.path().join(format!("{probe}.dray"));
         if !target.capture_or_skip(&capture_path, 1, 30) {
             continue;
         }
@@ -4655,7 +4822,7 @@ fn direct3d11_sparse_and_reuse_probe_capture_replay_hardware() {
     let registry = directory.path().join("registry");
     fs::create_dir_all(&registry).unwrap();
 
-    let sparse_path = directory.path().join("sparse.lcap");
+    let sparse_path = directory.path().join("sparse.dray");
     if capture_d3d11_ready_probe(&registry, "d3d11-sparse", "d3d11_sparse", 2, &sparse_path) {
         let capture_arg = sparse_path.to_string_lossy().into_owned();
         let validate = support::run_ok(&registry, &["validate", &capture_arg], "sparse validation");
@@ -4809,7 +4976,7 @@ fn direct3d11_sparse_and_reuse_probe_capture_replay_hardware() {
         assert_eq!(bytes, expected);
     }
 
-    let reuse_path = directory.path().join("reuse.lcap");
+    let reuse_path = directory.path().join("reuse.dray");
     if capture_d3d11_probe(&registry, "d3d11-reuse", "d3d11_reuse", &[], 2, &reuse_path) {
         let capture_arg = reuse_path.to_string_lossy().into_owned();
         support::run_ok(&registry, &["validate", &capture_arg], "reuse validation");

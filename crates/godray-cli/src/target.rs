@@ -313,7 +313,7 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
         TargetState::Failed(message) => return Err(Error::Target(message)),
     }
     let out = args.out.unwrap_or_else(|| {
-        PathBuf::from(format!("capture-{}.lcap", crate::launcher::unix_seconds()))
+        PathBuf::from(format!("capture-{}.dray", crate::launcher::unix_seconds()))
     });
     let out = crate::launcher::absolute(&out)?;
     if out.exists() {

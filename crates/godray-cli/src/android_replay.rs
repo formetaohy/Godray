@@ -55,7 +55,7 @@ struct Builder {
 
 impl Builder {
     fn new(token: &str, capture: &Path) -> Self {
-        let capture_remote = remote_path(token, "-capture.lcap");
+        let capture_remote = remote_path(token, "-capture.dray");
         Self {
             token: token.to_owned(),
             capture_remote: capture_remote.clone(),

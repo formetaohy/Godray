@@ -92,7 +92,7 @@ fn capture_trigger_claims_request_writes_result_and_rearms_after_capture() {
     )
     .unwrap();
     let controller = Controller::start(target.clone()).unwrap();
-    let out = directory.path().join("frame.lcap");
+    let out = directory.path().join("frame.dray");
     let child = Command::new(env!("CARGO_BIN_EXE_godray"))
         .args([
             "capture",
@@ -187,7 +187,7 @@ fn capture_trigger_claims_request_writes_result_and_rearms_after_capture() {
         "{}",
         text(&again.stderr)
     );
-    let other = directory.path().join("later.lcap");
+    let other = directory.path().join("later.dray");
     let child = Command::new(env!("CARGO_BIN_EXE_godray"))
         .args([
             "capture",
@@ -231,7 +231,7 @@ fn capture_timeout_removes_request_and_reports_error() {
         },
     )
     .unwrap();
-    let out = directory.path().join("frame.lcap");
+    let out = directory.path().join("frame.dray");
     let captured = godray(
         &registry,
         &[
@@ -329,7 +329,7 @@ fn launch_lists_armed_target_and_stop_terminates_it() {
         text(&duplicate.stderr)
     );
 
-    let out = directory.path().join("frame.lcap");
+    let out = directory.path().join("frame.dray");
     let timed_out = godray(
         &registry,
         &[
@@ -388,7 +388,7 @@ fn launch_requires_program_and_control_rejects_invalid_trigger() {
     let controller = Controller::start(target.clone()).unwrap();
     let mut bytes = Trigger {
         id: 9,
-        path: directory.path().join("x.lcap"),
+        path: directory.path().join("x.dray"),
         skip: 0,
         frames: 0,
         max_bytes: None,

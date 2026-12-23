@@ -1,5 +1,5 @@
 /target
 /dist
 /tmp
-*.lcap
+*.dray
 __pycache__/

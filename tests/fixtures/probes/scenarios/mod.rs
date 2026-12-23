@@ -31,6 +31,7 @@ mod d3d_mesh;
 mod mesh;
 mod vk_access;
 mod vk_audit;
+mod vk_cluster_acceleration_structure;
 mod vk_data_graph;
 mod vk_dense_geometry;
 mod vk_descriptor_heap;
@@ -92,6 +93,10 @@ const PROBES: &[Probe] = &[
     ("mesh", mesh::main),
     ("vk_access", vk_access::main),
     ("vk_audit", vk_audit::main),
+    (
+        "vk_cluster_acceleration_structure",
+        vk_cluster_acceleration_structure::main,
+    ),
     ("vk_data_graph", vk_data_graph::main),
     ("vk_dense_geometry", vk_dense_geometry::main),
     (
