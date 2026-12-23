@@ -372,7 +372,7 @@ fn build_command(
             device.cmd_draw(command, 3, 1, 0, instance);
         }
     }
-    let bulk_draws = match std::env::var("LAMPAS_PROBE_BULK_DRAWS") {
+    let bulk_draws = match std::env::var("GODRAY_PROBE_BULK_DRAWS") {
         Ok(value) => value
             .parse::<u32>()
             .map_err(|_| format!("bulk draw count {value:?} is not a number"))?,
@@ -948,7 +948,7 @@ fn run_msaa_mrt(
 }
 
 fn run() -> Result<(), String> {
-    let scenario = std::env::var("LAMPAS_PROBE_SCENARIO").unwrap_or_default();
+    let scenario = std::env::var("GODRAY_PROBE_SCENARIO").unwrap_or_default();
     let vertex_code = shader::bytecode("vk_state_vert")?;
     let mrt_fragment_code = if scenario == "msaa-mrt" {
         Some(shader::bytecode("vk_state_mrt_frag")?)
@@ -961,7 +961,7 @@ fn run() -> Result<(), String> {
         instance,
         surface_instance,
         surface,
-    } = win32_context(c"lampas-vk-state-probe", vk::API_VERSION_1_3)?;
+    } = win32_context(c"godray-vk-state-probe", vk::API_VERSION_1_3)?;
     let found = find_physical(&instance, &surface_instance, surface, &scenario)?;
     let fragment_code = match found.early_late {
         Some(EarlyLate::Ext) => words_to_bytes(crate::vk_raw::spirv_early_late(true)),

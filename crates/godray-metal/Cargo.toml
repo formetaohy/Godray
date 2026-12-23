@@ -1,0 +1,123 @@
+[package]
+name = "godray-metal"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "godray_metal"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+godray-core = { workspace = true }
+godray-format = { workspace = true }
+godray-image = { workspace = true }
+godray-model = { workspace = true }
+godray-shader = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+godray-control = { workspace = true }
+libc = "0.2"
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSBundle",
+    "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSObject",
+    "NSString",
+    "NSError",
+    "NSURL",
+    "NSValue",
+] }
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "MTLAllocation",
+    "MTLArgument",
+    "MTLBlitCommandEncoder",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLCounters",
+    "MTLDepthStencil",
+    "MTLDevice",
+    "MTLDrawable",
+    "MTLDynamicLibrary",
+    "MTLIndirectCommandBuffer",
+    "MTLIndirectCommandEncoder",
+    "MTLIntersectionFunctionTable",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLResourceViewPool",
+    "MTLResidencySet",
+    "MTLSampler",
+    "MTLTexture",
+    "MTLTextureViewPool",
+    "MTLTypes",
+    "MTLVertexDescriptor",
+    "MTLVisibleFunctionTable",
+    "MTL4AccelerationStructure",
+    "MTL4ArgumentTable",
+    "MTL4BinaryFunction",
+    "MTL4BinaryFunctionDescriptor",
+    "MTL4BufferRange",
+    "MTL4CommandAllocator",
+    "MTL4CommandBuffer",
+    "MTL4CommandEncoder",
+    "MTL4CommandQueue",
+    "MTL4CommitFeedback",
+    "MTL4Compiler",
+    "MTL4ComputeCommandEncoder",
+    "MTL4ComputePipeline",
+    "MTL4FunctionDescriptor",
+    "MTL4LinkingDescriptor",
+    "MTL4LibraryDescriptor",
+    "MTL4LibraryFunctionDescriptor",
+    "MTL4MachineLearningCommandEncoder",
+    "MTL4MachineLearningPipeline",
+    "MTL4MeshRenderPipeline",
+    "MTL4PipelineState",
+    "MTL4RenderCommandEncoder",
+    "MTL4RenderPass",
+    "MTL4RenderPipeline",
+    "MTL4SpecializedFunctionDescriptor",
+    "MTL4StitchedFunctionDescriptor",
+    "MTL4TileRenderPipeline",
+    "MTLHeap",
+    "MTLTensor",
+    "MTLFunctionConstantValues",
+    "MTLFunctionDescriptor",
+    "MTLFunctionHandle",
+    "MTLFunctionStitching",
+    "MTLLinkedFunctions",
+    "MTLAccelerationStructure",
+    "MTLAccelerationStructureCommandEncoder",
+    "MTLAccelerationStructureTypes",
+    "MTLDataType",
+    "MTLStageInputOutputDescriptor",
+    "MTLTypes",
+    "MTLEvent",
+    "MTLFence",
+    "MTLGPUAddress",
+    "block2",
+    "objc2-core-foundation",
+] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+    "CAMetalLayer",
+    "objc2-metal",
+] }
+
+[lints]
+workspace = true

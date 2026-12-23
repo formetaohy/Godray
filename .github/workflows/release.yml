@@ -28,7 +28,7 @@ jobs:
         id: version
         run: |
           version="${GITHUB_REF_NAME#v}"
-          manifest=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "lampas") | .version')
+          manifest=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "godray") | .version')
           test "$version" = "$manifest"
           echo "version=$version" >> "$GITHUB_OUTPUT"
     outputs:
@@ -53,7 +53,7 @@ jobs:
           cache-on-failure: true
 
       - name: Build Android capture layer and replay helper APK
-        run: cargo run --release --locked -p lampas-android-pack -- --output staging/android
+        run: cargo run --release --locked -p godray-android-pack -- --output staging/android
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -103,15 +103,15 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path staging, dist | Out-Null
-          Copy-Item target/release/lampas.exe, target/release/lampas_capture.dll, target/release/lampas_direct3d.dll, target/release/lampas_metal.dll staging
-          & .\staging\lampas.exe layer
-          tar -czf "dist/lampas-${{ needs.version.outputs.version }}-windows-x64.tar.gz" -C staging lampas.exe lampas_capture.dll lampas_direct3d.dll lampas_metal.dll android D3D12
+          Copy-Item target/release/godray.exe, target/release/godray_capture.dll, target/release/godray_direct3d.dll, target/release/godray_metal.dll staging
+          & .\staging\godray.exe layer
+          tar -czf "dist/godray-${{ needs.version.outputs.version }}-windows-x64.tar.gz" -C staging godray.exe godray_capture.dll godray_direct3d.dll godray_metal.dll android D3D12
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: dist/lampas-*-windows-x64.tar.gz
+          path: dist/godray-*-windows-x64.tar.gz
           if-no-files-found: error
 
   macos:
@@ -144,15 +144,15 @@ jobs:
         run: |
           version="${{ needs.version.outputs.version }}"
           mkdir -p staging dist
-          cp target/release/lampas target/release/liblampas_capture.dylib target/release/liblampas_direct3d.dylib target/release/liblampas_metal.dylib staging/
-          staging/lampas layer
-          tar -czf "dist/lampas-${version}-macos-arm64.tar.gz" -C staging lampas liblampas_capture.dylib liblampas_direct3d.dylib liblampas_metal.dylib android
+          cp target/release/godray target/release/libgodray_capture.dylib target/release/libgodray_direct3d.dylib target/release/libgodray_metal.dylib staging/
+          staging/godray layer
+          tar -czf "dist/godray-${version}-macos-arm64.tar.gz" -C staging godray libgodray_capture.dylib libgodray_direct3d.dylib libgodray_metal.dylib android
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: macos
-          path: dist/lampas-*-macos-arm64.tar.gz
+          path: dist/godray-*-macos-arm64.tar.gz
           if-no-files-found: error
 
   linux:
@@ -185,15 +185,15 @@ jobs:
         run: |
           version="${{ needs.version.outputs.version }}"
           mkdir -p staging dist
-          cp target/release/lampas target/release/liblampas_capture.so target/release/liblampas_direct3d.so target/release/liblampas_metal.so staging/
-          staging/lampas layer
-          tar -czf "dist/lampas-${version}-linux-x64.tar.gz" -C staging lampas liblampas_capture.so liblampas_direct3d.so liblampas_metal.so android
+          cp target/release/godray target/release/libgodray_capture.so target/release/libgodray_direct3d.so target/release/libgodray_metal.so staging/
+          staging/godray layer
+          tar -czf "dist/godray-${version}-linux-x64.tar.gz" -C staging godray libgodray_capture.so libgodray_direct3d.so libgodray_metal.so android
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: linux
-          path: dist/lampas-*-linux-x64.tar.gz
+          path: dist/godray-*-linux-x64.tar.gz
           if-no-files-found: error
 
   release:
@@ -213,7 +213,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          tar -czf "lampas-${GITHUB_REF_NAME#v}-android.tar.gz" arm64-v8a x86_64
+          tar -czf "godray-${GITHUB_REF_NAME#v}-android.tar.gz" arm64-v8a x86_64
           rm -rf arm64-v8a x86_64
           sha256sum * > SHA256SUMS
           cd ..

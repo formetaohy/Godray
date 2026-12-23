@@ -1,0 +1,269 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
+
+use godray_core::{GraphicsApi, ObjectId};
+use godray_format::{
+    Category, ChunkId, ChunkSpool, OwnedSection, RawFile, SectionKind, SpoolTarget, ids,
+    write_owned_limited,
+};
+use godray_model::{ContentPartReuse, ContentReuse, ContentSource, ContentStage};
+
+use crate::oracle::Error;
+use crate::transform::Rewrite;
+
+pub(super) struct Spools {
+    pub objects: ChunkSpool,
+    pub contents: ChunkSpool,
+    pub recordings: ChunkSpool,
+    pub frames: ChunkSpool,
+}
+
+impl Spools {
+    pub fn new(output: &Path) -> Self {
+        let target = SpoolTarget::beside(output);
+        Self {
+            objects: ChunkSpool::new(&target),
+            contents: ChunkSpool::new(&target),
+            recordings: ChunkSpool::new(&target),
+            frames: ChunkSpool::new(&target),
+        }
+    }
+
+    pub fn finish(
+        self,
+        output: &Path,
+        api: GraphicsApi,
+        original: u64,
+        recordings_kept: usize,
+        recordings_total: usize,
+        max_bytes: Option<u64>,
+    ) -> Result<Rewrite, Error> {
+        let sections = vec![
+            OwnedSection {
+                kind: SectionKind::Objects,
+                spool: self.objects,
+            },
+            OwnedSection {
+                kind: SectionKind::Contents,
+                spool: self.contents,
+            },
+            OwnedSection {
+                kind: SectionKind::Recordings,
+                spool: self.recordings,
+            },
+            OwnedSection {
+                kind: SectionKind::Frames,
+                spool: self.frames,
+            },
+        ];
+        let written = write_owned_limited(output, api, sections, max_bytes)?;
+        Ok(Rewrite {
+            written: written.stats.stored_bytes,
+            original,
+            recordings_kept,
+            recordings_total,
+        })
+    }
+}
+
+pub(super) fn remap_event_stacks(
+    first: u32,
+    stacks: Vec<u32>,
+    event_map: &BTreeMap<u32, u32>,
+) -> Option<(u32, Vec<u32>)> {
+    let mut entries = Vec::new();
+    for (offset, stack) in stacks.into_iter().enumerate() {
+        if stack == 0 {
+            continue;
+        }
+        let old = first.checked_add(u32::try_from(offset).ok()?)?;
+        if let Some(new) = event_map.get(&old) {
+            entries.push((*new, stack));
+        }
+    }
+    entries.sort_by_key(|(event, _)| *event);
+    let first = entries.first()?.0;
+    let last = entries.last()?.0;
+    let length = usize::try_from(last.checked_sub(first)?.checked_add(1)?).ok()?;
+    let mut remapped = vec![0u32; length];
+    for (event, stack) in entries {
+        remapped[usize::try_from(event - first).ok()?] = stack;
+    }
+    Some((first, remapped))
+}
+
+pub(super) fn transform_section<F>(
+    source: &mut RawFile,
+    kind: SectionKind,
+    spool: &mut ChunkSpool,
+    mut transform: F,
+) -> Result<(), Error>
+where
+    F: FnMut(ChunkId, Vec<u8>) -> Result<Option<(ChunkId, Category, Vec<u8>)>, Error>,
+{
+    let Some(section) = source.directory.find(kind) else {
+        return Ok(());
+    };
+    let chunks = source.scan(section)?;
+    let mut index = 0usize;
+    while index < chunks.len() {
+        let chunk = &chunks[index];
+        let (payload, consumed) = source.assembled_payload(&chunks, index)?;
+        if let Some((id, category, payload)) = transform(chunk.id, payload)? {
+            spool.push(id, category, &payload)?;
+        }
+        index += consumed;
+    }
+    Ok(())
+}
+
+fn content_block_keys(id: ChunkId, payload: &[u8]) -> Result<Vec<[u8; 16]>, Error> {
+    let mut reader = godray_core::binary::Reader::new(payload);
+    if matches!(
+        id,
+        ids::D3D_CONTENT_BLOCKS | ids::D3D11_CONTENT_BLOCKS | ids::METAL_CONTENT_BLOCKS
+    ) {
+        reader.u32()?;
+        reader.u8()?;
+        reader.u32()?;
+        let data_len = reader.u64()?;
+        return Ok(godray_format::content::decode_keys(&mut reader, data_len)?);
+    }
+    if matches!(
+        id,
+        ids::D3D_CONTENT_PART_BLOCKS
+            | ids::D3D11_CONTENT_PART_BLOCKS
+            | ids::METAL_CONTENT_PART_BLOCKS
+    ) {
+        reader.u32()?;
+        reader.u8()?;
+        reader.u32()?;
+        reader.u64()?;
+        reader.u64()?;
+        let data_len = reader.u64()?;
+        return Ok(godray_format::content::decode_keys(&mut reader, data_len)?);
+    }
+    Ok(Vec::new())
+}
+
+pub(super) fn kept_content_keys(
+    source: &mut RawFile,
+    frame: u32,
+    live: Option<&BTreeSet<ObjectId>>,
+) -> Result<BTreeSet<(u32, ObjectId, ContentStage)>, Error> {
+    let mut kept = BTreeSet::new();
+    let mut reuses: BTreeMap<(u32, ObjectId, ContentStage), Vec<ContentSource>> = BTreeMap::new();
+    let Some(section) = source.directory.find(SectionKind::Contents) else {
+        return Ok(kept);
+    };
+    let chunks = source.scan(section)?;
+    let mut index = 0usize;
+    while index < chunks.len() {
+        let chunk = &chunks[index];
+        if chunk.id == ids::DEDUP_INDEX {
+            index += 1;
+            continue;
+        }
+        if chunk.id == ids::DEDUP_BLOCK {
+            index += 1;
+            continue;
+        }
+        let (payload, consumed) = source.assembled_payload(&chunks, index)?;
+        if chunk.id == ids::CONTENT_REUSE {
+            let reuse = ContentReuse::decode(&mut godray_core::binary::Reader::new(&payload))?;
+            let key = (reuse.frame, reuse.resource, reuse.stage);
+            if reuse.frame == frame && live.is_none_or(|live| live.contains(&reuse.resource)) {
+                kept.insert(key);
+            }
+            reuses.entry(key).or_default().push(reuse.source);
+        } else if chunk.id == ids::CONTENT_PART_REUSE {
+            let reuse = ContentPartReuse::decode(&mut godray_core::binary::Reader::new(&payload))?;
+            let key = (reuse.frame, reuse.resource, reuse.stage);
+            if reuse.frame == frame && live.is_none_or(|live| live.contains(&reuse.resource)) {
+                kept.insert(key);
+            }
+            reuses.entry(key).or_default().push(reuse.source);
+        } else if matches!(
+            chunk.id,
+            ids::D3D_CONTENT_BLOCKS
+                | ids::D3D11_CONTENT_BLOCKS
+                | ids::METAL_CONTENT_BLOCKS
+                | ids::D3D_CONTENT_PART_BLOCKS
+                | ids::D3D11_CONTENT_PART_BLOCKS
+                | ids::METAL_CONTENT_PART_BLOCKS
+        ) {
+            let mut reader = godray_core::binary::Reader::new(&payload);
+            let candidate = reader.u32()?;
+            let stage = ContentStage::decode(&mut reader)?;
+            let resource = ObjectId::from_raw(reader.u32()?);
+            if candidate == frame && live.is_none_or(|live| live.contains(&resource)) {
+                kept.insert((candidate, resource, stage));
+            }
+        }
+        index += consumed;
+    }
+    let mut pending: Vec<(u32, ObjectId, ContentStage)> = kept.iter().copied().collect();
+    while let Some(key) = pending.pop() {
+        if let Some(sources) = reuses.get(&key) {
+            for source in sources {
+                let next = (source.frame, key.1, source.stage);
+                if kept.insert(next) {
+                    pending.push(next);
+                }
+            }
+        }
+    }
+    Ok(kept)
+}
+
+pub(super) fn transform_contents_section<F>(
+    source: &mut RawFile,
+    spool: &mut ChunkSpool,
+    mut transform: F,
+) -> Result<(), Error>
+where
+    F: FnMut(ChunkId, Vec<u8>) -> Result<Option<(ChunkId, Category, Vec<u8>)>, Error>,
+{
+    let Some(section) = source.directory.find(SectionKind::Contents) else {
+        return Ok(());
+    };
+    let chunks = source.scan(section)?;
+    let mut index = 0usize;
+    let mut dedup_blocks: Vec<(usize, Vec<u8>, [u8; 16])> = Vec::new();
+    let mut needed_keys: HashSet<[u8; 16]> = HashSet::new();
+    while index < chunks.len() {
+        let chunk = &chunks[index];
+        if chunk.id == ids::DEDUP_INDEX {
+            index += 1;
+            continue;
+        }
+        if chunk.id == ids::DEDUP_BLOCK {
+            let payload = source.chunk_payload(chunk)?;
+            let key: [u8; 16] = payload
+                .get(..godray_format::content::DEDUP_KEY_BYTES)
+                .ok_or(Error::Model(godray_model::Error::Binary(
+                    godray_core::binary::Error::LengthOverflow(payload.len()),
+                )))?
+                .try_into()
+                .expect("godray dedup key length is fixed");
+            let bytes = source.read_range(chunk.offset, chunk.end() - chunk.offset)?;
+            dedup_blocks.push((index, bytes, key));
+            index += 1;
+            continue;
+        }
+        let (payload, consumed) = source.assembled_payload(&chunks, index)?;
+        if let Some((id, category, payload)) = transform(chunk.id, payload)? {
+            for key in content_block_keys(id, &payload)? {
+                needed_keys.insert(key);
+            }
+            spool.push(id, category, &payload)?;
+        }
+        index += consumed;
+    }
+    for (position, bytes, key) in dedup_blocks {
+        if needed_keys.contains(&key) {
+            spool.append_verbatim(&chunks[position], &bytes)?;
+        }
+    }
+    Ok(())
+}

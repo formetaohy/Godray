@@ -1,0 +1,54 @@
+[package]
+name = "godray-cli"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+addr2line = { workspace = true }
+clap = { workspace = true }
+gimli = { workspace = true }
+godray-core = { workspace = true }
+godray-compile = { workspace = true }
+godray-control = { workspace = true }
+godray-format = { workspace = true }
+godray-frame = { workspace = true }
+godray-image = { workspace = true }
+godray-model = { workspace = true }
+godray-replay = { workspace = true }
+godray-shader = { workspace = true }
+godray-capture = { workspace = true }
+godray-direct3d = { workspace = true }
+godray-environment = { workspace = true }
+godray-metal = { workspace = true }
+godray-minimize = { workspace = true }
+godray-provision = { workspace = true }
+godray-query = { workspace = true }
+godray-update = { workspace = true }
+object = { workspace = true }
+pdb = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+xxhash-rust = { workspace = true }
+
+[dev-dependencies]
+clap = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

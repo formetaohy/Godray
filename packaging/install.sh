@@ -1,10 +1,10 @@
 #!/bin/sh
 set -eu
 
-repository=formetaohy/Lampas
+repository=formetaohy/Godray
 
 fail() {
-  printf 'lampas: %s\n' "$1" >&2
+  printf 'godray: %s\n' "$1" >&2
   exit 1
 }
 
@@ -15,12 +15,12 @@ case "$os" in
       x86_64|amd64) platform=linux-x64 ;;
       *) fail "x86_64 is required" ;;
     esac
-    files="lampas liblampas_capture.so liblampas_direct3d.so liblampas_metal.so"
+    files="godray libgodray_capture.so libgodray_direct3d.so libgodray_metal.so"
     ;;
   Darwin)
     [ "$(uname -m)" = arm64 ] || fail "arm64 is required"
     platform=macos-arm64
-    files="lampas liblampas_capture.dylib liblampas_direct3d.dylib liblampas_metal.dylib"
+    files="godray libgodray_capture.dylib libgodray_direct3d.dylib libgodray_metal.dylib"
     ;;
   *)
     fail "Linux or macOS is required"
@@ -37,7 +37,7 @@ version=${tag#v}
 [ -n "$version" ] || fail "cannot resolve latest release"
 
 base="https://github.com/${repository}/releases/download/${tag}"
-archive="lampas-${version}-${platform}.tar.gz"
+archive="godray-${version}-${platform}.tar.gz"
 tmp=$(mktemp -d)
 update_dir=""
 trap 'rm -rf "$tmp" ${update_dir:+"$update_dir"}' EXIT HUP INT TERM
@@ -55,7 +55,7 @@ fi
 [ "$expected" = "$actual" ] || fail "checksum mismatch for ${archive}"
 
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
-install_dir="${data_dir}/lampas"
+install_dir="${data_dir}/godray"
 bin_dir="${HOME}/.local/bin"
 mkdir -p "$install_dir" "$bin_dir"
 update_dir="${install_dir}/.update.$$"
@@ -70,9 +70,9 @@ rm -rf "${install_dir}/android"
 mv -f "${update_dir}/android" "${install_dir}/android"
 rmdir "$update_dir"
 update_dir=""
-wrapper="${bin_dir}/lampas"
+wrapper="${bin_dir}/godray"
 rm -f "$wrapper"
-printf '#!/bin/sh\nexec "%s" "$@"\n' "${install_dir}/lampas" > "$wrapper"
+printf '#!/bin/sh\nexec "%s" "$@"\n' "${install_dir}/godray" > "$wrapper"
 chmod 755 "$wrapper"
 case ":${PATH}:" in
   *":${bin_dir}:"*) ;;
@@ -98,4 +98,4 @@ case ":${PATH}:" in
     printf 'Open a new terminal or run: source %s\n' "$profile"
     ;;
 esac
-printf 'installed lampas %s at %s\n' "$version" "${install_dir}/lampas"
+printf 'installed godray %s at %s\n' "$version" "${install_dir}/godray"

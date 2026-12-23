@@ -736,7 +736,7 @@ fn run() -> Result<(), String> {
         instance,
         surface_instance,
         surface,
-    } = win32_context(c"lampas-vk-opacity-micromap-khr-probe", vk::API_VERSION_1_3)?;
+    } = win32_context(c"godray-vk-opacity-micromap-khr-probe", vk::API_VERSION_1_3)?;
     let found = find_physical(&instance, &surface_instance, surface)?;
     let vulkan13_feature = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
     let vulkan12_feature = vk::PhysicalDeviceVulkan12Features {

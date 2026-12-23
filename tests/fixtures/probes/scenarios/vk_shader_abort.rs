@@ -116,7 +116,7 @@ fn load_function<F: Copy>(
 fn run() -> Result<(), String> {
     let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;
     let application = vk::ApplicationInfo::default()
-        .application_name(c"lampas-vk-shader-abort-probe")
+        .application_name(c"godray-vk-shader-abort-probe")
         .application_version(1)
         .api_version(vk::API_VERSION_1_3);
     let instance = unsafe {
@@ -247,8 +247,8 @@ fn run() -> Result<(), String> {
             .end_command_buffer(command_buffer)
             .map_err(|error| format!("end command buffer: {error}"))?;
     }
-    let control = std::env::var_os("LAMPAS_CONTROL_DIR")
-        .ok_or_else(|| "LAMPAS_CONTROL_DIR is not set".to_owned())?;
+    let control = std::env::var_os("GODRAY_CONTROL_DIR")
+        .ok_or_else(|| "GODRAY_CONTROL_DIR is not set".to_owned())?;
     let request = PathBuf::from(control).join("request.bin");
     let deadline = Instant::now() + Duration::from_secs(30);
     while !request.is_file() {

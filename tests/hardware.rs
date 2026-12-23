@@ -2,12 +2,12 @@
 
 mod support;
 
-use lampas_core::ObjectId;
-use lampas_frame::Capture;
-use lampas_model::ContentStage;
-use lampas_model::direct3d as md;
-use lampas_model::direct3d11 as md11;
-use lampas_model::vulkan::{Content, Object};
+use godray_core::ObjectId;
+use godray_frame::Capture;
+use godray_model::ContentStage;
+use godray_model::direct3d as md;
+use godray_model::direct3d11 as md11;
+use godray_model::vulkan::{Content, Object};
 use std::fs;
 
 fn event_id<'a>(events: &'a str, kind: &str) -> Option<&'a str> {
@@ -50,7 +50,7 @@ fn direct3d11_persistent_mapped_buffer_changes_between_frames_replay_identically
     }
     drop(target);
     let capture =
-        lampas_direct3d::d3d11::Capture::load(&capture_path, lampas_format::Verification::Complete)
+        godray_direct3d::d3d11::Capture::load(&capture_path, godray_format::Verification::Complete)
             .expect("mapped capture loads");
     let frames: Vec<u32> = capture.frame_indices().into_iter().collect();
     assert!(frames.len() >= 2, "mapped capture holds two frames");
@@ -112,7 +112,7 @@ fn direct3d12_pipeline_library_unbind_and_enhanced_barrier_range_hardware() {
     }
     drop(target);
     let capture =
-        lampas_direct3d::file::Capture::load(&capture_path, lampas_format::Verification::Complete)
+        godray_direct3d::file::Capture::load(&capture_path, godray_format::Verification::Complete)
             .expect("compat capture loads");
     assert!(
         capture.frame_indices().len() >= 2,
@@ -350,7 +350,7 @@ fn direct3d12_work_graph_probe_captures_replays_and_audits_hardware() {
         "workgraph-unbound-probe",
         "d3d12_work_graph",
         &[],
-        &[("LAMPAS_PROBE_MODE", "unbound")],
+        &[("GODRAY_PROBE_MODE", "unbound")],
     ) else {
         return;
     };
@@ -459,7 +459,7 @@ fn direct3d12_persistent_mapped_buffer_changes_between_frames_replay_identically
     }
     drop(target);
     let capture =
-        lampas_direct3d::file::Capture::load(&capture_path, lampas_format::Verification::Complete)
+        godray_direct3d::file::Capture::load(&capture_path, godray_format::Verification::Complete)
             .expect("mapped capture loads");
     let frames: Vec<u32> = capture.frame_indices().into_iter().collect();
     assert!(frames.len() >= 2, "mapped capture holds two frames");
@@ -605,7 +605,7 @@ fn video_decode_p_frame_capture_start_replays_identically_hardware() {
     drop(target);
 
     let capture =
-        lampas_direct3d::file::Capture::load(&capture_path, lampas_format::Verification::Complete)
+        godray_direct3d::file::Capture::load(&capture_path, godray_format::Verification::Complete)
             .expect("video decode capture loads");
     let frames: Vec<u32> = capture.frame_indices();
     assert_eq!(frames.len(), 4, "capture must hold four frames");
@@ -664,7 +664,7 @@ fn assert_indirect_audit(api: &str, probe: &str) {
         probe,
         probe,
         &[],
-        &[("LAMPAS_PROBE_MODE", "indirect_missing")],
+        &[("GODRAY_PROBE_MODE", "indirect_missing")],
     ) else {
         return;
     };
@@ -731,7 +731,7 @@ fn direct3d12_generic_program_vertex_input_audit_hardware() {
             &name,
             "d3d12_geometry",
             &[],
-            &[("LAMPAS_PROBE_MODE", mode)],
+            &[("GODRAY_PROBE_MODE", mode)],
         ) else {
             continue;
         };
@@ -1029,7 +1029,7 @@ fn vulkan_overdraw_batch_splits_large_captures_hardware() {
         "bulk-overdraw-probe",
         "vk_state",
         &[],
-        &[("LAMPAS_PROBE_BULK_DRAWS", "520")],
+        &[("GODRAY_PROBE_BULK_DRAWS", "520")],
     ) else {
         return;
     };
@@ -1099,7 +1099,7 @@ fn direct3d_overdraw_batch_handles_large_captures_hardware() {
             &format!("{probe}-bulk-overdraw"),
             probe,
             &[],
-            &[("LAMPAS_PROBE_BULK_DRAWS", "520")],
+            &[("GODRAY_PROBE_BULK_DRAWS", "520")],
         ) else {
             continue;
         };
@@ -1333,7 +1333,7 @@ fn vulkan_execution_graph_probe_captures_replays_and_audits_hardware() {
         "execution-graph-unbound-probe",
         "vk_execution_graph",
         &[],
-        &[("LAMPAS_PROBE_MODE", "unbound")],
+        &[("GODRAY_PROBE_MODE", "unbound")],
     ) else {
         return;
     };
@@ -1592,7 +1592,7 @@ fn vulkan_shader_capability_probes_capture_replay_validate_hardware() {
     let mut tested = 0usize;
     for case in CAPABILITY_CASES {
         let name = format!("capabilities-{}", case.mode);
-        let environment = [("LAMPAS_PROBE_MODE", case.mode)];
+        let environment = [("GODRAY_PROBE_MODE", case.mode)];
         let Some(target) =
             support::launch_or_skip(&registry, "vulkan", &name, "vk_trace", &[], &environment)
         else {
@@ -1724,7 +1724,7 @@ fn vulkan_ycbcr_image_mipmaps_replay_degrades_with_validation_hardware() {
         "ycbcr-probe",
         "vk_trace",
         &[],
-        &[("LAMPAS_PROBE_MODE", "ycbcr")],
+        &[("GODRAY_PROBE_MODE", "ycbcr")],
     ) else {
         return;
     };
@@ -1780,7 +1780,7 @@ fn vulkan_gpa_probe_captures_profile_counters_and_replays_hardware() {
         "gpa-probe",
         "vk_trace",
         &[],
-        &[("LAMPAS_PROBE_MODE", "gpa")],
+        &[("GODRAY_PROBE_MODE", "gpa")],
     ) else {
         return;
     };
@@ -1835,7 +1835,7 @@ fn vulkan_performance_query_probe_captures_profile_counters_and_replays_hardware
         "performance-query-probe",
         "vk_trace",
         &[],
-        &[("LAMPAS_PROBE_MODE", "performance-query")],
+        &[("GODRAY_PROBE_MODE", "performance-query")],
     ) else {
         return;
     };
@@ -1939,7 +1939,7 @@ fn capture_state_scenario(
         name,
         "vk_state",
         &[],
-        &[("LAMPAS_PROBE_SCENARIO", scenario)],
+        &[("GODRAY_PROBE_SCENARIO", scenario)],
     ) else {
         return false;
     };
@@ -2701,13 +2701,13 @@ fn verify_vulkan_access_frame_batch(capture_path: &std::path::Path) -> usize {
     capture
         .attach_content(capture_path, |candidate, _, _| candidate == frame)
         .unwrap();
-    let model = lampas_frame::Frame::build(&capture, frame).unwrap();
-    let batch = lampas_replay::access::probe_frame(
+    let model = godray_frame::Frame::build(&capture, frame).unwrap();
+    let batch = godray_replay::access::probe_frame(
         &capture,
         frame,
         &model,
         false,
-        lampas_replay::access::DEFAULT_CAPACITY,
+        godray_replay::access::DEFAULT_CAPACITY,
     )
     .expect("Vulkan frame access batch");
     let first_event = model
@@ -2716,18 +2716,18 @@ fn verify_vulkan_access_frame_batch(capture_path: &std::path::Path) -> usize {
         .find(|event| {
             matches!(
                 event.kind,
-                lampas_frame::EventKind::Draw | lampas_frame::EventKind::Dispatch
+                godray_frame::EventKind::Draw | godray_frame::EventKind::Dispatch
             )
         })
         .map(|event| event.id.raw())
         .expect("Vulkan capture holds a shader event");
-    let selected = lampas_replay::access::probe_frame_events(
+    let selected = godray_replay::access::probe_frame_events(
         &capture,
         frame,
         &model,
         &[first_event],
         false,
-        lampas_replay::access::DEFAULT_CAPACITY,
+        godray_replay::access::DEFAULT_CAPACITY,
     )
     .expect("Vulkan selected frame access batch");
     assert_eq!(selected.len(), 1, "selected access batch event count");
@@ -2740,17 +2740,17 @@ fn verify_vulkan_access_frame_batch(capture_path: &std::path::Path) -> usize {
     for event in &model.events {
         if !matches!(
             event.kind,
-            lampas_frame::EventKind::Draw | lampas_frame::EventKind::Dispatch
+            godray_frame::EventKind::Draw | godray_frame::EventKind::Dispatch
         ) {
             continue;
         }
         events += 1;
-        let single = lampas_replay::access::probe(
+        let single = godray_replay::access::probe(
             &capture,
             frame,
             event.id.raw(),
             false,
-            lampas_replay::access::DEFAULT_CAPACITY,
+            godray_replay::access::DEFAULT_CAPACITY,
         )
         .expect("Vulkan single event access")
         .value
@@ -2845,7 +2845,7 @@ fn vulkan_access_frame_batch_chunks_large_captures_hardware() {
         "vk-access-bulk",
         "vk_state",
         &[],
-        &[("LAMPAS_PROBE_BULK_DRAWS", "520")],
+        &[("GODRAY_PROBE_BULK_DRAWS", "520")],
     ) else {
         return;
     };
@@ -2864,13 +2864,13 @@ fn vulkan_access_frame_batch_chunks_large_captures_hardware() {
     capture
         .attach_content(&capture_path, |candidate, _, _| candidate == frame)
         .unwrap();
-    let model = lampas_frame::Frame::build(&capture, frame).unwrap();
-    let batch = lampas_replay::access::probe_frame(
+    let model = godray_frame::Frame::build(&capture, frame).unwrap();
+    let batch = godray_replay::access::probe_frame(
         &capture,
         frame,
         &model,
         false,
-        lampas_replay::access::DEFAULT_CAPACITY,
+        godray_replay::access::DEFAULT_CAPACITY,
     )
     .expect("bulk Vulkan frame access batch");
     let events: Vec<u32> = model
@@ -2879,7 +2879,7 @@ fn vulkan_access_frame_batch_chunks_large_captures_hardware() {
         .filter(|event| {
             matches!(
                 event.kind,
-                lampas_frame::EventKind::Draw | lampas_frame::EventKind::Dispatch
+                godray_frame::EventKind::Draw | godray_frame::EventKind::Dispatch
             )
         })
         .map(|event| event.id.raw())
@@ -2891,12 +2891,12 @@ fn vulkan_access_frame_batch_chunks_large_captures_hardware() {
     );
     for index in [0usize, 127, 128, 255, 256, 383, 384, 511, 512, 525] {
         let event = events[index];
-        let single = lampas_replay::access::probe(
+        let single = godray_replay::access::probe(
             &capture,
             frame,
             event,
             false,
-            lampas_replay::access::DEFAULT_CAPACITY,
+            godray_replay::access::DEFAULT_CAPACITY,
         )
         .expect("bulk Vulkan single access")
         .value
@@ -2945,9 +2945,9 @@ fn direct3d12_probes_capture_replay_and_query_hardware() {
                     >= 2,
                 "d3d12_access capture omits clear UAV events:\n{events}"
             );
-            let capture = lampas_direct3d::file::Capture::load(
+            let capture = godray_direct3d::file::Capture::load(
                 &capture_path,
-                lampas_format::Verification::Complete,
+                godray_format::Verification::Complete,
             )
             .expect("d3d12_access capture loads");
             let frame = *capture
@@ -2955,7 +2955,7 @@ fn direct3d12_probes_capture_replay_and_query_hardware() {
                 .first()
                 .expect("d3d12_access capture holds a frame");
             let frame_access =
-                lampas_direct3d::windows::dynamic_access_frame(&capture, frame, true, 1 << 12)
+                godray_direct3d::windows::dynamic_access_frame(&capture, frame, true, 1 << 12)
                     .expect("d3d12_access frame dynamic access");
             let commands: Vec<_> = capture.frames[&frame].commands().collect();
             let dispatches: Vec<u32> = commands
@@ -2967,7 +2967,7 @@ fn direct3d12_probes_capture_replay_and_query_hardware() {
             assert_eq!(dispatches.len(), 3, "d3d12_access dispatch events");
             for &event in &dispatches {
                 let single =
-                    lampas_direct3d::windows::dynamic_access(&capture, frame, event, true, 1 << 12)
+                    godray_direct3d::windows::dynamic_access(&capture, frame, event, true, 1 << 12)
                         .expect("d3d12_access single event dynamic access");
                 assert_eq!(
                     frame_access.get(&event),
@@ -2976,7 +2976,7 @@ fn direct3d12_probes_capture_replay_and_query_hardware() {
                 );
             }
             let selected = vec![dispatches[0], dispatches[2]];
-            let subset = lampas_direct3d::windows::dynamic_access_frame_events(
+            let subset = godray_direct3d::windows::dynamic_access_frame_events(
                 &capture,
                 frame,
                 &selected,
@@ -3138,9 +3138,9 @@ fn direct3d11_access_and_trace_probes_capture_replay_and_query_hardware() {
             "access capture raised false findings:\n{audit}"
         );
 
-        let capture = lampas_direct3d::d3d11::Capture::load(
+        let capture = godray_direct3d::d3d11::Capture::load(
             &access_capture,
-            lampas_format::Verification::Complete,
+            godray_format::Verification::Complete,
         )
         .expect("access capture loads");
         let frame = capture
@@ -3160,34 +3160,34 @@ fn direct3d11_access_and_trace_probes_capture_replay_and_query_hardware() {
         let second = dispatches[1];
 
         let first_access =
-            lampas_direct3d::windows::dynamic_access_d3d11(&capture, frame, first, true)
+            godray_direct3d::windows::dynamic_access_d3d11(&capture, frame, first, true)
                 .expect("first dispatch dynamic access");
         let first_stage = first_access
-            .stage(lampas_shader::ShaderStage::Compute)
+            .stage(godray_shader::ShaderStage::Compute)
             .expect("first dispatch compute stage");
         assert!(
             first_stage.complete(),
             "first dispatch trace is incomplete: {first_stage:?}"
         );
-        let read = lampas_shader::access::BindingAccess::from_bools(true, false);
-        let write = lampas_shader::access::BindingAccess::from_bools(false, true);
+        let read = godray_shader::access::BindingAccess::from_bools(true, false);
+        let write = godray_shader::access::BindingAccess::from_bools(false, true);
         let constant = |register| {
-            lampas_shader::access::Binding::new(
-                lampas_shader::access::BindingClass::ConstantBuffer,
+            godray_shader::access::Binding::new(
+                godray_shader::access::BindingClass::ConstantBuffer,
                 0,
                 register,
             )
         };
         let resource = |register| {
-            lampas_shader::access::Binding::new(
-                lampas_shader::access::BindingClass::ShaderResource,
+            godray_shader::access::Binding::new(
+                godray_shader::access::BindingClass::ShaderResource,
                 0,
                 register,
             )
         };
         let uav = |register| {
-            lampas_shader::access::Binding::new(
-                lampas_shader::access::BindingClass::UnorderedAccess,
+            godray_shader::access::Binding::new(
+                godray_shader::access::BindingClass::UnorderedAccess,
                 0,
                 register,
             )
@@ -3201,10 +3201,10 @@ fn direct3d11_access_and_trace_probes_capture_replay_and_query_hardware() {
         assert_eq!(first_stage.binding_access(uav(1), 0), Some(write));
 
         let second_access =
-            lampas_direct3d::windows::dynamic_access_d3d11(&capture, frame, second, true)
+            godray_direct3d::windows::dynamic_access_d3d11(&capture, frame, second, true)
                 .expect("second dispatch dynamic access");
         let second_stage = second_access
-            .stage(lampas_shader::ShaderStage::Compute)
+            .stage(godray_shader::ShaderStage::Compute)
             .expect("second dispatch compute stage");
         assert!(
             second_stage.complete(),
@@ -3219,7 +3219,7 @@ fn direct3d11_access_and_trace_probes_capture_replay_and_query_hardware() {
         assert_eq!(second_stage.binding_access(uav(1), 0), Some(write));
 
         let frame_access =
-            lampas_direct3d::windows::dynamic_access_frame_d3d11(&capture, frame, true)
+            godray_direct3d::windows::dynamic_access_frame_d3d11(&capture, frame, true)
                 .expect("frame dynamic access");
         assert_eq!(
             frame_access.get(&first),
@@ -3231,7 +3231,7 @@ fn direct3d11_access_and_trace_probes_capture_replay_and_query_hardware() {
             Some(&second_access),
             "batched dynamic access diverged for event {second}"
         );
-        let selected = lampas_direct3d::windows::dynamic_access_frame_events_d3d11(
+        let selected = godray_direct3d::windows::dynamic_access_frame_events_d3d11(
             &capture,
             frame,
             &[second],
@@ -3601,8 +3601,8 @@ fn direct3d11_geometry_probe_modes_export_query_and_replay_hardware() {
         let name = format!("geometry-{mode}");
         let instances_text = instances.to_string();
         let environment = [
-            ("LAMPAS_PROBE_MODE", mode),
-            ("LAMPAS_PROBE_INSTANCES", instances_text.as_str()),
+            ("GODRAY_PROBE_MODE", mode),
+            ("GODRAY_PROBE_INSTANCES", instances_text.as_str()),
         ];
         let capture_path = directory.path().join(format!("{mode}.lcap"));
         if !capture_d3d11_probe(
@@ -3732,8 +3732,8 @@ fn direct3d11_geometry_probe_modes_export_query_and_replay_hardware() {
         let name = format!("geometry-{mode}");
         let instances_text = instances.to_string();
         let environment = [
-            ("LAMPAS_PROBE_MODE", mode),
-            ("LAMPAS_PROBE_INSTANCES", instances_text.as_str()),
+            ("GODRAY_PROBE_MODE", mode),
+            ("GODRAY_PROBE_INSTANCES", instances_text.as_str()),
         ];
         let capture_path = directory.path().join(format!("{mode}.lcap"));
         if !capture_d3d11_probe(
@@ -3836,8 +3836,8 @@ fn direct3d11_geometry_probe_modes_export_query_and_replay_hardware() {
 
     let markers_path = directory.path().join("markers.lcap");
     let markers_env = [
-        ("LAMPAS_PROBE_MODE", "markers"),
-        ("LAMPAS_PROBE_INSTANCES", "1"),
+        ("GODRAY_PROBE_MODE", "markers"),
+        ("GODRAY_PROBE_INSTANCES", "1"),
     ];
     if capture_d3d11_probe(
         &registry,
@@ -3902,9 +3902,9 @@ fn direct3d11_shader_messages_probe_capture_replay_hardware() {
     ] {
         let name = format!("message-{mode}");
         let environment = [
-            ("LAMPAS_PROBE_MODE", mode),
-            ("LAMPAS_PROBE_INSTANCES", "1"),
-            ("LAMPAS_PROBE_DEBUG_LAYER", "1"),
+            ("GODRAY_PROBE_MODE", mode),
+            ("GODRAY_PROBE_INSTANCES", "1"),
+            ("GODRAY_PROBE_DEBUG_LAYER", "1"),
         ];
         let capture_path = directory.path().join(format!("{mode}.lcap"));
         if !capture_d3d11_probe(
@@ -4173,7 +4173,7 @@ fn direct3d11_state_probe_overrides_state_diff_and_msaa_hardware() {
     );
 
     let capture =
-        lampas_direct3d::d3d11::Capture::load(&capture_path, lampas_format::Verification::Complete)
+        godray_direct3d::d3d11::Capture::load(&capture_path, godray_format::Verification::Complete)
             .expect("state capture loads");
     let frame = capture
         .frame_indices()
@@ -4188,10 +4188,10 @@ fn direct3d11_state_probe_overrides_state_diff_and_msaa_hardware() {
         .map(|(index, _)| index as u32 + 1)
         .collect();
     assert_eq!(draws.len(), 6, "state probe draw events: {draws:?}");
-    let frame_access = lampas_direct3d::windows::dynamic_access_frame_d3d11(&capture, frame, true)
+    let frame_access = godray_direct3d::windows::dynamic_access_frame_d3d11(&capture, frame, true)
         .expect("state frame dynamic access");
     for event in &draws {
-        let single = lampas_direct3d::windows::dynamic_access_d3d11(&capture, frame, *event, true)
+        let single = godray_direct3d::windows::dynamic_access_d3d11(&capture, frame, *event, true)
             .expect("state single event dynamic access");
         assert_eq!(
             frame_access.get(event),
@@ -4229,7 +4229,7 @@ fn direct3d11_state_probe_overrides_state_diff_and_msaa_hardware() {
     );
 
     let msaa_path = directory.path().join("state-msaa.lcap");
-    let msaa_env = [("LAMPAS_PROBE_SCENARIO", "msaa-mrt")];
+    let msaa_env = [("GODRAY_PROBE_SCENARIO", "msaa-mrt")];
     if capture_d3d11_probe(
         &registry,
         "d3d11-state-msaa",
@@ -4332,7 +4332,7 @@ fn direct3d12_video_encoder_probe_capture_replay_hardware() {
         "video encode events:\n{events}"
     );
     let capture =
-        lampas_direct3d::file::Capture::load(&capture_path, lampas_format::Verification::Complete)
+        godray_direct3d::file::Capture::load(&capture_path, godray_format::Verification::Complete)
             .expect("video encode capture loads");
     let frames: Vec<u32> = capture.frame_indices();
     assert!(
@@ -4463,9 +4463,9 @@ fn direct3d11_sparse_and_reuse_probe_capture_replay_hardware() {
             sync.contains("tiled-resource-barrier"),
             "sparse sync omits the tiled resource barrier:\n{sync}"
         );
-        let capture = lampas_direct3d::d3d11::Capture::load(
+        let capture = godray_direct3d::d3d11::Capture::load(
             &sparse_path,
-            lampas_format::Verification::Complete,
+            godray_format::Verification::Complete,
         )
         .expect("sparse capture loads");
         let frame = capture.select_frame(None).unwrap();
@@ -4569,7 +4569,7 @@ fn direct3d11_sparse_and_reuse_probe_capture_replay_hardware() {
             "frame tile update is captured at frame end"
         );
         let texture_size =
-            lampas_direct3d::d3d11::canonical_size(&capture.resources[&tiled_texture].resource)
+            godray_direct3d::d3d11::canonical_size(&capture.resources[&tiled_texture].resource)
                 .unwrap() as usize;
         let texture_start = capture
             .content(frame, tiled_texture, ContentStage::Start)
@@ -4608,9 +4608,9 @@ fn direct3d11_sparse_and_reuse_probe_capture_replay_hardware() {
     if capture_d3d11_probe(&registry, "d3d11-reuse", "d3d11_reuse", &[], 2, &reuse_path) {
         let capture_arg = reuse_path.to_string_lossy().into_owned();
         support::run_ok(&registry, &["validate", &capture_arg], "reuse validation");
-        let capture = lampas_direct3d::d3d11::Capture::load(
+        let capture = godray_direct3d::d3d11::Capture::load(
             &reuse_path,
-            lampas_format::Verification::Complete,
+            godray_format::Verification::Complete,
         )
         .expect("reuse capture loads");
         let frames: Vec<u32> = capture.frame_indices().into_iter().take(2).collect();
@@ -4630,7 +4630,7 @@ fn direct3d11_sparse_and_reuse_probe_capture_replay_hardware() {
             })
             .expect("reuse capture holds the 16x16 mipmapped partial texture");
         let resource_id = *resource_id;
-        let ranges = lampas_direct3d::d3d11::content_ranges(&resource.resource)
+        let ranges = godray_direct3d::d3d11::content_ranges(&resource.resource)
             .expect("mipmapped texture has subresource ranges");
         assert_eq!(
             ranges.iter().map(|range| range.len).collect::<Vec<_>>(),

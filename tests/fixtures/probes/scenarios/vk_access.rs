@@ -205,7 +205,7 @@ fn run() -> Result<(), String> {
         instance,
         surface_instance,
         surface,
-    } = win32_context(c"lampas-vk-access-probe", vk::API_VERSION_1_3)?;
+    } = win32_context(c"godray-vk-access-probe", vk::API_VERSION_1_3)?;
     let found = find_physical(&instance, &surface_instance, surface)?;
     let formats =
         unsafe { surface_instance.get_physical_device_surface_formats(found.physical, surface) }

@@ -652,7 +652,7 @@ fn run() -> Result<(), String> {
     let window = Window::create()?;
     let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;
     let application = vk::ApplicationInfo::default()
-        .application_name(c"lampas-vk-descriptor-heap-probe")
+        .application_name(c"godray-vk-descriptor-heap-probe")
         .api_version(vk::make_api_version(0, 1, 4, 0));
     let available: Vec<vk::ExtensionProperties> = unsafe {
         entry
@@ -1328,7 +1328,7 @@ fn run() -> Result<(), String> {
         return Err(format!("vkWriteSamplerDescriptorsEXT: {result:?}"));
     }
 
-    if std::env::var_os("LAMPAS_PROBE_UNSUPPORTED").is_some() {
+    if std::env::var_os("GODRAY_PROBE_UNSUPPORTED").is_some() {
         let (target, target_memory) = allocate_buffer(
             &device,
             &instance,

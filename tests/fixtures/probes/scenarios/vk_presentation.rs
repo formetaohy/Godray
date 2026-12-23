@@ -253,7 +253,7 @@ fn run() -> Result<(), String> {
         instance,
         surface_instance,
         surface,
-    } = win32_context(c"lampas-vk-presentation-probe", vk::API_VERSION_1_2)?;
+    } = win32_context(c"godray-vk-presentation-probe", vk::API_VERSION_1_2)?;
     let found = find_physical(&instance, &surface_instance, surface)?;
     let mut device_extensions = Vec::new();
     device_extensions.push(ash::khr::swapchain::NAME.to_owned());

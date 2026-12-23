@@ -7,7 +7,7 @@ version = "0.2.2"
 edition = "2024"
 description = "Next-generation graphics debugger for Vulkan, Direct3D 12, Direct3D 11 and Metal"
 license = "MIT"
-repository = "https://github.com/formetaohy/Lampas"
+repository = "https://github.com/formetaohy/Godray"
 
 [workspace.dependencies]
 addr2line = { version = "0.27", default-features = false, features = ["std", "rustc-demangle", "cpp_demangle"] }
@@ -36,30 +36,30 @@ ureq = { version = "2.12", default-features = false, features = ["tls"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 zstd = "0.14"
-lampas-cli = { version = "0.2.2", path = "crates/lampas-cli" }
-lampas-compile = { version = "0.2.2", path = "crates/lampas-compile" }
-lampas-capture = { version = "0.2.2", path = "crates/lampas-capture" }
-lampas-core = { version = "0.2.2", path = "crates/lampas-core" }
-lampas-control = { version = "0.2.2", path = "crates/lampas-control" }
-lampas-direct3d = { version = "0.2.2", path = "crates/lampas-direct3d" }
-lampas-environment = { version = "0.2.2", path = "crates/lampas-environment" }
-lampas-format = { version = "0.2.2", path = "crates/lampas-format" }
-lampas-frame = { version = "0.2.2", path = "crates/lampas-frame" }
-lampas-image = { version = "0.2.2", path = "crates/lampas-image" }
-lampas-metal = { version = "0.2.2", path = "crates/lampas-metal" }
-lampas-model = { version = "0.2.2", path = "crates/lampas-model" }
-lampas-multisample = { version = "0.2.2", path = "crates/lampas-multisample" }
-lampas-minimize = { version = "0.2.2", path = "crates/lampas-minimize" }
-lampas-provision = { version = "0.2.2", path = "crates/lampas-provision" }
-lampas-query = { version = "0.2.2", path = "crates/lampas-query" }
-lampas-replay = { version = "0.2.2", path = "crates/lampas-replay" }
-lampas-shader = { version = "0.2.2", path = "crates/lampas-shader" }
-lampas-update = { version = "0.2.2", path = "crates/lampas-update" }
+godray-cli = { version = "0.2.2", path = "crates/godray-cli" }
+godray-compile = { version = "0.2.2", path = "crates/godray-compile" }
+godray-capture = { version = "0.2.2", path = "crates/godray-capture" }
+godray-core = { version = "0.2.2", path = "crates/godray-core" }
+godray-control = { version = "0.2.2", path = "crates/godray-control" }
+godray-direct3d = { version = "0.2.2", path = "crates/godray-direct3d" }
+godray-environment = { version = "0.2.2", path = "crates/godray-environment" }
+godray-format = { version = "0.2.2", path = "crates/godray-format" }
+godray-frame = { version = "0.2.2", path = "crates/godray-frame" }
+godray-image = { version = "0.2.2", path = "crates/godray-image" }
+godray-metal = { version = "0.2.2", path = "crates/godray-metal" }
+godray-model = { version = "0.2.2", path = "crates/godray-model" }
+godray-multisample = { version = "0.2.2", path = "crates/godray-multisample" }
+godray-minimize = { version = "0.2.2", path = "crates/godray-minimize" }
+godray-provision = { version = "0.2.2", path = "crates/godray-provision" }
+godray-query = { version = "0.2.2", path = "crates/godray-query" }
+godray-replay = { version = "0.2.2", path = "crates/godray-replay" }
+godray-shader = { version = "0.2.2", path = "crates/godray-shader" }
+godray-update = { version = "0.2.2", path = "crates/godray-update" }
 
-[profile.dev.package.lampas-cli]
+[profile.dev.package.godray-cli]
 opt-level = 1
 
-[profile.test.package.lampas-cli]
+[profile.test.package.godray-cli]
 opt-level = 1
 
 [workspace.lints.rust]
@@ -71,7 +71,7 @@ all = { level = "warn", priority = -1 }
 too_many_arguments = { level = "allow", priority = 1 }
 
 [package]
-name = "lampas"
+name = "godray"
 version.workspace = true
 edition.workspace = true
 description.workspace = true
@@ -79,40 +79,40 @@ license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "lampas"
+name = "godray"
 path = "src/main.rs"
 
 [[bin]]
-name = "lampas-probe"
+name = "godray-probe"
 path = "tests/fixtures/probes/main.rs"
 test = false
 doc = false
 
 [[bin]]
-name = "lampas-sodb-probe"
+name = "godray-sodb-probe"
 path = "tests/fixtures/probes/sodb/main.rs"
 test = false
 doc = false
 
 [dependencies]
-lampas-cli = { workspace = true }
+godray-cli = { workspace = true }
 
 [dev-dependencies]
-lampas-core = { workspace = true }
-lampas-control = { workspace = true }
-lampas-direct3d = { workspace = true }
-lampas-environment = { workspace = true }
-lampas-format = { workspace = true }
-lampas-frame = { workspace = true }
-lampas-model = { workspace = true }
-lampas-provision = { workspace = true }
-lampas-query = { workspace = true }
-lampas-replay = { workspace = true }
-lampas-shader = { workspace = true }
+godray-core = { workspace = true }
+godray-control = { workspace = true }
+godray-direct3d = { workspace = true }
+godray-environment = { workspace = true }
+godray-format = { workspace = true }
+godray-frame = { workspace = true }
+godray-model = { workspace = true }
+godray-provision = { workspace = true }
+godray-query = { workspace = true }
+godray-replay = { workspace = true }
+godray-shader = { workspace = true }
 serde_json = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 ash = { workspace = true }
-lampas-environment = { workspace = true }
+godray-environment = { workspace = true }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

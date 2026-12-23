@@ -401,7 +401,7 @@ fn pipeline_self_test(mesh_path: &std::path::Path) -> Result<(), String> {
     };
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, blob_bytes) }
         .map_err(|error| format!("root: {error}"))?;
-    let pipeline = if std::env::var_os("LAMPAS_PROBE_SERIALIZED_ROOT").is_some() {
+    let pipeline = if std::env::var_os("GODRAY_PROBE_SERIALIZED_ROOT").is_some() {
         let mut stream = StreamWriter::new();
         stream.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, &mesh_bytes);
         stream.blend();
@@ -435,7 +435,7 @@ fn pipeline_self_test(mesh_path: &std::path::Path) -> Result<(), String> {
 }
 
 pub(super) fn main() -> std::process::ExitCode {
-    if let Ok(test) = std::env::var("LAMPAS_PROBE_PIPELINE_TEST") {
+    if let Ok(test) = std::env::var("GODRAY_PROBE_PIPELINE_TEST") {
         return match pipeline_self_test(std::path::Path::new(&test)) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(message) => {
@@ -444,7 +444,7 @@ pub(super) fn main() -> std::process::ExitCode {
             }
         };
     }
-    let mode = std::env::var("LAMPAS_PROBE_MODE").unwrap_or_else(|_| "direct".to_owned());
+    let mode = std::env::var("GODRAY_PROBE_MODE").unwrap_or_else(|_| "direct".to_owned());
     crate::support::run(|| run(&mode))
 }
 
@@ -501,7 +501,7 @@ fn run(mode: &str) -> Result<(), String> {
     };
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
         .map_err(|error| format!("dxgi factory: {error}"))?;
-    if std::env::var_os("LAMPAS_PROBE_DEBUG_LAYER").is_some() {
+    if std::env::var_os("GODRAY_PROBE_DEBUG_LAYER").is_some() {
         let mut debug: Option<ID3D12Debug1> = None;
         if unsafe { D3D12GetDebugInterface(&mut debug) }.is_ok()
             && let Some(debug) = debug

@@ -246,7 +246,7 @@ fn load_gpa(instance: &ash::Instance, device: vk::Device) -> Result<GpaApi, Stri
 }
 
 fn run() -> Result<(), String> {
-    let mode = std::env::var("LAMPAS_PROBE_MODE").unwrap_or_default();
+    let mode = std::env::var("GODRAY_PROBE_MODE").unwrap_or_default();
     let cooperative = mode == "cooperative";
     let performance_query_mode = mode == "performance-query";
     let shader_clock_mode = mode == "shader-clock";
@@ -263,7 +263,7 @@ fn run() -> Result<(), String> {
         instance,
         surface_instance,
         surface,
-    } = win32_context(c"lampas-vk-trace-probe", vk::API_VERSION_1_3)?;
+    } = win32_context(c"godray-vk-trace-probe", vk::API_VERSION_1_3)?;
     let required_extension = match mode.as_str() {
         "gpa" => Some(c"VK_AMD_gpa_interface"),
         "performance-query" => Some(c"VK_KHR_performance_query"),

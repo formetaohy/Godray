@@ -122,7 +122,7 @@ impl Window {
     fn create() -> Result<Self, String> {
         unsafe {
             let instance = GetModuleHandleW(None).map_err(|error| format!("module: {error}"))?;
-            let class_name = wide("lampas-d3d12-sodb-probe");
+            let class_name = wide("godray-d3d12-sodb-probe");
             let class = WNDCLASSW {
                 lpfnWndProc: Some(window_proc),
                 hInstance: instance.into(),
@@ -134,7 +134,7 @@ impl Window {
             if RegisterClassW(&class) == 0 {
                 return Err("RegisterClassW failed".to_owned());
             }
-            let title = wide("lampas d3d12 sodb probe");
+            let title = wide("godray d3d12 sodb probe");
             let handle = CreateWindowExW(
                 Default::default(),
                 PCWSTR(class_name.as_ptr()),
@@ -150,7 +150,7 @@ impl Window {
                 None,
             )
             .map_err(|error| format!("window: {error}"))?;
-            let mode = match std::env::var_os("LAMPAS_PROBE_SHOW") {
+            let mode = match std::env::var_os("GODRAY_PROBE_SHOW") {
                 Some(_) => SW_SHOWMINNOACTIVE,
                 None => SW_HIDE,
             };
@@ -179,9 +179,9 @@ fn pump_messages() {
 }
 
 fn probe_directory() -> Result<PathBuf, String> {
-    std::env::var_os("LAMPAS_PROBE_DIR")
+    std::env::var_os("GODRAY_PROBE_DIR")
         .map(PathBuf::from)
-        .ok_or_else(|| "LAMPAS_PROBE_DIR is not set".to_owned())
+        .ok_or_else(|| "GODRAY_PROBE_DIR is not set".to_owned())
 }
 
 fn compute_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
@@ -734,8 +734,8 @@ fn setup_database(
         ));
     }
     let executable = wide("sodb_probe.exe");
-    let name = wide("Lampas SODB Probe");
-    let engine = wide("Lampas");
+    let name = wide("Godray SODB Probe");
+    let engine = wide("Godray");
     let result = (|| -> Result<(), String> {
         check_hr("SetApplicationDesc", unsafe {
             call_application(database, &executable, &name, &engine)
@@ -944,7 +944,7 @@ fn run() -> Result<(), String> {
     let fence_event = unsafe { CreateEventW(None, false, false, None) }
         .map_err(|error| format!("event: {error}"))?;
     let mut fence_value = 0u64;
-    let limit = std::env::var("LAMPAS_PROBE_FRAMES")
+    let limit = std::env::var("GODRAY_PROBE_FRAMES")
         .ok()
         .and_then(|value| value.parse::<u32>().ok());
     let mut frames = 0u32;

@@ -1,0 +1,21 @@
+[package]
+name = "godray-model"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+godray-core = { workspace = true }
+godray-format = { workspace = true }
+godray-image = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+godray-core = { workspace = true }
+godray-format = { workspace = true }
+godray-image = { workspace = true }
+
+[lints]
+workspace = true

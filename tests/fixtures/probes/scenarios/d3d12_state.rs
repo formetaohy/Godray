@@ -616,7 +616,7 @@ fn run_msaa_mrt(
 }
 
 fn run() -> Result<(), String> {
-    let scenario = std::env::var("LAMPAS_PROBE_SCENARIO").unwrap_or_default();
+    let scenario = std::env::var("GODRAY_PROBE_SCENARIO").unwrap_or_default();
     let vs = shader::bytecode("d3d12_state_vs")?;
     let ps = shader::bytecode(if scenario == "msaa-mrt" {
         "d3d12_state_mrt_ps"
@@ -881,7 +881,7 @@ fn run() -> Result<(), String> {
                     list.DrawInstanced(3, 1, 0, draw.instance);
                 }
             }
-            let bulk_draws = match std::env::var("LAMPAS_PROBE_BULK_DRAWS") {
+            let bulk_draws = match std::env::var("GODRAY_PROBE_BULK_DRAWS") {
                 Ok(value) => value
                     .parse::<u32>()
                     .map_err(|_| format!("bulk draw count {value:?} is not a number"))?,

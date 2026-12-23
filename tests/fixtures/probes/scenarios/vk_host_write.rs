@@ -62,7 +62,7 @@ fn run() -> Result<(), String> {
         instance,
         surface_instance,
         surface,
-    } = win32_context(c"lampas-vk-host-write-probe", vk::API_VERSION_1_2)?;
+    } = win32_context(c"godray-vk-host-write-probe", vk::API_VERSION_1_2)?;
     let found = find_physical(&instance, &surface_instance, surface)?;
     let device_extensions = [ash::khr::swapchain::NAME.as_ptr()];
     let (device, queue) = create_device(

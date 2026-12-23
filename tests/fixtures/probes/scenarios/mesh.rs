@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 pub(super) fn main() -> std::process::ExitCode {
-    let mode = std::env::var("LAMPAS_PROBE_MODE").unwrap_or_else(|_| "direct".to_owned());
+    let mode = std::env::var("GODRAY_PROBE_MODE").unwrap_or_else(|_| "direct".to_owned());
     crate::support::run(|| run(&mode))
 }
 
@@ -18,7 +18,7 @@ fn run(mode: &str) -> Result<(), String> {
     let window = Window::create()?;
     let entry = unsafe { ash::Entry::load() }.map_err(|error| format!("vulkan loader: {error}"))?;
     let application = vk::ApplicationInfo::default()
-        .application_name(c"lampas-mesh-probe")
+        .application_name(c"godray-mesh-probe")
         .api_version(vk::API_VERSION_1_1);
     let available: Vec<vk::ExtensionProperties> = unsafe {
         entry
@@ -40,7 +40,7 @@ fn run(mode: &str) -> Result<(), String> {
         ],
     };
     let validation = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
-    let use_validation = std::env::var_os("LAMPAS_PROBE_VALIDATE").is_some();
+    let use_validation = std::env::var_os("GODRAY_PROBE_VALIDATE").is_some();
     let create = {
         let create = vk::InstanceCreateInfo::default()
             .application_info(&application)

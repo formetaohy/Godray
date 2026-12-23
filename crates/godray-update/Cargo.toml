@@ -1,0 +1,23 @@
+[package]
+name = "godray-update"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+flate2 = { workspace = true }
+godray-capture = { workspace = true }
+godray-direct3d = { workspace = true }
+godray-metal = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+ureq = { workspace = true }
+
+[lints]
+workspace = true

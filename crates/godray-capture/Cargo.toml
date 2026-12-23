@@ -1,0 +1,38 @@
+[package]
+name = "godray-capture"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "godray_capture"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ash = { workspace = true }
+godray-core = { workspace = true }
+godray-control = { workspace = true }
+godray-format = { workspace = true }
+godray-image = { workspace = true }
+godray-model = { workspace = true }
+godray-multisample = { workspace = true }
+godray-shader = { workspace = true }
+thiserror = { workspace = true }
+xxhash-rust = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_Diagnostics_Debug",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

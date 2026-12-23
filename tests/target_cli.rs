@@ -5,18 +5,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use lampas_control::{Controller, TargetRecord, TargetState, Trigger};
-use support::{TempDir, lampas, text};
+use godray_control::{Controller, TargetRecord, TargetState, Trigger};
+use support::{TempDir, godray, text};
 
 fn write_capture(path: &Path) {
-    use lampas_core::GraphicsApi;
-    use lampas_format::{Category, ChunkSpool, Section, SectionKind, SpoolTarget, ids};
-    use lampas_model::Record;
+    use godray_core::GraphicsApi;
+    use godray_format::{Category, ChunkSpool, Section, SectionKind, SpoolTarget, ids};
+    use godray_model::Record;
 
     let target = SpoolTarget::beside(path);
     let mut objects = ChunkSpool::new(&target);
     let environment =
-        lampas_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+        godray_model::Record::CaptureEnvironment(godray_core::CaptureEnvironment::current());
     objects
         .push(
             environment.chunk_id(),
@@ -41,7 +41,7 @@ fn write_capture(path: &Path) {
             &Record::FrameEnd(1).encode().unwrap(),
         )
         .unwrap();
-    lampas_format::write(
+    godray_format::write(
         path,
         GraphicsApi::Vulkan,
         &[
@@ -78,11 +78,11 @@ fn wait_until(mut condition: impl FnMut() -> bool) {
 fn capture_trigger_claims_request_writes_result_and_rearms_after_capture() {
     let directory = TempDir::new("handshake");
     let registry = directory.path().join("targets");
-    let target = lampas_control::target_directory(&registry, "app");
+    let target = godray_control::target_directory(&registry, "app");
     std::fs::create_dir_all(&target).unwrap();
     let log = target.join("output.log");
-    lampas_control::write_status(&target, &TargetState::Armed).unwrap();
-    lampas_control::write_target(
+    godray_control::write_status(&target, &TargetState::Armed).unwrap();
+    godray_control::write_target(
         &target,
         &TargetRecord {
             name: "app".to_owned(),
@@ -93,7 +93,7 @@ fn capture_trigger_claims_request_writes_result_and_rearms_after_capture() {
     .unwrap();
     let controller = Controller::start(target.clone()).unwrap();
     let out = directory.path().join("frame.lcap");
-    let child = Command::new(env!("CARGO_BIN_EXE_lampas"))
+    let child = Command::new(env!("CARGO_BIN_EXE_godray"))
         .args([
             "capture",
             "--target",
@@ -107,7 +107,7 @@ fn capture_trigger_claims_request_writes_result_and_rearms_after_capture() {
             "--timeout",
             "5",
         ])
-        .env("LAMPAS_TARGET_DIR", &registry)
+        .env("GODRAY_TARGET_DIR", &registry)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -118,7 +118,7 @@ fn capture_trigger_claims_request_writes_result_and_rearms_after_capture() {
     assert_eq!(trigger.skip, 2);
     assert_eq!(trigger.frames, 2);
     assert_eq!(trigger.max_bytes, None);
-    assert_eq!(lampas_control::read_status(&target), TargetState::Capturing);
+    assert_eq!(godray_control::read_status(&target), TargetState::Capturing);
     write_capture(&trigger.path);
     controller.finish(trigger.id, Ok(trigger.path.clone()));
     let captured = child.wait_with_output().unwrap();
@@ -128,9 +128,9 @@ fn capture_trigger_claims_request_writes_result_and_rearms_after_capture() {
         "{}",
         text(&captured.stdout)
     );
-    assert_eq!(lampas_control::read_status(&target), TargetState::Captured);
+    assert_eq!(godray_control::read_status(&target), TargetState::Captured);
 
-    let targets = lampas(&registry, &["targets"]);
+    let targets = godray(&registry, &["targets"]);
     assert!(targets.status.success(), "{}", text(&targets.stderr));
     let listing = text(&targets.stdout);
     assert!(listing.contains("target app pid "), "{listing}");
@@ -141,7 +141,7 @@ fn capture_trigger_claims_request_writes_result_and_rearms_after_capture() {
     );
     assert!(listing.contains("targets 1"), "{listing}");
 
-    let second = lampas(
+    let second = godray(
         &registry,
         &[
             "capture",
@@ -160,16 +160,16 @@ fn capture_trigger_claims_request_writes_result_and_rearms_after_capture() {
         text(&second.stderr)
     );
 
-    let armed = lampas(&registry, &["arm", "--target", "app"]);
+    let armed = godray(&registry, &["arm", "--target", "app"]);
     assert!(armed.status.success(), "{}", text(&armed.stderr));
     assert_eq!(text(&armed.stdout), "arm app\n");
-    assert_eq!(lampas_control::read_status(&target), TargetState::Armed);
+    assert_eq!(godray_control::read_status(&target), TargetState::Armed);
     assert_eq!(
-        lampas(&registry, &["arm", "--target", "app"]).status.code(),
+        godray(&registry, &["arm", "--target", "app"]).status.code(),
         Some(1)
     );
 
-    let again = lampas(
+    let again = godray(
         &registry,
         &[
             "capture",
@@ -188,7 +188,7 @@ fn capture_trigger_claims_request_writes_result_and_rearms_after_capture() {
         text(&again.stderr)
     );
     let other = directory.path().join("later.lcap");
-    let child = Command::new(env!("CARGO_BIN_EXE_lampas"))
+    let child = Command::new(env!("CARGO_BIN_EXE_godray"))
         .args([
             "capture",
             "--target",
@@ -198,7 +198,7 @@ fn capture_trigger_claims_request_writes_result_and_rearms_after_capture() {
             "--timeout",
             "5",
         ])
-        .env("LAMPAS_TARGET_DIR", &registry)
+        .env("GODRAY_TARGET_DIR", &registry)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -206,23 +206,23 @@ fn capture_trigger_claims_request_writes_result_and_rearms_after_capture() {
     wait_until(|| controller.has_pending());
     let trigger = controller.try_claim().expect("second trigger must claim");
     assert_eq!(trigger.path, other);
-    assert_eq!(lampas_control::read_status(&target), TargetState::Capturing);
+    assert_eq!(godray_control::read_status(&target), TargetState::Capturing);
     write_capture(&trigger.path);
     controller.finish(trigger.id, Ok(trigger.path.clone()));
     let captured = child.wait_with_output().unwrap();
     assert!(captured.status.success(), "{}", text(&captured.stderr));
     assert!(text(&captured.stdout).contains(&format!("capture {}", other.display())));
-    assert_eq!(lampas_control::read_status(&target), TargetState::Captured);
+    assert_eq!(godray_control::read_status(&target), TargetState::Captured);
 }
 
 #[test]
 fn capture_timeout_removes_request_and_reports_error() {
     let directory = TempDir::new("timeout");
     let registry = directory.path().join("targets");
-    let target = lampas_control::target_directory(&registry, "idle");
+    let target = godray_control::target_directory(&registry, "idle");
     std::fs::create_dir_all(&target).unwrap();
-    lampas_control::write_status(&target, &TargetState::Armed).unwrap();
-    lampas_control::write_target(
+    godray_control::write_status(&target, &TargetState::Armed).unwrap();
+    godray_control::write_target(
         &target,
         &TargetRecord {
             name: "idle".to_owned(),
@@ -232,7 +232,7 @@ fn capture_timeout_removes_request_and_reports_error() {
     )
     .unwrap();
     let out = directory.path().join("frame.lcap");
-    let captured = lampas(
+    let captured = godray(
         &registry,
         &[
             "capture",
@@ -250,7 +250,7 @@ fn capture_timeout_removes_request_and_reports_error() {
         "{}",
         text(&captured.stderr)
     );
-    assert!(!target.join(lampas_control::REQUEST_FILE).exists());
+    assert!(!target.join(godray_control::REQUEST_FILE).exists());
     assert!(!out.exists());
 }
 
@@ -261,7 +261,7 @@ struct ProcessCleanup {
 
 impl Drop for ProcessCleanup {
     fn drop(&mut self) {
-        let _ = lampas(&self.registry, &["stop", "--target", &self.name]);
+        let _ = godray(&self.registry, &["stop", "--target", &self.name]);
     }
 }
 
@@ -289,10 +289,10 @@ fn launch_lists_armed_target_and_stop_terminates_it() {
         program,
     ];
     launch_arguments.extend_from_slice(arguments);
-    let launched = Command::new(env!("CARGO_BIN_EXE_lampas"))
+    let launched = Command::new(env!("CARGO_BIN_EXE_godray"))
         .args(&launch_arguments)
-        .env("LAMPAS_TARGET_DIR", &registry)
-        .env("LAMPAS_LAYER_LIBRARY", &dummy_library)
+        .env("GODRAY_TARGET_DIR", &registry)
+        .env("GODRAY_LAYER_LIBRARY", &dummy_library)
         .output()
         .unwrap();
     assert!(launched.status.success(), "{}", text(&launched.stderr));
@@ -304,7 +304,7 @@ fn launch_lists_armed_target_and_stop_terminates_it() {
         name: "sleeper".to_owned(),
     };
 
-    let targets = lampas(&registry, &["targets"]);
+    let targets = godray(&registry, &["targets"]);
     assert!(targets.status.success(), "{}", text(&targets.stderr));
     let listing = text(&targets.stdout);
     assert!(
@@ -316,10 +316,10 @@ fn launch_lists_armed_target_and_stop_terminates_it() {
         "{listing}"
     );
 
-    let duplicate = Command::new(env!("CARGO_BIN_EXE_lampas"))
+    let duplicate = Command::new(env!("CARGO_BIN_EXE_godray"))
         .args(&launch_arguments)
-        .env("LAMPAS_TARGET_DIR", &registry)
-        .env("LAMPAS_LAYER_LIBRARY", &dummy_library)
+        .env("GODRAY_TARGET_DIR", &registry)
+        .env("GODRAY_LAYER_LIBRARY", &dummy_library)
         .output()
         .unwrap();
     assert_eq!(duplicate.status.code(), Some(1));
@@ -330,7 +330,7 @@ fn launch_lists_armed_target_and_stop_terminates_it() {
     );
 
     let out = directory.path().join("frame.lcap");
-    let timed_out = lampas(
+    let timed_out = godray(
         &registry,
         &[
             "capture",
@@ -349,7 +349,7 @@ fn launch_lists_armed_target_and_stop_terminates_it() {
         text(&timed_out.stderr)
     );
 
-    let stopped = lampas(
+    let stopped = godray(
         &registry,
         &["stop", "--target", "sleeper", "--timeout", "2"],
     );
@@ -359,8 +359,8 @@ fn launch_lists_armed_target_and_stop_terminates_it() {
         "{}",
         text(&stopped.stdout)
     );
-    wait_until(|| !lampas_control::process_alive(pid));
-    let targets = lampas(&registry, &["targets"]);
+    wait_until(|| !godray_control::process_alive(pid));
+    let targets = godray(&registry, &["targets"]);
     assert!(targets.status.success(), "{}", text(&targets.stderr));
     assert!(
         text(&targets.stdout).contains("targets 0"),
@@ -375,16 +375,16 @@ fn launch_requires_program_and_control_rejects_invalid_trigger() {
     let registry = directory.path().join("targets");
     let dummy_library = directory.path().join("layer.dll");
     std::fs::write(&dummy_library, b"stub").unwrap();
-    let launched = Command::new(env!("CARGO_BIN_EXE_lampas"))
+    let launched = Command::new(env!("CARGO_BIN_EXE_godray"))
         .args(["launch", "--name", "bad"])
-        .env("LAMPAS_TARGET_DIR", &registry)
-        .env("LAMPAS_LAYER_LIBRARY", &dummy_library)
+        .env("GODRAY_TARGET_DIR", &registry)
+        .env("GODRAY_LAYER_LIBRARY", &dummy_library)
         .output()
         .unwrap();
     assert_eq!(launched.status.code(), Some(2));
-    let target = lampas_control::target_directory(&registry, "probe");
+    let target = godray_control::target_directory(&registry, "probe");
     std::fs::create_dir_all(&target).unwrap();
-    lampas_control::write_status(&target, &TargetState::Armed).unwrap();
+    godray_control::write_status(&target, &TargetState::Armed).unwrap();
     let controller = Controller::start(target.clone()).unwrap();
     let mut bytes = Trigger {
         id: 9,
@@ -395,12 +395,12 @@ fn launch_requires_program_and_control_rejects_invalid_trigger() {
     }
     .encode();
     bytes.clear();
-    std::fs::write(target.join(lampas_control::REQUEST_FILE), bytes).unwrap();
+    std::fs::write(target.join(godray_control::REQUEST_FILE), bytes).unwrap();
     wait_until(|| controller.has_pending());
     let trigger = controller.try_claim();
     assert!(trigger.is_none());
     assert!(matches!(
-        lampas_control::read_status(&target),
+        godray_control::read_status(&target),
         TargetState::Failed(_)
     ));
 }

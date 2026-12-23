@@ -77,7 +77,7 @@ fn run() -> Result<(), String> {
         instance,
         surface_instance,
         surface,
-    } = win32_context(c"lampas-vk-image-tiling-control-probe", vk::API_VERSION_1_3)?;
+    } = win32_context(c"godray-vk-image-tiling-control-probe", vk::API_VERSION_1_3)?;
     let found = find_physical(&instance, &surface_instance, surface)?;
     let mut features = ImageTilingControlFeatures {
         s_type: FEATURE_STRUCTURE_TYPE,

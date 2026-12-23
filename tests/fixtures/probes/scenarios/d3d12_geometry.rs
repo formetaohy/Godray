@@ -432,17 +432,17 @@ fn create_generic_program(
 }
 
 fn run(mode: &str) -> Result<(), String> {
-    let trace_env = std::env::var_os("LAMPAS_PROBE_TRACE").is_some();
+    let trace_env = std::env::var_os("GODRAY_PROBE_TRACE").is_some();
     if trace_env {
         eprintln!("start");
     }
-    let instances = std::env::var("LAMPAS_PROBE_INSTANCES")
+    let instances = std::env::var("GODRAY_PROBE_INSTANCES")
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(3);
     let window = Window::create()?;
     let shaders = load_shaders(mode)?;
-    if std::env::var_os("LAMPAS_PROBE_DEBUG_LAYER").is_some() {
+    if std::env::var_os("GODRAY_PROBE_DEBUG_LAYER").is_some() {
         let mut debug: Option<ID3D12Debug1> = None;
         if unsafe { D3D12GetDebugInterface(&mut debug) }.is_ok()
             && let Some(debug) = debug
@@ -474,7 +474,7 @@ fn run(mode: &str) -> Result<(), String> {
     if trace_env {
         eprintln!("root signature");
     }
-    let trace = std::env::var_os("LAMPAS_PROBE_TRACE").is_some();
+    let trace = std::env::var_os("GODRAY_PROBE_TRACE").is_some();
     let generic_mode = mode.starts_with("generic_");
     let pipeline = if generic_mode {
         None
@@ -786,6 +786,6 @@ fn run(mode: &str) -> Result<(), String> {
 }
 
 pub(super) fn main() -> std::process::ExitCode {
-    let mode = std::env::var("LAMPAS_PROBE_MODE").unwrap_or_else(|_| "vertex".to_owned());
+    let mode = std::env::var("GODRAY_PROBE_MODE").unwrap_or_else(|_| "vertex".to_owned());
     crate::support::run(|| run(&mode))
 }

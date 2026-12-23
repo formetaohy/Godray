@@ -231,9 +231,9 @@ fn create_work_graph(device: &ID3D12Device) -> Result<WorkGraph, String> {
 }
 
 fn run() -> Result<(), String> {
-    let mode = std::env::var("LAMPAS_PROBE_MODE").unwrap_or_default();
+    let mode = std::env::var("GODRAY_PROBE_MODE").unwrap_or_default();
     let window = Window::create()?;
-    if std::env::var_os("LAMPAS_PROBE_DEBUG_LAYER").is_some() {
+    if std::env::var_os("GODRAY_PROBE_DEBUG_LAYER").is_some() {
         let mut debug: Option<ID3D12Debug1> = None;
         if unsafe { D3D12GetDebugInterface(&mut debug) }.is_ok()
             && let Some(debug) = debug

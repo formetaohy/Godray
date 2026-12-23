@@ -103,7 +103,7 @@ fn run() -> Result<(), String> {
         instance,
         surface_instance,
         surface,
-    } = win32_context(c"lampas-vk-unsized-ubo-probe", vk::API_VERSION_1_3)?;
+    } = win32_context(c"godray-vk-unsized-ubo-probe", vk::API_VERSION_1_3)?;
     let found = find_physical(&instance, &surface_instance, surface)?;
     let mut features = UnsizedArrayFeatures {
         s_type: FEATURE_STRUCTURE_TYPE,

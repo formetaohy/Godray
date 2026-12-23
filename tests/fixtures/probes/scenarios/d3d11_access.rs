@@ -258,7 +258,7 @@ fn run() -> Result<(), String> {
         if result.is_err() {
             return Err(format!("present: {result:?}"));
         }
-        if std::env::var_os("LAMPAS_PROBE_VIEW_EACH_FRAME").is_some() {
+        if std::env::var_os("GODRAY_PROBE_VIEW_EACH_FRAME").is_some() {
             let back: ID3D11Texture2D = unsafe { swapchain.GetBuffer(0) }
                 .map_err(|error| format!("back buffer: {error}"))?;
             let mut view: Option<ID3D11RenderTargetView> = None;

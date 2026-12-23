@@ -29,7 +29,7 @@ fn run() -> Result<(), String> {
         instance,
         surface_instance,
         surface,
-    } = win32_context(c"lampas-vk-audit-probe", vk::API_VERSION_1_3)?;
+    } = win32_context(c"godray-vk-audit-probe", vk::API_VERSION_1_3)?;
     let physicals = unsafe { instance.enumerate_physical_devices() }
         .map_err(|error| format!("enumerate physical devices: {error}"))?;
     let mut found = None;

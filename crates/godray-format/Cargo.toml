@@ -1,0 +1,20 @@
+[package]
+name = "godray-format"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+godray-core = { workspace = true }
+thiserror = { workspace = true }
+xxhash-rust = { workspace = true }
+zstd = { workspace = true }
+
+[dev-dependencies]
+xxhash-rust = { workspace = true }
+zstd = { workspace = true }
+
+[lints]
+workspace = true

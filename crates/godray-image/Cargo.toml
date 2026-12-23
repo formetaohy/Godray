@@ -1,0 +1,22 @@
+[package]
+name = "godray-image"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bcdec_rs = { workspace = true }
+exr = { workspace = true }
+png = { workspace = true }
+rusty_dds = { workspace = true }
+texture2ddecoder = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+exr = { workspace = true }
+png = { workspace = true }
+
+[lints]
+workspace = true

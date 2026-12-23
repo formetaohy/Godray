@@ -1,4 +1,4 @@
-template<typename T> uint LampasChar(in T c) {
+template<typename T> uint GodrayChar(in T c) {
   if (c == ' ') return 32;
   if (c == '!') return 33;
   if (c == '"') return 34;
@@ -96,72 +96,72 @@ template<typename T> uint LampasChar(in T c) {
   if (c == '~') return 126;
   return 0;
 }
-#define LAMPAS_FMT_BEGIN(fmt) do { \
-  uint _lampas_fmt[16]; \
-  _lampas_fmt[0] = 0x4C4D5347u; \
-  [unroll] for (uint _lampas_i = 0; _lampas_i < 60; ++_lampas_i) { \
-    if ((_lampas_i & 3u) == 0u) _lampas_fmt[1u + (_lampas_i >> 2)] = 0u; \
-    _lampas_fmt[1u + (_lampas_i >> 2)] |= LampasChar((fmt)[_lampas_i]) << ((_lampas_i & 3u) * 8u); \
+#define GODRAY_FMT_BEGIN(fmt) do { \
+  uint _godray_fmt[16]; \
+  _godray_fmt[0] = 0x4C4D5347u; \
+  [unroll] for (uint _godray_i = 0; _godray_i < 60; ++_godray_i) { \
+    if ((_godray_i & 3u) == 0u) _godray_fmt[1u + (_godray_i >> 2)] = 0u; \
+    _godray_fmt[1u + (_godray_i >> 2)] |= GodrayChar((fmt)[_godray_i]) << ((_godray_i & 3u) * 8u); \
   } \
-  WaveReadLaneFirst(_lampas_fmt[0]); \
-  WaveReadLaneFirst(_lampas_fmt[1]); \
-  WaveReadLaneFirst(_lampas_fmt[2]); \
-  WaveReadLaneFirst(_lampas_fmt[3]); \
-  WaveReadLaneFirst(_lampas_fmt[4]); \
-  WaveReadLaneFirst(_lampas_fmt[5]); \
-  WaveReadLaneFirst(_lampas_fmt[6]); \
-  WaveReadLaneFirst(_lampas_fmt[7]); \
-  WaveReadLaneFirst(_lampas_fmt[8]); \
-  WaveReadLaneFirst(_lampas_fmt[9]); \
-  WaveReadLaneFirst(_lampas_fmt[10]); \
-  WaveReadLaneFirst(_lampas_fmt[11]); \
-  WaveReadLaneFirst(_lampas_fmt[12]); \
-  WaveReadLaneFirst(_lampas_fmt[13]); \
-  WaveReadLaneFirst(_lampas_fmt[14]); \
-  WaveReadLaneFirst(_lampas_fmt[15]); \
+  WaveReadLaneFirst(_godray_fmt[0]); \
+  WaveReadLaneFirst(_godray_fmt[1]); \
+  WaveReadLaneFirst(_godray_fmt[2]); \
+  WaveReadLaneFirst(_godray_fmt[3]); \
+  WaveReadLaneFirst(_godray_fmt[4]); \
+  WaveReadLaneFirst(_godray_fmt[5]); \
+  WaveReadLaneFirst(_godray_fmt[6]); \
+  WaveReadLaneFirst(_godray_fmt[7]); \
+  WaveReadLaneFirst(_godray_fmt[8]); \
+  WaveReadLaneFirst(_godray_fmt[9]); \
+  WaveReadLaneFirst(_godray_fmt[10]); \
+  WaveReadLaneFirst(_godray_fmt[11]); \
+  WaveReadLaneFirst(_godray_fmt[12]); \
+  WaveReadLaneFirst(_godray_fmt[13]); \
+  WaveReadLaneFirst(_godray_fmt[14]); \
+  WaveReadLaneFirst(_godray_fmt[15]); \
 } while(0)
-#define LAMPAS_SEND_0(fmt) \
+#define GODRAY_SEND_0(fmt) \
   do { \
-    LAMPAS_FMT_BEGIN(fmt); \
+    GODRAY_FMT_BEGIN(fmt); \
   } while(0)
-#define LAMPAS_SEND_1(fmt, a1) \
+#define GODRAY_SEND_1(fmt, a1) \
   do { \
-    LAMPAS_FMT_BEGIN(fmt); \
+    GODRAY_FMT_BEGIN(fmt); \
     WaveReadLaneFirst(asuint(a1)); \
   } while(0)
-#define LAMPAS_SEND_2(fmt, a1, a2) \
+#define GODRAY_SEND_2(fmt, a1, a2) \
   do { \
-    LAMPAS_FMT_BEGIN(fmt); \
+    GODRAY_FMT_BEGIN(fmt); \
     WaveReadLaneFirst(asuint(a1)); \
     WaveReadLaneFirst(asuint(a2)); \
   } while(0)
-#define LAMPAS_SEND_3(fmt, a1, a2, a3) \
+#define GODRAY_SEND_3(fmt, a1, a2, a3) \
   do { \
-    LAMPAS_FMT_BEGIN(fmt); \
+    GODRAY_FMT_BEGIN(fmt); \
     WaveReadLaneFirst(asuint(a1)); \
     WaveReadLaneFirst(asuint(a2)); \
     WaveReadLaneFirst(asuint(a3)); \
   } while(0)
-#define LAMPAS_SEND_4(fmt, a1, a2, a3, a4) \
+#define GODRAY_SEND_4(fmt, a1, a2, a3, a4) \
   do { \
-    LAMPAS_FMT_BEGIN(fmt); \
+    GODRAY_FMT_BEGIN(fmt); \
     WaveReadLaneFirst(asuint(a1)); \
     WaveReadLaneFirst(asuint(a2)); \
     WaveReadLaneFirst(asuint(a3)); \
     WaveReadLaneFirst(asuint(a4)); \
   } while(0)
-#define LAMPAS_SEND_5(fmt, a1, a2, a3, a4, a5) \
+#define GODRAY_SEND_5(fmt, a1, a2, a3, a4, a5) \
   do { \
-    LAMPAS_FMT_BEGIN(fmt); \
+    GODRAY_FMT_BEGIN(fmt); \
     WaveReadLaneFirst(asuint(a1)); \
     WaveReadLaneFirst(asuint(a2)); \
     WaveReadLaneFirst(asuint(a3)); \
     WaveReadLaneFirst(asuint(a4)); \
     WaveReadLaneFirst(asuint(a5)); \
   } while(0)
-#define LAMPAS_SEND_6(fmt, a1, a2, a3, a4, a5, a6) \
+#define GODRAY_SEND_6(fmt, a1, a2, a3, a4, a5, a6) \
   do { \
-    LAMPAS_FMT_BEGIN(fmt); \
+    GODRAY_FMT_BEGIN(fmt); \
     WaveReadLaneFirst(asuint(a1)); \
     WaveReadLaneFirst(asuint(a2)); \
     WaveReadLaneFirst(asuint(a3)); \
@@ -169,9 +169,9 @@ template<typename T> uint LampasChar(in T c) {
     WaveReadLaneFirst(asuint(a5)); \
     WaveReadLaneFirst(asuint(a6)); \
   } while(0)
-#define LAMPAS_SEND_7(fmt, a1, a2, a3, a4, a5, a6, a7) \
+#define GODRAY_SEND_7(fmt, a1, a2, a3, a4, a5, a6, a7) \
   do { \
-    LAMPAS_FMT_BEGIN(fmt); \
+    GODRAY_FMT_BEGIN(fmt); \
     WaveReadLaneFirst(asuint(a1)); \
     WaveReadLaneFirst(asuint(a2)); \
     WaveReadLaneFirst(asuint(a3)); \
@@ -180,9 +180,9 @@ template<typename T> uint LampasChar(in T c) {
     WaveReadLaneFirst(asuint(a6)); \
     WaveReadLaneFirst(asuint(a7)); \
   } while(0)
-#define LAMPAS_SEND_8(fmt, a1, a2, a3, a4, a5, a6, a7, a8) \
+#define GODRAY_SEND_8(fmt, a1, a2, a3, a4, a5, a6, a7, a8) \
   do { \
-    LAMPAS_FMT_BEGIN(fmt); \
+    GODRAY_FMT_BEGIN(fmt); \
     WaveReadLaneFirst(asuint(a1)); \
     WaveReadLaneFirst(asuint(a2)); \
     WaveReadLaneFirst(asuint(a3)); \
@@ -192,9 +192,9 @@ template<typename T> uint LampasChar(in T c) {
     WaveReadLaneFirst(asuint(a7)); \
     WaveReadLaneFirst(asuint(a8)); \
   } while(0)
-#define LAMPAS_SELECT(_1,_2,_3,_4,_5,_6,_7,_8,_9,NAME,...) NAME
-#define LAMPAS_CALL(name, ...) name(__VA_ARGS__)
-#define LampasMessage(...) LAMPAS_CALL(LAMPAS_SELECT(__VA_ARGS__, LAMPAS_SEND_8, LAMPAS_SEND_7, LAMPAS_SEND_6, LAMPAS_SEND_5, LAMPAS_SEND_4, LAMPAS_SEND_3, LAMPAS_SEND_2, LAMPAS_SEND_1, LAMPAS_SEND_0), __VA_ARGS__)
+#define GODRAY_SELECT(_1,_2,_3,_4,_5,_6,_7,_8,_9,NAME,...) NAME
+#define GODRAY_CALL(name, ...) name(__VA_ARGS__)
+#define GodrayMessage(...) GODRAY_CALL(GODRAY_SELECT(__VA_ARGS__, GODRAY_SEND_8, GODRAY_SEND_7, GODRAY_SEND_6, GODRAY_SEND_5, GODRAY_SEND_4, GODRAY_SEND_3, GODRAY_SEND_2, GODRAY_SEND_1, GODRAY_SEND_0), __VA_ARGS__)
 
 struct Payload {
     int value;
@@ -208,7 +208,7 @@ RWStructuredBuffer<uint> outbuf : register(u0);
 void RayGen() {
     int value = int(DispatchRaysIndex().x) + 40;
     int product = value * 2;
-    LampasMessage("raygen value=%d product=%d", value, product);
+    GodrayMessage("raygen value=%d product=%d", value, product);
 #ifdef PROBE_OVERRIDE
     outbuf[0] = 1000;
 #else
@@ -245,7 +245,7 @@ void RayGen() {
 void MissA(inout Payload payload : SV_RayPayload) {
     int value = payload.pad + 44;
     int product = value * 2;
-    LampasMessage("miss a %d", value);
+    GodrayMessage("miss a %d", value);
     payload.value = product / 2;
     outbuf[17] = 17;
 }
@@ -254,7 +254,7 @@ void MissA(inout Payload payload : SV_RayPayload) {
 void MissB(inout Payload payload : SV_RayPayload) {
     int value = payload.pad + 45;
     int product = value * 2;
-    LampasMessage("miss b %d", value);
+    GodrayMessage("miss b %d", value);
     payload.value = product / 2;
     outbuf[18] = 18;
 }
@@ -263,7 +263,7 @@ void MissB(inout Payload payload : SV_RayPayload) {
 void Callable(inout Payload payload : SV_CallableData) {
     int value = payload.pad + 46;
     int product = value * 2;
-    LampasMessage("callable %d", value);
+    GodrayMessage("callable %d", value);
     payload.value = product / 2;
     outbuf[19] = 19;
 }
@@ -275,7 +275,7 @@ void ClosestHit(
 ) {
     int value = 42;
     int product = value * 2;
-    LampasMessage("closest hit %d", product / 2);
+    GodrayMessage("closest hit %d", product / 2);
     payload.value += product / 2;
     outbuf[20] = 20;
 }
@@ -287,7 +287,7 @@ void ClosestHitAlt(
 ) {
     int value = 47;
     int product = value * 2;
-    LampasMessage("closest hit alt %d", product / 2);
+    GodrayMessage("closest hit alt %d", product / 2);
     payload.value += product / 2;
     outbuf[21] = 21;
 }
@@ -299,7 +299,7 @@ void AnyHit(
 ) {
     int value = 43;
     int product = value * 2;
-    LampasMessage("any hit %d", product / 2);
+    GodrayMessage("any hit %d", product / 2);
     payload.value += product / 2;
     outbuf[22] = 22;
 }

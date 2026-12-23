@@ -1,14 +1,14 @@
 mod common;
 
 pub use common::TempDir;
-use common::{lampas, text};
+use common::{godray, text};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub fn run_ok(registry: &Path, arguments: &[&str], label: &str) -> String {
-    let output = lampas(registry, arguments);
+    let output = godray(registry, arguments);
     let stdout = text(&output.stdout);
     let stderr = text(&output.stderr);
     assert!(
@@ -76,13 +76,13 @@ pub fn launch_env(
     arguments: &[&str],
     environment: &[(&str, &str)],
 ) -> Result<Target, LaunchFailure> {
-    let output = Command::new(env!("CARGO_BIN_EXE_lampas"))
+    let output = Command::new(env!("CARGO_BIN_EXE_godray"))
         .args(["launch", "--name", name, "--apis", api, "--"])
-        .arg(env!("CARGO_BIN_EXE_lampas-probe"))
+        .arg(env!("CARGO_BIN_EXE_godray-probe"))
         .arg(probe)
         .args(arguments)
         .envs(environment.iter().copied())
-        .env("LAMPAS_TARGET_DIR", registry)
+        .env("GODRAY_TARGET_DIR", registry)
         .output()
         .unwrap();
     if !output.status.success() {
@@ -102,7 +102,7 @@ pub fn launch_env(
         if let Some(failure) = probe_failure(log.as_deref()) {
             return Err(failure);
         }
-        let output = lampas(registry, &["targets"]);
+        let output = godray(registry, &["targets"]);
         if text(&output.stdout).contains(&format!("target {name} pid ")) {
             let settle = Instant::now() + Duration::from_millis(250);
             while Instant::now() < settle {
@@ -112,7 +112,7 @@ pub fn launch_env(
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            let output = lampas(registry, &["targets"]);
+            let output = godray(registry, &["targets"]);
             if text(&output.stdout).contains(&format!("target {name} pid ")) {
                 return Ok(target);
             }
@@ -177,7 +177,7 @@ impl Target {
         let path = path.to_string_lossy().into_owned();
         let frames = frames.to_string();
         let timeout = timeout.to_string();
-        let output = lampas(
+        let output = godray(
             &self.registry,
             &[
                 "capture",
@@ -214,7 +214,7 @@ impl Target {
 
 impl Drop for Target {
     fn drop(&mut self) {
-        let _ = lampas(
+        let _ = godray(
             &self.registry,
             &["stop", "--target", &self.name, "--timeout", "5"],
         );

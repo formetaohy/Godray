@@ -160,14 +160,14 @@ fn create_shader_module(device: &ash::Device, code: &[u8]) -> Result<vk::ShaderM
 }
 
 fn run() -> Result<(), String> {
-    let unbound = std::env::var("LAMPAS_PROBE_MODE").is_ok_and(|mode| mode == "unbound");
+    let unbound = std::env::var("GODRAY_PROBE_MODE").is_ok_and(|mode| mode == "unbound");
     let Win32Context {
         window: _window,
         entry: _entry,
         instance,
         surface_instance,
         surface,
-    } = win32_context(c"lampas-vk-execution-graph-probe", vk::API_VERSION_1_3)?;
+    } = win32_context(c"godray-vk-execution-graph-probe", vk::API_VERSION_1_3)?;
     let (physical, queue_family) = find_physical(&instance, &surface_instance, surface)?;
     let properties = unsafe { instance.enumerate_device_extension_properties(physical) }
         .map_err(|error| format!("device extensions: {error}"))?;

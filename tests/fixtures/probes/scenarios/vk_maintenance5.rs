@@ -54,7 +54,7 @@ fn run() -> Result<(), String> {
         instance,
         surface_instance,
         surface,
-    } = win32_context(c"lampas-vk-maintenance5-probe", vk::API_VERSION_1_2)?;
+    } = win32_context(c"godray-vk-maintenance5-probe", vk::API_VERSION_1_2)?;
     let found = find_physical(&instance, &surface_instance, surface)?;
     let mut maintenance5_features =
         vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);

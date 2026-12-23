@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use lampas_environment::Component;
+use godray_environment::Component;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -47,7 +47,7 @@ impl Window {
     pub fn create() -> Result<Self, String> {
         unsafe {
             let instance = GetModuleHandleW(std::ptr::null());
-            let class_name = wide(&format!("lampas-probe-{}", std::process::id()));
+            let class_name = wide(&format!("godray-probe-{}", std::process::id()));
             let class = WNDCLASSW {
                 style: 0,
                 lpfnWndProc: Some(window_proc),
@@ -63,7 +63,7 @@ impl Window {
             if RegisterClassW(&class) == 0 {
                 return Err("RegisterClassW failed".to_owned());
             }
-            let title = wide("lampas probe");
+            let title = wide("godray probe");
             let handle = CreateWindowExW(
                 0,
                 class_name.as_ptr(),
@@ -81,7 +81,7 @@ impl Window {
             if handle.is_null() {
                 return Err("CreateWindowExW failed".to_owned());
             }
-            let mode = match std::env::var_os("LAMPAS_PROBE_SHOW") {
+            let mode = match std::env::var_os("GODRAY_PROBE_SHOW") {
                 Some(_) => SW_SHOWMINNOACTIVE,
                 None => SW_HIDE,
             };
@@ -118,7 +118,7 @@ pub fn running() -> bool {
 }
 
 pub fn frame_limit() -> Option<u32> {
-    std::env::var("LAMPAS_PROBE_FRAMES")
+    std::env::var("GODRAY_PROBE_FRAMES")
         .ok()
         .and_then(|value| value.parse().ok())
 }
@@ -134,16 +134,16 @@ pub fn run(run: impl FnOnce() -> Result<(), String>) -> ExitCode {
 }
 
 pub fn d3d12_runtime_directory() -> Result<String, String> {
-    let path = std::env::var_os("LAMPAS_PROBE_D3D12_RUNTIME")
-        .or_else(|| std::env::var_os("LAMPAS_D3D12_RUNTIME"))
+    let path = std::env::var_os("GODRAY_PROBE_D3D12_RUNTIME")
+        .or_else(|| std::env::var_os("GODRAY_D3D12_RUNTIME"))
         .map(PathBuf::from)
         .or_else(|| {
-            lampas_environment::configured_path(Component::D3d12)
+            godray_environment::configured_path(Component::D3d12)
                 .ok()
                 .flatten()
         })
         .ok_or_else(|| {
-            "D3D12 runtime 1.621 not configured; run lampas init or set LAMPAS_D3D12_RUNTIME"
+            "D3D12 runtime 1.621 not configured; run godray init or set GODRAY_D3D12_RUNTIME"
                 .to_owned()
         })?;
     let directory = if path.is_file() {

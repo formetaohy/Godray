@@ -318,7 +318,7 @@ fn create_acceleration(device: &ID3D12Device) -> Result<Acceleration, String> {
 fn run() -> Result<(), String> {
     let library = shader::bytecode("d3d12_ray_tracing_library")?;
     let window = Window::create()?;
-    if std::env::var_os("LAMPAS_PROBE_DEBUG_LAYER").is_some() {
+    if std::env::var_os("GODRAY_PROBE_DEBUG_LAYER").is_some() {
         let mut debug: Option<ID3D12Debug1> = None;
         match unsafe { D3D12GetDebugInterface(&mut debug) } {
             Ok(()) => {

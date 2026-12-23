@@ -3,10 +3,10 @@ $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 if (-not [Environment]::Is64BitOperatingSystem) {
-    throw 'lampas requires 64-bit Windows'
+    throw 'godray requires 64-bit Windows'
 }
 
-$response = Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/formetaohy/Lampas/releases/latest' -Headers @{ 'User-Agent' = 'lampas-install' }
+$response = Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/formetaohy/Godray/releases/latest' -Headers @{ 'User-Agent' = 'godray-install' }
 $final = $null
 if ($response.BaseResponse.ResponseUri) {
     $final = $response.BaseResponse.ResponseUri.AbsoluteUri
@@ -19,9 +19,9 @@ if (-not $final -or $final -notmatch '/tag/([^/]+)$') {
 }
 $tag = $Matches[1]
 $version = $tag -replace '^v', ''
-$archive = "lampas-$version-windows-x64.tar.gz"
-$base = "https://github.com/formetaohy/Lampas/releases/download/$tag"
-$temporary = Join-Path $env:TEMP ('lampas-install-' + [Guid]::NewGuid().ToString('N'))
+$archive = "godray-$version-windows-x64.tar.gz"
+$base = "https://github.com/formetaohy/Godray/releases/download/$tag"
+$temporary = Join-Path $env:TEMP ('godray-install-' + [Guid]::NewGuid().ToString('N'))
 
 try {
     New-Item -ItemType Directory -Force $temporary | Out-Null
@@ -47,8 +47,8 @@ try {
         throw "cannot extract $archive"
     }
 
-    $files = @('lampas.exe', 'lampas_capture.dll', 'lampas_direct3d.dll', 'lampas_metal.dll')
-    $installDir = Join-Path $env:LOCALAPPDATA 'Lampas'
+    $files = @('godray.exe', 'godray_capture.dll', 'godray_direct3d.dll', 'godray_metal.dll')
+    $installDir = Join-Path $env:LOCALAPPDATA 'Godray'
     New-Item -ItemType Directory -Force $installDir | Out-Null
     foreach ($file in $files) {
         $source = Join-Path $unpack $file
@@ -100,7 +100,7 @@ try {
     if (-not $processPresent) {
         $env:Path = "$installDir;$env:Path"
     }
-    Write-Host "installed lampas $version to $installDir"
+    Write-Host "installed godray $version to $installDir"
 }
 finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $temporary

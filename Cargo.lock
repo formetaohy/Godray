@@ -1226,60 +1226,60 @@ dependencies = [
 ]
 
 [[package]]
-name = "lampas"
+name = "godray"
 version = "0.2.2"
 dependencies = [
  "ash",
- "lampas-cli",
- "lampas-control",
- "lampas-core",
- "lampas-direct3d",
- "lampas-environment",
- "lampas-format",
- "lampas-frame",
- "lampas-model",
- "lampas-provision",
- "lampas-query",
- "lampas-replay",
- "lampas-shader",
+ "godray-cli",
+ "godray-control",
+ "godray-core",
+ "godray-direct3d",
+ "godray-environment",
+ "godray-format",
+ "godray-frame",
+ "godray-model",
+ "godray-provision",
+ "godray-query",
+ "godray-replay",
+ "godray-shader",
  "serde_json",
  "windows",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
-name = "lampas-android"
+name = "godray-android"
 version = "0.2.2"
 dependencies = [
  "jni-sys 0.3.1",
- "lampas-cli",
+ "godray-cli",
  "ndk-sys",
 ]
 
 [[package]]
-name = "lampas-android-pack"
+name = "godray-android-pack"
 version = "0.2.2"
 dependencies = [
  "clap",
- "lampas-environment",
- "lampas-provision",
+ "godray-environment",
+ "godray-provision",
  "rcgen",
  "rsa",
  "rust-apk",
 ]
 
 [[package]]
-name = "lampas-capture"
+name = "godray-capture"
 version = "0.2.2"
 dependencies = [
  "ash",
- "lampas-control",
- "lampas-core",
- "lampas-format",
- "lampas-image",
- "lampas-model",
- "lampas-multisample",
- "lampas-shader",
+ "godray-control",
+ "godray-core",
+ "godray-format",
+ "godray-image",
+ "godray-model",
+ "godray-multisample",
+ "godray-shader",
  "libc",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
@@ -1287,29 +1287,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "lampas-cli"
+name = "godray-cli"
 version = "0.2.2"
 dependencies = [
  "addr2line",
  "clap",
  "gimli",
- "lampas-capture",
- "lampas-compile",
- "lampas-control",
- "lampas-core",
- "lampas-direct3d",
- "lampas-environment",
- "lampas-format",
- "lampas-frame",
- "lampas-image",
- "lampas-metal",
- "lampas-minimize",
- "lampas-model",
- "lampas-provision",
- "lampas-query",
- "lampas-replay",
- "lampas-shader",
- "lampas-update",
+ "godray-capture",
+ "godray-compile",
+ "godray-control",
+ "godray-core",
+ "godray-direct3d",
+ "godray-environment",
+ "godray-format",
+ "godray-frame",
+ "godray-image",
+ "godray-metal",
+ "godray-minimize",
+ "godray-model",
+ "godray-provision",
+ "godray-query",
+ "godray-replay",
+ "godray-shader",
+ "godray-update",
  "libc",
  "object",
  "pdb",
@@ -1322,18 +1322,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "lampas-compile"
+name = "godray-compile"
 version = "0.2.2"
 dependencies = [
- "lampas-environment",
- "lampas-shader",
+ "godray-environment",
+ "godray-shader",
  "naga",
  "thiserror 2.0.21",
  "windows",
 ]
 
 [[package]]
-name = "lampas-control"
+name = "godray-control"
 version = "0.2.2"
 dependencies = [
  "libc",
@@ -1342,7 +1342,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "lampas-core"
+name = "godray-core"
 version = "0.2.2"
 dependencies = [
  "libc",
@@ -1351,22 +1351,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "lampas-direct3d"
+name = "godray-direct3d"
 version = "0.2.2"
 dependencies = [
- "lampas-control",
- "lampas-core",
- "lampas-environment",
- "lampas-format",
- "lampas-image",
- "lampas-model",
- "lampas-shader",
+ "godray-control",
+ "godray-core",
+ "godray-environment",
+ "godray-format",
+ "godray-image",
+ "godray-model",
+ "godray-shader",
  "thiserror 2.0.21",
  "windows",
 ]
 
 [[package]]
-name = "lampas-environment"
+name = "godray-environment"
 version = "0.2.2"
 dependencies = [
  "serde",
@@ -1375,30 +1375,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "lampas-format"
+name = "godray-format"
 version = "0.2.2"
 dependencies = [
- "lampas-core",
+ "godray-core",
  "thiserror 2.0.21",
  "xxhash-rust",
  "zstd",
 ]
 
 [[package]]
-name = "lampas-frame"
+name = "godray-frame"
 version = "0.2.2"
 dependencies = [
- "lampas-core",
- "lampas-format",
- "lampas-image",
- "lampas-model",
- "lampas-shader",
+ "godray-core",
+ "godray-format",
+ "godray-image",
+ "godray-model",
+ "godray-shader",
  "thiserror 2.0.21",
  "xxhash-rust",
 ]
 
 [[package]]
-name = "lampas-image"
+name = "godray-image"
 version = "0.2.2"
 dependencies = [
  "bcdec_rs",
@@ -1410,16 +1410,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "lampas-metal"
+name = "godray-metal"
 version = "0.2.2"
 dependencies = [
  "block2",
- "lampas-control",
- "lampas-core",
- "lampas-format",
- "lampas-image",
- "lampas-model",
- "lampas-shader",
+ "godray-control",
+ "godray-core",
+ "godray-format",
+ "godray-image",
+ "godray-model",
+ "godray-shader",
  "libc",
  "objc2",
  "objc2-foundation",
@@ -1429,43 +1429,43 @@ dependencies = [
 ]
 
 [[package]]
-name = "lampas-minimize"
+name = "godray-minimize"
 version = "0.2.2"
 dependencies = [
- "lampas-core",
- "lampas-direct3d",
- "lampas-format",
- "lampas-frame",
- "lampas-metal",
- "lampas-model",
- "lampas-query",
+ "godray-core",
+ "godray-direct3d",
+ "godray-format",
+ "godray-frame",
+ "godray-metal",
+ "godray-model",
+ "godray-query",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "lampas-model"
+name = "godray-model"
 version = "0.2.2"
 dependencies = [
- "lampas-core",
- "lampas-format",
- "lampas-image",
+ "godray-core",
+ "godray-format",
+ "godray-image",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "lampas-multisample"
+name = "godray-multisample"
 version = "0.2.2"
 dependencies = [
  "ash",
- "lampas-image",
+ "godray-image",
  "naga",
 ]
 
 [[package]]
-name = "lampas-provision"
+name = "godray-provision"
 version = "0.2.2"
 dependencies = [
- "lampas-environment",
+ "godray-environment",
  "sha1 0.10.7",
  "sha2 0.10.9",
  "thiserror 2.0.21",
@@ -1475,43 +1475,43 @@ dependencies = [
 ]
 
 [[package]]
-name = "lampas-query"
+name = "godray-query"
 version = "0.2.2"
 dependencies = [
- "lampas-core",
- "lampas-direct3d",
- "lampas-format",
- "lampas-frame",
- "lampas-image",
- "lampas-metal",
- "lampas-model",
- "lampas-replay",
- "lampas-shader",
+ "godray-core",
+ "godray-direct3d",
+ "godray-format",
+ "godray-frame",
+ "godray-image",
+ "godray-metal",
+ "godray-model",
+ "godray-replay",
+ "godray-shader",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "lampas-replay"
+name = "godray-replay"
 version = "0.2.2"
 dependencies = [
  "ash",
- "lampas-core",
- "lampas-format",
- "lampas-frame",
- "lampas-image",
- "lampas-model",
- "lampas-multisample",
- "lampas-shader",
+ "godray-core",
+ "godray-format",
+ "godray-frame",
+ "godray-image",
+ "godray-model",
+ "godray-multisample",
+ "godray-shader",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "lampas-shader"
+name = "godray-shader"
 version = "0.2.2"
 dependencies = [
- "lampas-core",
+ "godray-core",
  "pdb",
  "rspirv",
  "sha2 0.10.9",
@@ -1519,13 +1519,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "lampas-update"
+name = "godray-update"
 version = "0.2.2"
 dependencies = [
  "flate2",
- "lampas-capture",
- "lampas-direct3d",
- "lampas-metal",
+ "godray-capture",
+ "godray-direct3d",
+ "godray-metal",
  "semver",
  "serde",
  "sha2 0.10.9",

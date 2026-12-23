@@ -204,7 +204,7 @@ fn create_shaders(device: &ID3D11Device, mode: &str) -> Result<Shaders, String> 
 }
 
 fn run(mode: &str) -> Result<(), String> {
-    let instances = std::env::var("LAMPAS_PROBE_INSTANCES")
+    let instances = std::env::var("GODRAY_PROBE_INSTANCES")
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(3);
@@ -235,7 +235,7 @@ fn run(mode: &str) -> Result<(), String> {
     let mut device: Option<ID3D11Device> = None;
     let mut context: Option<ID3D11DeviceContext> = None;
     let mut swapchain: Option<IDXGISwapChain> = None;
-    let flags = if std::env::var_os("LAMPAS_PROBE_DEBUG_LAYER").is_some() {
+    let flags = if std::env::var_os("GODRAY_PROBE_DEBUG_LAYER").is_some() {
         D3D11_CREATE_DEVICE_DEBUG
     } else {
         D3D11_CREATE_DEVICE_FLAG(0)
@@ -483,6 +483,6 @@ fn run(mode: &str) -> Result<(), String> {
 }
 
 pub(super) fn main() -> std::process::ExitCode {
-    let mode = std::env::var("LAMPAS_PROBE_MODE").unwrap_or_else(|_| "vertex".to_owned());
+    let mode = std::env::var("GODRAY_PROBE_MODE").unwrap_or_else(|_| "vertex".to_owned());
     crate::support::run(|| run(&mode))
 }

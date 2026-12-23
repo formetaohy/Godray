@@ -134,7 +134,7 @@ fn run() -> Result<(), String> {
         surface_instance,
         surface,
     } = win32_context(
-        c"lampas-vk-external-compute-queue-probe",
+        c"godray-vk-external-compute-queue-probe",
         vk::API_VERSION_1_2,
     )?;
     let (physical, queue_family, properties) =

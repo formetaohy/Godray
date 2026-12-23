@@ -558,7 +558,7 @@ fn run() -> Result<(), String> {
         instance,
         surface_instance,
         surface,
-    } = win32_context(c"lampas-vk-ray-tracing-nv-probe", vk::API_VERSION_1_3)?;
+    } = win32_context(c"godray-vk-ray-tracing-nv-probe", vk::API_VERSION_1_3)?;
     let found = find_physical(&instance, &surface_instance, surface)?;
     let features = vk::PhysicalDeviceFeatures::default().shader_int64(true);
     let device_extensions = [

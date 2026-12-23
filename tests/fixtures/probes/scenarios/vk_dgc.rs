@@ -42,13 +42,13 @@ enum Mode {
 
 impl Mode {
     fn from_environment() -> Result<Self, String> {
-        match std::env::var("LAMPAS_PROBE_DGC_MODE")
+        match std::env::var("GODRAY_PROBE_DGC_MODE")
             .unwrap_or_else(|_| "ext".to_owned())
             .as_str()
         {
             "ext" => Ok(Self::Ext),
             "nv" => Ok(Self::Nv),
-            other => Err(format!("unknown LAMPAS_PROBE_DGC_MODE {other}")),
+            other => Err(format!("unknown GODRAY_PROBE_DGC_MODE {other}")),
         }
     }
 
@@ -354,7 +354,7 @@ fn run() -> Result<(), String> {
         instance,
         surface_instance,
         surface,
-    } = win32_context(c"lampas-vk-dgc-probe", vk::API_VERSION_1_2)?;
+    } = win32_context(c"godray-vk-dgc-probe", vk::API_VERSION_1_2)?;
     let mode = Mode::from_environment()?;
     let found = find_physical(&instance, &surface_instance, surface, mode)?;
     let mut vk12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);

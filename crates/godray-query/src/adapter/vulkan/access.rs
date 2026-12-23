@@ -1,0 +1,270 @@
+use std::collections::BTreeMap;
+
+use godray_core::ObjectId;
+use godray_frame::{Capture, Event as FrameEvent};
+use godray_model::vulkan::Object;
+use godray_shader::access_trace::{DynamicAccess, StageAccess};
+
+use crate::{
+    Access, AccessRange, BindingAccess as ReportBindingAccess, ElementAccess, ResourceDynamicAccess,
+};
+
+pub(super) const SHADER_STAGE_MASK: u64 = godray_frame::access::stage::VERTEX_SHADER
+    | godray_frame::access::stage::TESSELLATION_CONTROL_SHADER
+    | godray_frame::access::stage::TESSELLATION_EVALUATION_SHADER
+    | godray_frame::access::stage::GEOMETRY_SHADER
+    | godray_frame::access::stage::FRAGMENT_SHADER
+    | godray_frame::access::stage::COMPUTE_SHADER
+    | godray_frame::access::stage::TASK_SHADER
+    | godray_frame::access::stage::MESH_SHADER
+    | godray_frame::access::stage::RAY_TRACING_SHADER
+    | godray_frame::access::stage::SUBPASS_SHADING
+    | godray_frame::access::stage::CLUSTER_CULLING
+    | godray_frame::access::stage::INVOCATION_MASK;
+
+pub(crate) fn validated_stages<'a>(
+    capture: &Capture,
+    event: &FrameEvent,
+    access: &'a DynamicAccess,
+) -> Vec<&'a StageAccess> {
+    let active = super::constants::active_stages(capture, event);
+    let mut validated = Vec::new();
+    for stage in &access.stages {
+        if !stage.complete() {
+            continue;
+        }
+        let Some(active_stage) = active.iter().find(|entry| entry.stage == stage.stage) else {
+            continue;
+        };
+        let Some(static_access) = super::reflection::module_access(capture, active_stage.module)
+            .filter(|access| access.complete)
+        else {
+            continue;
+        };
+        let mut consistent = true;
+        for entry in &stage.bindings {
+            let Some(role) = static_access.access(
+                entry.binding.class,
+                entry.binding.space,
+                entry.binding.binding,
+            ) else {
+                consistent = false;
+                break;
+            };
+            if (entry.access.read && !role.read) || (entry.access.write && !role.write) {
+                consistent = false;
+                break;
+            }
+        }
+        if consistent {
+            validated.push(stage);
+        }
+    }
+    validated
+}
+
+fn buffer_at_address(capture: &Capture, address: u64) -> Option<(ObjectId, u64, u64)> {
+    let mut found = None;
+    for (&buffer, &base) in &capture.buffer_addresses {
+        let Some(entry) = capture.objects.get(buffer) else {
+            continue;
+        };
+        let Object::Buffer(record) = &entry.object else {
+            continue;
+        };
+        if address >= base && address < base.saturating_add(record.size) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((buffer, address - base, record.size));
+        }
+    }
+    found
+}
+
+fn merge_ranges(ranges: &mut Vec<AccessRange>, mut incoming: AccessRange) {
+    let mut merged = Vec::new();
+    for existing in ranges.drain(..) {
+        let existing_end = if existing.size == 0 {
+            u64::MAX
+        } else {
+            existing.offset.saturating_add(existing.size)
+        };
+        let incoming_end = if incoming.size == 0 {
+            u64::MAX
+        } else {
+            incoming.offset.saturating_add(incoming.size)
+        };
+        if existing.offset < incoming_end && incoming.offset < existing_end {
+            let start = existing.offset.min(incoming.offset);
+            let end = existing_end.max(incoming_end);
+            let access = existing.access.merge(incoming.access);
+            incoming = AccessRange {
+                offset: start,
+                size: if end == u64::MAX {
+                    0
+                } else {
+                    end.saturating_sub(start)
+                },
+                access,
+            };
+        } else {
+            merged.push(existing);
+        }
+    }
+    merged.push(incoming);
+    merged.sort_by_key(|range| (range.offset, range.size));
+    *ranges = merged;
+}
+
+pub(crate) struct MappedEventAccess {
+    pub stage_bits: u64,
+    pub resources: BTreeMap<ObjectId, ResourceDynamicAccess>,
+}
+
+pub(crate) fn map_event_access(
+    capture: &Capture,
+    event: &FrameEvent,
+    dynamic: &DynamicAccess,
+) -> MappedEventAccess {
+    let stages = validated_stages(capture, event, dynamic);
+    let stage_bits = stages
+        .iter()
+        .map(|stage| godray_frame::access::shader_stage_bits(stage.stage.vulkan_flag()))
+        .fold(0u64, |left, right| left | right);
+    let mut mapped: BTreeMap<ObjectId, ResourceDynamicAccess> = BTreeMap::new();
+    if stages.is_empty() {
+        return MappedEventAccess {
+            stage_bits,
+            resources: mapped,
+        };
+    }
+    let descriptors = event.descriptors(capture);
+    for stage in stages {
+        for entry in &stage.bindings {
+            let Some(access) = Access::from_read_write(entry.access.read, entry.access.write)
+            else {
+                continue;
+            };
+            let matching: Vec<_> = descriptors
+                .iter()
+                .filter(|descriptor| {
+                    descriptor.slot == entry.binding.space
+                        && descriptor.binding == entry.binding.binding
+                        && descriptor.array_index == entry.element
+                })
+                .collect();
+            for descriptor in matching {
+                let Some(resource) = descriptor.resource.filter(|id| !id.is_none()) else {
+                    continue;
+                };
+                let record = mapped
+                    .entry(resource)
+                    .or_insert_with(|| ResourceDynamicAccess {
+                        resource,
+                        access,
+                        elements: Vec::new(),
+                        ranges: Vec::new(),
+                    });
+                record.access = record.access.merge(access);
+                let element = ElementAccess {
+                    stage: stage.stage.name(),
+                    set: entry.binding.space,
+                    binding: entry.binding.binding,
+                    element: entry.element,
+                    access: ReportBindingAccess::from_shader(entry.access),
+                };
+                if !record.elements.contains(&element) {
+                    record.elements.push(element);
+                }
+            }
+        }
+        for entry in &stage.addresses {
+            let Some(access) = Access::from_read_write(entry.access.read, entry.access.write)
+            else {
+                continue;
+            };
+            let Some((resource, offset, size)) = buffer_at_address(capture, entry.address) else {
+                continue;
+            };
+            let available = size.saturating_sub(offset);
+            let length = match entry.size {
+                0 => available,
+                requested => requested.min(available),
+            };
+            let record = mapped
+                .entry(resource)
+                .or_insert_with(|| ResourceDynamicAccess {
+                    resource,
+                    access,
+                    elements: Vec::new(),
+                    ranges: Vec::new(),
+                });
+            record.access = record.access.merge(access);
+            merge_ranges(
+                &mut record.ranges,
+                AccessRange {
+                    offset,
+                    size: length,
+                    access,
+                },
+            );
+        }
+    }
+    for record in mapped.values_mut() {
+        record.elements.sort();
+        record.elements.dedup();
+        record
+            .ranges
+            .sort_by_key(|range| (range.offset, range.size));
+    }
+    MappedEventAccess {
+        stage_bits,
+        resources: mapped,
+    }
+}
+
+pub fn probe_event(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+) -> Result<DynamicAccess, crate::adapter::Error> {
+    let result = godray_replay::access::probe(
+        capture,
+        frame,
+        event,
+        false,
+        godray_replay::access::DEFAULT_CAPACITY,
+    )?;
+    Ok(result.value.access)
+}
+
+pub fn probe_frame(
+    capture: &Capture,
+    frame: u32,
+    model: &godray_frame::Frame,
+) -> Result<BTreeMap<u32, DynamicAccess>, crate::adapter::Error> {
+    Ok(godray_replay::access::probe_frame(
+        capture,
+        frame,
+        model,
+        false,
+        godray_replay::access::DEFAULT_CAPACITY,
+    )?)
+}
+
+pub fn probe_events(
+    capture: &Capture,
+    frame: u32,
+    model: &godray_frame::Frame,
+    events: &[u32],
+) -> Result<BTreeMap<u32, DynamicAccess>, crate::adapter::Error> {
+    Ok(godray_replay::access::probe_frame_events(
+        capture,
+        frame,
+        model,
+        events,
+        false,
+        godray_replay::access::DEFAULT_CAPACITY,
+    )?)
+}

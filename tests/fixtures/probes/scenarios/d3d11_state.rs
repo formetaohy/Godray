@@ -112,7 +112,7 @@ struct Draw {
 }
 
 fn run() -> Result<(), String> {
-    let scenario = std::env::var("LAMPAS_PROBE_SCENARIO").unwrap_or_default();
+    let scenario = std::env::var("GODRAY_PROBE_SCENARIO").unwrap_or_default();
     let vs_bytes = shader::bytecode("d3d11_state_vs")?;
     let ps_bytes = if scenario == "msaa-mrt" {
         shader::bytecode("d3d11_state_mrt_ps")?
@@ -146,7 +146,7 @@ fn run() -> Result<(), String> {
     let mut device: Option<ID3D11Device> = None;
     let mut context: Option<ID3D11DeviceContext> = None;
     let mut swapchain: Option<IDXGISwapChain> = None;
-    let flags = if std::env::var_os("LAMPAS_PROBE_DEBUG_LAYER").is_some() {
+    let flags = if std::env::var_os("GODRAY_PROBE_DEBUG_LAYER").is_some() {
         D3D11_CREATE_DEVICE_DEBUG
     } else {
         D3D11_CREATE_DEVICE_FLAG(0)
@@ -335,7 +335,7 @@ fn run() -> Result<(), String> {
                 context.DrawInstanced(3, 1, 0, draw.instance);
             }
         }
-        let bulk_draws = match std::env::var("LAMPAS_PROBE_BULK_DRAWS") {
+        let bulk_draws = match std::env::var("GODRAY_PROBE_BULK_DRAWS") {
             Ok(value) => value
                 .parse::<u32>()
                 .map_err(|_| format!("bulk draw count {value:?} is not a number"))?,

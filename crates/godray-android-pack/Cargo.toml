@@ -1,0 +1,22 @@
+[package]
+name = "godray-android-pack"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "godray-android-pack"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+godray-environment = { workspace = true }
+godray-provision = { workspace = true }
+rcgen = "0.14"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+rust-apk = "2.0.0"
+
+[lints]
+workspace = true

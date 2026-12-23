@@ -1,0 +1,19 @@
+[package]
+name = "godray-frame"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+godray-core = { workspace = true }
+godray-format = { workspace = true }
+godray-image = { workspace = true }
+godray-model = { workspace = true }
+godray-shader = { workspace = true }
+thiserror = { workspace = true }
+xxhash-rust = { workspace = true }
+
+[lints]
+workspace = true

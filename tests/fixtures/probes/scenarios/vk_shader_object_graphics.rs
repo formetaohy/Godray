@@ -466,7 +466,7 @@ fn run() -> Result<(), String> {
         surface_instance,
         surface,
     } = win32_context(
-        c"lampas-vk-shader-object-graphics-probe",
+        c"godray-vk-shader-object-graphics-probe",
         vk::API_VERSION_1_3,
     )?;
     let found = find_physical(&instance, &surface_instance, surface)?;

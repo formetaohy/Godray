@@ -615,7 +615,7 @@ unsafe fn create_ray_tracing_pipelines(
 ) -> Result<Vec<vk::Pipeline>, String> {
     let create: FnCreateRayTracingPipelines =
         load_fn(instance, device.handle(), c"vkCreateRayTracingPipelinesKHR")?;
-    let deferred = std::env::var_os("LAMPAS_PROBE_DEFERRED").is_some()
+    let deferred = std::env::var_os("GODRAY_PROBE_DEFERRED").is_some()
         && !FIRST_DEFERRED.swap(true, Ordering::SeqCst);
     let mut operation = vk::DeferredOperationKHR::null();
     if deferred {
@@ -731,7 +731,7 @@ fn run() -> Result<(), String> {
         instance,
         surface_instance,
         surface,
-    } = win32_context(c"lampas-vk-ray-tracing-probe", vk::API_VERSION_1_3)?;
+    } = win32_context(c"godray-vk-ray-tracing-probe", vk::API_VERSION_1_3)?;
     let found = find_physical(&instance, &surface_instance, surface)?;
     let mut acceleration =
         vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);

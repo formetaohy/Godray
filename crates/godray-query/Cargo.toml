@@ -1,0 +1,26 @@
+[package]
+name = "godray-query"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+godray-core = { workspace = true }
+godray-direct3d = { workspace = true }
+godray-frame = { workspace = true }
+godray-image = { workspace = true }
+godray-metal = { workspace = true }
+godray-model = { workspace = true }
+godray-replay = { workspace = true }
+godray-shader = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+godray-format = { workspace = true }
+
+[lints]
+workspace = true

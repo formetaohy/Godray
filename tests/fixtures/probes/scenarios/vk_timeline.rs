@@ -58,7 +58,7 @@ fn run() -> Result<(), String> {
         instance,
         surface_instance,
         surface,
-    } = win32_context(c"lampas-vk-timeline-probe", vk::API_VERSION_1_2)?;
+    } = win32_context(c"godray-vk-timeline-probe", vk::API_VERSION_1_2)?;
     let found = find_physical(&instance, &surface_instance, surface)?;
     let priorities = [1.0f32, 1.0f32];
     let queue_create = [vk::DeviceQueueCreateInfo::default()

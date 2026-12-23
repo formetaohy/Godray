@@ -137,13 +137,13 @@ fn constant_data(value: f32, count: u32) -> Vec<u8> {
 }
 
 fn run() -> Result<(), String> {
-    let mode = std::env::var("LAMPAS_PROBE_MODE")
-        .map_err(|_| "LAMPAS_PROBE_MODE is not set".to_owned())?;
+    let mode = std::env::var("GODRAY_PROBE_MODE")
+        .map_err(|_| "GODRAY_PROBE_MODE is not set".to_owned())?;
     let bytecode = load_shader(&mode)?;
     let window = Window::create()?;
     let factory = create_factory()?;
-    let device = if std::env::var_os("LAMPAS_PROBE_D3D12_RUNTIME").is_some()
-        || std::env::var_os("LAMPAS_D3D12_RUNTIME").is_some()
+    let device = if std::env::var_os("GODRAY_PROBE_D3D12_RUNTIME").is_some()
+        || std::env::var_os("GODRAY_D3D12_RUNTIME").is_some()
     {
         create_runtime_device()?
     } else {

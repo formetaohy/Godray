@@ -457,7 +457,7 @@ fn submit_build(
 
 fn run() -> Result<(), String> {
     let window = Window::create()?;
-    if std::env::var_os("LAMPAS_PROBE_DEBUG_LAYER").is_some() {
+    if std::env::var_os("GODRAY_PROBE_DEBUG_LAYER").is_some() {
         let mut debug: Option<ID3D12Debug1> = None;
         match unsafe { D3D12GetDebugInterface(&mut debug) } {
             Ok(()) => {

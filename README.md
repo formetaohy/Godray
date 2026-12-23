@@ -1,13 +1,13 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="Lampas" width="160" />
+  <img src="assets/logo.svg" alt="Godray" width="160" />
 </p>
 
-<h1 align="center">Lampas</h1>
+<h1 align="center">Godray</h1>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT licensed" /></a>
-  <a href="https://crates.io/crates/lampas"><img src="https://img.shields.io/crates/v/lampas?label=version" alt="Version" /></a>
-  <a href="https://github.com/formetaohy/Lampas/actions"><img src="https://github.com/formetaohy/Lampas/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
+  <a href="https://crates.io/crates/godray"><img src="https://img.shields.io/crates/v/godray?label=version" alt="Version" /></a>
+  <a href="https://github.com/formetaohy/Godray/actions"><img src="https://github.com/formetaohy/Godray/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
 </p>
 
 Frame-capture graphics debugging for AI agents: capture a frame, inspect it, and replay it — all from the command line.
@@ -27,20 +27,20 @@ Frame-capture graphics debugging for AI agents: capture a frame, inspect it, and
 ### Windows
 
 ```powershell
-irm https://formetaohy.github.io/Lampas/install.ps1 | iex
+irm https://formetaohy.github.io/Godray/install.ps1 | iex
 ```
 
 ### macOS / Linux
 
 ```sh
-curl -fsSL https://formetaohy.github.io/Lampas/install.sh | sh
+curl -fsSL https://formetaohy.github.io/Godray/install.sh | sh
 ```
 
 Verify and initialize:
 
 ```sh
-lampas help
-lampas init
+godray help
+godray init
 ```
 
 ## License

@@ -95,7 +95,7 @@ fn run() -> Result<(), String> {
         instance,
         surface_instance,
         surface,
-    } = win32_context(c"lampas-vk-device-group-probe", vk::API_VERSION_1_2)?;
+    } = win32_context(c"godray-vk-device-group-probe", vk::API_VERSION_1_2)?;
     let found = find_group(&instance, &surface_instance, surface)?;
     let mut device_group_create =
         vk::DeviceGroupDeviceCreateInfo::default().physical_devices(&found.group);

@@ -1,0 +1,21 @@
+[package]
+name = "godray-replay"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ash = { workspace = true }
+godray-core = { workspace = true }
+godray-format = { workspace = true }
+godray-frame = { workspace = true }
+godray-image = { workspace = true }
+godray-model = { workspace = true }
+godray-multisample = { workspace = true }
+godray-shader = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

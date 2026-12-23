@@ -390,7 +390,7 @@ fn run() -> Result<(), String> {
         surface_instance,
         surface,
     } = win32_context(
-        c"lampas-vk-dense-geometry-probe",
+        c"godray-vk-dense-geometry-probe",
         vk::make_api_version(0, 1, 4, 0),
     )?;
     let found = find_physical(&instance, &surface_instance, surface)?;
