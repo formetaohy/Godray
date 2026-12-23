@@ -5,6 +5,9 @@ use godray_shader::lower::Supports;
 const SHADER_SPLIT_BARRIER_EXTENSION: &str = "VK_EXT_shader_split_barrier";
 const SHADER_ABORT_EXTENSION: &str = "VK_KHR_shader_abort";
 const SHADER_CONSTANT_DATA_EXTENSION: &str = "VK_KHR_shader_constant_data";
+const SHADER_EXPECT_ASSUME_EXTENSION: &str = "VK_KHR_shader_expect_assume";
+const VULKAN14_FEATURES: u32 = 55;
+const VULKAN14_SHADER_EXPECT_ASSUME: usize = 4;
 
 pub(crate) fn supports(context: &Context) -> Supports {
     Supports {
@@ -17,6 +20,8 @@ pub(crate) fn supports(context: &Context) -> Supports {
             .has_extension("VK_EXT_shader_early_and_late_fragment_tests"),
         early_late_fragment_tests_amd: context
             .has_extension("VK_AMD_shader_early_and_late_fragment_tests"),
+        expect_assume: context.has_extension(SHADER_EXPECT_ASSUME_EXTENSION)
+            || context.feature_enabled(VULKAN14_FEATURES, VULKAN14_SHADER_EXPECT_ASSUME),
     }
 }
 

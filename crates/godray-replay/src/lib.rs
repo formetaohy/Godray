@@ -13,6 +13,7 @@ pub mod error;
 pub mod external;
 pub mod federation;
 pub mod format;
+pub mod frameboundary;
 pub mod history;
 pub mod hostdescriptor;
 pub mod hostimage;

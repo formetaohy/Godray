@@ -36,6 +36,7 @@ pub(crate) fn dispatch(
     session: &mut Session,
 ) -> Result<Option<String>, Error> {
     match command {
+        Command::Relay => unreachable!("relay serves its protocol before backend dispatch"),
         Command::Content {
             capture,
             resource,

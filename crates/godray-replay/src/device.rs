@@ -4,8 +4,8 @@ use ash::vk::{self, Handle};
 use godray_core::GraphicsApi;
 use godray_frame::Capture;
 use godray_model::capability::{
-    CapabilityAction, CapabilityDiagnostic, VULKAN_CAPABILITY_RULES, vulkan_capability_degraded,
-    vulkan_capability_required, vulkan_rule_by_extension,
+    CapabilityAction, CapabilityDiagnostic, VULKAN_CAPABILITY_RULES, VulkanCapabilityRule,
+    vulkan_capability_degraded, vulkan_capability_required, vulkan_rule_by_extension,
 };
 use godray_model::vulkan::{DeviceQueue, FeatureBlock, Object, SHADER_CODE_TYPE_SPIRV};
 
@@ -531,6 +531,14 @@ const VULKAN13_FEATURES: u32 = 53;
 const VULKAN14_FEATURES: u32 = 55;
 const API_VERSION_1_4: u32 = (1 << 22) | (4 << 12);
 
+#[derive(Clone, Copy)]
+struct RuleFeatureLocation {
+    block: u32,
+    base: usize,
+    width: usize,
+    promoted: bool,
+}
+
 const PROMOTED_VULKAN_1_1_INSTANCE_EXTENSIONS: &[&str] = &[
     "VK_KHR_get_physical_device_properties2",
     "VK_KHR_device_group_creation",
@@ -713,6 +721,25 @@ impl Profile {
             && capture.uses_primitive_restart_index()?
         {
             used_features.push("PrimitiveRestartIndex".to_owned());
+        }
+        if device.enabled_extensions.iter().any(|name| {
+            name == "VK_KHR_depth_clamp_zero_one" || name == "VK_EXT_depth_clamp_zero_one"
+        }) && capture.uses_depth_clamp_zero_one()?
+        {
+            used_features.push("DepthClampZeroOne".to_owned());
+        }
+        if device
+            .enabled_extensions
+            .iter()
+            .any(|name| name == "VK_EXT_primitive_topology_list_restart")
+        {
+            let (list, patch) = capture.uses_primitive_topology_list_restart()?;
+            if list {
+                used_features.push("PrimitiveTopologyListRestart".to_owned());
+            }
+            if patch {
+                used_features.push("PrimitiveTopologyPatchListRestart".to_owned());
+            }
         }
         if device
             .enabled_extensions
@@ -1247,6 +1274,80 @@ impl Profile {
         Self::degrade(warnings, diagnostics, diagnostic);
     }
 
+    fn rule_location(&self, rule: &VulkanCapabilityRule) -> RuleFeatureLocation {
+        if self.device_api_version >= API_VERSION_1_4 {
+            match rule.extension {
+                "VK_KHR_shader_subgroup_rotate" => {
+                    return RuleFeatureLocation {
+                        block: VULKAN14_FEATURES,
+                        base: 1,
+                        width: 2,
+                        promoted: true,
+                    };
+                }
+                "VK_KHR_shader_expect_assume" => {
+                    return RuleFeatureLocation {
+                        block: VULKAN14_FEATURES,
+                        base: 4,
+                        width: 1,
+                        promoted: true,
+                    };
+                }
+                _ => {}
+            }
+        }
+        RuleFeatureLocation {
+            block: u32::try_from(rule.feature_structure).unwrap_or(u32::MAX),
+            base: 0,
+            width: 0,
+            promoted: false,
+        }
+    }
+
+    fn rule_needed(&self, rule: &VulkanCapabilityRule) -> bool {
+        if self
+            .enabled_extensions
+            .iter()
+            .any(|name| rule.matches_extension(name))
+        {
+            return true;
+        }
+        let location = self.rule_location(rule);
+        self.blocks.iter().any(|block| {
+            block.structure_type == location.block
+                && (!location.promoted
+                    || block
+                        .values
+                        .iter()
+                        .skip(location.base)
+                        .take(location.width)
+                        .any(|value| *value != 0))
+        })
+    }
+
+    fn clear_rule_feature_bits(&mut self, rule: &VulkanCapabilityRule) {
+        let location = self.rule_location(rule);
+        if location.promoted {
+            for block in self
+                .blocks
+                .iter_mut()
+                .filter(|block| block.structure_type == location.block)
+            {
+                for value in block
+                    .values
+                    .iter_mut()
+                    .skip(location.base)
+                    .take(location.width)
+                {
+                    *value = 0;
+                }
+            }
+        } else {
+            self.blocks
+                .retain(|block| block.structure_type != location.block);
+        }
+    }
+
     fn settle_supported_features(
         &mut self,
         supported: &[(u32, Vec<u32>)],
@@ -1254,33 +1355,65 @@ impl Profile {
         diagnostics: &mut Vec<CapabilityDiagnostic>,
     ) {
         struct RuleState {
-            rule: &'static godray_model::capability::VulkanCapabilityRule,
+            rule: &'static VulkanCapabilityRule,
             structure: u32,
+            base: usize,
+            promoted: bool,
+            width: usize,
             captured: Vec<u32>,
             device: Vec<u32>,
         }
         let mut states: Vec<RuleState> = Vec::new();
         for rule in VULKAN_CAPABILITY_RULES {
-            let structure = u32::try_from(rule.feature_structure).unwrap_or(u32::MAX);
+            let location = self.rule_location(rule);
             let Some(block) = self
                 .blocks
                 .iter()
-                .find(|block| block.structure_type == structure)
+                .find(|block| block.structure_type == location.block)
             else {
                 continue;
             };
-            let captured = block.values.clone();
-            if !captured.iter().any(|value| *value != 0) {
-                continue;
-            }
+            let captured = if location.promoted {
+                let slice = block
+                    .values
+                    .iter()
+                    .skip(location.base)
+                    .take(location.width)
+                    .copied()
+                    .collect::<Vec<_>>();
+                if !slice.iter().any(|value| *value != 0) {
+                    continue;
+                }
+                slice
+            } else {
+                if !block.values.iter().any(|value| *value != 0) {
+                    continue;
+                }
+                block.values.clone()
+            };
+            let width = captured.len();
             let device = supported
                 .iter()
-                .find(|(queried, _)| *queried == structure)
-                .map(|(_, values)| values.clone())
+                .find(|(queried, _)| *queried == location.block)
+                .map(|(_, values)| {
+                    if location.promoted {
+                        values
+                            .iter()
+                            .skip(location.base)
+                            .take(location.width)
+                            .copied()
+                            .collect()
+                    } else {
+                        values.clone()
+                    }
+                })
                 .unwrap_or_default();
             states.push(RuleState {
                 rule,
-                structure,
+                structure: location.block,
+                base: location.base,
+                promoted: location.promoted,
+                width,
                 captured,
                 device,
             });
@@ -1382,7 +1515,8 @@ impl Profile {
             })
             .collect();
         for (rule, decision) in decisions {
-            let structure = u32::try_from(rule.feature_structure).unwrap_or(u32::MAX);
+            let location = self.rule_location(rule);
+            let structure = location.block;
             match decision {
                 Decision::Keep => {}
                 Decision::Clear => {
@@ -1395,9 +1529,22 @@ impl Profile {
                         .iter_mut()
                         .find(|block| block.structure_type == structure)
                     {
-                        for (index, value) in block.values.iter_mut().enumerate() {
-                            if *value != 0 && state.device.get(index).copied().unwrap_or(0) == 0 {
-                                *value = 0;
+                        if state.promoted {
+                            for offset in 0..state.width {
+                                let index = state.base + offset;
+                                if let Some(value) = block.values.get_mut(index)
+                                    && *value != 0
+                                    && state.device.get(offset).copied().unwrap_or(0) == 0
+                                {
+                                    *value = 0;
+                                }
+                            }
+                        } else {
+                            for (index, value) in block.values.iter_mut().enumerate() {
+                                if *value != 0 && state.device.get(index).copied().unwrap_or(0) == 0
+                                {
+                                    *value = 0;
+                                }
                             }
                         }
                     }
@@ -1414,8 +1561,7 @@ impl Profile {
                 Decision::Drop => {
                     self.enabled_extensions
                         .retain(|name| !rule.matches_extension(name));
-                    self.blocks
-                        .retain(|block| block.structure_type != structure);
+                    self.clear_rule_feature_bits(rule);
                     self.capability_unavailable(warnings, diagnostics, rule);
                     if rule.extension == "VK_KHR_internally_synchronized_queues" {
                         self.clear_internally_synchronized_queues();
@@ -1493,16 +1639,11 @@ impl Profile {
             );
         }
         for rule in VULKAN_CAPABILITY_RULES {
-            let feature_structure = u32::try_from(rule.feature_structure).unwrap_or(u32::MAX);
-            let needed = self
-                .enabled_extensions
-                .iter()
-                .any(|name| rule.matches_extension(name))
-                || self
-                    .blocks
-                    .iter()
-                    .any(|block| block.structure_type == feature_structure);
-            if !needed {
+            if !self.rule_needed(rule) {
+                continue;
+            }
+            let location = self.rule_location(rule);
+            if location.promoted && self.device_api_version >= API_VERSION_1_4 {
                 continue;
             }
             let available_rule = rule.extension_candidates().any(&available_extension)
@@ -1517,8 +1658,7 @@ impl Profile {
             }
             self.enabled_extensions
                 .retain(|name| !rule.matches_extension(name));
-            self.blocks
-                .retain(|block| block.structure_type != feature_structure);
+            self.clear_rule_feature_bits(rule);
             self.capability_unavailable(warnings, diagnostics, rule);
             if rule.extension == "VK_KHR_internally_synchronized_queues" {
                 self.clear_internally_synchronized_queues();
@@ -1890,6 +2030,10 @@ impl Profile {
 
     pub fn enabled_extensions(&self) -> &[String] {
         &self.enabled_extensions
+    }
+
+    pub fn feature_blocks(&self) -> &[FeatureBlock] {
+        &self.blocks
     }
 
     pub fn instance_api_version(&self) -> u32 {
@@ -3007,5 +3151,162 @@ mod tests {
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         assert_eq!(supported.enabled_extensions.len(), 12);
         assert_eq!(supported.blocks.len(), 7);
+    }
+
+    #[test]
+    fn promoted_vulkan14_shader_rules_survive_and_settle_feature_slices() {
+        let mut core14 = vec![0u32; 21];
+        core14[20] = 1;
+        let mut promoted = profile(
+            API_VERSION_1_4,
+            &[
+                "VK_KHR_shader_subgroup_rotate",
+                "VK_KHR_shader_expect_assume",
+            ],
+            vec![
+                FeatureBlock::of(1_000_416_000, "subgroup rotate", vec![1, 1]),
+                FeatureBlock::of(1_000_544_000, "expect assume", vec![1]),
+                FeatureBlock::of(VULKAN14_FEATURES, "vulkan 1.4", core14),
+            ],
+        );
+        promoted.normalize();
+        let vulkan14 = values(&promoted, VULKAN14_FEATURES);
+        assert_eq!(
+            (vulkan14[1], vulkan14[2], vulkan14[4], vulkan14[20]),
+            (1, 1, 1, 1)
+        );
+        assert!(!promoted.enabled_extensions.iter().any(|name| {
+            name == "VK_KHR_shader_subgroup_rotate" || name == "VK_KHR_shader_expect_assume"
+        }));
+
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        promoted.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert!(
+            promoted
+                .blocks
+                .iter()
+                .any(|block| block.structure_type == VULKAN14_FEATURES)
+        );
+
+        let mut supported14 = vec![0u32; 21];
+        supported14[1] = 1;
+        supported14[20] = 1;
+        promoted.settle_supported_features(
+            &[(VULKAN14_FEATURES, supported14)],
+            &mut warnings,
+            &mut diagnostics,
+        );
+        let vulkan14 = values(&promoted, VULKAN14_FEATURES);
+        assert_eq!(
+            (vulkan14[1], vulkan14[2], vulkan14[4], vulkan14[20]),
+            (1, 0, 0, 1)
+        );
+        for capability in ["shader-subgroup-rotate", "shader-expect-assume"] {
+            assert!(diagnostics.iter().any(|diagnostic| {
+                diagnostic.capability == capability
+                    && diagnostic.code == godray_model::capability::CODE_REPLAY_DEGRADED
+            }));
+        }
+    }
+
+    #[test]
+    fn modern_extension_rules_use_capture_feature_requirements() {
+        let mut restart_used = profile(
+            API_VERSION_1_4,
+            &["VK_EXT_primitive_topology_list_restart"],
+            vec![FeatureBlock::of(1_000_356_000, "list restart", vec![1, 0])],
+        );
+        restart_used
+            .used_features
+            .push("PrimitiveTopologyListRestart".to_owned());
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        restart_used.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "primitive-topology-list-restart"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_REQUIRED
+        }));
+        assert!(restart_used.blocks.is_empty());
+
+        let mut restart_unused = profile(
+            API_VERSION_1_4,
+            &["VK_EXT_primitive_topology_list_restart"],
+            vec![FeatureBlock::of(1_000_356_000, "list restart", vec![0, 1])],
+        );
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        restart_unused.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "primitive-topology-list-restart"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_DEGRADED
+        }));
+
+        let mut clamp = profile(
+            API_VERSION_1_4,
+            &["VK_EXT_depth_clamp_zero_one"],
+            vec![FeatureBlock::of(
+                1_000_421_000,
+                "depth clamp zero one",
+                vec![1],
+            )],
+        );
+        clamp.used_features.push("DepthClampZeroOne".to_owned());
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        clamp.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "depth-clamp-zero-one"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_REQUIRED
+        }));
+
+        let mut boundary = profile(
+            API_VERSION_1_4,
+            &["VK_EXT_frame_boundary"],
+            vec![FeatureBlock::of(1_000_375_000, "frame boundary", vec![1])],
+        );
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        boundary.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "frame-boundary"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_DEGRADED
+        }));
+        assert!(boundary.enabled_extensions.is_empty());
+        assert!(boundary.blocks.is_empty());
+
+        let mut refresh = profile(API_VERSION_1_4, &["VK_KHR_object_refresh"], Vec::new());
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        refresh.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "object-refresh"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_DEGRADED
+        }));
+        assert!(refresh.enabled_extensions.is_empty());
+
+        let mut pipeline_opacity = profile(
+            API_VERSION_1_4,
+            &[
+                "VK_ARM_pipeline_opacity_micromap",
+                "VK_EXT_opacity_micromap",
+                "VK_KHR_acceleration_structure",
+                "VK_KHR_device_address_commands",
+            ],
+            vec![FeatureBlock::of(
+                1_000_596_000,
+                "pipeline opacity micromap",
+                vec![1],
+            )],
+        );
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        pipeline_opacity.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "pipeline-opacity-micromap"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_DEGRADED
+        }));
+        assert!(pipeline_opacity.blocks.is_empty());
     }
 }

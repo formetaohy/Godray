@@ -112,6 +112,7 @@ pub struct TypeReflection {
     pub components: Option<u32>,
     pub rows: Option<u32>,
     pub columns: Option<u32>,
+    pub shape: Option<Vec<u32>>,
     pub scope: Option<String>,
     pub usage: Option<String>,
     pub bytes: Option<u64>,
@@ -365,6 +366,17 @@ pub fn reflection_text(shaders: &[ShaderReflection]) -> String {
             }
             if let Some(columns) = ty.columns {
                 let _ = write!(out, " columns={columns}");
+            }
+            if let Some(shape) = &ty.shape {
+                let _ = write!(
+                    out,
+                    " shape={}",
+                    shape
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join("x")
+                );
             }
             if let Some(scope) = &ty.scope {
                 let _ = write!(out, " scope={}", quote(scope));

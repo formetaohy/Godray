@@ -36,6 +36,7 @@ pub(crate) fn dispatch(
     session: &mut crate::session::Session,
 ) -> Result<Option<String>, Error> {
     match command {
+        Command::Relay => unreachable!("relay serves its protocol before backend dispatch"),
         Command::Summary { capture, .. } => {
             if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);

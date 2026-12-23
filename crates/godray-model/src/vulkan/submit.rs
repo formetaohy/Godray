@@ -14,6 +14,66 @@ use crate::vulkan::object::{
 };
 use crate::vulkan::video::VideoSessionParametersUpdate;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameBoundary {
+    pub flags: u32,
+    pub frame_id: u64,
+    pub images: Vec<ObjectId>,
+    pub buffers: Vec<ObjectId>,
+    pub tag_name: u64,
+    pub tag: Vec<u8>,
+}
+
+impl FrameBoundary {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.flags);
+        writer.u64(self.frame_id);
+        put_vec(writer, &self.images, |writer, image| {
+            writer.u32(image.raw());
+            Ok(())
+        })?;
+        put_vec(writer, &self.buffers, |writer, buffer| {
+            writer.u32(buffer.raw());
+            Ok(())
+        })?;
+        writer.u64(self.tag_name);
+        put_bytes(writer, &self.tag)?;
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            flags: reader.u32()?,
+            frame_id: reader.u64()?,
+            images: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+            buffers: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+            tag_name: reader.u64()?,
+            tag: get_bytes(reader)?,
+        })
+    }
+}
+
+fn put_optional_frame_boundary(
+    writer: &mut Writer,
+    boundary: Option<&FrameBoundary>,
+) -> Result<()> {
+    match boundary {
+        Some(boundary) => {
+            writer.bool(true);
+            boundary.encode(writer)?;
+        }
+        None => writer.bool(false),
+    }
+    Ok(())
+}
+
+fn get_optional_frame_boundary(reader: &mut Reader<'_>) -> Result<Option<FrameBoundary>> {
+    Ok(match reader.bool()? {
+        true => Some(FrameBoundary::decode(reader)?),
+        false => None,
+    })
+}
+
 fn put_option_object(writer: &mut Writer, value: Option<ObjectId>) {
     put_option_u32(writer, value.map(|id| id.raw()));
 }
@@ -323,6 +383,7 @@ pub struct SparseBind {
     pub images: Vec<SparseImageBatch>,
     pub waits: Vec<SemaphoreSignal>,
     pub signals: Vec<SemaphoreSignal>,
+    pub frame_boundary: Option<FrameBoundary>,
 }
 
 impl SparseBind {
@@ -344,7 +405,8 @@ impl SparseBind {
         put_vec(writer, &self.signals, |writer, signal| {
             signal.encode(writer);
             Ok(())
-        })
+        })?;
+        put_optional_frame_boundary(writer, self.frame_boundary.as_ref())
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -359,6 +421,7 @@ impl SparseBind {
             images: get_vec(reader, SparseImageBatch::decode)?,
             waits: get_vec(reader, SemaphoreSignal::decode)?,
             signals: get_vec(reader, SemaphoreSignal::decode)?,
+            frame_boundary: get_optional_frame_boundary(reader)?,
         })
     }
 }
@@ -428,6 +491,7 @@ pub struct Submission {
     pub signals: Vec<SemaphoreSignal>,
     pub fence: ObjectId,
     pub counter_pass_index: Option<u32>,
+    pub frame_boundary: Option<FrameBoundary>,
 }
 
 impl Submission {
@@ -468,7 +532,7 @@ impl Submission {
             }
             None => writer.bool(false),
         }
-        Ok(())
+        put_optional_frame_boundary(writer, self.frame_boundary.as_ref())
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -487,6 +551,7 @@ impl Submission {
         } else {
             None
         };
+        let frame_boundary = get_optional_frame_boundary(reader)?;
         Ok(Self {
             sequence,
             queue,
@@ -499,6 +564,7 @@ impl Submission {
             signals,
             fence,
             counter_pass_index,
+            frame_boundary,
         })
     }
 }
@@ -589,6 +655,7 @@ pub struct Present {
     pub device_group_mode: u32,
     pub swapchains: Vec<PresentSwapchain>,
     pub waits: Vec<SemaphoreSignal>,
+    pub frame_boundary: Option<FrameBoundary>,
 }
 
 impl Present {
@@ -619,7 +686,8 @@ impl Present {
         put_vec(writer, &self.waits, |writer, wait| {
             wait.encode(writer);
             Ok(())
-        })
+        })?;
+        put_optional_frame_boundary(writer, self.frame_boundary.as_ref())
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -642,6 +710,7 @@ impl Present {
                 })
             })?,
             waits: get_vec(reader, SemaphoreSignal::decode)?,
+            frame_boundary: get_optional_frame_boundary(reader)?,
         })
     }
 }

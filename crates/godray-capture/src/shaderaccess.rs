@@ -66,7 +66,8 @@ fn writable_of(bindings: &[&godray_shader::Binding]) -> Arc<Vec<WritableBinding>
     for binding in bindings {
         let image = match binding.kind {
             BindingKind::StorageImage { read_only: false } => true,
-            BindingKind::StorageBuffer { read_only: false } => false,
+            BindingKind::StorageBuffer { read_only: false }
+            | BindingKind::Tensor { read_only: false } => false,
             _ => continue,
         };
         out.insert(WritableBinding {

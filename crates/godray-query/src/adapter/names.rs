@@ -158,5 +158,7 @@ pub(crate) fn binding_kind(kind: godray_shader::BindingKind) -> (&'static str, u
         BindingKind::SampledImage { .. } => ("srv", 0),
         BindingKind::Sampler { .. } => ("sampler", 3),
         BindingKind::AccelerationStructure => ("acceleration-structure", 4),
+        BindingKind::Tensor { read_only: true } => ("tensor", 0),
+        BindingKind::Tensor { read_only: false } => ("tensor", 1),
     }
 }

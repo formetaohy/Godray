@@ -10,6 +10,7 @@ mod buffer;
 pub mod calls;
 pub mod content;
 mod content_override;
+mod desktop_replay;
 mod diff;
 mod direct3d;
 mod direct3d11;
@@ -24,7 +25,9 @@ mod launcher;
 mod metal;
 mod output;
 mod overdraw;
+mod relay;
 mod replay_compare;
+mod replay_forward;
 mod replay_image;
 mod replay_target;
 pub mod report;
@@ -114,6 +117,9 @@ pub fn run() -> Result<(), Error> {
             std::process::exit(code);
         }
     };
+    if let Command::Relay = arguments.command {
+        return relay::serve();
+    }
     if let Command::Session { command } = arguments.command {
         let output = session::dispatch(command)?;
         print!("{output}");

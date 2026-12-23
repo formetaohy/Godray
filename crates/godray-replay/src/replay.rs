@@ -11106,12 +11106,24 @@ impl Replayer {
             .iter()
             .map(|signal| self.sparse_semaphore(signal))
             .collect::<Result<_, _>>()?;
+        let boundary_data = match &bind.frame_boundary {
+            Some(boundary) => {
+                crate::frameboundary::FrameBoundaryData::prepare(context, &self.scene, boundary)?
+            }
+            None => None,
+        };
         let mut info = vk::BindSparseInfo::default()
             .wait_semaphores(&wait_semaphores)
             .buffer_binds(&buffer_infos)
             .image_opaque_binds(&opaque_infos)
             .image_binds(&image_infos)
             .signal_semaphores(&signal_semaphores);
+        let mut boundary = boundary_data
+            .as_ref()
+            .map(crate::frameboundary::FrameBoundaryData::info);
+        if let Some(boundary) = boundary.as_mut() {
+            info = info.push_next(boundary);
+        }
         let mut wait_values: Vec<u64> = local_waits.iter().map(|wait| wait.value).collect();
         if let Some((_, value)) = injected {
             wait_values.push(value);
@@ -11435,6 +11447,14 @@ impl Replayer {
         let submission = item.submission;
         let (local_waits, local_signals) =
             self.local_semaphores(capture, item.realm, waits, &submission.signals)?;
+        let boundary_data = match &submission.frame_boundary {
+            Some(boundary) => crate::frameboundary::FrameBoundaryData::prepare(
+                self.federation.realm(item.realm),
+                &self.scene,
+                boundary,
+            )?,
+            None => None,
+        };
         let queue = self.federation.realm(item.realm).queue(submission.queue)?;
         let counter_pass_index = submission.counter_pass_index.filter(|_| {
             self.federation
@@ -11483,6 +11503,12 @@ impl Replayer {
                     .signal_semaphore_infos(&signal_infos);
                 if let Some(performance) = performance.as_mut() {
                     info = info.push_next(performance);
+                }
+                let mut boundary = boundary_data
+                    .as_ref()
+                    .map(crate::frameboundary::FrameBoundaryData::info);
+                if let Some(boundary) = boundary.as_mut() {
+                    info = info.push_next(boundary);
                 }
                 unsafe {
                     self.federation.realm(item.realm).device.queue_submit2(
@@ -11561,6 +11587,12 @@ impl Replayer {
                 });
                 if let Some(performance) = performance.as_mut() {
                     info = info.push_next(performance);
+                }
+                let mut boundary = boundary_data
+                    .as_ref()
+                    .map(crate::frameboundary::FrameBoundaryData::info);
+                if let Some(boundary) = boundary.as_mut() {
+                    info = info.push_next(boundary);
                 }
                 unsafe {
                     self.federation.realm(item.realm).device.queue_submit(

@@ -91,6 +91,45 @@ fn collect_u64(values: *const u64, count: u32) -> Vec<u64> {
     unsafe { std::slice::from_raw_parts(values, count as usize) }.to_vec()
 }
 
+fn frame_boundary(p_next: *const std::ffi::c_void) -> Option<godray_model::vulkan::FrameBoundary> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::FrameBoundaryEXT<'_>>(
+            p_next,
+            vk::StructureType::FRAME_BOUNDARY_EXT.as_raw(),
+        )
+    }?;
+    let info = unsafe { &*pointer };
+    let images = if info.p_images.is_null() || info.image_count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_images, info.image_count as usize) }
+            .iter()
+            .map(|image| state::object_id_or_none(ObjectKind::Image, image.as_raw() as usize))
+            .collect()
+    };
+    let buffers = if info.p_buffers.is_null() || info.buffer_count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_buffers, info.buffer_count as usize) }
+            .iter()
+            .map(|buffer| state::object_id_or_none(ObjectKind::Buffer, buffer.as_raw() as usize))
+            .collect()
+    };
+    let tag = if info.p_tag.is_null() || info.tag_size == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_tag.cast::<u8>(), info.tag_size) }.to_vec()
+    };
+    Some(godray_model::vulkan::FrameBoundary {
+        flags: info.flags.as_raw(),
+        frame_id: info.frame_id,
+        images,
+        buffers,
+        tag_name: info.tag_name,
+        tag,
+    })
+}
+
 fn wait_stage_masks(submit: &vk::SubmitInfo<'_>) -> Vec<u64> {
     if submit.p_wait_dst_stage_mask.is_null() || submit.wait_semaphore_count == 0 {
         return Vec::new();
@@ -199,6 +238,7 @@ fn scan_submit_captures(
             signals,
             kind,
             counter_pass_index,
+            frame_boundary: frame_boundary(submit.p_next),
         });
     }
     captures
@@ -253,6 +293,7 @@ fn scan_semaphore_captures(submits: &[vk::SubmitInfo2<'_>]) -> Vec<SubmitCapture
             signals,
             kind: godray_model::vulkan::SubmissionKind::Submit2,
             counter_pass_index,
+            frame_boundary: frame_boundary(submit.p_next),
         });
     }
     captures
@@ -981,6 +1022,7 @@ pub unsafe extern "system" fn bind_sparse(
                 images,
                 waits,
                 signals,
+                frame_boundary(info.p_next),
             ));
         }
         Some(batch_records)
@@ -1010,6 +1052,7 @@ pub unsafe extern "system" fn bind_sparse(
         images,
         waits,
         signals,
+        frame_boundary,
     ) in records
     {
         layer.record_sparse_bind(
@@ -1021,6 +1064,7 @@ pub unsafe extern "system" fn bind_sparse(
             images,
             waits,
             signals,
+            frame_boundary,
             fence_id,
         );
     }
@@ -1083,6 +1127,7 @@ struct PresentScan {
     swapchains: Vec<PresentSwapchain>,
     waits: Vec<SemaphoreSignal>,
     device_group_mode: u32,
+    frame_boundary: Option<godray_model::vulkan::FrameBoundary>,
 }
 
 fn scan_present(info: &vk::PresentInfoKHR<'_>) -> Option<PresentScan> {
@@ -1149,6 +1194,7 @@ fn scan_present(info: &vk::PresentInfoKHR<'_>) -> Option<PresentScan> {
         swapchains,
         waits,
         device_group_mode,
+        frame_boundary: frame_boundary(info.p_next),
     })
 }
 
@@ -1198,6 +1244,7 @@ pub unsafe extern "system" fn present(
             device_group_mode: scan.device_group_mode,
             swapchains: scan.swapchains.clone(),
             waits: scan.waits.clone(),
+            frame_boundary: scan.frame_boundary.clone(),
         };
         let outcome = layer.begin_present(&present, queue);
         (present, outcome)

@@ -178,6 +178,15 @@ fn replay_pipeline_flags(flags: u32) -> vk::PipelineCreateFlags {
     vk::PipelineCreateFlags::from_raw(flags & !descriptor_buffer & !defer_compile)
 }
 
+fn replay_pipeline_flags2(flags2: u64, target: &CompileTarget) -> u64 {
+    const DISALLOW_OPACITY_MICROMAP_BIT_ARM: u64 = 0x20_0000_0000;
+    if target.has_extension("VK_ARM_pipeline_opacity_micromap") {
+        flags2
+    } else {
+        flags2 & !DISALLOW_OPACITY_MICROMAP_BIT_ARM
+    }
+}
+
 fn robustness_info(
     robustness: &godray_model::vulkan::PipelineRobustness,
 ) -> vk::PipelineRobustnessCreateInfoEXT<'static> {
@@ -2385,9 +2394,10 @@ pub(crate) fn compile_graphics(
     if let Some(discard) = discard_rectangles.as_mut() {
         info = info.push_next(discard);
     }
+    let flags2_value = replay_pipeline_flags2(pipeline.flags2, target);
     let mut flags2 = vk::PipelineCreateFlags2CreateInfoKHR::default()
-        .flags(vk::PipelineCreateFlags2KHR::from_raw(pipeline.flags2));
-    if pipeline.flags2 != 0 {
+        .flags(vk::PipelineCreateFlags2KHR::from_raw(flags2_value));
+    if flags2_value != 0 {
         flags2.p_next = info.p_next;
         info.p_next = (&flags2 as *const vk::PipelineCreateFlags2CreateInfoKHR<'_>).cast();
     }
@@ -2665,9 +2675,10 @@ fn compile_ray_tracing(
             as *const crate::address::RayTracingPipelineClusterAccelerationStructureCreateInfoNv)
             .cast();
     }
+    let flags2_value = replay_pipeline_flags2(pipeline.flags2, target);
     let mut flags2 = vk::PipelineCreateFlags2CreateInfoKHR::default()
-        .flags(vk::PipelineCreateFlags2KHR::from_raw(pipeline.flags2));
-    if pipeline.flags2 != 0 {
+        .flags(vk::PipelineCreateFlags2KHR::from_raw(flags2_value));
+    if flags2_value != 0 {
         flags2.p_next = info.p_next;
         info.p_next = (&flags2 as *const vk::PipelineCreateFlags2CreateInfoKHR<'_>).cast();
     }
@@ -2752,9 +2763,10 @@ fn compile_compute(
         next = std::ptr::from_ref(&*node).cast();
     }
     info.stage.p_next = next;
+    let flags2_value = replay_pipeline_flags2(pipeline.flags2, target);
     let mut flags2 = vk::PipelineCreateFlags2CreateInfoKHR::default()
-        .flags(vk::PipelineCreateFlags2KHR::from_raw(pipeline.flags2));
-    if pipeline.flags2 != 0 {
+        .flags(vk::PipelineCreateFlags2KHR::from_raw(flags2_value));
+    if flags2_value != 0 {
         flags2.p_next = info.p_next;
         info.p_next = (&flags2 as *const vk::PipelineCreateFlags2CreateInfoKHR<'_>).cast();
     }
@@ -3460,10 +3472,11 @@ fn compile_execution_graph(
     } else {
         Some(vk::PipelineLibraryCreateInfoKHR::default().libraries(&library_handles))
     };
+    let flags2_value = replay_pipeline_flags2(pipeline.flags2, target);
     let mut flags2 = vk::PipelineCreateFlags2CreateInfoKHR::default()
-        .flags(vk::PipelineCreateFlags2KHR::from_raw(pipeline.flags2));
+        .flags(vk::PipelineCreateFlags2KHR::from_raw(flags2_value));
     let mut p_next = std::ptr::null();
-    if pipeline.flags2 != 0 {
+    if flags2_value != 0 {
         flags2.p_next = p_next;
         p_next = std::ptr::from_ref(&flags2).cast();
     }

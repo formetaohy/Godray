@@ -216,8 +216,18 @@ pub enum Error {
     Annotation(String),
     #[error("{0}")]
     Android(String),
+    #[error("{0}")]
+    Forward(String),
     #[error(
-        "capture was recorded on {recorded}; replay requires the same operating system and architecture, but this host is {current}"
+        "capture was recorded on {recorded}; remote host {target} is {remote}; replay requires the same operating system and architecture"
+    )]
+    RemoteEnvironment {
+        recorded: String,
+        target: String,
+        remote: String,
+    },
+    #[error(
+        "capture was recorded on {recorded}; replay requires the same operating system and architecture, but this host is {current}; pass --remote <host> to replay on a matching remote host"
     )]
     EnvironmentMismatch { recorded: String, current: String },
     #[error("{message}")]

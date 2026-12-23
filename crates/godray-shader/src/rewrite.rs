@@ -117,6 +117,11 @@ pub enum TypeNode {
         columns: u32,
         usage: u32,
     },
+    TensorArm {
+        element: u32,
+        rank: Option<u32>,
+        shape: Vec<u32>,
+    },
     Other,
 }
 
@@ -189,6 +194,25 @@ impl TypeIndex {
                     _ => return None,
                 };
                 Some((result, value))
+            })
+            .collect();
+        let shape_constants: HashMap<u32, Vec<u32>> = module
+            .types_global_values
+            .iter()
+            .filter_map(|instruction| {
+                if instruction.class.opcode != Op::ConstantComposite {
+                    return None;
+                }
+                let result = instruction.result_id?;
+                let values = instruction
+                    .operands
+                    .iter()
+                    .map(|operand| match operand {
+                        Operand::IdRef(id) => constants.get(id).copied(),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some((result, values))
             })
             .collect();
         let word = |operand: &Operand| match operand {
@@ -351,6 +375,25 @@ impl TypeIndex {
                     TypeNode::SampledImage { image: *image }
                 }
                 Op::TypeAccelerationStructureKHR => TypeNode::AccelerationStructure,
+                Op::TypeTensorARM => {
+                    let Some(Operand::IdRef(element)) = instruction.operands.first() else {
+                        continue;
+                    };
+                    let rank = instruction.operands.get(1).and_then(|operand| {
+                        word(operand).and_then(|id| constants.get(&id).copied())
+                    });
+                    let shape = instruction
+                        .operands
+                        .get(2)
+                        .and_then(&word)
+                        .and_then(|id| shape_constants.get(&id).cloned())
+                        .unwrap_or_default();
+                    TypeNode::TensorArm {
+                        element: *element,
+                        rank,
+                        shape,
+                    }
+                }
                 Op::TypeCooperativeMatrixKHR => {
                     let operands = &instruction.operands;
                     let [component, scope, rows, columns, usage] = operands.as_slice() else {

@@ -7,11 +7,13 @@ pub fn binding_class(kind: BindingKind) -> Option<BindingClass> {
     Some(match kind {
         BindingKind::UniformBuffer => BindingClass::ConstantBuffer,
         BindingKind::StorageBuffer { read_only: false }
-        | BindingKind::StorageImage { read_only: false } => BindingClass::UnorderedAccess,
+        | BindingKind::StorageImage { read_only: false }
+        | BindingKind::Tensor { read_only: false } => BindingClass::UnorderedAccess,
         BindingKind::StorageBuffer { read_only: true }
         | BindingKind::StorageImage { read_only: true }
         | BindingKind::SampledImage { .. }
         | BindingKind::AccelerationStructure
+        | BindingKind::Tensor { read_only: true }
         | BindingKind::Sampler { .. } => BindingClass::ShaderResource,
     })
 }

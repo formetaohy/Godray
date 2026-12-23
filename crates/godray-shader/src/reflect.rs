@@ -165,6 +165,11 @@ pub enum ReflectedType {
         columns: u32,
         usage: u32,
     },
+    Tensor {
+        component: Option<ScalarType>,
+        rank: Option<u32>,
+        shape: Vec<u32>,
+    },
 }
 
 impl ReflectedType {
@@ -201,6 +206,19 @@ impl ReflectedType {
                 let bits = u64::from(component.bits)
                     .checked_mul(u64::from(*rows))?
                     .checked_mul(u64::from(*columns))?;
+                Some(bits.div_ceil(8))
+            }
+            Self::Tensor {
+                component, shape, ..
+            } => {
+                let component = (*component)?;
+                if shape.is_empty() {
+                    return None;
+                }
+                let mut bits = u64::from(component.bits());
+                for dimension in shape {
+                    bits = bits.checked_mul(u64::from(*dimension))?;
+                }
                 Some(bits.div_ceil(8))
             }
         }
@@ -423,6 +441,15 @@ fn collect_reflected_types(types: &TypeIndex) -> Vec<ReflectedType> {
                     usage: *usage,
                 }
             }
+            TypeNode::TensorArm {
+                element,
+                rank,
+                shape,
+            } => ReflectedType::Tensor {
+                component: scalar_type_of(types, *element),
+                rank: *rank,
+                shape: shape.clone(),
+            },
             _ => continue,
         };
         entries.push((type_id, reflected));
@@ -850,12 +877,34 @@ fn collect_features(module: &Module, edits: &PreservedEdits, types: &TypeIndex) 
                 {
                     features.insert("ShaderEarlyAndLateFragmentTestsAMD");
                 }
+                if instruction.class.opcode == Op::ExecutionMode
+                    && instruction.operands.iter().any(|operand| {
+                        matches!(
+                            operand,
+                            Operand::ExecutionMode(
+                                rspirv::spirv::ExecutionMode::QuadDerivativesKHR
+                                    | rspirv::spirv::ExecutionMode::RequireFullQuadsKHR
+                            )
+                        )
+                    })
+                {
+                    features.insert("QuadControlKHR");
+                }
             }
         }
     }
     for instruction in edits.execution_modes() {
-        if instruction.get(2) == Some(&5452) {
-            features.insert("ShaderEarlyAndLateFragmentTestsEXT");
+        match instruction.get(2) {
+            Some(5452) => {
+                features.insert("ShaderEarlyAndLateFragmentTestsEXT");
+            }
+            Some(5088 | 5089) => {
+                features.insert("QuadControlKHR");
+            }
+            Some(6031) => {
+                features.insert("RayTracingOpacityMicromapExecutionModeKHR");
+            }
+            _ => {}
         }
     }
     features.into_iter().map(str::to_owned).collect()
@@ -1542,6 +1591,9 @@ fn uniform_constant_kind(
             comparison: comparison_samplers.contains(&variable),
         }),
         TypeNode::AccelerationStructure => Some(BindingKind::AccelerationStructure),
+        TypeNode::TensorArm { .. } => Some(BindingKind::Tensor {
+            read_only: decorations.has(variable, Decoration::NonWritable),
+        }),
         _ => None,
     }
 }
@@ -1717,7 +1769,8 @@ impl<'a> LayoutSolver<'a> {
             | TypeNode::AccelerationStructure
             | TypeNode::CooperativeMatrix { .. }
             | TypeNode::CooperativeVector { .. }
-            | TypeNode::CooperativeVectorMatrix { .. } => None,
+            | TypeNode::CooperativeVectorMatrix { .. }
+            | TypeNode::TensorArm { .. } => None,
             TypeNode::Bool => Some(4),
             TypeNode::Vector { .. } | TypeNode::Void | TypeNode::Other => None,
         }
@@ -1763,6 +1816,7 @@ impl<'a> LayoutSolver<'a> {
             | TypeNode::CooperativeMatrix { .. }
             | TypeNode::CooperativeVector { .. }
             | TypeNode::CooperativeVectorMatrix { .. }
+            | TypeNode::TensorArm { .. }
             | TypeNode::Vector { .. }
             | TypeNode::Void
             | TypeNode::Other => None,

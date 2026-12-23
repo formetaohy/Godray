@@ -248,6 +248,10 @@ fn extension_aliases(extension: &str) -> &'static [&'static str] {
         "VK_NV_shader_subgroup_partitioned" => &["VK_EXT_shader_subgroup_partitioned"],
         "VK_KHR_pipeline_library_group_handles" => &["VK_EXT_pipeline_library_group_handles"],
         "VK_EXT_pipeline_library_group_handles" => &["VK_KHR_pipeline_library_group_handles"],
+        "VK_KHR_fragment_shader_barycentric" => &["VK_NV_fragment_shader_barycentric"],
+        "VK_NV_fragment_shader_barycentric" => &["VK_KHR_fragment_shader_barycentric"],
+        "VK_KHR_depth_clamp_zero_one" => &["VK_EXT_depth_clamp_zero_one"],
+        "VK_EXT_depth_clamp_zero_one" => &["VK_KHR_depth_clamp_zero_one"],
         _ => &[],
     }
 }
@@ -316,6 +320,25 @@ const BORDER_COLOR_SWIZZLE_FEATURES: i32 = 1_000_411_000;
 const ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES: i32 = 1_000_339_000;
 const UNIFIED_IMAGE_LAYOUTS_FEATURES: i32 = 1_000_527_000;
 const SCHEDULING_CONTROLS_FEATURES: i32 = 1_000_417_001;
+const FRAGMENT_SHADER_BARYCENTRIC_FEATURES: i32 = 1_000_203_000;
+const SHADER_QUAD_CONTROL_FEATURES: i32 = 1_000_235_000;
+const WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES: i32 = 1_000_336_000;
+const PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES: i32 = 1_000_356_000;
+const FRAME_BOUNDARY_FEATURES: i32 = 1_000_375_000;
+const OPACITY_MICROMAP_FEATURES_EXT: i32 = 1_000_396_005;
+const DISPLACEMENT_MICROMAP_FEATURES_NV: i32 = 1_000_397_000;
+const SHADER_SUBGROUP_ROTATE_FEATURES: i32 = 1_000_416_000;
+const DEPTH_CLAMP_ZERO_ONE_FEATURES: i32 = 1_000_421_000;
+const RAY_TRACING_LINEAR_SWEPT_SPHERES_FEATURES_NV: i32 = 1_000_429_008;
+const IMAGE_PROCESSING_FEATURES_QCOM: i32 = 1_000_440_000;
+const TENSOR_FEATURES_ARM: i32 = 1_000_460_009;
+const RAY_TRACING_POSITION_FETCH_FEATURES: i32 = 1_000_481_000;
+const IMAGE_PROCESSING_2_FEATURES_QCOM: i32 = 1_000_518_000;
+const SHADER_EXPECT_ASSUME_FEATURES: i32 = 1_000_544_000;
+const SHADER_ATOMIC_FLOAT16_VECTOR_FEATURES_NV: i32 = 1_000_563_000;
+const CLUSTER_ACCELERATION_STRUCTURE_FEATURES_NV: i32 = 1_000_569_000;
+const PIPELINE_OPACITY_MICROMAP_FEATURES_ARM: i32 = 1_000_596_000;
+const OPACITY_MICROMAP_FEATURES_KHR: i32 = 1_000_623_000;
 
 pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
     VulkanCapabilityRule {
@@ -927,6 +950,222 @@ pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
         action: CapabilityAction::ClearFeature,
         message: "the replay device does not support VK_ARM_scheduling_controls, so replay drops the captured queue shader core count",
         requires: &["VK_ARM_shader_core_builtins"],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "fragment-shader-barycentric",
+        extension: "VK_KHR_fragment_shader_barycentric",
+        feature_structure: FRAGMENT_SHADER_BARYCENTRIC_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_KHR_fragment_shader_barycentric, so replay clears barycentric features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[requirement("FragmentBarycentricKHR", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-quad-control",
+        extension: "VK_KHR_shader_quad_control",
+        feature_structure: SHADER_QUAD_CONTROL_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_KHR_shader_quad_control, so replay clears quad control features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[requirement("QuadControlKHR", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "workgroup-memory-explicit-layout",
+        extension: "VK_KHR_workgroup_memory_explicit_layout",
+        feature_structure: WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_KHR_workgroup_memory_explicit_layout, so replay clears explicit workgroup layout features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[
+            requirement("WorkgroupMemoryExplicitLayoutKHR", &[0]),
+            requirement("WorkgroupMemoryExplicitLayout8BitAccessKHR", &[2]),
+            requirement("WorkgroupMemoryExplicitLayout16BitAccessKHR", &[3]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "opacity-micromap-ext",
+        extension: "VK_EXT_opacity_micromap",
+        feature_structure: OPACITY_MICROMAP_FEATURES_EXT,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_EXT_opacity_micromap, so replay cannot recreate captured opacity micromaps or run shaders that read them",
+        requires: &["VK_KHR_acceleration_structure"],
+        requirements: &[
+            requirement("RayTracingOpacityMicromapKHR", &[0]),
+            requirement("RayTracingOpacityMicromapExecutionModeKHR", &[0]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "opacity-micromap-khr",
+        extension: "VK_KHR_opacity_micromap",
+        feature_structure: OPACITY_MICROMAP_FEATURES_KHR,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_KHR_opacity_micromap, so replay cannot recreate captured opacity micromaps or run shaders that read them",
+        requires: &[
+            "VK_KHR_acceleration_structure",
+            "VK_KHR_device_address_commands",
+        ],
+        requirements: &[
+            requirement("RayTracingOpacityMicromapKHR", &[0]),
+            requirement("RayTracingOpacityMicromapExecutionModeKHR", &[0]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "displacement-micromap",
+        extension: "VK_NV_displacement_micromap",
+        feature_structure: DISPLACEMENT_MICROMAP_FEATURES_NV,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_NV_displacement_micromap, so replay cannot recreate captured displacement micromaps or run shaders that read them",
+        requires: &[],
+        requirements: &[
+            requirement("DisplacementMicromapNV", &[0]),
+            requirement("RayTracingDisplacementMicromapNV", &[0]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-subgroup-rotate",
+        extension: "VK_KHR_shader_subgroup_rotate",
+        feature_structure: SHADER_SUBGROUP_ROTATE_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_KHR_shader_subgroup_rotate, so replay clears subgroup rotate features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[requirement("GroupNonUniformRotateKHR", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "ray-tracing-position-fetch",
+        extension: "VK_KHR_ray_tracing_position_fetch",
+        feature_structure: RAY_TRACING_POSITION_FETCH_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_KHR_ray_tracing_position_fetch, so replay clears position fetch features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[
+            requirement("RayTracingPositionFetchKHR", &[0]),
+            requirement("RayQueryPositionFetchKHR", &[0]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "ray-tracing-linear-swept-spheres",
+        extension: "VK_NV_ray_tracing_linear_swept_spheres",
+        feature_structure: RAY_TRACING_LINEAR_SWEPT_SPHERES_FEATURES_NV,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_NV_ray_tracing_linear_swept_spheres, so replay clears sphere and linear swept sphere features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[
+            requirement("RayTracingSpheresGeometryNV", &[0]),
+            requirement("RayTracingLinearSweptSpheresGeometryNV", &[1]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "cluster-acceleration-structure",
+        extension: "VK_NV_cluster_acceleration_structure",
+        feature_structure: CLUSTER_ACCELERATION_STRUCTURE_FEATURES_NV,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_NV_cluster_acceleration_structure, so replay clears cluster acceleration structure features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[requirement(
+            "RayTracingClusterAccelerationStructureNV",
+            &[0],
+        )],
+    },
+    VulkanCapabilityRule {
+        capability: "image-processing",
+        extension: "VK_QCOM_image_processing",
+        feature_structure: IMAGE_PROCESSING_FEATURES_QCOM,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_QCOM_image_processing, so replay clears image processing features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[
+            requirement("TextureSampleWeightedQCOM", &[0]),
+            requirement("TextureBoxFilterQCOM", &[1]),
+            requirement("TextureBlockMatchQCOM", &[2]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "image-processing2",
+        extension: "VK_QCOM_image_processing2",
+        feature_structure: IMAGE_PROCESSING_2_FEATURES_QCOM,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_QCOM_image_processing2, so replay clears block match window features that the captured shaders do not use",
+        requires: &["VK_QCOM_image_processing"],
+        requirements: &[requirement("TextureBlockMatch2QCOM", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-expect-assume",
+        extension: "VK_KHR_shader_expect_assume",
+        feature_structure: SHADER_EXPECT_ASSUME_FEATURES,
+        action: CapabilityAction::LowerShader,
+        message: "the replay device does not support VK_KHR_shader_expect_assume, so replay lowers expect and assume instructions to plain copies and no-ops",
+        requires: &[],
+        requirements: &[requirement("ExpectAssumeKHR", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-atomic-float16-vector",
+        extension: "VK_NV_shader_atomic_float16_vector",
+        feature_structure: SHADER_ATOMIC_FLOAT16_VECTOR_FEATURES_NV,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_NV_shader_atomic_float16_vector, so replay clears float16 vector atomic features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[requirement("AtomicFloat16VectorNV", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "tensors-arm",
+        extension: "VK_ARM_tensors",
+        feature_structure: TENSOR_FEATURES_ARM,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_ARM_tensors, so replay clears tensor shader features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[
+            requirement("TensorsARM", &[1]),
+            requirement("StorageTensorArrayDynamicIndexingARM", &[2]),
+            requirement("StorageTensorArrayNonUniformIndexingARM", &[3]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "primitive-topology-list-restart",
+        extension: "VK_EXT_primitive_topology_list_restart",
+        feature_structure: PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_EXT_primitive_topology_list_restart, so replay clears list topology primitive restart features that the capture does not use",
+        requires: &[],
+        requirements: &[
+            requirement("PrimitiveTopologyListRestart", &[0]),
+            requirement("PrimitiveTopologyPatchListRestart", &[1]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "depth-clamp-zero-one",
+        extension: "VK_KHR_depth_clamp_zero_one",
+        feature_structure: DEPTH_CLAMP_ZERO_ONE_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_KHR_depth_clamp_zero_one, so replay clears the captured zero-to-one depth clamp feature",
+        requires: &[],
+        requirements: &[requirement("DepthClampZeroOne", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "frame-boundary",
+        extension: "VK_EXT_frame_boundary",
+        feature_structure: FRAME_BOUNDARY_FEATURES,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_EXT_frame_boundary, so replay drops the captured frame boundary feature and its submit metadata",
+        requires: &[],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "pipeline-opacity-micromap",
+        extension: "VK_ARM_pipeline_opacity_micromap",
+        feature_structure: PIPELINE_OPACITY_MICROMAP_FEATURES_ARM,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_ARM_pipeline_opacity_micromap, so replay drops the captured pipeline opacity micromap feature and its disallow flag",
+        requires: &["VK_EXT_opacity_micromap"],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "object-refresh",
+        extension: "VK_KHR_object_refresh",
+        feature_structure: 0,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_KHR_object_refresh, which is a Vulkan SC extension, so replay drops it and forwards captured refresh commands without recording them",
+        requires: &[],
         requirements: &[],
     },
 ];

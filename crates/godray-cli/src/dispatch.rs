@@ -840,6 +840,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             format!("{}\n", path.display())
         }
         Command::Session { .. } => unreachable!("godray session dispatches before execute"),
+        Command::Relay => unreachable!("relay serves its protocol before execute"),
         Command::Init { component } => init::run(component.as_deref())?,
         Command::Update => godray_update::run()?,
     };

@@ -21,6 +21,9 @@ const OP_SPEC_CONSTANT_COMPOSITE_REPLICATE_EXT: u16 = 4462;
 const OP_COMPOSITE_CONSTRUCT_REPLICATE_EXT: u16 = 4463;
 const OP_FMA_KHR: u16 = 4427;
 const CAPABILITY_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_EXT: u32 = 5453;
+const CAPABILITY_EXPECT_ASSUME_KHR: u32 = 5629;
+const OP_ASSUME_TRUE_KHR: u16 = 5630;
+const OP_EXPECT_KHR: u16 = 5631;
 const EXECUTION_MODE_EARLY_AND_LATE_FRAGMENT_TESTS_EXT: u32 = 5452;
 const EXECUTION_MODE_EARLY_AND_LATE_FRAGMENT_TESTS_AMD: u32 = 5451;
 
@@ -33,6 +36,7 @@ pub struct Supports {
     pub shader_fma: bool,
     pub early_late_fragment_tests_ext: bool,
     pub early_late_fragment_tests_amd: bool,
+    pub expect_assume: bool,
 }
 
 struct RawInstruction {
@@ -195,6 +199,7 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
     let mut lower_fma = false;
     let mut lower_early_late_ext = false;
     let mut lower_early_late_amd = false;
+    let mut lower_expect_assume = false;
     for instruction in &instructions {
         match instruction.opcode {
             opcode if is_opcode(opcode, Op::Capability) => match capability(&instruction.words) {
@@ -213,6 +218,9 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
                     if !supports.early_late_fragment_tests_ext =>
                 {
                     lower_early_late_ext = true;
+                }
+                Some(CAPABILITY_EXPECT_ASSUME_KHR) if !supports.expect_assume => {
+                    lower_expect_assume = true;
                 }
                 _ => {}
             },
@@ -256,6 +264,11 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
                 {
                     lower_early_late_amd = true;
                 }
+                if !supports.expect_assume
+                    && extension_matches(&instruction.words, &["SPV_KHR_expect_assume"])
+                {
+                    lower_expect_assume = true;
+                }
             }
             opcode if is_opcode(opcode, Op::ExecutionMode) => {
                 if instruction.words.get(2)
@@ -288,6 +301,9 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
                 lower_replicated = true;
             }
             OP_FMA_KHR if !supports.shader_fma => lower_fma = true,
+            OP_ASSUME_TRUE_KHR | OP_EXPECT_KHR if !supports.expect_assume => {
+                lower_expect_assume = true;
+            }
             _ => {}
         }
     }
@@ -298,6 +314,7 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
         && !lower_fma
         && !lower_early_late_ext
         && !lower_early_late_amd
+        && !lower_expect_assume
     {
         return Ok(None);
     }
@@ -397,6 +414,7 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
                         || (value == CAPABILITY_FMA_KHR && lower_fma)
                         || (value == CAPABILITY_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_EXT
                             && lower_early_late_ext)
+                        || (value == CAPABILITY_EXPECT_ASSUME_KHR && lower_expect_assume)
                 });
                 if skip {
                     continue;
@@ -423,7 +441,9 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
                         && extension_matches(
                             &instruction.words,
                             &["SPV_AMD_shader_early_and_late_fragment_tests"],
-                        ));
+                        ))
+                    || (lower_expect_assume
+                        && extension_matches(&instruction.words, &["SPV_KHR_expect_assume"]));
                 if skip {
                     continue;
                 }
@@ -503,6 +523,23 @@ pub fn lower(words: &[u32], supports: Supports) -> Result<Option<Vec<u32>>> {
                 output.extend_from_slice(&make_instruction(
                     Op::FAdd as u32,
                     &[result_type, result_id, intermediate, source[5]],
+                ));
+                continue;
+            }
+            OP_ASSUME_TRUE_KHR if lower_expect_assume => {
+                output.extend_from_slice(&make_instruction(Op::Nop as u32, &[]));
+                continue;
+            }
+            OP_EXPECT_KHR if lower_expect_assume => {
+                let source = &instruction.words;
+                if source.len() != 5 {
+                    return Err(Error::Lowering(
+                        "expect instruction has wrong operand count".to_owned(),
+                    ));
+                }
+                output.extend_from_slice(&make_instruction(
+                    Op::CopyObject as u32,
+                    &[source[1], source[2], source[3]],
                 ));
                 continue;
             }

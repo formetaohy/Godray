@@ -1768,6 +1768,107 @@ impl Capture {
         self.any_command(godray_model::vulkan::Command::uses_primitive_restart_index)
     }
 
+    pub fn uses_depth_clamp_zero_one(&self) -> Result<bool, Error> {
+        if self.objects.iter().any(|entry| {
+            matches!(
+                &entry.object,
+                godray_model::vulkan::Object::GraphicsPipeline(pipeline) if pipeline.depth_clamp
+            )
+        }) {
+            return Ok(true);
+        }
+        self.any_command(|command| {
+            matches!(
+                command,
+                godray_model::vulkan::Command::SetDynamic(
+                    godray_model::vulkan::DynamicState::DepthClampEnable(true)
+                )
+            )
+        })
+    }
+
+    pub fn uses_primitive_topology_list_restart(&self) -> Result<(bool, bool), Error> {
+        fn classify(topology: u32) -> (bool, bool) {
+            match topology {
+                0 | 1 | 3 | 6 | 8 => (true, false),
+                10 => (false, true),
+                _ => (false, false),
+            }
+        }
+        let mut list = false;
+        let mut patch = false;
+        for entry in self.objects.iter() {
+            let godray_model::vulkan::Object::GraphicsPipeline(pipeline) = &entry.object else {
+                continue;
+            };
+            if !pipeline.primitive_restart {
+                continue;
+            }
+            let (has_list, has_patch) = classify(pipeline.topology);
+            list |= has_list;
+            patch |= has_patch;
+        }
+        if !(list && patch) {
+            for recording in self.command_runs.keys() {
+                let mut stream = self.command_stream(*recording)?;
+                let mut topology = 0u32;
+                let mut restart = false;
+                while let Some(command) = stream.next_command() {
+                    let command = command?;
+                    match command.as_ref() {
+                        godray_model::vulkan::Command::BindPipeline {
+                            bind_point: 0,
+                            pipeline,
+                        }
+                        | godray_model::vulkan::Command::BindPipelineShaderGroup {
+                            bind_point: 0,
+                            pipeline,
+                            ..
+                        } => match self.objects.get(*pipeline).map(|entry| &entry.object) {
+                            Some(godray_model::vulkan::Object::GraphicsPipeline(pipeline)) => {
+                                topology = pipeline.topology;
+                                restart = pipeline.primitive_restart;
+                            }
+                            _ => {
+                                topology = 0;
+                                restart = false;
+                            }
+                        },
+                        godray_model::vulkan::Command::SetDynamic(
+                            godray_model::vulkan::DynamicState::PrimitiveTopology(value),
+                        ) => topology = *value,
+                        godray_model::vulkan::Command::SetDynamic(
+                            godray_model::vulkan::DynamicState::PrimitiveRestartEnable(value),
+                        ) => restart = *value,
+                        godray_model::vulkan::Command::Draw { .. }
+                        | godray_model::vulkan::Command::DrawIndexed { .. }
+                        | godray_model::vulkan::Command::DrawIndirect { .. }
+                        | godray_model::vulkan::Command::DrawIndirectCount { .. }
+                        | godray_model::vulkan::Command::DrawIndirectByteCount { .. }
+                        | godray_model::vulkan::Command::DrawMulti { .. }
+                        | godray_model::vulkan::Command::DrawMultiIndexed { .. }
+                        | godray_model::vulkan::Command::DrawCluster { .. }
+                        | godray_model::vulkan::Command::DrawClusterIndirect { .. }
+                            if restart =>
+                        {
+                            let (has_list, has_patch) = classify(topology);
+                            list |= has_list;
+                            patch |= has_patch;
+                        }
+                        _ => {}
+                    }
+                    if list && patch {
+                        break;
+                    }
+                }
+                if list && patch {
+                    break;
+                }
+            }
+        }
+        Ok((list, patch))
+    }
+
     pub fn uses_tensor_controls(&self) -> bool {
         self.objects.iter().any(|entry| match &entry.object {
             godray_model::vulkan::Object::Tensor(tensor) => {

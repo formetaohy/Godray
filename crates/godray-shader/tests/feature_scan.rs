@@ -265,3 +265,191 @@ fn shader_feature_scan_recognizes_shader_clock_and_early_late_extensions() {
             .any(|feature| feature == "MultipleWaitQueuesQCOM")
     );
 }
+
+#[test]
+fn shader_feature_scan_recognizes_modern_ray_tracing_and_shader_capabilities() {
+    for (capability, expected) in [
+        (5381, "RayTracingOpacityMicromapKHR"),
+        (6032, "RayTracingOpacityMicromapExecutionModeKHR"),
+        (5380, "DisplacementMicromapNV"),
+        (5409, "RayTracingDisplacementMicromapNV"),
+        (5336, "RayTracingPositionFetchKHR"),
+        (5391, "RayQueryPositionFetchKHR"),
+        (5418, "RayTracingSpheresGeometryNV"),
+        (5419, "RayTracingLinearSweptSpheresGeometryNV"),
+        (5437, "RayTracingClusterAccelerationStructureNV"),
+        (5087, "QuadControlKHR"),
+        (5284, "FragmentBarycentricKHR"),
+        (4428, "WorkgroupMemoryExplicitLayoutKHR"),
+        (4429, "WorkgroupMemoryExplicitLayout8BitAccessKHR"),
+        (4430, "WorkgroupMemoryExplicitLayout16BitAccessKHR"),
+        (6026, "GroupNonUniformRotateKHR"),
+        (5629, "ExpectAssumeKHR"),
+        (4484, "TextureSampleWeightedQCOM"),
+        (4485, "TextureBoxFilterQCOM"),
+        (4486, "TextureBlockMatchQCOM"),
+        (4498, "TextureBlockMatch2QCOM"),
+        (5404, "AtomicFloat16VectorNV"),
+        (4174, "TensorsARM"),
+        (4175, "StorageTensorArrayDynamicIndexingARM"),
+        (4176, "StorageTensorArrayNonUniformIndexingARM"),
+    ] {
+        let words = module(&instruction(17, &[capability]));
+        let features = scan_features(&words).expect("capability features");
+        assert!(
+            features.iter().any(|feature| feature == expected),
+            "capability {capability} did not scan as {expected}: {features:?}"
+        );
+    }
+    let execution_modes = module(&[instruction(17, &[5087]), instruction(16, &[4, 5088])].concat());
+    let features = scan_features(&execution_modes).expect("quad execution mode features");
+    assert!(
+        features.iter().any(|feature| feature == "QuadControlKHR"),
+        "quad execution mode did not scan as QuadControlKHR: {features:?}"
+    );
+    let raw_mode = module(&[instruction(17, &[6032]), instruction(16, &[4, 6031, 3])].concat());
+    let features = scan_features(&raw_mode).expect("opacity micromap execution mode features");
+    assert!(
+        features
+            .iter()
+            .any(|feature| feature == "RayTracingOpacityMicromapExecutionModeKHR"),
+        "raw opacity micromap execution mode was not scanned: {features:?}"
+    );
+    let mut expect_extra = instruction(17, &[5629]);
+    expect_extra.extend(instruction(10, &string_words("SPV_KHR_expect_assume")));
+    let expect_assume = module_with_body(
+        &expect_extra,
+        &[instruction(5631, &[1, 5, 6, 7]), instruction(5630, &[6])].concat(),
+    );
+    let declared = scan_features(&expect_assume).expect("expect assume features");
+    assert!(declared.iter().any(|feature| feature == "ExpectAssumeKHR"));
+    assert!(
+        lower(
+            &expect_assume,
+            Supports {
+                expect_assume: true,
+                ..Supports::default()
+            }
+        )
+        .unwrap()
+        .is_none()
+    );
+    let lowered = lower(&expect_assume, Supports::default())
+        .unwrap()
+        .expect("expect assume lowering");
+    let mut cursor = 5usize;
+    let mut seen_copy = false;
+    let mut seen_nop = false;
+    while cursor < lowered.len() {
+        let header = lowered[cursor];
+        let length = (header >> 16) as usize;
+        let opcode = (header & 0xffff) as u16;
+        assert!(opcode != 5629 && opcode != 5630 && opcode != 5631 && opcode != 10);
+        seen_copy |= opcode == 83;
+        seen_nop |= opcode == 0;
+        cursor += length;
+    }
+    assert!(seen_copy && seen_nop);
+    let features = scan_features(&lowered).expect("lowered features");
+    assert!(!features.iter().any(|feature| feature == "ExpectAssumeKHR"));
+}
+
+fn module_with_body(extra: &[u32], body: &[u32]) -> Vec<u32> {
+    let mut words = vec![0x0723_0203, 0x0001_0500, 0, 16, 0];
+    words.extend(instruction(17, &[1]));
+    words.extend_from_slice(extra);
+    words.extend(instruction(14, &[0, 1]));
+    let mut entry = vec![5, 4];
+    entry.extend(string_words("main"));
+    words.extend(instruction(15, &entry));
+    words.extend(instruction(19, &[1]));
+    words.extend(instruction(33, &[2, 1]));
+    words.extend(instruction(54, &[1, 4, 0, 2]));
+    words.extend(instruction(248, &[3]));
+    words.extend_from_slice(body);
+    words.extend(instruction(253, &[]));
+    words.extend(instruction(56, &[]));
+    words
+}
+
+fn tensor_module(non_writable: bool) -> Vec<u32> {
+    let mut words = vec![0x0723_0203, 0x0001_0600, 0, 32, 0];
+    words.extend(instruction(17, &[1]));
+    words.extend(instruction(17, &[4174]));
+    words.extend(instruction(14, &[0, 1]));
+    let mut entry = vec![5, 12];
+    entry.extend(string_words("main"));
+    entry.push(9);
+    words.extend(instruction(15, &entry));
+    words.extend(instruction(71, &[9, 34, 0]));
+    words.extend(instruction(71, &[9, 33, 0]));
+    if non_writable {
+        words.extend(instruction(71, &[9, 24]));
+    }
+    words.extend(instruction(21, &[1, 32, 0]));
+    words.extend(instruction(43, &[1, 3, 2]));
+    words.extend(instruction(43, &[1, 4, 3]));
+    words.extend(instruction(28, &[6, 1, 3]));
+    words.extend(instruction(44, &[6, 7, 3, 4]));
+    words.extend(instruction(4163, &[2, 1, 3, 7]));
+    words.extend(instruction(32, &[8, 0, 2]));
+    words.extend(instruction(59, &[8, 9, 0]));
+    words.extend(instruction(19, &[10]));
+    words.extend(instruction(33, &[11, 10]));
+    words.extend(instruction(54, &[10, 12, 0, 11]));
+    words.extend(instruction(248, &[13]));
+    words.extend(instruction(61, &[2, 14, 9]));
+    words.extend(instruction(4164, &[1, 15, 14, 7]));
+    words.extend(instruction(253, &[]));
+    words.extend(instruction(56, &[]));
+    words
+}
+
+#[test]
+fn arm_tensor_reflection_and_access_classify_tensor_bindings() {
+    use godray_shader::BindingKind;
+    use godray_shader::ReflectedType;
+    use godray_shader::access::{Binding, BindingClass};
+
+    let readonly = tensor_module(true);
+    let reflection = godray_shader::Reflection::parse(&readonly).expect("tensor reflection");
+    assert_eq!(reflection.bindings.len(), 1);
+    assert_eq!(
+        reflection.bindings[0].kind,
+        BindingKind::Tensor { read_only: true }
+    );
+    assert!(
+        reflection.types.iter().any(|ty| matches!(
+            ty,
+            ReflectedType::Tensor {
+                rank: Some(2),
+                shape,
+                ..
+            } if shape == &vec![2, 3]
+        )),
+        "tensor reflection omits rank or shape: {:?}",
+        reflection.types
+    );
+    let access = godray_shader::access::spirv(&readonly).expect("tensor access");
+    assert!(access.complete);
+    assert!(
+        access
+            .reads
+            .contains(&Binding::new(BindingClass::ShaderResource, 0, 0))
+    );
+    assert!(access.writes.is_empty());
+
+    let writable = tensor_module(false);
+    let reflection =
+        godray_shader::Reflection::parse(&writable).expect("writable tensor reflection");
+    assert_eq!(
+        reflection.bindings[0].kind,
+        BindingKind::Tensor { read_only: false }
+    );
+    let access = godray_shader::access::spirv(&writable).expect("writable tensor access");
+    assert!(
+        access
+            .reads
+            .contains(&Binding::new(BindingClass::UnorderedAccess, 0, 0))
+    );
+}

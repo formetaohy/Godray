@@ -17,6 +17,9 @@ pub enum BindingKind {
         comparison: bool,
     },
     AccelerationStructure,
+    Tensor {
+        read_only: bool,
+    },
 }
 
 impl BindingKind {
@@ -31,6 +34,8 @@ impl BindingKind {
             BindingKind::Sampler { comparison: true } => "comparison sampler",
             BindingKind::Sampler { comparison: false } => "sampler",
             BindingKind::AccelerationStructure => "acceleration structure",
+            BindingKind::Tensor { read_only: true } => "readonly tensor",
+            BindingKind::Tensor { read_only: false } => "tensor",
         }
     }
 

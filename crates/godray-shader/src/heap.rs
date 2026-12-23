@@ -57,6 +57,7 @@ enum KindKey {
     StorageImage,
     Sampler,
     AccelerationStructure,
+    Tensor,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -225,6 +226,9 @@ impl Usage {
                 comparison: self.comparison,
             },
             KindKey::AccelerationStructure => BindingKind::AccelerationStructure,
+            KindKey::Tensor => BindingKind::Tensor {
+                read_only: matches!(self.writes, WriteState::None),
+            },
         }
     }
 }
@@ -240,6 +244,8 @@ fn kind_rank(kind: BindingKind) -> u8 {
         BindingKind::Sampler { comparison: false } => 6,
         BindingKind::Sampler { comparison: true } => 7,
         BindingKind::AccelerationStructure => 8,
+        BindingKind::Tensor { read_only: true } => 9,
+        BindingKind::Tensor { read_only: false } => 10,
     }
 }
 
@@ -697,6 +703,25 @@ impl<'a> Collector<'a> {
                 | Op::Phi
                 | Op::Select
                 | Op::FunctionCall => {}
+                Op::TensorReadARM | Op::TensorWriteARM | Op::TensorQuerySizeARM => {
+                    if let Some(tensor) = instruction.operands.first().and_then(id_ref) {
+                        let origins: Vec<Origin> = origins_of(&self.origins, tensor).to_vec();
+                        for origin in origins {
+                            match origin {
+                                Origin::Value { heap, variable, .. } => {
+                                    let usage = self.usage_mut(heap, variable, KindKey::Tensor);
+                                    if instruction.class.opcode == Op::TensorWriteARM {
+                                        usage.writes = usage.writes.merge(WriteState::General);
+                                    }
+                                }
+                                Origin::Descriptor { .. } => {
+                                    self.incomplete = true;
+                                }
+                                Origin::Buffer { .. } | Origin::ImageTexel { .. } => {}
+                            }
+                        }
+                    }
+                }
                 opcode if cooperative::is_memory_opcode(opcode) => {
                     for operand in cooperative::memory_operands(opcode) {
                         if let Some(pointer) =
@@ -1076,6 +1101,7 @@ fn kind_key_of_type(types: &TypeIndex, type_id: u32) -> Option<KindKey> {
         },
         TypeNode::Sampler => Some(KindKey::Sampler),
         TypeNode::AccelerationStructure => Some(KindKey::AccelerationStructure),
+        TypeNode::TensorArm { .. } => Some(KindKey::Tensor),
         _ => None,
     }
 }

@@ -277,7 +277,7 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
         };
         let storage = types.variable_storage(variable)?;
         let pointee = types.variable_pointee(variable);
-        let class = classify_variable(&types, &decorations, storage, pointee)?;
+        let class = classify_variable(&types, &decorations, variable, storage, pointee)?;
         variables.insert(variable, Binding::new(class, space, binding));
         let array = pointee.is_some_and(|pointee| {
             types.node(pointee).is_some_and(|node| {
@@ -496,6 +496,14 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
                     }
                 }
             }
+            Op::TensorReadARM | Op::TensorQuerySizeARM | Op::TensorWriteARM => {
+                if let Some(tensor) = instruction.operands.first().and_then(id_ref) {
+                    record(tensor, false, opcode == Op::TensorWriteARM);
+                    if origins.get(&tensor).is_none_or(BTreeSet::is_empty) {
+                        incomplete = true;
+                    }
+                }
+            }
             Op::ImageWrite => {
                 if let Some(image) = instruction.operands.first().and_then(id_ref) {
                     record(image, false, true);
@@ -681,6 +689,7 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
 pub(crate) fn classify_variable(
     types: &TypeIndex,
     decorations: &DecorationIndex,
+    variable: u32,
     storage: StorageClass,
     pointee: Option<u32>,
 ) -> Option<BindingClass> {
@@ -705,6 +714,12 @@ pub(crate) fn classify_variable(
                 TypeNode::SampledImage { .. }
                 | TypeNode::Sampler
                 | TypeNode::AccelerationStructure => Some(BindingClass::ShaderResource),
+                TypeNode::TensorArm { .. }
+                    if decorations.has(variable, Decoration::NonWritable) =>
+                {
+                    Some(BindingClass::ShaderResource)
+                }
+                TypeNode::TensorArm { .. } => Some(BindingClass::UnorderedAccess),
                 _ => None,
             }
         }

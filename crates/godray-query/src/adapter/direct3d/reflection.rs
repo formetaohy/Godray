@@ -84,6 +84,7 @@ fn linalg_type(matrix: godray_shader::dxil::linalg::MatrixType) -> TypeReflectio
         components: None,
         rows: Some(matrix.rows),
         columns: Some(matrix.columns),
+        shape: None,
         scope: Some(matrix.scope_name().to_owned()),
         usage: Some(matrix.usage_name().to_owned()),
         bytes: matrix.byte_size(),

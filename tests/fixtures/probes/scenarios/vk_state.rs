@@ -16,6 +16,14 @@ struct FeatureU32 {
     value: u32,
 }
 
+#[repr(C)]
+struct PrimitiveTopologyListRestartFeature {
+    s_type: i32,
+    p_next: *mut std::ffi::c_void,
+    list: u32,
+    patch: u32,
+}
+
 #[derive(Clone, Copy)]
 enum EarlyLate {
     Ext,
@@ -104,6 +112,21 @@ fn find_physical(
                 continue;
             }
             None
+        } else if scenario == "modern" {
+            if !has_extension(instance, physical, c"VK_EXT_frame_boundary")?
+                || !has_extension(
+                    instance,
+                    physical,
+                    c"VK_EXT_primitive_topology_list_restart",
+                )?
+                || !has_extension(instance, physical, c"VK_EXT_depth_clamp_zero_one")?
+                || !feature_value(instance, physical, 1_000_375_000)
+                || !feature_value(instance, physical, 1_000_356_000)
+                || !feature_value(instance, physical, 1_000_421_000)
+            {
+                continue;
+            }
+            None
         } else if scenario == "push-bank" {
             if !has_extension(instance, physical, c"VK_NV_push_constant_bank")?
                 || !has_extension(instance, physical, c"VK_KHR_maintenance6")?
@@ -142,6 +165,9 @@ fn find_physical(
         if base_features.fill_mode_non_solid != vk::TRUE {
             continue;
         }
+        if scenario == "modern" && base_features.depth_clamp != vk::TRUE {
+            continue;
+        }
         if dynamic3.extended_dynamic_state3_color_blend_enable != vk::TRUE
             || dynamic3.extended_dynamic_state3_color_blend_equation != vk::TRUE
             || dynamic3.extended_dynamic_state3_color_write_mask != vk::TRUE
@@ -176,6 +202,7 @@ fn find_physical(
         "early-late" => " early-and-late fragment tests",
         "restart-index" => " primitive restart index",
         "push-bank" => " push constant bank",
+        "modern" => " modern rendering features",
         _ => "",
     };
     Err(format!(
@@ -272,6 +299,7 @@ fn build_command(
     extent: vk::Extent2D,
     restart_index: Option<(unsafe extern "system" fn(vk::CommandBuffer, u32), u32)>,
     push_bank: Option<(&ash::khr::maintenance6::Device, vk::PipelineLayout)>,
+    index_buffer: Option<vk::Buffer>,
 ) -> Result<(), String> {
     let color_clear = vk::ClearValue {
         color: vk::ClearColorValue {
@@ -303,6 +331,9 @@ fn build_command(
     unsafe {
         device.cmd_begin_render_pass(command, &begin, vk::SubpassContents::INLINE);
         device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
+        if let Some(index_buffer) = index_buffer {
+            device.cmd_bind_index_buffer(command, index_buffer, 0, vk::IndexType::UINT16);
+        }
         if let Some((set_restart, index)) = restart_index {
             set_restart(command, index);
         }
@@ -370,6 +401,11 @@ fn build_command(
             device.cmd_set_scissor(command, 0, &[scissor]);
             device.cmd_set_cull_mode(command, cull);
             device.cmd_draw(command, 3, 1, 0, instance);
+        }
+    }
+    if index_buffer.is_some() {
+        unsafe {
+            device.cmd_draw_indexed(command, 7, 1, 0, 0, 0);
         }
     }
     let bulk_draws = match std::env::var("GODRAY_PROBE_BULK_DRAWS") {
@@ -1010,7 +1046,8 @@ fn run() -> Result<(), String> {
     };
     let features = vk::PhysicalDeviceFeatures::default()
         .fill_mode_non_solid(true)
-        .independent_blend(true);
+        .independent_blend(true)
+        .depth_clamp(scenario == "modern");
     let mut device_extensions: Vec<*const std::ffi::c_char> = vec![
         ash::khr::swapchain::NAME.as_ptr(),
         ash::ext::extended_dynamic_state3::NAME.as_ptr(),
@@ -1028,6 +1065,22 @@ fn run() -> Result<(), String> {
     };
     let mut push_bank_feature = FeatureU32 {
         s_type: 1_000_580_001,
+        p_next: std::ptr::null_mut(),
+        value: 1,
+    };
+    let mut frame_boundary_feature = FeatureU32 {
+        s_type: 1_000_375_000,
+        p_next: std::ptr::null_mut(),
+        value: 1,
+    };
+    let mut list_restart_feature = PrimitiveTopologyListRestartFeature {
+        s_type: 1_000_356_000,
+        p_next: std::ptr::null_mut(),
+        list: 1,
+        patch: 0,
+    };
+    let mut depth_clamp_feature = FeatureU32 {
+        s_type: 1_000_421_000,
         p_next: std::ptr::null_mut(),
         value: 1,
     };
@@ -1049,6 +1102,11 @@ fn run() -> Result<(), String> {
         raw_feature.s_type = 1_000_678_000;
         raw_feature_enabled = true;
     }
+    if scenario == "modern" {
+        device_extensions.push(c"VK_EXT_frame_boundary".as_ptr());
+        device_extensions.push(c"VK_EXT_primitive_topology_list_restart".as_ptr());
+        device_extensions.push(c"VK_EXT_depth_clamp_zero_one".as_ptr());
+    }
     if found.push_bank {
         device_extensions.push(c"VK_KHR_maintenance6".as_ptr());
         device_extensions.push(c"VK_NV_push_constant_bank".as_ptr());
@@ -1063,6 +1121,14 @@ fn run() -> Result<(), String> {
         feature_head = (&maintenance6_feature as *const FeatureU32).cast();
         push_bank_feature.p_next = feature_head as *mut std::ffi::c_void;
         feature_head = (&push_bank_feature as *const FeatureU32).cast();
+    }
+    if scenario == "modern" {
+        depth_clamp_feature.p_next = feature_head as *mut std::ffi::c_void;
+        feature_head = (&depth_clamp_feature as *const FeatureU32).cast();
+        list_restart_feature.p_next = feature_head as *mut std::ffi::c_void;
+        feature_head = (&list_restart_feature as *const PrimitiveTopologyListRestartFeature).cast();
+        frame_boundary_feature.p_next = feature_head as *mut std::ffi::c_void;
+        feature_head = (&frame_boundary_feature as *const FeatureU32).cast();
     }
     if raw_feature_enabled {
         raw_feature.p_next = feature_head as *mut std::ffi::c_void;
@@ -1222,7 +1288,7 @@ fn run() -> Result<(), String> {
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
     let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(vk::PrimitiveTopology::TRIANGLE_LIST)
-        .primitive_restart_enable(false);
+        .primitive_restart_enable(scenario == "modern");
     let dummy_viewport = vk::Viewport::default()
         .width(WIDTH as f32)
         .height(HEIGHT as f32)
@@ -1238,7 +1304,7 @@ fn run() -> Result<(), String> {
         .viewports(std::slice::from_ref(&dummy_viewport))
         .scissors(std::slice::from_ref(&dummy_scissor));
     let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
-        .depth_clamp_enable(false)
+        .depth_clamp_enable(scenario == "modern")
         .rasterizer_discard_enable(false)
         .polygon_mode(vk::PolygonMode::FILL)
         .cull_mode(vk::CullModeFlags::BACK)
@@ -1360,6 +1426,47 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("acquire semaphore: {error}"))?;
     let rendered = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
         .map_err(|error| format!("render semaphore: {error}"))?;
+    let (index_buffer, index_memory) = if scenario == "modern" {
+        let indices: [u16; 7] = [0, 1, 2, u16::MAX, 2, 1, 0];
+        let create = vk::BufferCreateInfo::default()
+            .size(std::mem::size_of_val(&indices) as u64)
+            .usage(vk::BufferUsageFlags::INDEX_BUFFER)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = unsafe { device.create_buffer(&create, None) }
+            .map_err(|error| format!("index buffer: {error}"))?;
+        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let memory_type = find_memory_type(
+            &instance,
+            found.physical,
+            &requirements,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let memory = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(memory_type),
+                None,
+            )
+        }
+        .map_err(|error| format!("index memory: {error}"))?;
+        unsafe { device.bind_buffer_memory(buffer, memory, 0) }
+            .map_err(|error| format!("bind index memory: {error}"))?;
+        let mapped =
+            unsafe { device.map_memory(memory, 0, requirements.size, vk::MemoryMapFlags::empty()) }
+                .map_err(|error| format!("map index memory: {error}"))?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                indices.as_ptr().cast::<u8>(),
+                mapped.cast::<u8>(),
+                std::mem::size_of_val(&indices),
+            );
+            device.unmap_memory(memory);
+        }
+        (Some(buffer), Some(memory))
+    } else {
+        (None, None)
+    };
     let limit = crate::support::frame_limit();
     let mut frames = 0u32;
     while running() {
@@ -1389,6 +1496,7 @@ fn run() -> Result<(), String> {
                 extent,
                 restart_index,
                 push_bank.as_ref().map(|device| (device, pipeline_layout)),
+                index_buffer,
             )?;
             device
                 .end_command_buffer(command)
@@ -1396,11 +1504,23 @@ fn run() -> Result<(), String> {
             let wait = [acquire];
             let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
             let signal = [rendered];
-            let submit = vk::SubmitInfo::default()
+            let boundary_image = swapchain_images[image_index as usize];
+            let mut frame_boundary = (scenario == "modern").then(|| {
+                vk::FrameBoundaryEXT::default()
+                    .flags(vk::FrameBoundaryFlagsEXT::FRAME_END)
+                    .frame_id(0x1234)
+                    .images(std::slice::from_ref(&boundary_image))
+                    .tag_name(0x5678)
+                    .tag(b"godray-frame-boundary")
+            });
+            let mut submit = vk::SubmitInfo::default()
                 .wait_semaphores(&wait)
                 .wait_dst_stage_mask(&wait_stages)
                 .command_buffers(std::slice::from_ref(&command))
                 .signal_semaphores(&signal);
+            if let Some(boundary) = frame_boundary.as_mut() {
+                submit = submit.push_next(boundary);
+            }
             device
                 .queue_submit(queue, &[submit], vk::Fence::null())
                 .map_err(|error| format!("queue submit: {error}"))?;
@@ -1423,6 +1543,12 @@ fn run() -> Result<(), String> {
     }
     unsafe {
         device.device_wait_idle().ok();
+        if let Some(buffer) = index_buffer {
+            device.destroy_buffer(buffer, None);
+        }
+        if let Some(memory) = index_memory {
+            device.free_memory(memory, None);
+        }
         device.destroy_semaphore(acquire, None);
         device.destroy_semaphore(rendered, None);
         device.destroy_command_pool(pool, None);

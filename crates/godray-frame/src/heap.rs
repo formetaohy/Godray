@@ -203,9 +203,11 @@ impl BindingUse {
             BindingKind::AccelerationStructure => Self::AccelerationStructure,
             BindingKind::UniformBuffer => Self::Uniform,
             BindingKind::StorageBuffer { read_only: true }
-            | BindingKind::StorageImage { read_only: true } => Self::StorageRead,
+            | BindingKind::StorageImage { read_only: true }
+            | BindingKind::Tensor { read_only: true } => Self::StorageRead,
             BindingKind::StorageBuffer { read_only: false }
-            | BindingKind::StorageImage { read_only: false } => match mode {
+            | BindingKind::StorageImage { read_only: false }
+            | BindingKind::Tensor { read_only: false } => match mode {
                 WriteMode::AtomicCommutative => Self::StorageAtomicWrite,
                 WriteMode::General => Self::StorageWrite,
             },
@@ -240,11 +242,13 @@ fn binding_class(kind: BindingKind) -> Option<BindingClass> {
     Some(match kind {
         BindingKind::UniformBuffer => BindingClass::ConstantBuffer,
         BindingKind::StorageBuffer { read_only: false }
-        | BindingKind::StorageImage { read_only: false } => BindingClass::UnorderedAccess,
+        | BindingKind::StorageImage { read_only: false }
+        | BindingKind::Tensor { read_only: false } => BindingClass::UnorderedAccess,
         BindingKind::StorageBuffer { read_only: true }
         | BindingKind::StorageImage { read_only: true }
         | BindingKind::SampledImage { .. }
-        | BindingKind::AccelerationStructure => BindingClass::ShaderResource,
+        | BindingKind::AccelerationStructure
+        | BindingKind::Tensor { read_only: true } => BindingClass::ShaderResource,
         BindingKind::Sampler { .. } => return None,
     })
 }
@@ -271,7 +275,9 @@ fn binding_use(
     }
     if matches!(
         kind,
-        BindingKind::StorageBuffer { .. } | BindingKind::StorageImage { .. }
+        BindingKind::StorageBuffer { .. }
+            | BindingKind::StorageImage { .. }
+            | BindingKind::Tensor { .. }
     ) {
         return Some(match (role.read, role.write) {
             (true, true) => BindingUse::StorageWrite,
@@ -1621,6 +1627,8 @@ fn mask_matches(mask: u32, kind: BindingKind) -> bool {
         BindingKind::StorageBuffer { read_only: true } => RESOURCE_TYPE_READ_ONLY_STORAGE_BUFFER,
         BindingKind::StorageBuffer { read_only: false } => RESOURCE_TYPE_READ_WRITE_STORAGE_BUFFER,
         BindingKind::AccelerationStructure => RESOURCE_TYPE_ACCELERATION_STRUCTURE,
+        BindingKind::Tensor { read_only: true } => RESOURCE_TYPE_READ_ONLY_STORAGE_BUFFER,
+        BindingKind::Tensor { read_only: false } => RESOURCE_TYPE_READ_WRITE_STORAGE_BUFFER,
     };
     mask & bit != 0
 }
@@ -1653,7 +1661,9 @@ fn kind_detail_role(
     if let Some(role) = role
         && matches!(
             kind,
-            BindingKind::StorageBuffer { .. } | BindingKind::StorageImage { .. }
+            BindingKind::StorageBuffer { .. }
+                | BindingKind::StorageImage { .. }
+                | BindingKind::Tensor { .. }
         )
     {
         return match (role.read, role.write) {
@@ -1707,6 +1717,13 @@ fn kind_detail(
                 access::bits::NONE,
             ),
         ),
+        BindingKind::Tensor { read_only: true } => {
+            (ResourceAccess::Read, access::storage_read_detail(stages))
+        }
+        BindingKind::Tensor { read_only: false } => (
+            ResourceAccess::ReadWrite,
+            access::storage_readwrite_detail(stages),
+        ),
     }
 }
 
@@ -1745,6 +1762,7 @@ fn same_heap_kind(left: BindingKind, right: BindingKind) -> bool {
                 BindingKind::AccelerationStructure,
                 BindingKind::AccelerationStructure
             )
+            | (BindingKind::Tensor { .. }, BindingKind::Tensor { .. })
     )
 }
 
@@ -1758,6 +1776,9 @@ fn merge_heap_kind(left: BindingKind, right: BindingKind) -> BindingKind {
             BindingKind::StorageImage { read_only: a },
             BindingKind::StorageImage { read_only: b },
         ) => BindingKind::StorageImage { read_only: a && b },
+        (BindingKind::Tensor { read_only: a }, BindingKind::Tensor { read_only: b }) => {
+            BindingKind::Tensor { read_only: a && b }
+        }
         (BindingKind::Sampler { comparison: a }, BindingKind::Sampler { comparison: b }) => {
             BindingKind::Sampler { comparison: a || b }
         }
@@ -1871,6 +1892,7 @@ fn descriptor_matches(kind: BindingKind, resource: &ResourceDescriptor) -> bool 
                 | DescriptorKind::AccelerationStructureNv
                 | DescriptorKind::PartitionedAccelerationStructure
         ),
+        BindingKind::Tensor { .. } => matches!(descriptor, DescriptorKind::Tensor),
     }
 }
 

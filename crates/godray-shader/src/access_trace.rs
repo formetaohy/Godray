@@ -288,7 +288,8 @@ fn descriptor_variables(
             continue;
         };
         let pointee = types.variable_pointee(variable);
-        let Some(class) = crate::access::classify_variable(types, decorations, storage, pointee)
+        let Some(class) =
+            crate::access::classify_variable(types, decorations, variable, storage, pointee)
         else {
             continue;
         };
@@ -305,6 +306,7 @@ fn descriptor_variables(
                         | TypeNode::SampledImage { .. }
                         | TypeNode::Sampler
                         | TypeNode::AccelerationStructure
+                        | TypeNode::TensorArm { .. }
                 )
             )
         });
@@ -952,6 +954,16 @@ fn collect_sites(
                             values,
                             pointer_operand,
                             BindingAccess::from_bools(true, false),
+                        );
+                    }
+                    Op::TensorReadARM | Op::TensorWriteARM | Op::TensorQuerySizeARM => {
+                        emit_binding_sites(
+                            &mut emissions,
+                            origins,
+                            descriptors,
+                            pointer_operand,
+                            false,
+                            BindingAccess::from_bools(true, opcode == Op::TensorWriteARM),
                         );
                     }
                     Op::ImageWrite => {

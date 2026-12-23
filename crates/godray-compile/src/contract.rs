@@ -41,6 +41,7 @@ fn kind_rank(kind: BindingKind) -> (u8, bool, bool, bool, bool, bool) {
         BindingKind::StorageImage { read_only } => (3, read_only, false, false, false, false),
         BindingKind::Sampler { comparison } => (4, comparison, false, false, false, false),
         BindingKind::AccelerationStructure => (5, false, false, false, false, false),
+        BindingKind::Tensor { read_only } => (6, read_only, false, false, false, false),
     }
 }
 

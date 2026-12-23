@@ -2068,6 +2068,54 @@ fn vulkan_state_capability_scenarios_capture_replay_hardware() {
         tested += 1;
     }
 
+    let capture = directory.path().join("modern.dray");
+    if capture_state_scenario(&registry, "modern", "state-modern", &capture) {
+        let capture_arg = capture.to_string_lossy().into_owned();
+        support::run_ok(&registry, &["validate", &capture_arg], "modern validation");
+        let loaded = Capture::load_verified(&capture).expect("modern capture loads");
+        let boundary = loaded
+            .frame_ops
+            .iter()
+            .find_map(|operation| match operation {
+                godray_frame::FrameOp::Submit(submission) => submission.frame_boundary.as_ref(),
+                _ => None,
+            })
+            .expect("modern capture preserves frame boundary metadata");
+        assert_eq!(boundary.flags & 1, 1);
+        assert_eq!(boundary.frame_id, 0x1234);
+        assert_eq!(boundary.tag_name, 0x5678);
+        assert_eq!(boundary.tag, b"godray-frame-boundary");
+        assert_eq!(boundary.images.len(), 1);
+        assert!(loaded.objects.iter().any(|entry| {
+            matches!(
+                &entry.object,
+                Object::GraphicsPipeline(pipeline)
+                    if pipeline.primitive_restart && pipeline.depth_clamp
+            )
+        }));
+        let audit = support::run_ok(&registry, &["audit", &capture_arg], "modern audit");
+        for capability in [
+            "frame-boundary",
+            "primitive-topology-list-restart",
+            "depth-clamp-zero-one",
+        ] {
+            assert!(
+                audit.contains(&format!("replay-capability-risk.{capability}")),
+                "modern audit omits {capability} risk:\n{audit}"
+            );
+        }
+        let replay = support::run_ok(
+            &registry,
+            &["replay", &capture_arg, "--validate"],
+            "modern replay",
+        );
+        assert!(
+            replay.contains("compare identical") && replay.contains("validate active messages=0"),
+            "modern replay is not clean:\n{replay}"
+        );
+        tested += 1;
+    }
+
     if tested == 0 {
         eprintln!("skipping Vulkan state capability hardware test: no probe supported");
     }

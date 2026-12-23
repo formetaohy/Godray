@@ -102,10 +102,15 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
     let target = target_args(command).expect("every replay command carries replay target options");
     let recorded = raw_environment(capture)?;
     let current = CaptureEnvironment::current();
-    if same_environment(&recorded, &current) {
-        return Ok(None);
-    }
     if recorded.os == OperatingSystem::Android {
+        if same_environment(&recorded, &current) {
+            return Ok(None);
+        }
+        if target.remote.is_some() {
+            return Err(Error::Forward(
+                "Android captures replay through ADB; use --device instead of --remote".to_owned(),
+            ));
+        }
         let adb = crate::adb::resolve_executable(target.adb.as_deref())?;
         let requested = target
             .device
@@ -120,6 +125,13 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             requested.as_deref(),
         )
         .map(Some);
+    }
+    if let Some(remote) = crate::desktop_replay::requested(target) {
+        return crate::desktop_replay::execute(&recorded, command, frame, &remote, target)
+            .map(Some);
+    }
+    if same_environment(&recorded, &current) {
+        return Ok(None);
     }
     Err(Error::EnvironmentMismatch {
         recorded: recorded.describe(),

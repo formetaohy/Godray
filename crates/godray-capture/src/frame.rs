@@ -112,6 +112,7 @@ pub struct SubmitCapture {
     pub signals: Vec<SemaphoreSignal>,
     pub kind: SubmissionKind,
     pub counter_pass_index: Option<u32>,
+    pub frame_boundary: Option<godray_model::vulkan::FrameBoundary>,
 }
 
 pub struct SubmitReserve {
@@ -813,6 +814,7 @@ impl Layer {
         images: Vec<godray_model::vulkan::SparseImageBatch>,
         waits: Vec<SemaphoreSignal>,
         signals: Vec<SemaphoreSignal>,
+        frame_boundary: Option<godray_model::vulkan::FrameBoundary>,
         _fence: ObjectId,
     ) {
         if !self.capturing() || self.boundary_taken {
@@ -878,6 +880,7 @@ impl Layer {
             images,
             waits,
             signals,
+            frame_boundary,
         }));
     }
 
@@ -932,6 +935,7 @@ impl Layer {
                     ObjectId::NONE
                 },
                 counter_pass_index: submit.counter_pass_index,
+                frame_boundary: submit.frame_boundary,
             }));
         }
         let ordered: Vec<u32> = recordings
@@ -2107,6 +2111,7 @@ impl Layer {
             images,
             waits: Vec::new(),
             signals: Vec::new(),
+            frame_boundary: None,
         }));
     }
 

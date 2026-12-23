@@ -4,7 +4,7 @@ use std::ffi::CStr;
 use ash::vk::{self, Handle};
 use godray_frame::Capture;
 use godray_model::capability::{CapabilityDiagnostic, CapabilitySeverity};
-use godray_model::vulkan::SamplerCustomBorderColor;
+use godray_model::vulkan::{FeatureBlock, SamplerCustomBorderColor};
 
 use crate::device::{DevicePlan, Profile, Requirements};
 use crate::error::{Error, check};
@@ -58,6 +58,7 @@ pub struct Realm {
     pub name: String,
     pub format_capabilities: crate::device::FormatCapabilities,
     pub extensions: Vec<String>,
+    pub feature_blocks: Vec<FeatureBlock>,
     pub capabilities: Vec<CapabilityDiagnostic>,
     pub warnings: Vec<String>,
     performance_query_available: std::sync::atomic::AtomicBool,
@@ -629,6 +630,7 @@ impl Realm {
             name,
             format_capabilities: crate::device::FormatCapabilities::default(),
             extensions: profile.enabled_extensions().to_vec(),
+            feature_blocks: profile.feature_blocks().to_vec(),
             capabilities: Vec::new(),
             warnings: Vec::new(),
             performance_query_available: std::sync::atomic::AtomicBool::new(
@@ -1107,6 +1109,13 @@ impl Realm {
 
     pub fn has_extension(&self, name: &str) -> bool {
         self.extensions.iter().any(|extension| extension == name)
+    }
+
+    pub fn feature_enabled(&self, structure_type: u32, field: usize) -> bool {
+        self.feature_blocks.iter().any(|block| {
+            block.structure_type == structure_type
+                && block.values.get(field).copied().unwrap_or(0) != 0
+        })
     }
 
     pub fn performance_query_supported(&self) -> bool {

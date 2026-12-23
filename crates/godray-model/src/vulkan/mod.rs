@@ -152,7 +152,7 @@ pub use state::{
 };
 pub use stats::CaptureOverhead;
 pub use submit::{
-    Acquire, EventStates, HostEvent, HostEventKind, Present, PresentSwapchain,
+    Acquire, EventStates, FrameBoundary, HostEvent, HostEventKind, Present, PresentSwapchain,
     PresentTimingRequest, QueryPoolReset, Recording, RecordingBegin, RecordingInheritance,
     RenderingInheritance, SemaphoreSignal, SparseBind, SparseBindBatch, SparseImageBatch,
     SparseImageBind, SparseMemoryBind, Submission, SubmissionKind,

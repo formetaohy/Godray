@@ -72,6 +72,24 @@ pub(crate) struct ReplayTargetArgs {
     pub(crate) device: Option<String>,
     #[arg(long, help = "ADB executable used to reach an Android replay device")]
     pub(crate) adb: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "HOST",
+        help = "SSH destination (user@host) on which to replay a capture recorded for another desktop OS or architecture"
+    )]
+    pub(crate) remote: Option<String>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "SSH executable used for remote replay; defaults to ssh"
+    )]
+    pub(crate) ssh: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "COMMAND",
+        help = "Godray command used on the remote host for remote replay; defaults to godray"
+    )]
+    pub(crate) remote_godray: Option<String>,
 }
 
 #[derive(Args, Clone, Debug, Default)]
@@ -1727,6 +1745,8 @@ pub(crate) enum Command {
     },
     #[command(about = "Update godray to the latest release")]
     Update,
+    #[command(hide = true)]
+    Relay,
 }
 
 impl Arguments {}
