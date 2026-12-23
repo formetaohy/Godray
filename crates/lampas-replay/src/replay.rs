@@ -500,6 +500,15 @@ pub(crate) fn execute_probed_batch(
     probe: &crate::instrument::ShaderProbeBatch,
     model: &lampas_frame::Frame,
 ) -> Result<ProbeResult<Vec<u8>>, Error> {
+    Ok(execute_probed_batch_with_addresses(capture, options, probe, model)?.0)
+}
+
+pub(crate) fn execute_probed_batch_with_addresses(
+    capture: &Capture,
+    options: &Options,
+    probe: &crate::instrument::ShaderProbeBatch,
+    model: &lampas_frame::Frame,
+) -> Result<(ProbeResult<Vec<u8>>, BufferAddressRanges), Error> {
     let (replayer, bytes) = execute_core_with(
         capture,
         options,
@@ -511,7 +520,8 @@ pub(crate) fn execute_probed_batch(
     let value = bytes.ok_or(Error::UnsupportedCapture(
         "shader probe replay produced no output".to_owned(),
     ))?;
-    Ok(ProbeResult { value, validation })
+    let addresses = replayer.patcher.replay_buffers();
+    Ok((ProbeResult { value, validation }, addresses))
 }
 
 pub(crate) type BufferAddressRanges = Vec<(ObjectId, u64, u64)>;

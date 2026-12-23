@@ -6,6 +6,7 @@ pub mod layout;
 pub mod slices;
 pub mod standard_swizzle;
 pub mod subresource;
+#[cfg(windows)]
 mod video_journal;
 pub mod windows;
 

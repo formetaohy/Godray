@@ -79,12 +79,15 @@ impl Runtime for Backend {
     }
 
     fn overdraw_d3d11_batch(
-        capture: &D3d11Capture,
-        frame: u32,
+        _capture: &D3d11Capture,
+        _frame: u32,
         requests: &[super::super::OverdrawRequest],
-        validate: bool,
+        _validate: bool,
     ) -> Vec<Result<lampas_model::OverdrawSamples, String>> {
-        crate::windows::d3d11::overdraw_batch(capture, frame, requests, validate)
+        requests
+            .iter()
+            .map(|_| Err("Direct3D 11 overdraw is only available on Windows".to_owned()))
+            .collect()
     }
 
     fn overdraw_d3d11(
@@ -241,6 +244,17 @@ impl Runtime for Backend {
         ))
     }
 
+    fn dynamic_access_frame_events_d3d11(
+        _capture: &D3d11Capture,
+        _frame: u32,
+        _events: &[u32],
+        _validate: bool,
+    ) -> Result<BTreeMap<u32, DynamicAccess>, Error> {
+        Err(unavailable(
+            "Direct3D 11 dynamic shader access tracing is only available on Windows",
+        ))
+    }
+
     fn messages_d3d11(
         _capture: &D3d11Capture,
         _frame: u32,
@@ -321,6 +335,18 @@ impl Runtime for Backend {
     fn dynamic_access_frame(
         _capture: &Capture,
         _frame: u32,
+        _validate: bool,
+        _capacity: u32,
+    ) -> Result<BTreeMap<u32, DynamicAccess>, Error> {
+        Err(unavailable(
+            "Direct3D 12 dynamic shader access tracing is only available on Windows",
+        ))
+    }
+
+    fn dynamic_access_frame_events(
+        _capture: &Capture,
+        _frame: u32,
+        _events: &[u32],
         _validate: bool,
         _capacity: u32,
     ) -> Result<BTreeMap<u32, DynamicAccess>, Error> {

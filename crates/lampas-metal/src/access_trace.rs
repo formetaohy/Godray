@@ -267,6 +267,27 @@ pub fn dynamic_access(
     Ok(result)
 }
 
+pub fn dynamic_access_events(
+    capture: &Capture,
+    frame: u32,
+    events: &[u32],
+    validate: bool,
+    capacity: u32,
+) -> Result<BTreeMap<u32, DynamicAccess>, Error> {
+    if capacity == 0 || capacity > lampas_shader::access_trace::MAX_CAPACITY {
+        return Err(invalid_capacity(capacity));
+    }
+    let _ = capture.check_replayable(frame)?;
+    let mut traces = BTreeMap::new();
+    for &event in events {
+        let trace = dynamic_access(capture, frame, event, validate, capacity)?;
+        if !trace.stages.is_empty() {
+            traces.insert(event, trace);
+        }
+    }
+    Ok(traces)
+}
+
 pub fn dynamic_access_frame(
     capture: &Capture,
     frame: u32,
@@ -281,14 +302,7 @@ pub fn dynamic_access_frame(
         .filter(|(_, command)| shader_event(command))
         .map(|(index, _)| index as u32 + 1)
         .collect();
-    let mut traces = BTreeMap::new();
-    for event in events {
-        let trace = dynamic_access(capture, frame, event, validate, capacity)?;
-        if !trace.stages.is_empty() {
-            traces.insert(event, trace);
-        }
-    }
-    Ok(traces)
+    dynamic_access_events(capture, frame, &events, validate, capacity)
 }
 
 #[cfg(target_os = "macos")]

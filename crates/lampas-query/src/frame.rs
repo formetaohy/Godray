@@ -395,6 +395,19 @@ impl Frame {
         self.events.iter().find(|candidate| candidate.id == event)
     }
 
+    pub fn dynamic_candidates(&self, resource: ObjectId, writers_only: bool) -> Vec<u32> {
+        self.events
+            .iter()
+            .filter(|event| crate::view::is_draw(event.kind))
+            .filter(|event| {
+                event.accesses.iter().any(|access| {
+                    access.resource == resource && (!writers_only || access.access.is_write())
+                })
+            })
+            .map(|event| event.id)
+            .collect()
+    }
+
     pub fn written_image(&self, event: u32) -> Option<ObjectId> {
         let event = self.event(event)?;
         event

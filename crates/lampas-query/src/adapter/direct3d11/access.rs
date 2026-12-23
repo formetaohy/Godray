@@ -24,6 +24,16 @@ pub fn probe_frame(capture: &Capture, frame: u32) -> Result<BTreeMap<u32, Dynami
     )?)
 }
 
+pub fn probe_events(
+    capture: &Capture,
+    frame: u32,
+    events: &[u32],
+) -> Result<BTreeMap<u32, DynamicAccess>, Error> {
+    Ok(lampas_direct3d::windows::dynamic_access_frame_events_d3d11(
+        capture, frame, events, false,
+    )?)
+}
+
 pub(crate) fn shader_stage(stage: md::ShaderStage) -> ShaderStage {
     match stage {
         md::ShaderStage::Vertex => ShaderStage::Vertex,

@@ -421,8 +421,8 @@ struct BoundState {
     blend_factor: [f32; 4],
     sample_mask: u32,
     stencil_ref: u32,
-    pixel_shader: Option<ObjectId>,
-    pixel_instances: Vec<Option<ObjectId>>,
+    shaders: [Option<ObjectId>; 6],
+    shader_instances: [Vec<Option<ObjectId>>; 6],
 }
 
 impl Default for BoundState {
@@ -434,9 +434,15 @@ impl Default for BoundState {
             blend_factor: [1.0; 4],
             sample_mask: u32::MAX,
             stencil_ref: 0,
-            pixel_shader: None,
-            pixel_instances: Vec::new(),
+            shaders: [None; 6],
+            shader_instances: std::array::from_fn(|_| Vec::new()),
         }
+    }
+}
+
+impl BoundState {
+    fn instances(&self, stage: md::ShaderStage) -> &[Option<ObjectId>] {
+        &self.shader_instances[stage.code() as usize]
     }
 }
 
@@ -473,6 +479,45 @@ pub(super) struct SceneOverdrawBatchProbe {
 pub(super) struct SceneOverdrawBatch {
     pub(super) uav: ID3D11UnorderedAccessView,
     pub(super) probes: BTreeMap<u32, SceneOverdrawBatchProbe>,
+}
+
+pub(super) struct SceneAccessBatchStage {
+    pub(super) stage: md::ShaderStage,
+    pub(super) shader: ObjectId,
+    pub(super) alternate: *mut c_void,
+    pub(super) slot: u32,
+}
+
+pub(super) struct SceneAccessBatch {
+    pub(super) uav: ID3D11UnorderedAccessView,
+    pub(super) events: BTreeMap<u32, Vec<SceneAccessBatchStage>>,
+}
+
+struct AccessBatchRestore {
+    shaders: Vec<(md::ShaderStage, *mut c_void, Vec<*mut c_void>)>,
+    views: Vec<(bool, u32, Option<ID3D11UnorderedAccessView>)>,
+}
+
+unsafe fn set_context_shader(
+    context_raw: *mut c_void,
+    vtable: &ID3D11DeviceContext_Vtbl,
+    stage: md::ShaderStage,
+    shader: *mut c_void,
+    instances: *const *mut c_void,
+    count: u32,
+) {
+    unsafe {
+        match stage {
+            md::ShaderStage::Vertex => (vtable.VSSetShader)(context_raw, shader, instances, count),
+            md::ShaderStage::Pixel => (vtable.PSSetShader)(context_raw, shader, instances, count),
+            md::ShaderStage::Compute => (vtable.CSSetShader)(context_raw, shader, instances, count),
+            md::ShaderStage::Geometry => {
+                (vtable.GSSetShader)(context_raw, shader, instances, count)
+            }
+            md::ShaderStage::Hull => (vtable.HSSetShader)(context_raw, shader, instances, count),
+            md::ShaderStage::Domain => (vtable.DSSetShader)(context_raw, shader, instances, count),
+        }
+    }
 }
 
 struct OverdrawBatchRestore {
@@ -697,6 +742,7 @@ pub(super) struct Scene {
     variant_states: Vec<StateHandle>,
     pub(super) probe: Option<SceneProbe>,
     pub(super) overdraw_batch: Option<SceneOverdrawBatch>,
+    pub(super) access_batch: Option<SceneAccessBatch>,
     pub(super) hull_mirror: Option<SceneHullMirror>,
     pub(super) vertex_mirror: Option<SceneVertexMirror>,
     pub(super) statistics: Option<SceneStatistics>,
@@ -781,6 +827,7 @@ impl Scene {
             variant_states: Vec::new(),
             probe: None,
             overdraw_batch: None,
+            access_batch: None,
             hull_mirror: None,
             vertex_mirror: None,
             statistics: None,
@@ -4042,6 +4089,154 @@ impl Scene {
         Ok(())
     }
 
+    unsafe fn apply_access_batch(
+        &self,
+        context_raw: *mut c_void,
+        vtable: &ID3D11DeviceContext_Vtbl,
+        event: u32,
+    ) -> Result<Option<AccessBatchRestore>, Error> {
+        let Some(batch) = self.access_batch.as_ref() else {
+            return Ok(None);
+        };
+        let Some(stages) = batch.events.get(&event) else {
+            return Ok(None);
+        };
+        if stages.is_empty() {
+            return Ok(None);
+        }
+        let uav_raw = Interface::as_raw(&batch.uav);
+        let mut restore_shaders = Vec::with_capacity(stages.len());
+        let mut restore_views = Vec::with_capacity(stages.len());
+        for probe in stages {
+            let original_shader = self.shader_raw(probe.shader, probe.stage)?;
+            let instances = self.bound.instances(probe.stage).to_vec();
+            let mut instance_pointers = Vec::with_capacity(instances.len());
+            for instance in &instances {
+                instance_pointers.push(match instance {
+                    Some(id) => self.class_instance_raw(*id)?,
+                    None => std::ptr::null_mut(),
+                });
+            }
+            let compute = probe.stage == md::ShaderStage::Compute;
+            let mut old_uav_raw: *mut c_void = std::ptr::null_mut();
+            if compute {
+                unsafe {
+                    (vtable.CSGetUnorderedAccessViews)(
+                        context_raw,
+                        probe.slot,
+                        1,
+                        &mut old_uav_raw,
+                    );
+                    (vtable.CSSetUnorderedAccessViews)(
+                        context_raw,
+                        probe.slot,
+                        1,
+                        &uav_raw,
+                        std::ptr::null(),
+                    );
+                }
+            } else {
+                unsafe {
+                    (vtable.OMGetRenderTargetsAndUnorderedAccessViews)(
+                        context_raw,
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        probe.slot,
+                        1,
+                        &mut old_uav_raw,
+                    );
+                    (vtable.OMSetRenderTargetsAndUnorderedAccessViews)(
+                        context_raw,
+                        D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        probe.slot,
+                        1,
+                        &uav_raw,
+                        std::ptr::null(),
+                    );
+                }
+            }
+            restore_views.push((
+                compute,
+                probe.slot,
+                (!old_uav_raw.is_null())
+                    .then(|| unsafe { ID3D11UnorderedAccessView::from_raw(old_uav_raw) }),
+            ));
+            unsafe {
+                set_context_shader(
+                    context_raw,
+                    vtable,
+                    probe.stage,
+                    probe.alternate,
+                    if instance_pointers.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        instance_pointers.as_ptr()
+                    },
+                    instance_pointers.len() as u32,
+                );
+            }
+            restore_shaders.push((probe.stage, original_shader, instance_pointers));
+        }
+        Ok(Some(AccessBatchRestore {
+            shaders: restore_shaders,
+            views: restore_views,
+        }))
+    }
+
+    unsafe fn restore_access_batch(
+        &self,
+        context_raw: *mut c_void,
+        vtable: &ID3D11DeviceContext_Vtbl,
+        restore: AccessBatchRestore,
+    ) {
+        for (stage, original, instances) in restore.shaders {
+            unsafe {
+                set_context_shader(
+                    context_raw,
+                    vtable,
+                    stage,
+                    original,
+                    if instances.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        instances.as_ptr()
+                    },
+                    instances.len() as u32,
+                );
+            }
+        }
+        for (compute, slot, old_uav) in restore.views {
+            let old_raw = old_uav
+                .as_ref()
+                .map_or(std::ptr::null_mut(), Interface::as_raw);
+            unsafe {
+                if compute {
+                    (vtable.CSSetUnorderedAccessViews)(
+                        context_raw,
+                        slot,
+                        1,
+                        &old_raw,
+                        std::ptr::null(),
+                    );
+                } else {
+                    (vtable.OMSetRenderTargetsAndUnorderedAccessViews)(
+                        context_raw,
+                        D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        slot,
+                        1,
+                        &old_raw,
+                        std::ptr::null(),
+                    );
+                }
+            }
+        }
+    }
+
     pub(super) fn execute_commands(
         &mut self,
         capture: &Capture,
@@ -4113,8 +4308,9 @@ impl Scene {
                     );
                 }
                 let original_shader = self.shader_raw(shader, md::ShaderStage::Pixel)?;
-                let mut instance_pointers = Vec::with_capacity(self.bound.pixel_instances.len());
-                for instance in &self.bound.pixel_instances {
+                let pixel_instances = self.bound.instances(md::ShaderStage::Pixel).to_vec();
+                let mut instance_pointers = Vec::with_capacity(pixel_instances.len());
+                for instance in &pixel_instances {
                     instance_pointers.push(match instance {
                         Some(id) => self.class_instance_raw(*id)?,
                         None => std::ptr::null_mut(),
@@ -4139,6 +4335,11 @@ impl Scene {
                     instance_pointers,
                 });
             }
+            let access_restore = if is_main_context {
+                unsafe { self.apply_access_batch(context_raw, vtable, event)? }
+            } else {
+                None
+            };
             if is_main_context
                 && let Some(hull) = self.hull_mirror.as_ref()
                 && index + 1 == hull.event
@@ -5622,6 +5823,9 @@ impl Scene {
                 }
                 drop(restore.old_uav);
             }
+            if let Some(restore) = access_restore {
+                unsafe { self.restore_access_batch(context_raw, vtable, restore) };
+            }
             if let Some(applied) = applied {
                 Self::restore_variant(context, applied)?;
             }
@@ -5714,12 +5918,13 @@ fn update_bound_state(
         }
         md::Command::SetRasterizerState(state) => bound.rasterizer = *state,
         md::Command::SetShader {
-            stage: md::ShaderStage::Pixel,
+            stage,
             shader,
             class_instances,
         } => {
-            bound.pixel_shader = *shader;
-            bound.pixel_instances = class_instances.clone();
+            let index = stage.code() as usize;
+            bound.shaders[index] = *shader;
+            bound.shader_instances[index] = class_instances.clone();
         }
         md::Command::ClearState | md::Command::SwapDeviceContextState { .. } => {
             *bound = BoundState::default();

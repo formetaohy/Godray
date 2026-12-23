@@ -43,6 +43,18 @@ pub struct Flow {
     pub downstream: Vec<FlowEdge>,
 }
 
+impl Flow {
+    pub fn candidate_events(&self) -> Vec<u32> {
+        let mut events = std::collections::BTreeSet::new();
+        events.insert(self.event);
+        for edge in self.upstream.iter().chain(self.downstream.iter()) {
+            events.insert(edge.from);
+            events.insert(edge.to);
+        }
+        events.into_iter().collect()
+    }
+}
+
 struct AccessIndex {
     writers: BTreeMap<ObjectId, Vec<usize>>,
     accesses: BTreeMap<ObjectId, Vec<(usize, Access)>>,

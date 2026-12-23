@@ -260,10 +260,24 @@ fn history_output(
     let mut history = convert(&report.history);
     if dynamic {
         let model = lampas_frame::Frame::build(capture, frame)?;
-        let mut traces: std::collections::BTreeMap<
-            u32,
-            lampas_shader::access_trace::DynamicAccess,
-        > = std::collections::BTreeMap::new();
+        let mut writer_events = std::collections::BTreeSet::new();
+        for writer in &report.history.plan.writers {
+            if matches!(
+                writer.kind,
+                lampas_frame::history::WriterKind::Draw
+                    | lampas_frame::history::WriterKind::Dispatch
+            ) && writer.attachment.is_none()
+            {
+                writer_events.insert(writer.event);
+            }
+        }
+        let writer_events: Vec<u32> = writer_events.into_iter().collect();
+        let traces: std::collections::BTreeMap<u32, lampas_shader::access_trace::DynamicAccess> =
+            if writer_events.is_empty() {
+                std::collections::BTreeMap::new()
+            } else {
+                super::access::probe_events(capture, frame, &model, &writer_events)?
+            };
         let mut removed = std::collections::BTreeSet::new();
         let mut details: std::collections::BTreeMap<
             u32,
@@ -279,13 +293,13 @@ fn history_output(
                 continue;
             }
             let event_id = writer.event;
-            if let std::collections::btree_map::Entry::Vacant(slot) = traces.entry(event_id) {
-                slot.insert(super::access::probe_event(capture, frame, event_id)?);
-            }
+            let Some(trace) = traces.get(&event_id) else {
+                continue;
+            };
             let Some(frame_event) = model.events.get(writer.index) else {
                 continue;
             };
-            let mapped = super::access::map_event_access(capture, frame_event, &traces[&event_id]);
+            let mapped = super::access::map_event_access(capture, frame_event, trace);
             let write_bits = frame_event
                 .edges
                 .iter()

@@ -208,6 +208,15 @@ impl Runtime for Backend {
         crate::windows::d3d11::dynamic_access_frame(capture, frame, validate)
     }
 
+    fn dynamic_access_frame_events_d3d11(
+        capture: &D3d11Capture,
+        frame: u32,
+        events: &[u32],
+        validate: bool,
+    ) -> Result<BTreeMap<u32, DynamicAccess>, Error> {
+        crate::windows::d3d11::dynamic_access_frame_events(capture, frame, events, validate)
+    }
+
     fn messages_d3d11(
         capture: &D3d11Capture,
         frame: u32,
@@ -284,6 +293,22 @@ impl Runtime for Backend {
         capacity: u32,
     ) -> Result<BTreeMap<u32, DynamicAccess>, Error> {
         crate::windows::replay::dynamic_access_frame(capture, frame, validate, capacity)
+    }
+
+    fn dynamic_access_frame_events(
+        capture: &Capture,
+        frame: u32,
+        events: &[u32],
+        validate: bool,
+        capacity: u32,
+    ) -> Result<BTreeMap<u32, DynamicAccess>, Error> {
+        crate::windows::replay::dynamic_access_frame_events(
+            capture,
+            frame,
+            Some(events),
+            validate,
+            capacity,
+        )
     }
 
     fn messages(

@@ -12914,17 +12914,29 @@ pub fn dynamic_access_frame(
     validate: bool,
     capacity: u32,
 ) -> Result<std::collections::BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>, Error> {
+    dynamic_access_frame_events(capture, frame, None, validate, capacity)
+}
+
+pub fn dynamic_access_frame_events(
+    capture: &Capture,
+    frame: u32,
+    events: Option<&[u32]>,
+    validate: bool,
+    capacity: u32,
+) -> Result<std::collections::BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>, Error> {
     if capacity == 0 || capacity > lampas_shader::access_trace::MAX_CAPACITY {
         return Err(Error::Windows(format!(
             "shader access trace capacity {capacity} is outside 1..={}",
             lampas_shader::access_trace::MAX_CAPACITY
         )));
     }
+    let selection: Option<std::collections::BTreeSet<u32>> =
+        events.map(|events| events.iter().copied().collect());
     let frame_ref = capture.check_replayable(frame)?;
     let events: Vec<u32> = frame_ref
         .commands()
         .enumerate()
-        .filter(|(_, command)| {
+        .filter(|(index, command)| {
             matches!(
                 command,
                 md::Command::DrawInstanced { .. }
@@ -12934,7 +12946,9 @@ pub fn dynamic_access_frame(
                     | md::Command::DispatchRays { .. }
                     | md::Command::DispatchGraph { .. }
                     | md::Command::ExecuteIndirect { .. }
-            )
+            ) && selection
+                .as_ref()
+                .is_none_or(|selected| selected.contains(&(*index as u32 + 1)))
         })
         .map(|(index, _)| index as u32 + 1)
         .collect();

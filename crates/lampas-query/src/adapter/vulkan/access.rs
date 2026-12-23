@@ -244,16 +244,27 @@ pub fn probe_frame(
     frame: u32,
     model: &lampas_frame::Frame,
 ) -> Result<BTreeMap<u32, DynamicAccess>, crate::adapter::Error> {
-    let mut traces = BTreeMap::new();
-    for event in &model.events {
-        if !matches!(
-            event.kind,
-            lampas_frame::EventKind::Draw | lampas_frame::EventKind::Dispatch
-        ) {
-            continue;
-        }
-        let event_id = event.id.raw();
-        traces.insert(event_id, probe_event(capture, frame, event_id)?);
-    }
-    Ok(traces)
+    Ok(lampas_replay::access::probe_frame(
+        capture,
+        frame,
+        model,
+        false,
+        lampas_replay::access::DEFAULT_CAPACITY,
+    )?)
+}
+
+pub fn probe_events(
+    capture: &Capture,
+    frame: u32,
+    model: &lampas_frame::Frame,
+    events: &[u32],
+) -> Result<BTreeMap<u32, DynamicAccess>, crate::adapter::Error> {
+    Ok(lampas_replay::access::probe_frame_events(
+        capture,
+        frame,
+        model,
+        events,
+        false,
+        lampas_replay::access::DEFAULT_CAPACITY,
+    )?)
 }

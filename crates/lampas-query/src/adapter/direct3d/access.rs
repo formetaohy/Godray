@@ -41,6 +41,20 @@ pub fn probe_frame(capture: &Capture, frame: u32) -> Result<BTreeMap<u32, Dynami
     )?)
 }
 
+pub fn probe_events(
+    capture: &Capture,
+    frame: u32,
+    events: &[u32],
+) -> Result<BTreeMap<u32, DynamicAccess>, Error> {
+    Ok(lampas_direct3d::windows::dynamic_access_frame_events(
+        capture,
+        frame,
+        events,
+        false,
+        DEFAULT_CAPACITY,
+    )?)
+}
+
 pub(crate) struct EventDynamicAccess {
     pub stages: Vec<ShaderStage>,
     pub resources: BTreeMap<ObjectId, ResourceDynamicAccess>,

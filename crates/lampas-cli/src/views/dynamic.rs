@@ -29,13 +29,18 @@ pub(crate) fn direct3d12_usage(
 ) -> Result<lampas_query::Usage, Error> {
     let data = session.direct3d(capture)?;
     let index = data.select_frame(frame)?;
-    let traces = lampas_query::adapter::direct3d::access::probe_frame(&data, index)?;
+    let id = lampas_core::ObjectId::from_raw(resource);
+    let static_query = lampas_query::adapter::direct3d::query_frame(&data, index);
+    let candidates = static_query.dynamic_candidates(id, false);
+    let traces = if candidates.is_empty() {
+        Default::default()
+    } else {
+        lampas_query::adapter::direct3d::access::probe_events(&data, index, &candidates)?
+    };
     let query = lampas_query::adapter::direct3d::query_frame_with_access(&data, index, &traces);
-    lampas_query::usage(&query, lampas_core::ObjectId::from_raw(resource)).map_err(|_| {
-        Error::MissingResource {
-            path: capture.to_path_buf(),
-            resource,
-        }
+    lampas_query::usage(&query, id).map_err(|_| Error::MissingResource {
+        path: capture.to_path_buf(),
+        resource,
     })
 }
 
@@ -47,13 +52,18 @@ pub(crate) fn direct3d11_usage(
 ) -> Result<lampas_query::Usage, Error> {
     let data = session.direct3d11(capture)?;
     let index = data.select_frame(frame)?;
-    let traces = lampas_query::adapter::direct3d11::access::probe_frame(&data, index)?;
+    let id = lampas_core::ObjectId::from_raw(resource);
+    let static_query = lampas_query::adapter::direct3d11::query_frame(&data, index);
+    let candidates = static_query.dynamic_candidates(id, false);
+    let traces = if candidates.is_empty() {
+        Default::default()
+    } else {
+        lampas_query::adapter::direct3d11::probe_events(&data, index, &candidates)?
+    };
     let query = lampas_query::adapter::direct3d11::query_frame_with_access(&data, index, &traces);
-    lampas_query::usage(&query, lampas_core::ObjectId::from_raw(resource)).map_err(|_| {
-        Error::MissingResource {
-            path: capture.to_path_buf(),
-            resource,
-        }
+    lampas_query::usage(&query, id).map_err(|_| Error::MissingResource {
+        path: capture.to_path_buf(),
+        resource,
     })
 }
 
@@ -65,7 +75,14 @@ pub(crate) fn metal_usage(
 ) -> Result<lampas_query::Usage, Error> {
     let data = session.metal(capture)?;
     let index = data.select_frame(frame)?;
-    let traces = lampas_query::adapter::metal::probe_frame(&data, index)?;
+    let static_query = lampas_query::adapter::metal::query_frame(&data, index);
+    let candidates =
+        static_query.dynamic_candidates(lampas_core::ObjectId::from_raw(resource), false);
+    let traces = if candidates.is_empty() {
+        Default::default()
+    } else {
+        lampas_query::adapter::metal::probe_events(&data, index, &candidates)?
+    };
     let query = lampas_query::adapter::metal::query_frame_with_access(&data, index, &traces);
     lampas_query::usage(&query, lampas_core::ObjectId::from_raw(resource)).map_err(|_| {
         Error::MissingResource {
@@ -88,12 +105,28 @@ pub(crate) fn dynamic_usage_text(
             let model = session.frame(capture, index)?;
             let mut data = entry.borrow_mut();
             data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
-            let traces = lampas_query::adapter::vulkan::probe_frame(&data, index, &model)?;
+            let resource_id = lampas_core::ObjectId::from_raw(resource);
+            let candidates: Vec<u32> = model
+                .events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event.kind,
+                        lampas_frame::EventKind::Draw | lampas_frame::EventKind::Dispatch
+                    ) && event.edges.iter().any(|edge| edge.resource == resource_id)
+                })
+                .map(|event| event.id.raw())
+                .collect();
+            let traces = if candidates.is_empty() {
+                Default::default()
+            } else {
+                lampas_query::adapter::vulkan::probe_events(&data, index, &model, &candidates)?
+            };
             Ok(lampas_query::adapter::vulkan::usage_text_dynamic(
                 &data,
                 capture,
                 &model,
-                lampas_core::ObjectId::from_raw(resource),
+                resource_id,
                 &traces,
             )?)
         }
@@ -271,6 +304,37 @@ pub(crate) fn dynamic_history(
     }
 }
 
+fn compute_flow(
+    query: &lampas_query::Frame,
+    event: Option<u32>,
+    resource: Option<u32>,
+    depth: u32,
+) -> Result<lampas_query::Flow, lampas_query::FlowError> {
+    match (event, resource) {
+        (Some(event), None) => lampas_query::flow(query, event, depth),
+        (None, Some(resource)) => {
+            lampas_query::flow_resource(query, lampas_core::ObjectId::from_raw(resource), depth)
+        }
+        _ => unreachable!("flow requires exactly one of event or resource"),
+    }
+}
+
+fn map_flow_error(capture: &Path, error: lampas_query::FlowError) -> Error {
+    match error {
+        lampas_query::FlowError::MissingEvent(event) => Error::MissingEvent {
+            path: capture.to_path_buf(),
+            event,
+        },
+        lampas_query::FlowError::MissingResource(resource) => Error::MissingResource {
+            path: capture.to_path_buf(),
+            resource: resource.raw(),
+        },
+        lampas_query::FlowError::NoWriter(resource) => Error::FlowNoWriter {
+            resource: resource.raw(),
+        },
+    }
+}
+
 pub(crate) fn flow_view(
     capture: &Path,
     frame: Option<u32>,
@@ -288,49 +352,98 @@ pub(crate) fn flow_view(
                 let model = session.frame(capture, index)?;
                 let mut data = entry.borrow_mut();
                 data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
-                let traces = lampas_query::adapter::vulkan::probe_frame(&data, index, &model)?;
+                let static_query = lampas_query::adapter::vulkan::query_frame(&data, &model);
+                let static_flow = compute_flow(&static_query, event, resource, depth)
+                    .map_err(|error| map_flow_error(capture, error))?;
+                let candidates: Vec<u32> = static_flow
+                    .candidate_events()
+                    .into_iter()
+                    .filter(|id| {
+                        static_query
+                            .event(*id)
+                            .is_some_and(|candidate| lampas_query::view::is_draw(candidate.kind))
+                    })
+                    .collect();
+                let traces = if candidates.is_empty() {
+                    Default::default()
+                } else {
+                    lampas_query::adapter::vulkan::probe_events(&data, index, &model, &candidates)?
+                };
                 lampas_query::adapter::vulkan::query_frame_with_access(&data, &model, &traces)
             }
             DynamicApi::Direct3D12 => {
                 let data = session.direct3d(capture)?;
                 let index = data.select_frame(frame)?;
-                let traces = lampas_query::adapter::direct3d::access::probe_frame(&data, index)?;
+                let static_query = lampas_query::adapter::direct3d::query_frame(&data, index);
+                let static_flow = compute_flow(&static_query, event, resource, depth)
+                    .map_err(|error| map_flow_error(capture, error))?;
+                let candidates: Vec<u32> = static_flow
+                    .candidate_events()
+                    .into_iter()
+                    .filter(|id| {
+                        static_query
+                            .event(*id)
+                            .is_some_and(|candidate| lampas_query::view::is_draw(candidate.kind))
+                    })
+                    .collect();
+                let traces = if candidates.is_empty() {
+                    Default::default()
+                } else {
+                    lampas_query::adapter::direct3d::access::probe_events(
+                        &data,
+                        index,
+                        &candidates,
+                    )?
+                };
                 lampas_query::adapter::direct3d::query_frame_with_access(&data, index, &traces)
             }
             DynamicApi::Direct3D11 => {
                 let data = session.direct3d11(capture)?;
                 let index = data.select_frame(frame)?;
-                let traces = lampas_query::adapter::direct3d11::access::probe_frame(&data, index)?;
+                let static_query = lampas_query::adapter::direct3d11::query_frame(&data, index);
+                let static_flow = compute_flow(&static_query, event, resource, depth)
+                    .map_err(|error| map_flow_error(capture, error))?;
+                let candidates: Vec<u32> = static_flow
+                    .candidate_events()
+                    .into_iter()
+                    .filter(|id| {
+                        static_query
+                            .event(*id)
+                            .is_some_and(|candidate| lampas_query::view::is_draw(candidate.kind))
+                    })
+                    .collect();
+                let traces = if candidates.is_empty() {
+                    Default::default()
+                } else {
+                    lampas_query::adapter::direct3d11::probe_events(&data, index, &candidates)?
+                };
                 lampas_query::adapter::direct3d11::query_frame_with_access(&data, index, &traces)
             }
             DynamicApi::Metal => {
                 let data = session.metal(capture)?;
                 let index = data.select_frame(frame)?;
-                let traces = lampas_query::adapter::metal::probe_frame(&data, index)?;
+                let static_query = lampas_query::adapter::metal::query_frame(&data, index);
+                let static_flow = compute_flow(&static_query, event, resource, depth)
+                    .map_err(|error| map_flow_error(capture, error))?;
+                let candidates: Vec<u32> = static_flow
+                    .candidate_events()
+                    .into_iter()
+                    .filter(|id| {
+                        static_query
+                            .event(*id)
+                            .is_some_and(|candidate| lampas_query::view::is_draw(candidate.kind))
+                    })
+                    .collect();
+                let traces = if candidates.is_empty() {
+                    Default::default()
+                } else {
+                    lampas_query::adapter::metal::probe_events(&data, index, &candidates)?
+                };
                 lampas_query::adapter::metal::query_frame_with_access(&data, index, &traces)
             }
         }
     } else {
         query_frame(capture, frame, session)?.2
     };
-    let outcome = match (event, resource) {
-        (Some(event), None) => lampas_query::flow(&query, event, depth),
-        (None, Some(resource)) => {
-            lampas_query::flow_resource(&query, lampas_core::ObjectId::from_raw(resource), depth)
-        }
-        _ => unreachable!("flow requires exactly one of event or resource"),
-    };
-    outcome.map_err(|error| match error {
-        lampas_query::FlowError::MissingEvent(event) => Error::MissingEvent {
-            path: capture.to_path_buf(),
-            event,
-        },
-        lampas_query::FlowError::MissingResource(resource) => Error::MissingResource {
-            path: capture.to_path_buf(),
-            resource: resource.raw(),
-        },
-        lampas_query::FlowError::NoWriter(resource) => Error::FlowNoWriter {
-            resource: resource.raw(),
-        },
-    })
+    compute_flow(&query, event, resource, depth).map_err(|error| map_flow_error(capture, error))
 }

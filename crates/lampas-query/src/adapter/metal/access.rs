@@ -30,6 +30,20 @@ pub fn probe_frame(capture: &Capture, frame: u32) -> Result<BTreeMap<u32, Dynami
     )?)
 }
 
+pub fn probe_events(
+    capture: &Capture,
+    frame: u32,
+    events: &[u32],
+) -> Result<BTreeMap<u32, DynamicAccess>, Error> {
+    Ok(lampas_metal::access_trace::dynamic_access_events(
+        capture,
+        frame,
+        events,
+        false,
+        lampas_metal::access_trace::DEFAULT_CAPACITY,
+    )?)
+}
+
 pub(crate) fn stage_by_name(name: &str) -> Option<ShaderStage> {
     Some(match name {
         "vertex" => ShaderStage::Vertex,

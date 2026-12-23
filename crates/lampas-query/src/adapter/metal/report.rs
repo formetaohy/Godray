@@ -2200,7 +2200,13 @@ fn history_output(
         });
     }
     let query = if dynamic {
-        let traces = super::access::probe_frame(capture, frame)?;
+        let static_query = query_frame(capture, frame);
+        let candidates = static_query.dynamic_candidates(resource, true);
+        let traces = if candidates.is_empty() {
+            BTreeMap::new()
+        } else {
+            super::access::probe_events(capture, frame, &candidates)?
+        };
         query_frame_with_access(capture, frame, &traces)
     } else {
         query_frame(capture, frame)

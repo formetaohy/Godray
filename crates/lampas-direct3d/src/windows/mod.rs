@@ -267,6 +267,18 @@ pub fn dynamic_access_frame_d3d11(
     backend::Backend::dynamic_access_frame_d3d11(capture, frame, validate)
 }
 
+pub fn dynamic_access_frame_events_d3d11(
+    capture: &crate::d3d11::Capture,
+    frame: u32,
+    events: &[u32],
+    validate: bool,
+) -> Result<
+    std::collections::BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>,
+    crate::file::Error,
+> {
+    backend::Backend::dynamic_access_frame_events_d3d11(capture, frame, events, validate)
+}
+
 pub fn messages_d3d11(
     capture: &crate::d3d11::Capture,
     frame: u32,
@@ -346,6 +358,19 @@ pub fn dynamic_access_frame(
     crate::file::Error,
 > {
     backend::Backend::dynamic_access_frame(capture, frame, validate, capacity)
+}
+
+pub fn dynamic_access_frame_events(
+    capture: &crate::file::Capture,
+    frame: u32,
+    events: &[u32],
+    validate: bool,
+    capacity: u32,
+) -> Result<
+    std::collections::BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>,
+    crate::file::Error,
+> {
+    backend::Backend::dynamic_access_frame_events(capture, frame, events, validate, capacity)
 }
 
 pub fn messages(

@@ -46,4 +46,4 @@ pub use texel::texel_data;
 pub use timing::timing_text;
 pub use view::{events_view, frame_view, frames_view, passes_view};
 
-pub use access::{probe_event, probe_frame};
+pub use access::{probe_event, probe_events, probe_frame};

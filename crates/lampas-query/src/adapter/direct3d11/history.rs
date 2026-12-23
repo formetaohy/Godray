@@ -516,7 +516,13 @@ fn history_output(
         });
     }
     let query = if dynamic {
-        let traces = super::access::probe_frame(capture, frame)?;
+        let static_query = crate::adapter::direct3d11::query_frame(capture, frame);
+        let candidates = static_query.dynamic_candidates(resource, true);
+        let traces = if candidates.is_empty() {
+            Default::default()
+        } else {
+            super::access::probe_events(capture, frame, &candidates)?
+        };
         crate::adapter::direct3d11::query_frame_with_access(capture, frame, &traces)
     } else {
         crate::adapter::direct3d11::query_frame(capture, frame)

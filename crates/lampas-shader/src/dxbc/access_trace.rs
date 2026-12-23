@@ -64,6 +64,44 @@ pub fn instrument(code: &[u8]) -> Result<Instrumented> {
 }
 
 pub fn instrument_reserved(code: &[u8], reserved_uav_slots: u32) -> Result<Instrumented> {
+    instrument_reserved_offset(code, reserved_uav_slots, 0)
+}
+
+pub fn used_uav_mask(code: &[u8]) -> Result<u32> {
+    let container = Container::parse(code)?;
+    let data = container
+        .chunks
+        .iter()
+        .find(|(id, _)| id == b"SHEX" || id == b"SHDR")
+        .map(|(_, data)| data)
+        .ok_or(Error::DxbcMalformed("missing shader chunk"))?;
+    if !data.len().is_multiple_of(4) {
+        return Err(Error::DxbcMalformed("unaligned shader chunk"));
+    }
+    let mut tokens: Vec<u32> = data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| u32::from_le_bytes(*word))
+        .collect();
+    if tokens.len() < 2 {
+        return Err(Error::DxbcMalformed("empty shader program"));
+    }
+    let model = super::trace::upgrade_to_shader_model_5(&mut tokens)?;
+    let instructions = parse_instructions(&tokens)?;
+    let used = used_uav_slots(&tokens, &instructions, model)?;
+    Ok(used
+        .iter()
+        .enumerate()
+        .filter(|(_, used)| **used)
+        .fold(0u32, |mask, (slot, _)| mask | (1 << slot)))
+}
+
+pub fn instrument_reserved_offset(
+    code: &[u8],
+    reserved_uav_slots: u32,
+    base_offset: u32,
+) -> Result<Instrumented> {
     let mut container = Container::parse(code)?;
     let chunk_index = container
         .chunks
@@ -165,7 +203,13 @@ pub fn instrument_reserved(code: &[u8], reserved_uav_slots: u32) -> Result<Instr
         }
         if let Some(sites) = instruction_sites.get(&instruction.start) {
             for &site in sites {
-                emit_increment(&mut output, uav_slot, model, base_temp, site * 4);
+                let offset = site
+                    .checked_mul(4)
+                    .and_then(|offset| base_offset.checked_add(offset))
+                    .ok_or_else(|| {
+                        Error::DxbcUnsupported("shader access buffer offset overflow".to_owned())
+                    })?;
+                emit_increment(&mut output, uav_slot, model, base_temp, offset);
             }
         }
         output.extend_from_slice(&tokens[instruction.start..instruction.start + instruction.len]);

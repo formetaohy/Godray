@@ -159,6 +159,13 @@ pub trait Runtime {
         validate: bool,
     ) -> Result<BTreeMap<u32, DynamicAccess>, Error>;
 
+    fn dynamic_access_frame_events_d3d11(
+        capture: &D3d11Capture,
+        frame: u32,
+        events: &[u32],
+        validate: bool,
+    ) -> Result<BTreeMap<u32, DynamicAccess>, Error>;
+
     fn messages_d3d11(
         capture: &D3d11Capture,
         frame: u32,
@@ -215,6 +222,14 @@ pub trait Runtime {
     fn dynamic_access_frame(
         capture: &Capture,
         frame: u32,
+        validate: bool,
+        capacity: u32,
+    ) -> Result<BTreeMap<u32, DynamicAccess>, Error>;
+
+    fn dynamic_access_frame_events(
+        capture: &Capture,
+        frame: u32,
+        events: &[u32],
         validate: bool,
         capacity: u32,
     ) -> Result<BTreeMap<u32, DynamicAccess>, Error>;

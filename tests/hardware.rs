@@ -2690,6 +2690,225 @@ fn vulkan_unsized_uniform_buffer_probe_captures_replays_and_queries_hardware() {
     );
 }
 
+fn verify_vulkan_access_frame_batch(capture_path: &std::path::Path) -> usize {
+    let mut capture = Capture::load_verified(capture_path).unwrap();
+    let frame = capture
+        .frames
+        .iter()
+        .copied()
+        .next()
+        .expect("Vulkan access capture holds a frame");
+    capture
+        .attach_content(capture_path, |candidate, _, _| candidate == frame)
+        .unwrap();
+    let model = lampas_frame::Frame::build(&capture, frame).unwrap();
+    let batch = lampas_replay::access::probe_frame(
+        &capture,
+        frame,
+        &model,
+        false,
+        lampas_replay::access::DEFAULT_CAPACITY,
+    )
+    .expect("Vulkan frame access batch");
+    let first_event = model
+        .events
+        .iter()
+        .find(|event| {
+            matches!(
+                event.kind,
+                lampas_frame::EventKind::Draw | lampas_frame::EventKind::Dispatch
+            )
+        })
+        .map(|event| event.id.raw())
+        .expect("Vulkan capture holds a shader event");
+    let selected = lampas_replay::access::probe_frame_events(
+        &capture,
+        frame,
+        &model,
+        &[first_event],
+        false,
+        lampas_replay::access::DEFAULT_CAPACITY,
+    )
+    .expect("Vulkan selected frame access batch");
+    assert_eq!(selected.len(), 1, "selected access batch event count");
+    assert_eq!(
+        selected.get(&first_event),
+        batch.get(&first_event),
+        "selected access batch diverged for event {first_event}"
+    );
+    let mut events = 0usize;
+    for event in &model.events {
+        if !matches!(
+            event.kind,
+            lampas_frame::EventKind::Draw | lampas_frame::EventKind::Dispatch
+        ) {
+            continue;
+        }
+        events += 1;
+        let single = lampas_replay::access::probe(
+            &capture,
+            frame,
+            event.id.raw(),
+            false,
+            lampas_replay::access::DEFAULT_CAPACITY,
+        )
+        .expect("Vulkan single event access")
+        .value
+        .access;
+        assert_eq!(
+            batch.get(&event.id.raw()),
+            Some(&single),
+            "batched access diverged for event {}",
+            event.id.raw()
+        );
+    }
+    events
+}
+
+#[test]
+fn vulkan_access_frame_batch_matches_single_hardware() {
+    let directory = support::TempDir::new("vulkan-access-batch-hardware");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let Some(target) =
+        support::launch_or_skip(&registry, "vulkan", "vk-access", "vk_access", &[], &[])
+    else {
+        return;
+    };
+    let capture_path = directory.path().join("vk-access.lcap");
+    if !target.capture_or_skip(&capture_path, 1, 30) {
+        return;
+    }
+    drop(target);
+    assert_eq!(
+        verify_vulkan_access_frame_batch(&capture_path),
+        2,
+        "vk_access probe dispatch events"
+    );
+}
+
+#[test]
+fn vulkan_graphics_access_frame_batch_matches_single_hardware() {
+    let directory = support::TempDir::new("vulkan-graphics-access-batch-hardware");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let Some(target) =
+        support::launch_or_skip(&registry, "vulkan", "vk-state-access", "vk_state", &[], &[])
+    else {
+        return;
+    };
+    let capture_path = directory.path().join("vk-state.lcap");
+    if !target.capture_or_skip(&capture_path, 1, 30) {
+        return;
+    }
+    drop(target);
+    assert!(
+        verify_vulkan_access_frame_batch(&capture_path) >= 6,
+        "vk_state probe draw events"
+    );
+}
+
+#[test]
+fn vulkan_shader_object_access_frame_batch_matches_single_hardware() {
+    let directory = support::TempDir::new("vulkan-shader-object-access-batch-hardware");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "vulkan",
+        "vk-shader-object-access",
+        "vk_shader_object_graphics",
+        &[],
+        &[],
+    ) else {
+        return;
+    };
+    let capture_path = directory.path().join("vk-shader-object.lcap");
+    if !target.capture_or_skip(&capture_path, 1, 30) {
+        return;
+    }
+    drop(target);
+    assert!(
+        verify_vulkan_access_frame_batch(&capture_path) >= 4,
+        "vk_shader_object_graphics probe draw events"
+    );
+}
+
+#[test]
+fn vulkan_access_frame_batch_chunks_large_captures_hardware() {
+    let directory = support::TempDir::new("vulkan-access-batch-bulk");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "vulkan",
+        "vk-access-bulk",
+        "vk_state",
+        &[],
+        &[("LAMPAS_PROBE_BULK_DRAWS", "520")],
+    ) else {
+        return;
+    };
+    let capture_path = directory.path().join("vk-access-bulk.lcap");
+    if !target.capture_or_skip(&capture_path, 1, 30) {
+        return;
+    }
+    drop(target);
+    let mut capture = Capture::load_verified(&capture_path).unwrap();
+    let frame = capture
+        .frames
+        .iter()
+        .copied()
+        .next()
+        .expect("bulk Vulkan capture holds a frame");
+    capture
+        .attach_content(&capture_path, |candidate, _, _| candidate == frame)
+        .unwrap();
+    let model = lampas_frame::Frame::build(&capture, frame).unwrap();
+    let batch = lampas_replay::access::probe_frame(
+        &capture,
+        frame,
+        &model,
+        false,
+        lampas_replay::access::DEFAULT_CAPACITY,
+    )
+    .expect("bulk Vulkan frame access batch");
+    let events: Vec<u32> = model
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                lampas_frame::EventKind::Draw | lampas_frame::EventKind::Dispatch
+            )
+        })
+        .map(|event| event.id.raw())
+        .collect();
+    assert!(
+        events.len() >= 526,
+        "bulk vk_state capture holds 526 draw events, found {}",
+        events.len()
+    );
+    for index in [0usize, 127, 128, 255, 256, 383, 384, 511, 512, 525] {
+        let event = events[index];
+        let single = lampas_replay::access::probe(
+            &capture,
+            frame,
+            event,
+            false,
+            lampas_replay::access::DEFAULT_CAPACITY,
+        )
+        .expect("bulk Vulkan single access")
+        .value
+        .access;
+        assert_eq!(
+            batch.get(&event),
+            Some(&single),
+            "batched access diverged for event {event}"
+        );
+    }
+}
+
 #[test]
 fn direct3d12_probes_capture_replay_and_query_hardware() {
     let directory = support::TempDir::new("d3d12-probes-hardware");
@@ -2746,7 +2965,7 @@ fn direct3d12_probes_capture_replay_and_query_hardware() {
                 .map(|(index, _)| index as u32 + 1)
                 .collect();
             assert_eq!(dispatches.len(), 3, "d3d12_access dispatch events");
-            for event in dispatches {
+            for &event in &dispatches {
                 let single =
                     lampas_direct3d::windows::dynamic_access(&capture, frame, event, true, 1 << 12)
                         .expect("d3d12_access single event dynamic access");
@@ -2756,6 +2975,32 @@ fn direct3d12_probes_capture_replay_and_query_hardware() {
                     "batched dynamic access diverged for event {event}"
                 );
             }
+            let selected = vec![dispatches[0], dispatches[2]];
+            let subset = lampas_direct3d::windows::dynamic_access_frame_events(
+                &capture,
+                frame,
+                &selected,
+                true,
+                1 << 12,
+            )
+            .expect("d3d12_access selected frame dynamic access");
+            assert_eq!(
+                subset.get(&dispatches[0]),
+                frame_access.get(&dispatches[0]),
+                "selected dynamic access diverged for event {}",
+                dispatches[0]
+            );
+            assert_eq!(
+                subset.get(&dispatches[2]),
+                frame_access.get(&dispatches[2]),
+                "selected dynamic access diverged for event {}",
+                dispatches[2]
+            );
+            assert!(
+                !subset.contains_key(&dispatches[1]),
+                "selected dynamic access kept unrequested event {}",
+                dispatches[1]
+            );
         }
         for attempt in 0..2 {
             let replay = support::run_ok(
@@ -2972,6 +3217,36 @@ fn direct3d11_access_and_trace_probes_capture_replay_and_query_hardware() {
         assert_eq!(second_stage.binding_access(resource(1), 0), Some(read));
         assert_eq!(second_stage.binding_access(uav(0), 0), Some(write));
         assert_eq!(second_stage.binding_access(uav(1), 0), Some(write));
+
+        let frame_access =
+            lampas_direct3d::windows::dynamic_access_frame_d3d11(&capture, frame, true)
+                .expect("frame dynamic access");
+        assert_eq!(
+            frame_access.get(&first),
+            Some(&first_access),
+            "batched dynamic access diverged for event {first}"
+        );
+        assert_eq!(
+            frame_access.get(&second),
+            Some(&second_access),
+            "batched dynamic access diverged for event {second}"
+        );
+        let selected = lampas_direct3d::windows::dynamic_access_frame_events_d3d11(
+            &capture,
+            frame,
+            &[second],
+            true,
+        )
+        .expect("selected dynamic access");
+        assert_eq!(
+            selected.get(&second),
+            Some(&second_access),
+            "selected dynamic access diverged for event {second}"
+        );
+        assert!(
+            !selected.contains_key(&first),
+            "selected dynamic access kept unrequested event {first}"
+        );
 
         let textures: Vec<ObjectId> = capture
             .resources
@@ -3913,6 +4188,17 @@ fn direct3d11_state_probe_overrides_state_diff_and_msaa_hardware() {
         .map(|(index, _)| index as u32 + 1)
         .collect();
     assert_eq!(draws.len(), 6, "state probe draw events: {draws:?}");
+    let frame_access = lampas_direct3d::windows::dynamic_access_frame_d3d11(&capture, frame, true)
+        .expect("state frame dynamic access");
+    for event in &draws {
+        let single = lampas_direct3d::windows::dynamic_access_d3d11(&capture, frame, *event, true)
+            .expect("state single event dynamic access");
+        assert_eq!(
+            frame_access.get(event),
+            Some(&single),
+            "batched dynamic access diverged for event {event}"
+        );
+    }
     let same = support::run_ok(
         &registry,
         &[
