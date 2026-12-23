@@ -7886,35 +7886,45 @@ impl Replayer {
             .flat_map(|attachment| [Some(attachment.view), attachment.resolve_view])
             .flatten()
             .collect();
+        let feedback_enabled = self.realm().has_extension("VK_KHR_unified_image_layouts");
         let mut color_infos: Vec<vk::RenderingAttachmentInfo> = colors
             .iter()
             .map(|attachment| self.rendering_attachment(attachment))
             .collect::<Result<_, _>>()?;
         let mut color_flags: Vec<Option<RenderingAttachmentFlagsInfo>> =
             colors.iter().map(rendering_attachment_flags).collect();
-        for (info, flags) in color_infos.iter_mut().zip(color_flags.iter_mut()) {
-            if let Some(flags) = flags.as_mut() {
-                info.p_next =
-                    flags as *const RenderingAttachmentFlagsInfo as *const std::ffi::c_void;
-            }
+        let mut color_feedback: Vec<Option<FeedbackLoopNode>> = colors
+            .iter()
+            .map(|attachment| feedback_loop_node(attachment, feedback_enabled))
+            .collect();
+        for ((info, flags), feedback) in color_infos
+            .iter_mut()
+            .zip(color_flags.iter_mut())
+            .zip(color_feedback.iter_mut())
+        {
+            link_attachment_chain(info, flags.as_mut(), feedback.as_mut());
         }
-        let depth_info = depth
+        let mut depth_info = depth
             .as_ref()
             .map(|attachment| self.rendering_attachment(attachment))
             .transpose()?;
         let mut depth_flags = depth.as_ref().and_then(rendering_attachment_flags);
-        let stencil_info = stencil
+        let mut depth_feedback = depth
+            .as_ref()
+            .and_then(|attachment| feedback_loop_node(attachment, feedback_enabled));
+        if let Some(info) = depth_info.as_mut() {
+            link_attachment_chain(info, depth_flags.as_mut(), depth_feedback.as_mut());
+        }
+        let mut stencil_info = stencil
             .as_ref()
             .map(|attachment| self.rendering_attachment(attachment))
             .transpose()?;
         let mut stencil_flags = stencil.as_ref().and_then(rendering_attachment_flags);
-        let mut depth_info = depth_info;
-        if let (Some(info), Some(flags)) = (depth_info.as_mut(), depth_flags.as_mut()) {
-            info.p_next = flags as *const RenderingAttachmentFlagsInfo as *const std::ffi::c_void;
-        }
-        let mut stencil_info = stencil_info;
-        if let (Some(info), Some(flags)) = (stencil_info.as_mut(), stencil_flags.as_mut()) {
-            info.p_next = flags as *const RenderingAttachmentFlagsInfo as *const std::ffi::c_void;
+        let mut stencil_feedback = stencil
+            .as_ref()
+            .and_then(|attachment| feedback_loop_node(attachment, feedback_enabled));
+        if let Some(info) = stencil_info.as_mut() {
+            link_attachment_chain(info, stencil_flags.as_mut(), stencil_feedback.as_mut());
         }
         let mut shading_rate_info = shading_rate
             .map(|rate| {
@@ -13056,11 +13066,43 @@ fn rendering_attachment_flags(attachment: &Attachment) -> Option<RenderingAttach
     })
 }
 
+fn feedback_loop_node(attachment: &Attachment, supported: bool) -> Option<FeedbackLoopNode> {
+    (attachment.feedback_loop && supported).then_some(FeedbackLoopNode {
+        s_type: godray_model::vulkan::creation::STRUCTURE_TYPE_ATTACHMENT_FEEDBACK_LOOP_INFO_EXT,
+        p_next: std::ptr::null(),
+        feedback_loop_enable: 1,
+    })
+}
+
+fn link_attachment_chain(
+    info: &mut vk::RenderingAttachmentInfo<'_>,
+    flags: Option<&mut RenderingAttachmentFlagsInfo>,
+    feedback: Option<&mut FeedbackLoopNode>,
+) {
+    let mut next: *const std::ffi::c_void = std::ptr::null();
+    if let Some(feedback) = feedback {
+        feedback.p_next = next;
+        next = std::ptr::from_ref(&*feedback).cast();
+    }
+    if let Some(flags) = flags {
+        flags.p_next = next;
+        next = std::ptr::from_ref(&*flags).cast();
+    }
+    info.p_next = next;
+}
+
 #[repr(C)]
 struct RenderingAttachmentFlagsInfo {
     s_type: i32,
     p_next: *const std::ffi::c_void,
     flags: u32,
+}
+
+#[repr(C)]
+struct FeedbackLoopNode {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    feedback_loop_enable: u32,
 }
 
 #[repr(C)]

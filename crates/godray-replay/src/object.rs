@@ -4189,6 +4189,8 @@ impl Scene {
         let sharing = vk::SharingMode::from_raw(image.sharing_mode as i32);
         let emulated = self.format_plan.emulated(id).cloned();
         let extended = context.has_extension("VK_KHR_extended_flags");
+        let drm_supported = context.has_extension("VK_EXT_image_drm_format_modifier");
+        let drm_active = drm_supported || image.drm_format_modifier.is_none();
         let mut flags = image.flags;
         if let Some(emulated) = &emulated {
             let mutable = u64::from(vk::ImageCreateFlags::MUTABLE_FORMAT.as_raw());
@@ -4210,6 +4212,21 @@ impl Scene {
             })
         };
         let migrated = migrated.map(|format| vk::Format::from_raw(format as i32));
+        let drm_usable = drm_active && emulated.is_none() && migrated.is_none();
+        if image.drm_format_modifier.is_some() && !drm_usable {
+            warnings.push(format!(
+                "image #{} uses a DRM format modifier, but the replay device or format path cannot preserve it, so replay recreates it with optimal tiling",
+                id.raw()
+            ));
+        }
+        let tiling = if image.drm_format_modifier.is_some()
+            && !drm_usable
+            && image.tiling == godray_model::vulkan::creation::IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
+        {
+            vk::ImageTiling::OPTIMAL.as_raw() as u32
+        } else {
+            image.tiling
+        };
         let mut usage = image.usage | u64::from(vk::ImageUsageFlags::TRANSFER_DST.as_raw());
         if migrated.is_some() || emulated.is_some() {
             usage |= u64::from(vk::ImageUsageFlags::TRANSFER_SRC.as_raw());
@@ -4251,7 +4268,7 @@ impl Scene {
             .array_layers(image.array_layers)
             .samples(vk::SampleCountFlags::from_raw(image.samples))
             .flags(vk::ImageCreateFlags::from_raw(flags as u32))
-            .tiling(vk::ImageTiling::from_raw(image.tiling as i32))
+            .tiling(vk::ImageTiling::from_raw(tiling as i32))
             .usage(vk::ImageUsageFlags::from_raw(usage as u32))
             .sharing_mode(sharing)
             .queue_family_indices(&image.queue_families)
@@ -4396,6 +4413,53 @@ impl Scene {
             create.p_next = (raw
                 as *const godray_model::vulkan::extended_flags::ImageStencilUsage2CreateInfoKhr)
                 .cast();
+        }
+        let drm_list_values: Vec<u64> = match image.drm_format_modifier.as_ref() {
+            Some(godray_model::vulkan::DrmFormatModifier::List(modifiers)) if drm_usable => {
+                modifiers.clone()
+            }
+            _ => Vec::new(),
+        };
+        let mut drm_list = (!drm_list_values.is_empty()).then(|| {
+            vk::ImageDrmFormatModifierListCreateInfoEXT::default()
+                .drm_format_modifiers(&drm_list_values)
+        });
+        if let Some(node) = drm_list.as_mut() {
+            node.p_next = create.p_next;
+            create.p_next = (node as *const vk::ImageDrmFormatModifierListCreateInfoEXT<'_>).cast();
+        }
+        let drm_explicit_layouts: Vec<vk::SubresourceLayout> =
+            match image.drm_format_modifier.as_ref() {
+                Some(godray_model::vulkan::DrmFormatModifier::Explicit {
+                    plane_layouts, ..
+                }) if drm_usable => plane_layouts
+                    .iter()
+                    .map(|layout| vk::SubresourceLayout {
+                        offset: layout.offset,
+                        size: layout.size,
+                        row_pitch: layout.row_pitch,
+                        array_pitch: layout.array_pitch,
+                        depth_pitch: layout.depth_pitch,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+        let mut drm_explicit = match image.drm_format_modifier.as_ref() {
+            Some(godray_model::vulkan::DrmFormatModifier::Explicit { modifier, .. })
+                if drm_usable =>
+            {
+                Some(
+                    vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+                        .drm_format_modifier(*modifier)
+                        .plane_layouts(&drm_explicit_layouts),
+                )
+            }
+            _ => None,
+        };
+        if let Some(node) = drm_explicit.as_mut() {
+            node.p_next = create.p_next;
+            create.p_next =
+                (node as *const vk::ImageDrmFormatModifierExplicitCreateInfoEXT<'_>).cast();
         }
         let planar_format = godray_image::PixelFormat::from_vulkan_raw(format.as_raw() as u32)
             .is_some_and(godray_image::PixelFormat::requires_ycbcr_conversion);
@@ -4608,10 +4672,12 @@ impl Scene {
         } else {
             None
         };
+        let border_color_swizzle = context.has_extension("VK_EXT_border_color_swizzle");
         let build = crate::sampler::SamplerBuild::build(
             sampler,
             |id| self.ycbcr_conversions.get(&id).copied(),
             implicit_index,
+            border_color_swizzle,
         )?;
         let handle = check("vkCreateSampler", unsafe {
             context.device.create_sampler(build.info(), None)
@@ -4620,8 +4686,12 @@ impl Scene {
         if sampler.ycbcr_conversion.is_some() {
             let mut plain = sampler.clone();
             plain.ycbcr_conversion = None;
-            let plain_build =
-                crate::sampler::SamplerBuild::build(&plain, |_| None, implicit_index)?;
+            let plain_build = crate::sampler::SamplerBuild::build(
+                &plain,
+                |_| None,
+                implicit_index,
+                border_color_swizzle,
+            )?;
             let plain_handle = check("vkCreateSampler", unsafe {
                 context.device.create_sampler(plain_build.info(), None)
             })?;
@@ -4992,6 +5062,7 @@ impl Scene {
             mappings.push(crate::mapping::MappingBuild::build(
                 &shader.mappings,
                 &self.ycbcr_conversions,
+                context.has_extension("VK_EXT_border_color_swizzle"),
             )?);
         }
         let resolve_formats: Vec<Vec<vk::Format>> = entries

@@ -11,6 +11,7 @@ pub struct SamplerBuild {
     info: vk::SamplerCreateInfo<'static>,
     _custom: Option<Box<vk::SamplerCustomBorderColorCreateInfoEXT<'static>>>,
     _index: Option<Box<SamplerCustomBorderColorIndexCreateInfo>>,
+    _border: Option<Box<vk::SamplerBorderColorComponentMappingCreateInfoEXT<'static>>>,
     _reduction: Option<Box<vk::SamplerReductionModeCreateInfo<'static>>>,
     _ycbcr: Option<Box<vk::SamplerYcbcrConversionInfo<'static>>>,
 }
@@ -20,6 +21,7 @@ impl SamplerBuild {
         sampler: &Sampler,
         ycbcr_conversion: impl FnOnce(ObjectId) -> Option<vk::SamplerYcbcrConversion>,
         index_override: Option<u32>,
+        border_color_swizzle: bool,
     ) -> Result<Self, Error> {
         let mut info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::from_raw(sampler.mag_filter as i32))
@@ -55,6 +57,21 @@ impl SamplerBuild {
                     index,
                 })
             });
+        let mut border = border_color_swizzle
+            .then_some(sampler.border_color_mapping.as_ref())
+            .flatten()
+            .map(|mapping| {
+                Box::new(
+                    vk::SamplerBorderColorComponentMappingCreateInfoEXT::default()
+                        .components(vk::ComponentMapping {
+                            r: vk::ComponentSwizzle::from_raw(mapping.components[0] as i32),
+                            g: vk::ComponentSwizzle::from_raw(mapping.components[1] as i32),
+                            b: vk::ComponentSwizzle::from_raw(mapping.components[2] as i32),
+                            a: vk::ComponentSwizzle::from_raw(mapping.components[3] as i32),
+                        })
+                        .srgb(mapping.srgb),
+                )
+            });
         let mut reduction = sampler.reduction_mode.map(|mode| {
             Box::new(
                 vk::SamplerReductionModeCreateInfo::default()
@@ -80,6 +97,10 @@ impl SamplerBuild {
             node.p_next = next;
             next = std::ptr::from_ref(&**node).cast();
         }
+        if let Some(node) = border.as_mut() {
+            node.p_next = next;
+            next = std::ptr::from_ref(&**node).cast();
+        }
         if let Some(node) = reduction.as_mut() {
             node.p_next = next;
             next = std::ptr::from_ref(&**node).cast();
@@ -93,6 +114,7 @@ impl SamplerBuild {
             info,
             _custom: custom,
             _index: index,
+            _border: border,
             _reduction: reduction,
             _ycbcr: ycbcr,
         })

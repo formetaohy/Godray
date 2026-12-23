@@ -1688,7 +1688,11 @@ fn tests(
         Some(DynamicState::ColorWriteEnable { enables }) => {
             enables.get(color).map(|enable| *enable != 0)
         }
-        _ => None,
+        _ => pipeline
+            .color_write_enable
+            .as_ref()
+            .and_then(|enables| enables.get(color))
+            .copied(),
     };
     let blend = match dynamic(DynamicKind::ColorBlendEnable) {
         Some(DynamicState::ColorBlendEnable { first, masks }) => slot(*first, masks)

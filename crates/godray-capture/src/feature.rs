@@ -1,7 +1,12 @@
 use std::ffi::c_void;
 
 use ash::vk;
-use godray_model::vulkan::FeatureBlock;
+use godray_model::vulkan::creation::{
+    ApplicationParametersExt, DeviceMemoryOverallocationCreateInfoAmd,
+    DevicePipelineBinaryInternalCacheControlKhr, DevicePrivateDataCreateInfo,
+    DeviceQueueShaderCoreControlCreateInfoArm, PerformanceQueryReservationInfoKhr,
+};
+use godray_model::vulkan::{DeviceCreateOptions, FeatureBlock};
 
 use crate::feature_table::FEATURE_STRUCTS;
 
@@ -12,6 +17,7 @@ const LOADER_DEVICE_CREATE_INFO: i32 = 48;
 pub struct FeatureChain {
     pub blocks: Vec<FeatureBlock>,
     pub unknown: Vec<u32>,
+    pub device_create: DeviceCreateOptions,
 }
 
 impl FeatureChain {
@@ -19,6 +25,7 @@ impl FeatureChain {
         let mut chain = Self {
             blocks: Vec::new(),
             unknown: Vec::new(),
+            device_create: DeviceCreateOptions::default(),
         };
         let mut node = info.p_next.cast::<Header>();
         while !node.is_null() {
@@ -46,6 +53,9 @@ impl FeatureChain {
                     ));
                 }
                 None => {
+                    if read_device_create_info(structure_type, header, &mut chain.device_create) {
+                        continue;
+                    }
                     if let Some(name) = ignored_device_create_info(structure_type) {
                         crate::state::warning_now(format!(
                             "the device creation chain carries {name}, which godray does not replay, so the replayed device is created without it"
@@ -96,18 +106,71 @@ fn feature_size(structure_type: i32) -> Option<(&'static str, usize)> {
         .filter(|(_, size)| size % 4 == 0 && *size > 0)
 }
 
+fn read_device_create_info(
+    structure_type: i32,
+    header: &Header,
+    options: &mut DeviceCreateOptions,
+) -> bool {
+    use godray_model::vulkan::creation::{
+        STRUCTURE_TYPE_APPLICATION_PARAMETERS_EXT,
+        STRUCTURE_TYPE_DEVICE_MEMORY_OVERALLOCATION_CREATE_INFO_AMD,
+        STRUCTURE_TYPE_DEVICE_PIPELINE_BINARY_INTERNAL_CACHE_CONTROL_KHR,
+        STRUCTURE_TYPE_DEVICE_PRIVATE_DATA_CREATE_INFO,
+        STRUCTURE_TYPE_DEVICE_QUEUE_SHADER_CORE_CONTROL_CREATE_INFO_ARM,
+        STRUCTURE_TYPE_PERFORMANCE_QUERY_RESERVATION_INFO_KHR,
+    };
+    match structure_type {
+        STRUCTURE_TYPE_APPLICATION_PARAMETERS_EXT => {
+            let info = unsafe { &*std::ptr::from_ref(header).cast::<ApplicationParametersExt>() };
+            options
+                .application_parameters
+                .push(godray_model::vulkan::ApplicationParameter {
+                    vendor_id: info.vendor_id,
+                    device_id: info.device_id,
+                    key: info.key,
+                    value: info.value,
+                });
+        }
+        STRUCTURE_TYPE_DEVICE_MEMORY_OVERALLOCATION_CREATE_INFO_AMD => {
+            let info = unsafe {
+                &*std::ptr::from_ref(header).cast::<DeviceMemoryOverallocationCreateInfoAmd>()
+            };
+            options.memory_overallocation_behavior = Some(info.overallocation_behavior as u32);
+        }
+        STRUCTURE_TYPE_DEVICE_QUEUE_SHADER_CORE_CONTROL_CREATE_INFO_ARM => {
+            let info = unsafe {
+                &*std::ptr::from_ref(header).cast::<DeviceQueueShaderCoreControlCreateInfoArm>()
+            };
+            options.shader_core_count = Some(info.shader_core_count);
+        }
+        STRUCTURE_TYPE_DEVICE_PRIVATE_DATA_CREATE_INFO => {
+            let info =
+                unsafe { &*std::ptr::from_ref(header).cast::<DevicePrivateDataCreateInfo>() };
+            options.private_data_slot_request_count = Some(info.private_data_slot_request_count);
+        }
+        STRUCTURE_TYPE_PERFORMANCE_QUERY_RESERVATION_INFO_KHR => {
+            let info = unsafe {
+                &*std::ptr::from_ref(header).cast::<PerformanceQueryReservationInfoKhr>()
+            };
+            options.performance_query_reservation = Some(info.max_performance_queries_per_pool);
+        }
+        STRUCTURE_TYPE_DEVICE_PIPELINE_BINARY_INTERNAL_CACHE_CONTROL_KHR => {
+            let info = unsafe {
+                &*std::ptr::from_ref(header).cast::<DevicePipelineBinaryInternalCacheControlKhr>()
+            };
+            options.pipeline_binary_disable_internal_cache = Some(info.disable_internal_cache != 0);
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn ignored_device_create_info(structure_type: i32) -> Option<&'static str> {
     Some(match structure_type {
-        1_000_116_007 => "VkPerformanceQueryReservationInfoKHR",
-        1_000_189_000 => "VkDeviceMemoryOverallocationCreateInfoAMD",
         1_000_284_001 => "VkDeviceDeviceMemoryReportCreateInfoEXT",
-        1_000_295_001 => "VkDevicePrivateDataCreateInfo",
         1_000_298_002 => "VkDeviceObjectReservationCreateInfo",
         1_000_298_008 => "VkFaultCallbackInfo",
         1_000_300_001 => "VkDeviceDiagnosticsConfigCreateInfoNV",
-        1_000_417_000 => "VkDeviceQueueShaderCoreControlCreateInfoARM",
-        1_000_435_000 => "VkApplicationParametersEXT",
-        1_000_483_008 => "VkDevicePipelineBinaryInternalCacheControlKHR",
         _ => return None,
     })
 }

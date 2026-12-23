@@ -308,6 +308,14 @@ const BUFFER_DEVICE_ADDRESS_ALIGNMENT_FEATURES: i32 = 1_000_709_000;
 const VIDEO_ENCODE_FEEDBACK_2_FEATURES: i32 = 1_000_598_000;
 const VIDEO_ENCODE_RATE_LIMITED_QUANTIZATION_MAP_FEATURES: i32 = 1_000_717_000;
 const PERFORMANCE_COUNTERS_BY_REGION_FEATURES: i32 = 1_000_605_000;
+const PIPELINE_ROBUSTNESS_FEATURES: i32 = 1_000_068_001;
+const DEPTH_BIAS_CONTROL_FEATURES: i32 = 1_000_283_000;
+const COLOR_WRITE_ENABLE_FEATURES: i32 = 1_000_381_000;
+const BLEND_OPERATION_ADVANCED_FEATURES: i32 = 1_000_148_000;
+const BORDER_COLOR_SWIZZLE_FEATURES: i32 = 1_000_411_000;
+const ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES: i32 = 1_000_339_000;
+const UNIFIED_IMAGE_LAYOUTS_FEATURES: i32 = 1_000_527_000;
+const SCHEDULING_CONTROLS_FEATURES: i32 = 1_000_417_001;
 
 pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
     VulkanCapabilityRule {
@@ -821,6 +829,105 @@ pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
         message: "the replay device does not support VK_ARM_performance_counters_by_region, so replay drops render pass performance counter region outputs",
         requires: &[],
         requirements: &[requirement("PerformanceCountersByRegionARM", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "image-drm-format-modifier",
+        extension: "VK_EXT_image_drm_format_modifier",
+        feature_structure: 0,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_EXT_image_drm_format_modifier, so replay recreates captured DRM format modifier images with optimal tiling",
+        requires: &[],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "pipeline-robustness",
+        extension: "VK_EXT_pipeline_robustness",
+        feature_structure: PIPELINE_ROBUSTNESS_FEATURES,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_EXT_pipeline_robustness, so replay drops captured per-pipeline robustness state",
+        requires: &[],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "depth-bias-control",
+        extension: "VK_EXT_depth_bias_control",
+        feature_structure: DEPTH_BIAS_CONTROL_FEATURES,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_EXT_depth_bias_control, so replay drops captured depth bias representation state",
+        requires: &[],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "color-write-enable",
+        extension: "VK_EXT_color_write_enable",
+        feature_structure: COLOR_WRITE_ENABLE_FEATURES,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_EXT_color_write_enable, so replay drops captured static color write enables and writes every channel",
+        requires: &[],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "blend-operation-advanced",
+        extension: "VK_EXT_blend_operation_advanced",
+        feature_structure: BLEND_OPERATION_ADVANCED_FEATURES,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_EXT_blend_operation_advanced, so replay drops captured advanced blend overlap and premultiplied state",
+        requires: &[],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "border-color-swizzle",
+        extension: "VK_EXT_border_color_swizzle",
+        feature_structure: BORDER_COLOR_SWIZZLE_FEATURES,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_EXT_border_color_swizzle, so replay drops captured sampler border color component mapping",
+        requires: &["VK_EXT_custom_border_color"],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "attachment-feedback-loop-layout",
+        extension: "VK_EXT_attachment_feedback_loop_layout",
+        feature_structure: ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_EXT_attachment_feedback_loop_layout, so replay drops captured attachment feedback loop layout usage",
+        requires: &[],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "unified-image-layouts",
+        extension: "VK_KHR_unified_image_layouts",
+        feature_structure: UNIFIED_IMAGE_LAYOUTS_FEATURES,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_KHR_unified_image_layouts, so replay drops captured dynamic rendering attachment feedback loop overrides",
+        requires: &["VK_EXT_attachment_feedback_loop_layout"],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "application-parameters",
+        extension: "VK_EXT_application_parameters",
+        feature_structure: 0,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_EXT_application_parameters, so replay cannot apply captured application parameters",
+        requires: &[],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "memory-overallocation-behavior",
+        extension: "VK_AMD_memory_overallocation_behavior",
+        feature_structure: 0,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_AMD_memory_overallocation_behavior, so replay uses default device memory overallocation behavior",
+        requires: &[],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "scheduling-controls",
+        extension: "VK_ARM_scheduling_controls",
+        feature_structure: SCHEDULING_CONTROLS_FEATURES,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_ARM_scheduling_controls, so replay drops the captured queue shader core count",
+        requires: &["VK_ARM_shader_core_builtins"],
+        requirements: &[],
     },
 ];
 

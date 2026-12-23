@@ -643,6 +643,7 @@ pub struct Attachment {
     pub resolve_layout: u32,
     pub layout: u32,
     pub flags: u32,
+    pub feedback_loop: bool,
     pub load_op: u32,
     pub store_op: u32,
     pub clear: ClearValue,
@@ -1651,6 +1652,7 @@ pub fn put_attachment(writer: &mut Writer, attachment: &Attachment) {
     writer.u32(attachment.resolve_layout);
     writer.u32(attachment.layout);
     writer.u32(attachment.flags);
+    writer.bool(attachment.feedback_loop);
     writer.u32(attachment.load_op);
     writer.u32(attachment.store_op);
     put_clear(writer, attachment.clear);
@@ -1664,6 +1666,7 @@ fn get_attachment(reader: &mut Reader<'_>) -> Result<Attachment> {
         resolve_layout: reader.u32()?,
         layout: reader.u32()?,
         flags: reader.u32()?,
+        feedback_loop: reader.bool()?,
         load_op: reader.u32()?,
         store_op: reader.u32()?,
         clear: get_clear(reader)?,

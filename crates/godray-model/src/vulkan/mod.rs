@@ -2,6 +2,7 @@ pub mod acceleration;
 pub mod binary;
 pub mod command;
 pub mod content;
+pub mod creation;
 pub mod data_graph;
 pub mod deferred;
 pub mod execution_graph;
@@ -58,6 +59,10 @@ pub use command::{
 pub use content::{
     Completeness, Content, ContentGap, ContentLayer, ContentSamples, ContentSnapshot, ContentStage,
     ContentVerifier, LayerData, MemoryContentRange, SparseRange,
+};
+pub use creation::{
+    ApplicationParameter, ColorBlendAdvancedState, DepthBiasRepresentation, DeviceCreateOptions,
+    DrmFormatModifier, PipelineRobustness, SamplerBorderColorMapping, SubresourceLayout,
 };
 pub use deferred::DeferredOperationKind;
 pub use execution_graph::{

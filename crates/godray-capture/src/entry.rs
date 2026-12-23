@@ -1354,6 +1354,7 @@ pub unsafe extern "system" fn create_device(
             enabled_extensions: extensions,
             enabled_features: features_chain.blocks,
             unknown_features: features_chain.unknown,
+            device_create: features_chain.device_create,
             queue_families: families,
         },
     );

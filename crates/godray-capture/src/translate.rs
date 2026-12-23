@@ -14,15 +14,17 @@ use godray_model::vulkan::mapping::{
 };
 use godray_model::vulkan::{
     AccelerationStructure, AttachmentReference, Buffer, BufferSlice, BufferView, BuildGeometry,
-    BuildRange, ColorBlendAttachment, ComputePipeline, ConservativeRasterization,
-    DepthStencilResolve, DescriptorBinding, DescriptorSetLayout, DeviceGroupRenderPass,
-    DeviceQueue, FragmentShadingRate, Framebuffer, FramebufferAttachmentImage, GraphicsPipeline,
+    BuildRange, ColorBlendAdvancedState, ColorBlendAttachment, ComputePipeline,
+    ConservativeRasterization, DepthBiasRepresentation, DepthStencilResolve, DescriptorBinding,
+    DescriptorSetLayout, DeviceGroupRenderPass, DeviceQueue, DrmFormatModifier,
+    FragmentShadingRate, Framebuffer, FramebufferAttachmentImage, GraphicsPipeline,
     GraphicsShaderGroup, Image, ImageCompressionControl, ImageView, MemoryHeap, MemoryType,
-    NvAccelerationStructure, Object, PipelineIndirectBuffer, PipelineLayout, PipelineStage,
-    PushConstantRange, QueueFamilyInfo, RayTracingPipeline, Rect, RenderPass, RenderPassAttachment,
-    RenderPassSubpass, Sampler, SamplerCustomBorderColor, SamplerYcbcrConversion, Shader,
-    ShaderGroup, ShaderObject, ShadingRateReference, Specialization, SpecializationConstant,
-    StencilOpState, SubpassDependency, Swapchain, VertexAttribute, VertexBinding, Viewport,
+    NvAccelerationStructure, Object, PipelineIndirectBuffer, PipelineLayout, PipelineRobustness,
+    PipelineStage, PushConstantRange, QueueFamilyInfo, RayTracingPipeline, Rect, RenderPass,
+    RenderPassAttachment, RenderPassSubpass, Sampler, SamplerBorderColorMapping,
+    SamplerCustomBorderColor, SamplerYcbcrConversion, Shader, ShaderGroup, ShaderObject,
+    ShadingRateReference, Specialization, SpecializationConstant, StencilOpState,
+    SubpassDependency, SubresourceLayout, Swapchain, VertexAttribute, VertexBinding, Viewport,
     pipeline_state,
 };
 
@@ -666,6 +668,61 @@ pub fn image_compression_control(
     })
 }
 
+fn image_drm_format_modifier(next: *const std::ffi::c_void) -> Option<DrmFormatModifier> {
+    if let Some(pointer) = unsafe {
+        crate::ffi::chain_find::<vk::ImageDrmFormatModifierExplicitCreateInfoEXT<'_>>(
+            next,
+            vk::StructureType::IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT.as_raw(),
+        )
+    } {
+        let info = unsafe { &*pointer };
+        let layouts = if info.p_plane_layouts.is_null() || info.drm_format_modifier_plane_count == 0
+        {
+            Vec::new()
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(
+                    info.p_plane_layouts,
+                    info.drm_format_modifier_plane_count as usize,
+                )
+            }
+            .iter()
+            .map(|layout| SubresourceLayout {
+                offset: layout.offset,
+                size: layout.size,
+                row_pitch: layout.row_pitch,
+                array_pitch: layout.array_pitch,
+                depth_pitch: layout.depth_pitch,
+            })
+            .collect()
+        };
+        return Some(DrmFormatModifier::Explicit {
+            modifier: info.drm_format_modifier,
+            plane_layouts: layouts,
+        });
+    }
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::ImageDrmFormatModifierListCreateInfoEXT<'_>>(
+            next,
+            vk::StructureType::IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT.as_raw(),
+        )
+    }?;
+    let info = unsafe { &*pointer };
+    let modifiers = if info.p_drm_format_modifiers.is_null() || info.drm_format_modifier_count == 0
+    {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                info.p_drm_format_modifiers,
+                info.drm_format_modifier_count as usize,
+            )
+        }
+        .to_vec()
+    };
+    Some(DrmFormatModifier::List(modifiers))
+}
+
 pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
     unmodeled_chain(
         "vkCreateImage",
@@ -683,6 +740,8 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
             godray_model::vulkan::extended_flags::IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR,
             godray_model::vulkan::extended_flags::IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR,
             godray_model::vulkan::extended_flags::IMAGE_STENCIL_USAGE_2_CREATE_INFO_KHR,
+            vk::StructureType::IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT.as_raw(),
+            vk::StructureType::IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT.as_raw(),
         ],
     );
     let usage2 =
@@ -771,6 +830,7 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
     }
     .map(|pointer| unsafe { (*pointer).tiling_control })
     .filter(|control| *control != 0);
+    let drm_format_modifier = image_drm_format_modifier(info.p_next);
     Image {
         extent: [info.extent.width, info.extent.height, info.extent.depth],
         format: info.format.as_raw() as u32,
@@ -786,6 +846,7 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
         flags: flags2.unwrap_or(u64::from(info.flags.as_raw())),
         create_flags2: flags2.is_some(),
         tiling: info.tiling.as_raw() as u32,
+        drm_format_modifier,
         image_type: info.image_type.as_raw() as u32,
         sharing_mode: info.sharing_mode.as_raw() as u32,
         queue_families: sharing_queue_families(
@@ -973,6 +1034,24 @@ pub fn sampler(info: &vk::SamplerCreateInfo<'_>) -> Sampler {
         )
     }
     .map(|pointer| unsafe { (*pointer).reduction_mode.as_raw() as u32 });
+    let border_color_mapping = unsafe {
+        crate::ffi::chain_find::<vk::SamplerBorderColorComponentMappingCreateInfoEXT<'_>>(
+            info.p_next,
+            vk::StructureType::SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let state = unsafe { &*pointer };
+        SamplerBorderColorMapping {
+            components: [
+                state.components.r.as_raw() as u32,
+                state.components.g.as_raw() as u32,
+                state.components.b.as_raw() as u32,
+                state.components.a.as_raw() as u32,
+            ],
+            srgb: state.srgb != 0,
+        }
+    });
     let ycbcr_conversion = unsafe {
         crate::ffi::chain_find::<vk::SamplerYcbcrConversionInfo<'_>>(
             info.p_next,
@@ -993,6 +1072,7 @@ pub fn sampler(info: &vk::SamplerCreateInfo<'_>) -> Sampler {
             SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT,
             vk::StructureType::SAMPLER_REDUCTION_MODE_CREATE_INFO.as_raw(),
             vk::StructureType::SAMPLER_YCBCR_CONVERSION_INFO.as_raw(),
+            vk::StructureType::SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT.as_raw(),
         ],
     );
     Sampler {
@@ -1013,6 +1093,7 @@ pub fn sampler(info: &vk::SamplerCreateInfo<'_>) -> Sampler {
         unnormalized: info.unnormalized_coordinates != 0,
         custom_border_color,
         custom_border_color_index,
+        border_color_mapping,
         reduction_mode,
         ycbcr_conversion,
     }
@@ -2030,7 +2111,24 @@ fn pipeline_stage(
         specialization: specialization(stage.p_specialization_info),
         mappings: shader_mappings(stage.p_next),
         node: pipeline_stage_node(stage.p_next),
+        robustness: pipeline_robustness(stage.p_next),
     }
+}
+
+fn pipeline_robustness(next: *const std::ffi::c_void) -> Option<PipelineRobustness> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::PipelineRobustnessCreateInfoEXT<'_>>(
+            next,
+            vk::StructureType::PIPELINE_ROBUSTNESS_CREATE_INFO_EXT.as_raw(),
+        )
+    }?;
+    let info = unsafe { &*pointer };
+    Some(PipelineRobustness {
+        storage_buffers: info.storage_buffers.as_raw() as u32,
+        uniform_buffers: info.uniform_buffers.as_raw() as u32,
+        vertex_inputs: info.vertex_inputs.as_raw() as u32,
+        images: info.images.as_raw() as u32,
+    })
 }
 
 pub fn execution_graph_pipeline(
@@ -2462,6 +2560,7 @@ pub fn graphics_pipeline(
             crate::binary::STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR,
             vk::StructureType::RENDERING_ATTACHMENT_LOCATION_INFO_KHR.as_raw(),
             vk::StructureType::RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR.as_raw(),
+            vk::StructureType::PIPELINE_ROBUSTNESS_CREATE_INFO_EXT.as_raw(),
         ],
     );
     if let Some(rasterization) = unsafe { info.p_rasterization_state.as_ref() } {
@@ -2476,6 +2575,17 @@ pub fn graphics_pipeline(
                 vk::StructureType::PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT
                     .as_raw(),
                 vk::StructureType::PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT.as_raw(),
+                vk::StructureType::DEPTH_BIAS_REPRESENTATION_INFO_EXT.as_raw(),
+            ],
+        );
+    }
+    if let Some(color_blend) = unsafe { info.p_color_blend_state.as_ref() } {
+        unmodeled_chain(
+            "VkPipelineColorBlendStateCreateInfo",
+            color_blend.p_next,
+            &[
+                vk::StructureType::PIPELINE_COLOR_WRITE_CREATE_INFO_EXT.as_raw(),
+                vk::StructureType::PIPELINE_COLOR_BLEND_ADVANCED_STATE_CREATE_INFO_EXT.as_raw(),
             ],
         );
     }
@@ -2878,6 +2988,7 @@ pub fn graphics_pipeline(
     let custom_resolve = custom_resolve(info.p_next);
     let attachment_location = rendering_attachment_location(info.p_next);
     let input_attachment_index = rendering_input_attachment_index(info.p_next);
+    let robustness = pipeline_robustness(info.p_next);
     let (shader_groups, referenced_pipelines) = pipeline_shader_groups(info.p_next, device);
     GraphicsPipeline {
         layout: crate::state::object_id_of(
@@ -2955,6 +3066,10 @@ pub fn graphics_pipeline(
         custom_resolve,
         attachment_location,
         input_attachment_index,
+        robustness,
+        depth_bias_representation: rasterization.depth_bias_representation,
+        color_write_enable: color_blend.color_write_enable,
+        color_blend_advanced: color_blend.color_blend_advanced,
         binaries: pipeline_binaries(info.p_next),
     }
 }
@@ -3200,6 +3315,7 @@ struct RasterizationState {
     line_stipple_factor: u32,
     line_stipple_pattern: u32,
     depth_clip_enable: Option<bool>,
+    depth_bias_representation: Option<DepthBiasRepresentation>,
     conservative: Option<ConservativeRasterization>,
     rasterization_stream: Option<u32>,
 }
@@ -3221,6 +3337,7 @@ fn rasterization_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Rasterizati
             line_stipple_factor: 1,
             line_stipple_pattern: 0,
             depth_clip_enable: None,
+            depth_bias_representation: None,
             conservative: None,
             rasterization_stream: None,
         };
@@ -3268,6 +3385,19 @@ fn rasterization_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Rasterizati
         )
     }
     .map(|pointer| unsafe { *pointer }.rasterization_stream);
+    let depth_bias_representation = unsafe {
+        crate::ffi::chain_find::<vk::DepthBiasRepresentationInfoEXT<'_>>(
+            state.p_next,
+            vk::StructureType::DEPTH_BIAS_REPRESENTATION_INFO_EXT.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let info = unsafe { &*pointer };
+        DepthBiasRepresentation {
+            representation: info.depth_bias_representation.as_raw() as u32,
+            exact: info.depth_bias_exact != 0,
+        }
+    });
     RasterizationState {
         polygon_mode: state.polygon_mode.as_raw() as u32,
         cull_mode: state.cull_mode.as_raw(),
@@ -3283,6 +3413,7 @@ fn rasterization_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Rasterizati
         depth_clamp: state.depth_clamp_enable != 0,
         provoking_vertex_mode,
         depth_clip_enable,
+        depth_bias_representation,
         conservative,
         rasterization_stream,
         line_rasterization_mode: line
@@ -3393,6 +3524,8 @@ struct ColorBlendState {
     logic_op_enable: bool,
     blend_constants: [f32; 4],
     attachments: Vec<ColorBlendAttachment>,
+    color_write_enable: Option<Vec<bool>>,
+    color_blend_advanced: Option<ColorBlendAdvancedState>,
 }
 
 fn color_blend_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> ColorBlendState {
@@ -3402,8 +3535,46 @@ fn color_blend_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> ColorBlendSta
             logic_op_enable: false,
             blend_constants: [0.0; 4],
             attachments: Vec::new(),
+            color_write_enable: None,
+            color_blend_advanced: None,
         };
     };
+    let color_write_enable = unsafe {
+        crate::ffi::chain_find::<vk::PipelineColorWriteCreateInfoEXT<'_>>(
+            state.p_next,
+            vk::StructureType::PIPELINE_COLOR_WRITE_CREATE_INFO_EXT.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let info = unsafe { &*pointer };
+        if info.p_color_write_enables.is_null() || info.attachment_count == 0 {
+            Vec::new()
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(
+                    info.p_color_write_enables,
+                    info.attachment_count as usize,
+                )
+            }
+            .iter()
+            .map(|enable| *enable != 0)
+            .collect()
+        }
+    });
+    let color_blend_advanced = unsafe {
+        crate::ffi::chain_find::<vk::PipelineColorBlendAdvancedStateCreateInfoEXT<'_>>(
+            state.p_next,
+            vk::StructureType::PIPELINE_COLOR_BLEND_ADVANCED_STATE_CREATE_INFO_EXT.as_raw(),
+        )
+    }
+    .map(|pointer| {
+        let info = unsafe { &*pointer };
+        ColorBlendAdvancedState {
+            source_premultiplied: info.src_premultiplied != 0,
+            destination_premultiplied: info.dst_premultiplied != 0,
+            blend_overlap: info.blend_overlap.as_raw() as u32,
+        }
+    });
     let attachments = if state.p_attachments.is_null() {
         Vec::new()
     } else {
@@ -3426,6 +3597,8 @@ fn color_blend_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> ColorBlendSta
         logic_op_enable: state.logic_op_enable != 0,
         blend_constants: state.blend_constants,
         attachments,
+        color_write_enable,
+        color_blend_advanced,
     }
 }
 
@@ -3695,6 +3868,7 @@ pub fn ray_tracing_pipeline(
             vk::StructureType::PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR.as_raw(),
             crate::address::STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CLUSTER_ACCELERATION_STRUCTURE_CREATE_INFO_NV,
             crate::binary::STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR,
+            vk::StructureType::PIPELINE_ROBUSTNESS_CREATE_INFO_EXT.as_raw(),
         ],
     );
     #[repr(C)]
@@ -3767,6 +3941,7 @@ pub fn ray_tracing_pipeline(
         library_interface,
         allow_cluster_acceleration_structure,
         binaries: pipeline_binaries(info.p_next),
+        robustness: pipeline_robustness(info.p_next),
         nv: false,
     }
 }
@@ -3817,6 +3992,7 @@ pub fn ray_tracing_pipeline_nv(
         library_interface: None,
         allow_cluster_acceleration_structure: false,
         binaries: Vec::new(),
+        robustness: None,
         nv: true,
     }
 }
@@ -3836,6 +4012,7 @@ pub fn compute_pipeline(
         indirect: compute_pipeline_indirect(info.p_next),
         subpass_shading: subpass_shading(info.p_next),
         binaries: pipeline_binaries(info.p_next),
+        robustness: pipeline_robustness(info.p_next),
     }
 }
 

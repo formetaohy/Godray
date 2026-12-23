@@ -54,6 +54,7 @@ pub struct Realm {
     pub memory_requirements2: bool,
     pub render_pass2: bool,
     pub device_index: usize,
+    pub device_api_version: u32,
     pub name: String,
     pub format_capabilities: crate::device::FormatCapabilities,
     pub extensions: Vec<String>,
@@ -313,6 +314,111 @@ impl Realm {
             None
         };
         let mut head = feature_head;
+        let has_extension =
+            |name: &str| enabled_extensions.iter().any(|candidate| candidate == name);
+        let mut application_parameters = Vec::new();
+        if has_extension("VK_EXT_application_parameters") {
+            for parameter in &profile.device_create_options().application_parameters {
+                let node = Box::new(godray_model::vulkan::creation::ApplicationParametersExt {
+                    s_type:
+                        godray_model::vulkan::creation::STRUCTURE_TYPE_APPLICATION_PARAMETERS_EXT,
+                    p_next: head,
+                    vendor_id: parameter.vendor_id,
+                    device_id: parameter.device_id,
+                    key: parameter.key,
+                    value: parameter.value,
+                });
+                head = std::ptr::from_ref(node.as_ref()).cast();
+                application_parameters.push(node);
+            }
+        }
+        let mut overallocation = profile
+            .device_create_options()
+            .memory_overallocation_behavior
+            .filter(|_| has_extension("VK_AMD_memory_overallocation_behavior"))
+            .map(|behavior| {
+                Box::new(
+                    godray_model::vulkan::creation::DeviceMemoryOverallocationCreateInfoAmd {
+                        s_type: godray_model::vulkan::creation::STRUCTURE_TYPE_DEVICE_MEMORY_OVERALLOCATION_CREATE_INFO_AMD,
+                        p_next: std::ptr::null(),
+                        overallocation_behavior: behavior as i32,
+                    },
+                )
+            });
+        let mut shader_core = profile
+            .device_create_options()
+            .shader_core_count
+            .filter(|_| has_extension("VK_ARM_scheduling_controls"))
+            .map(|count| {
+                Box::new(
+                    godray_model::vulkan::creation::DeviceQueueShaderCoreControlCreateInfoArm {
+                        s_type: godray_model::vulkan::creation::STRUCTURE_TYPE_DEVICE_QUEUE_SHADER_CORE_CONTROL_CREATE_INFO_ARM,
+                        p_next: std::ptr::null(),
+                        shader_core_count: count,
+                    },
+                )
+            });
+        let private_data_supported = profile.device_api_version() >= vk::API_VERSION_1_3
+            || has_extension("VK_EXT_private_data");
+        let mut private_data = profile
+            .device_create_options()
+            .private_data_slot_request_count
+            .filter(|_| private_data_supported)
+            .map(|count| {
+                Box::new(
+                    godray_model::vulkan::creation::DevicePrivateDataCreateInfo {
+                        s_type: godray_model::vulkan::creation::STRUCTURE_TYPE_DEVICE_PRIVATE_DATA_CREATE_INFO,
+                        p_next: std::ptr::null(),
+                        private_data_slot_request_count: count,
+                    },
+                )
+            });
+        let mut pipeline_binary_cache = profile
+            .device_create_options()
+            .pipeline_binary_disable_internal_cache
+            .filter(|_| has_extension("VK_KHR_pipeline_binary"))
+            .map(|disable| {
+                Box::new(
+                    godray_model::vulkan::creation::DevicePipelineBinaryInternalCacheControlKhr {
+                        s_type: godray_model::vulkan::creation::STRUCTURE_TYPE_DEVICE_PIPELINE_BINARY_INTERNAL_CACHE_CONTROL_KHR,
+                        p_next: std::ptr::null(),
+                        disable_internal_cache: u32::from(disable),
+                    },
+                )
+            });
+        let mut performance_reservation = profile
+            .device_create_options()
+            .performance_query_reservation
+            .filter(|_| has_extension("VK_KHR_performance_query"))
+            .map(|count| {
+                Box::new(
+                    godray_model::vulkan::creation::PerformanceQueryReservationInfoKhr {
+                        s_type: godray_model::vulkan::creation::STRUCTURE_TYPE_PERFORMANCE_QUERY_RESERVATION_INFO_KHR,
+                        p_next: std::ptr::null(),
+                        max_performance_queries_per_pool: count,
+                    },
+                )
+            });
+        if let Some(node) = overallocation.as_mut() {
+            node.p_next = head;
+            head = std::ptr::from_ref(node.as_ref()).cast();
+        }
+        if let Some(node) = shader_core.as_mut() {
+            node.p_next = head;
+            head = std::ptr::from_ref(node.as_ref()).cast();
+        }
+        if let Some(node) = private_data.as_mut() {
+            node.p_next = head;
+            head = std::ptr::from_ref(node.as_ref()).cast();
+        }
+        if let Some(node) = pipeline_binary_cache.as_mut() {
+            node.p_next = head;
+            head = std::ptr::from_ref(node.as_ref()).cast();
+        }
+        if let Some(node) = performance_reservation.as_mut() {
+            node.p_next = head;
+            head = std::ptr::from_ref(node.as_ref()).cast();
+        }
         if let Some(info) = external_compute.as_mut() {
             info.p_next = head;
             head = std::ptr::from_ref(info).cast();
@@ -519,6 +625,7 @@ impl Realm {
             memory_requirements2: profile.memory_requirements2(),
             render_pass2: profile.render_pass2(),
             device_index,
+            device_api_version: profile.device_api_version(),
             name,
             format_capabilities: crate::device::FormatCapabilities::default(),
             extensions: profile.enabled_extensions().to_vec(),

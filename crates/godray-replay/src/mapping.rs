@@ -28,6 +28,7 @@ impl MappingBuild {
     pub fn build(
         mappings: &[ShaderMapping],
         ycbcr_conversions: &HashMap<ObjectId, vk::SamplerYcbcrConversion>,
+        border_color_swizzle: bool,
     ) -> Result<Option<Self>, Error> {
         if mappings.is_empty() {
             return Ok(None);
@@ -42,6 +43,7 @@ impl MappingBuild {
                         sampler,
                         |id| ycbcr_conversions.get(&id).copied(),
                         None,
+                        border_color_swizzle,
                     )?;
                     samplers.push(build);
                     Some(

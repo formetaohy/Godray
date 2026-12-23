@@ -22,6 +22,8 @@ pub struct CompileTarget {
     pub nv_ray_tracing: ash::nv::ray_tracing::Device,
     pub data_graph: Option<crate::context::FnCreateDataGraphPipelinesArm>,
     pub execution_graph: Option<crate::context::FnCreateExecutionGraphPipelinesAmdx>,
+    pub extensions: Vec<String>,
+    pub device_api_version: u32,
     pub state_override: godray_model::StateOverride,
 }
 
@@ -34,6 +36,8 @@ impl CompileTarget {
             nv_ray_tracing: context.nv_ray_tracing.clone(),
             data_graph: context.optional.create_data_graph_pipelines_arm,
             execution_graph: context.optional.create_execution_graph_pipelines_amdx,
+            extensions: context.extensions.clone(),
+            device_api_version: context.device_api_version,
             state_override: godray_model::StateOverride::default(),
         }
     }
@@ -41,6 +45,15 @@ impl CompileTarget {
     pub fn with_state_override(mut self, state_override: godray_model::StateOverride) -> Self {
         self.state_override = state_override;
         self
+    }
+
+    fn has_extension(&self, name: &str) -> bool {
+        self.extensions.iter().any(|extension| extension == name)
+    }
+
+    fn supports_robustness(&self) -> bool {
+        self.device_api_version >= ((1 << 22) | (4 << 12))
+            || self.has_extension("VK_EXT_pipeline_robustness")
     }
 }
 
@@ -163,6 +176,24 @@ fn replay_pipeline_flags(flags: u32) -> vk::PipelineCreateFlags {
     let descriptor_buffer = vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT.as_raw();
     let defer_compile = vk::PipelineCreateFlags::DEFER_COMPILE_NV.as_raw();
     vk::PipelineCreateFlags::from_raw(flags & !descriptor_buffer & !defer_compile)
+}
+
+fn robustness_info(
+    robustness: &godray_model::vulkan::PipelineRobustness,
+) -> vk::PipelineRobustnessCreateInfoEXT<'static> {
+    vk::PipelineRobustnessCreateInfoEXT::default()
+        .storage_buffers(vk::PipelineRobustnessBufferBehaviorEXT::from_raw(
+            robustness.storage_buffers as i32,
+        ))
+        .uniform_buffers(vk::PipelineRobustnessBufferBehaviorEXT::from_raw(
+            robustness.uniform_buffers as i32,
+        ))
+        .vertex_inputs(vk::PipelineRobustnessBufferBehaviorEXT::from_raw(
+            robustness.vertex_inputs as i32,
+        ))
+        .images(vk::PipelineRobustnessImageBehaviorEXT::from_raw(
+            robustness.images as i32,
+        ))
 }
 
 #[repr(C)]
@@ -1309,38 +1340,61 @@ pub(crate) fn compile_graphics(
             .stages
             .iter()
             .map(|stage| {
-                crate::mapping::MappingBuild::build(&stage.mappings, &tables.ycbcr_conversions)
+                crate::mapping::MappingBuild::build(
+                    &stage.mappings,
+                    &tables.ycbcr_conversions,
+                    target.has_extension("VK_EXT_border_color_swizzle"),
+                )
             })
             .collect::<Result<_, Error>>()?
     };
+    let mut stage_robustness: Vec<Option<vk::PipelineRobustnessCreateInfoEXT<'static>>> = pipeline
+        .stages
+        .iter()
+        .map(|stage| {
+            if target.supports_robustness() {
+                stage.robustness.as_ref().map(robustness_info)
+            } else {
+                None
+            }
+        })
+        .collect();
     let stages: Vec<vk::PipelineShaderStageCreateInfo> = pipeline
         .stages
         .iter()
         .zip(entry_points.iter())
         .zip(specialization_infos.iter())
         .zip(mapping_builds.iter())
-        .map(|(((stage, entry), specialization), mapping)| {
-            let module = if binary_pipeline && stage.module.is_none() {
-                vk::ShaderModule::null()
-            } else {
-                tables
-                    .shaders
-                    .get(&stage.module)
-                    .copied()
-                    .ok_or(Error::MissingObject(stage.module.raw()))?
-            };
-            let mut info = vk::PipelineShaderStageCreateInfo::default()
-                .stage(raw_stage_flags(stage.stage))
-                .module(module)
-                .name(entry.as_c_str());
-            if let Some(specialization) = specialization.as_ref() {
-                info = info.specialization_info(specialization);
-            }
-            if let Some(mapping) = mapping {
-                info.p_next = mapping.as_ptr();
-            }
-            Ok(info)
-        })
+        .zip(stage_robustness.iter_mut())
+        .map(
+            |((((stage, entry), specialization), mapping), robustness)| {
+                let module = if binary_pipeline && stage.module.is_none() {
+                    vk::ShaderModule::null()
+                } else {
+                    tables
+                        .shaders
+                        .get(&stage.module)
+                        .copied()
+                        .ok_or(Error::MissingObject(stage.module.raw()))?
+                };
+                let mut info = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(raw_stage_flags(stage.stage))
+                    .module(module)
+                    .name(entry.as_c_str());
+                if let Some(specialization) = specialization.as_ref() {
+                    info = info.specialization_info(specialization);
+                }
+                let mut next = mapping
+                    .as_ref()
+                    .map_or(std::ptr::null(), crate::mapping::MappingBuild::as_ptr);
+                if let Some(node) = robustness.as_mut() {
+                    node.p_next = next;
+                    next = std::ptr::from_ref(&*node).cast();
+                }
+                info.p_next = next;
+                Ok(info)
+            },
+        )
         .collect::<Result<_, Error>>()?;
     let mut group_entry_points: Vec<Vec<CString>> =
         Vec::with_capacity(pipeline.shader_groups.len());
@@ -1379,46 +1433,74 @@ pub(crate) fn compile_graphics(
                         crate::mapping::MappingBuild::build(
                             &stage.mappings,
                             &tables.ycbcr_conversions,
+                            target.has_extension("VK_EXT_border_color_swizzle"),
                         )
                     })
                     .collect::<Result<_, Error>>()
             })
             .collect::<Result<_, Error>>()?
     };
+    let mut group_robustness: Vec<Vec<Option<vk::PipelineRobustnessCreateInfoEXT<'static>>>> =
+        pipeline
+            .shader_groups
+            .iter()
+            .map(|group| {
+                group
+                    .stages
+                    .iter()
+                    .map(|stage| {
+                        if target.supports_robustness() {
+                            stage.robustness.as_ref().map(robustness_info)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
     let mut group_stages: Vec<Vec<vk::PipelineShaderStageCreateInfo>> =
         Vec::with_capacity(pipeline.shader_groups.len());
     for (index, group) in pipeline.shader_groups.iter().enumerate() {
         let entries = &group_entry_points[index];
         let specializations = &group_specialization_infos[index];
         let mappings = &group_mappings[index];
+        let robustness = &mut group_robustness[index];
         let stages = group
             .stages
             .iter()
             .zip(entries.iter())
             .zip(specializations.iter())
             .zip(mappings.iter())
-            .map(|(((stage, entry), specialization), mapping)| {
-                let module = if binary_pipeline && stage.module.is_none() {
-                    vk::ShaderModule::null()
-                } else {
-                    tables
-                        .shaders
-                        .get(&stage.module)
-                        .copied()
-                        .ok_or(Error::MissingObject(stage.module.raw()))?
-                };
-                let mut info = vk::PipelineShaderStageCreateInfo::default()
-                    .stage(raw_stage_flags(stage.stage))
-                    .module(module)
-                    .name(entry.as_c_str());
-                if let Some(specialization) = specialization.as_ref() {
-                    info = info.specialization_info(specialization);
-                }
-                if let Some(mapping) = mapping {
-                    info.p_next = mapping.as_ptr();
-                }
-                Ok(info)
-            })
+            .zip(robustness.iter_mut())
+            .map(
+                |((((stage, entry), specialization), mapping), robustness)| {
+                    let module = if binary_pipeline && stage.module.is_none() {
+                        vk::ShaderModule::null()
+                    } else {
+                        tables
+                            .shaders
+                            .get(&stage.module)
+                            .copied()
+                            .ok_or(Error::MissingObject(stage.module.raw()))?
+                    };
+                    let mut info = vk::PipelineShaderStageCreateInfo::default()
+                        .stage(raw_stage_flags(stage.stage))
+                        .module(module)
+                        .name(entry.as_c_str());
+                    if let Some(specialization) = specialization.as_ref() {
+                        info = info.specialization_info(specialization);
+                    }
+                    let mut next = mapping
+                        .as_ref()
+                        .map_or(std::ptr::null(), crate::mapping::MappingBuild::as_ptr);
+                    if let Some(node) = robustness.as_mut() {
+                        node.p_next = next;
+                        next = std::ptr::from_ref(&*node).cast();
+                    }
+                    info.p_next = next;
+                    Ok(info)
+                },
+            )
             .collect::<Result<Vec<_>, Error>>()?;
         group_stages.push(stages);
     }
@@ -1841,6 +1923,19 @@ pub(crate) fn compile_graphics(
     let mut rasterization_stream = pipeline.rasterization_stream.map(|stream| {
         vk::PipelineRasterizationStateStreamCreateInfoEXT::default().rasterization_stream(stream)
     });
+    let mut depth_bias_representation = pipeline
+        .depth_bias_representation
+        .filter(|_| target.has_extension("VK_EXT_depth_bias_control"))
+        .map(|representation| {
+            vk::DepthBiasRepresentationInfoEXT::default()
+                .depth_bias_representation(vk::DepthBiasRepresentationEXT::from_raw(
+                    representation.representation as i32,
+                ))
+                .depth_bias_exact(representation.exact)
+        });
+    if let Some(representation) = depth_bias_representation.as_mut() {
+        rasterization = rasterization.push_next(representation);
+    }
     if let Some(conservative) = conservative.as_mut() {
         rasterization = rasterization.push_next(conservative);
     }
@@ -1982,11 +2077,43 @@ pub(crate) fn compile_graphics(
                 .color_write_mask(vk::ColorComponentFlags::from_raw(write_mask))
         })
         .collect();
-    let color_blend = vk::PipelineColorBlendStateCreateInfo::default()
+    let color_write_values: Vec<vk::Bool32> = pipeline
+        .color_write_enable
+        .as_ref()
+        .map(|values| {
+            values
+                .iter()
+                .map(|value| vk::Bool32::from(*value))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut color_write = pipeline
+        .color_write_enable
+        .as_ref()
+        .filter(|values| !values.is_empty() && target.has_extension("VK_EXT_color_write_enable"))
+        .map(|_| {
+            vk::PipelineColorWriteCreateInfoEXT::default().color_write_enables(&color_write_values)
+        });
+    let mut color_blend_advanced = pipeline
+        .color_blend_advanced
+        .filter(|_| target.has_extension("VK_EXT_blend_operation_advanced"))
+        .map(|advanced| {
+            vk::PipelineColorBlendAdvancedStateCreateInfoEXT::default()
+                .src_premultiplied(advanced.source_premultiplied)
+                .dst_premultiplied(advanced.destination_premultiplied)
+                .blend_overlap(vk::BlendOverlapEXT::from_raw(advanced.blend_overlap as i32))
+        });
+    let mut color_blend = vk::PipelineColorBlendStateCreateInfo::default()
         .logic_op_enable(pipeline.logic_op_enable)
         .logic_op(vk::LogicOp::from_raw(pipeline.logic_op as i32))
         .attachments(&blend_attachments)
         .blend_constants(pipeline.blend_constants);
+    if let Some(node) = color_write.as_mut() {
+        color_blend = color_blend.push_next(node);
+    }
+    if let Some(node) = color_blend_advanced.as_mut() {
+        color_blend = color_blend.push_next(node);
+    }
     let dynamic_states: Vec<vk::DynamicState> = pipeline
         .dynamic_states
         .iter()
@@ -2136,6 +2263,11 @@ pub(crate) fn compile_graphics(
             ..Default::default()
         }
     });
+    let mut robustness = if target.supports_robustness() {
+        pipeline.robustness.as_ref().map(robustness_info)
+    } else {
+        None
+    };
     let mut info = vk::GraphicsPipelineCreateInfo::default()
         .flags(replay_pipeline_flags(pipeline.flags))
         .layout(layout)
@@ -2172,6 +2304,9 @@ pub(crate) fn compile_graphics(
     }
     if let Some(index) = input_attachment_index_info.as_mut() {
         info = info.push_next(index);
+    }
+    if let Some(node) = robustness.as_mut() {
+        info = info.push_next(node);
     }
     if !stages.is_empty() {
         info = info.stages(&stages);
@@ -2355,38 +2490,61 @@ fn compile_ray_tracing(
             .stages
             .iter()
             .map(|stage| {
-                crate::mapping::MappingBuild::build(&stage.mappings, &tables.ycbcr_conversions)
+                crate::mapping::MappingBuild::build(
+                    &stage.mappings,
+                    &tables.ycbcr_conversions,
+                    target.has_extension("VK_EXT_border_color_swizzle"),
+                )
             })
             .collect::<Result<_, Error>>()?
     };
+    let mut stage_robustness: Vec<Option<vk::PipelineRobustnessCreateInfoEXT<'static>>> = pipeline
+        .stages
+        .iter()
+        .map(|stage| {
+            if target.supports_robustness() {
+                stage.robustness.as_ref().map(robustness_info)
+            } else {
+                None
+            }
+        })
+        .collect();
     let stages: Vec<vk::PipelineShaderStageCreateInfo> = pipeline
         .stages
         .iter()
         .zip(entry_points.iter())
         .zip(specialization_infos.iter())
         .zip(mapping_builds.iter())
-        .map(|(((stage, entry), specialization), mapping)| {
-            let module = if binary_pipeline && stage.module.is_none() {
-                vk::ShaderModule::null()
-            } else {
-                tables
-                    .shaders
-                    .get(&stage.module)
-                    .copied()
-                    .ok_or(Error::MissingObject(stage.module.raw()))?
-            };
-            let mut info = vk::PipelineShaderStageCreateInfo::default()
-                .stage(raw_stage_flags(stage.stage))
-                .module(module)
-                .name(entry.as_c_str());
-            if let Some(specialization) = specialization.as_ref() {
-                info = info.specialization_info(specialization);
-            }
-            if let Some(mapping) = mapping {
-                info.p_next = mapping.as_ptr();
-            }
-            Ok(info)
-        })
+        .zip(stage_robustness.iter_mut())
+        .map(
+            |((((stage, entry), specialization), mapping), robustness)| {
+                let module = if binary_pipeline && stage.module.is_none() {
+                    vk::ShaderModule::null()
+                } else {
+                    tables
+                        .shaders
+                        .get(&stage.module)
+                        .copied()
+                        .ok_or(Error::MissingObject(stage.module.raw()))?
+                };
+                let mut info = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(raw_stage_flags(stage.stage))
+                    .module(module)
+                    .name(entry.as_c_str());
+                if let Some(specialization) = specialization.as_ref() {
+                    info = info.specialization_info(specialization);
+                }
+                let mut next = mapping
+                    .as_ref()
+                    .map_or(std::ptr::null(), crate::mapping::MappingBuild::as_ptr);
+                if let Some(node) = robustness.as_mut() {
+                    node.p_next = next;
+                    next = std::ptr::from_ref(&*node).cast();
+                }
+                info.p_next = next;
+                Ok(info)
+            },
+        )
         .collect::<Result<_, Error>>()?;
     let layout = pipeline_layout(tables, pipeline.layout)?;
     if pipeline.nv {
@@ -2513,6 +2671,15 @@ fn compile_ray_tracing(
         flags2.p_next = info.p_next;
         info.p_next = (&flags2 as *const vk::PipelineCreateFlags2CreateInfoKHR<'_>).cast();
     }
+    let mut robustness = if target.supports_robustness() {
+        pipeline.robustness.as_ref().map(robustness_info)
+    } else {
+        None
+    };
+    if let Some(node) = robustness.as_mut() {
+        node.p_next = info.p_next;
+        info.p_next = std::ptr::from_ref(&*node).cast();
+    }
     let mut binary_chain = PipelineBinaryChain::build(tables, &pipeline.binaries)?;
     if let Some(chain) = binary_chain.as_mut() {
         info.p_next = chain.attach(info.p_next);
@@ -2554,7 +2721,16 @@ fn compile_compute(
     let mapping = if binary_pipeline {
         None
     } else {
-        crate::mapping::MappingBuild::build(&pipeline.stage.mappings, &tables.ycbcr_conversions)?
+        crate::mapping::MappingBuild::build(
+            &pipeline.stage.mappings,
+            &tables.ycbcr_conversions,
+            target.has_extension("VK_EXT_border_color_swizzle"),
+        )?
+    };
+    let mut stage_robustness = if target.supports_robustness() {
+        pipeline.stage.robustness.as_ref().map(robustness_info)
+    } else {
+        None
     };
     let mut info = vk::ComputePipelineCreateInfo::default()
         .flags(replay_pipeline_flags(pipeline.flags))
@@ -2568,9 +2744,14 @@ fn compile_compute(
     if let Some(specialization) = specialization_info.as_ref() {
         info = info.stage(info.stage.specialization_info(specialization));
     }
-    if let Some(mapping) = mapping.as_ref() {
-        info.stage.p_next = mapping.as_ptr();
+    let mut next = mapping
+        .as_ref()
+        .map_or(std::ptr::null(), crate::mapping::MappingBuild::as_ptr);
+    if let Some(node) = stage_robustness.as_mut() {
+        node.p_next = next;
+        next = std::ptr::from_ref(&*node).cast();
     }
+    info.stage.p_next = next;
     let mut flags2 = vk::PipelineCreateFlags2CreateInfoKHR::default()
         .flags(vk::PipelineCreateFlags2KHR::from_raw(pipeline.flags2));
     if pipeline.flags2 != 0 {
@@ -2621,6 +2802,15 @@ fn compile_compute(
         subpass.p_next = info.p_next;
         info.p_next =
             (subpass as *const crate::address::SubpassShadingPipelineCreateInfoHuawei).cast();
+    }
+    let mut robustness = if target.supports_robustness() {
+        pipeline.robustness.as_ref().map(robustness_info)
+    } else {
+        None
+    };
+    if let Some(node) = robustness.as_mut() {
+        node.p_next = info.p_next;
+        info.p_next = std::ptr::from_ref(&*node).cast();
     }
     let mut binary_chain = PipelineBinaryChain::build(tables, &pipeline.binaries)?;
     if let Some(chain) = binary_chain.as_mut() {
@@ -3179,9 +3369,24 @@ fn compile_execution_graph(
         .stages
         .iter()
         .map(|stage| {
-            crate::mapping::MappingBuild::build(&stage.mappings, &tables.ycbcr_conversions)
+            crate::mapping::MappingBuild::build(
+                &stage.mappings,
+                &tables.ycbcr_conversions,
+                target.has_extension("VK_EXT_border_color_swizzle"),
+            )
         })
         .collect::<Result<_, Error>>()?;
+    let mut stage_robustness: Vec<Option<vk::PipelineRobustnessCreateInfoEXT<'static>>> = pipeline
+        .stages
+        .iter()
+        .map(|stage| {
+            if target.supports_robustness() {
+                stage.robustness.as_ref().map(robustness_info)
+            } else {
+                None
+            }
+        })
+        .collect();
     let mut node_infos: Vec<Option<Box<eg::PipelineShaderStageNodeCreateInfoAmdx>>> = pipeline
         .stages
         .iter()
@@ -3217,11 +3422,16 @@ fn compile_execution_graph(
         let mapping = mapping_builds[index]
             .as_ref()
             .map(|mapping| mapping.as_ptr());
+        let mut next = mapping.unwrap_or(std::ptr::null());
+        if let Some(robustness) = stage_robustness[index].as_mut() {
+            robustness.p_next = next;
+            next = std::ptr::from_ref(&*robustness).cast();
+        }
         if let Some(node) = node_infos[index].as_mut() {
-            node.p_next = mapping.unwrap_or(std::ptr::null());
+            node.p_next = next;
             info.p_next = std::ptr::from_ref(&**node).cast();
-        } else if let Some(mapping) = mapping {
-            info.p_next = mapping;
+        } else if !next.is_null() {
+            info.p_next = next;
         }
         stages.push(info);
     }

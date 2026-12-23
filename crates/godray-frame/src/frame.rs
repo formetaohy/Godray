@@ -7287,11 +7287,21 @@ impl<'a> Walker<'a> {
             {
                 color_writes = *value != 0;
             }
-            if let (Some(index), Some(DynamicState::ColorWriteEnable { enables })) =
-                (index, self.dynamic_value(DynamicKind::ColorWriteEnable))
-                && let Some(enable) = enables.get(index as usize)
-            {
-                color_writes &= *enable != 0;
+            let color_write_enable =
+                match (index, self.dynamic_value(DynamicKind::ColorWriteEnable)) {
+                    (Some(index), Some(DynamicState::ColorWriteEnable { enables })) => {
+                        enables.get(index as usize).map(|enable| *enable != 0)
+                    }
+                    _ => pipeline.zip(index).and_then(|(pipeline, index)| {
+                        pipeline
+                            .color_write_enable
+                            .as_ref()
+                            .and_then(|enables| enables.get(index as usize))
+                            .copied()
+                    }),
+                };
+            if let Some(enable) = color_write_enable {
+                color_writes &= enable;
             }
             if let (Some(index), Some(DynamicState::ColorBlendEnable { first, masks })) =
                 (index, self.dynamic_value(DynamicKind::ColorBlendEnable))

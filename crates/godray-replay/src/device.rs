@@ -346,6 +346,7 @@ pub struct Profile {
     queues: Vec<DeviceQueue>,
     reserved_external_compute_queues: Option<u32>,
     used_features: Vec<String>,
+    device_create: godray_model::vulkan::DeviceCreateOptions,
 }
 
 impl DevicePlan {
@@ -778,6 +779,7 @@ impl Profile {
             queues: device.queue_families.clone(),
             reserved_external_compute_queues: device.reserved_external_compute_queues,
             used_features,
+            device_create: device.device_create.clone(),
         };
         profile
             .enabled_extensions
@@ -1906,6 +1908,10 @@ impl Profile {
         self.reserved_external_compute_queues
     }
 
+    pub fn device_create_options(&self) -> &godray_model::vulkan::DeviceCreateOptions {
+        &self.device_create
+    }
+
     pub fn queues(&self) -> &[DeviceQueue] {
         &self.queues
     }
@@ -2178,6 +2184,7 @@ mod tests {
             queues: Vec::new(),
             reserved_external_compute_queues: None,
             used_features: Vec::new(),
+            device_create: godray_model::vulkan::DeviceCreateOptions::default(),
         }
     }
 
@@ -2892,5 +2899,113 @@ mod tests {
                 && diagnostic.code == godray_model::capability::CODE_REPLAY_REQUIRED
         }));
         assert!(counters.blocks.is_empty());
+    }
+
+    #[test]
+    fn object_creation_pnext_capability_rules_negotiate_support() {
+        let mut unsupported = profile(
+            API_VERSION_1_4,
+            &[
+                "VK_EXT_image_drm_format_modifier",
+                "VK_EXT_pipeline_robustness",
+                "VK_EXT_depth_bias_control",
+                "VK_EXT_color_write_enable",
+                "VK_EXT_blend_operation_advanced",
+                "VK_EXT_border_color_swizzle",
+                "VK_EXT_attachment_feedback_loop_layout",
+                "VK_KHR_unified_image_layouts",
+                "VK_EXT_application_parameters",
+                "VK_AMD_memory_overallocation_behavior",
+                "VK_ARM_scheduling_controls",
+            ],
+            vec![
+                FeatureBlock::of(1_000_068_001, "pipeline robustness", vec![1]),
+                FeatureBlock::of(1_000_283_000, "depth bias control", vec![1, 0, 0, 0]),
+                FeatureBlock::of(1_000_381_000, "color write enable", vec![1]),
+                FeatureBlock::of(1_000_148_000, "blend advanced", vec![1]),
+                FeatureBlock::of(1_000_411_000, "border swizzle", vec![1, 0]),
+                FeatureBlock::of(1_000_339_000, "feedback loop layout", vec![1]),
+                FeatureBlock::of(1_000_527_000, "unified layouts", vec![1, 0]),
+                FeatureBlock::of(1_000_417_001, "scheduling controls", vec![1]),
+            ],
+        );
+        unsupported.device_create.shader_core_count = Some(8);
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        unsupported.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        for capability in [
+            "image-drm-format-modifier",
+            "pipeline-robustness",
+            "depth-bias-control",
+            "color-write-enable",
+            "blend-operation-advanced",
+            "border-color-swizzle",
+            "attachment-feedback-loop-layout",
+            "unified-image-layouts",
+            "application-parameters",
+            "memory-overallocation-behavior",
+            "scheduling-controls",
+        ] {
+            assert!(
+                diagnostics.iter().any(|diagnostic| {
+                    diagnostic.capability == capability
+                        && diagnostic.code == godray_model::capability::CODE_REPLAY_DEGRADED
+                }),
+                "missing degraded diagnostic for {capability}: {diagnostics:?}"
+            );
+        }
+        assert!(unsupported.enabled_extensions.is_empty());
+        assert!(unsupported.blocks.is_empty());
+        assert_eq!(unsupported.device_create.shader_core_count, Some(8));
+
+        let available: Vec<String> = [
+            "VK_EXT_image_drm_format_modifier",
+            "VK_EXT_depth_bias_control",
+            "VK_EXT_color_write_enable",
+            "VK_EXT_blend_operation_advanced",
+            "VK_EXT_custom_border_color",
+            "VK_EXT_border_color_swizzle",
+            "VK_EXT_attachment_feedback_loop_layout",
+            "VK_KHR_unified_image_layouts",
+            "VK_EXT_application_parameters",
+            "VK_AMD_memory_overallocation_behavior",
+            "VK_ARM_shader_core_builtins",
+            "VK_ARM_scheduling_controls",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mut supported = profile(
+            API_VERSION_1_4,
+            &[
+                "VK_EXT_image_drm_format_modifier",
+                "VK_EXT_depth_bias_control",
+                "VK_EXT_color_write_enable",
+                "VK_EXT_blend_operation_advanced",
+                "VK_EXT_custom_border_color",
+                "VK_EXT_border_color_swizzle",
+                "VK_EXT_attachment_feedback_loop_layout",
+                "VK_KHR_unified_image_layouts",
+                "VK_EXT_application_parameters",
+                "VK_AMD_memory_overallocation_behavior",
+                "VK_ARM_shader_core_builtins",
+                "VK_ARM_scheduling_controls",
+            ],
+            vec![
+                FeatureBlock::of(1_000_283_000, "depth bias control", vec![1, 0, 0, 0]),
+                FeatureBlock::of(1_000_381_000, "color write enable", vec![1]),
+                FeatureBlock::of(1_000_148_000, "blend advanced", vec![1]),
+                FeatureBlock::of(1_000_411_000, "border swizzle", vec![1, 0]),
+                FeatureBlock::of(1_000_339_000, "feedback loop layout", vec![1]),
+                FeatureBlock::of(1_000_527_000, "unified layouts", vec![1, 0]),
+                FeatureBlock::of(1_000_417_001, "scheduling controls", vec![1]),
+            ],
+        );
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        supported.relax_extensions(&available, &mut warnings, &mut diagnostics);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(supported.enabled_extensions.len(), 12);
+        assert_eq!(supported.blocks.len(), 7);
     }
 }

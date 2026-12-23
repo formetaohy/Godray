@@ -186,6 +186,7 @@ fn apply_sampler_one(
             sampler,
             |id| scene.ycbcr_conversions.get(&id).copied(),
             implicit_index,
+            context.has_extension("VK_EXT_border_color_swizzle"),
         )?);
     }
     let infos: Vec<vk::SamplerCreateInfo<'static>> =

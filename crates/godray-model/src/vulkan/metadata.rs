@@ -566,6 +566,7 @@ pub struct DeviceInfo {
     pub enabled_features: Vec<FeatureBlock>,
     pub unknown_features: Vec<u32>,
     pub queue_families: Vec<DeviceQueue>,
+    pub device_create: crate::vulkan::DeviceCreateOptions,
 }
 
 impl DeviceInfo {
@@ -591,6 +592,7 @@ impl DeviceInfo {
         for physical_device in &self.group_physical_devices {
             writer.u32(*physical_device);
         }
+        self.device_create.encode(writer)?;
         Ok(())
     }
 
@@ -620,6 +622,7 @@ impl DeviceInfo {
         for _ in 0..group_count {
             group_physical_devices.push(reader.u32()?);
         }
+        let device_create = crate::vulkan::DeviceCreateOptions::decode(reader)?;
         Ok(Self {
             physical_device,
             group_physical_devices,
@@ -630,6 +633,7 @@ impl DeviceInfo {
             enabled_features,
             unknown_features,
             queue_families,
+            device_create,
         })
     }
 

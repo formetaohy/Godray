@@ -10,6 +10,14 @@ use crate::error::{Error, Result};
 use crate::vulkan::command::{
     BuildGeometry, BuildRange, Rect, Viewport, get_geometry, put_geometry,
 };
+use crate::vulkan::creation::{
+    ColorBlendAdvancedState, DepthBiasRepresentation, DrmFormatModifier, PipelineRobustness,
+    SamplerBorderColorMapping, get_border_color_mapping, get_color_blend_advanced,
+    get_color_write_enable, get_depth_bias_representation, get_drm_format_modifier,
+    get_pipeline_robustness, put_border_color_mapping, put_color_blend_advanced,
+    put_color_write_enable, put_depth_bias_representation, put_drm_format_modifier,
+    put_pipeline_robustness,
+};
 use crate::vulkan::gpa::GpaSession;
 use crate::vulkan::indirect::{
     ExtIndirectCommandsLayout, IndirectExecutionSet, NvIndirectCommandsLayout,
@@ -672,6 +680,7 @@ pub struct Image {
     pub flags: u64,
     pub create_flags2: bool,
     pub tiling: u32,
+    pub drm_format_modifier: Option<DrmFormatModifier>,
     pub image_type: u32,
     pub sharing_mode: u32,
     pub queue_families: Vec<u32>,
@@ -739,6 +748,7 @@ impl Image {
         writer.u64(self.flags);
         writer.bool(self.create_flags2);
         writer.u32(self.tiling);
+        put_drm_format_modifier(writer, self.drm_format_modifier.as_ref())?;
         writer.u32(self.image_type);
         writer.u32(self.sharing_mode);
         put_vec(writer, &self.queue_families, |writer, value| {
@@ -819,6 +829,7 @@ impl Image {
         let flags = reader.u64()?;
         let create_flags2 = reader.bool()?;
         let tiling = reader.u32()?;
+        let drm_format_modifier = get_drm_format_modifier(reader)?;
         let image_type = reader.u32()?;
         let sharing_mode = reader.u32()?;
         let queue_families = get_vec(reader, |reader| Ok(reader.u32()?))?;
@@ -865,6 +876,7 @@ impl Image {
             flags,
             create_flags2,
             tiling,
+            drm_format_modifier,
             image_type,
             sharing_mode,
             queue_families,
@@ -1252,6 +1264,7 @@ pub struct Sampler {
     pub unnormalized: bool,
     pub custom_border_color: Option<SamplerCustomBorderColor>,
     pub custom_border_color_index: Option<u32>,
+    pub border_color_mapping: Option<SamplerBorderColorMapping>,
     pub reduction_mode: Option<u32>,
     pub ycbcr_conversion: Option<ObjectId>,
 }
@@ -1292,6 +1305,7 @@ impl Sampler {
             None => writer.bool(false),
         }
         put_option_u32(writer, self.custom_border_color_index);
+        put_border_color_mapping(writer, self.border_color_mapping.as_ref());
         put_option_u32(writer, self.reduction_mode);
         put_option_u32(writer, self.ycbcr_conversion.map(ObjectId::raw));
         Ok(())
@@ -1339,6 +1353,7 @@ impl Sampler {
             unnormalized,
             custom_border_color,
             custom_border_color_index: get_option_u32(reader)?,
+            border_color_mapping: get_border_color_mapping(reader)?,
             reduction_mode: get_option_u32(reader)?,
             ycbcr_conversion: get_option_u32(reader)?.map(ObjectId::from_raw),
         })
@@ -1390,6 +1405,7 @@ pub struct PipelineStage {
     pub specialization: Specialization,
     pub mappings: Vec<ShaderMapping>,
     pub node: Option<crate::vulkan::PipelineStageNode>,
+    pub robustness: Option<PipelineRobustness>,
 }
 
 impl PipelineStage {
@@ -1416,6 +1432,7 @@ impl PipelineStage {
             }
             None => writer.bool(false),
         }
+        put_pipeline_robustness(writer, self.robustness.as_ref());
         Ok(())
     }
 
@@ -1439,6 +1456,7 @@ impl PipelineStage {
                 .bool()?
                 .then(|| crate::vulkan::PipelineStageNode::decode(reader))
                 .transpose()?,
+            robustness: get_pipeline_robustness(reader)?,
         })
     }
 }
@@ -1899,6 +1917,10 @@ pub struct GraphicsPipeline {
     pub custom_resolve: Option<CustomResolve>,
     pub attachment_location: Option<RenderingAttachmentLocation>,
     pub input_attachment_index: Option<RenderingInputAttachmentIndex>,
+    pub robustness: Option<PipelineRobustness>,
+    pub depth_bias_representation: Option<DepthBiasRepresentation>,
+    pub color_write_enable: Option<Vec<bool>>,
+    pub color_blend_advanced: Option<ColorBlendAdvancedState>,
     pub binaries: Vec<ObjectId>,
 }
 
@@ -2216,6 +2238,10 @@ impl GraphicsPipeline {
             writer,
             self.input_attachment_index.as_ref(),
         )?;
+        put_pipeline_robustness(writer, self.robustness.as_ref());
+        put_depth_bias_representation(writer, self.depth_bias_representation.as_ref());
+        put_color_write_enable(writer, self.color_write_enable.as_deref())?;
+        put_color_blend_advanced(writer, self.color_blend_advanced.as_ref());
         put_vec(writer, &self.binaries, |writer, id| {
             writer.u32(id.raw());
             Ok(())
@@ -2473,6 +2499,10 @@ impl GraphicsPipeline {
         let custom_resolve = get_custom_resolve(reader)?;
         let attachment_location = get_optional_rendering_attachment_location(reader)?;
         let input_attachment_index = get_optional_rendering_input_attachment_index(reader)?;
+        let robustness = get_pipeline_robustness(reader)?;
+        let depth_bias_representation = get_depth_bias_representation(reader)?;
+        let color_write_enable = get_color_write_enable(reader)?;
+        let color_blend_advanced = get_color_blend_advanced(reader)?;
         let binaries = get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?;
         Ok(Self {
             layout,
@@ -2547,6 +2577,10 @@ impl GraphicsPipeline {
             custom_resolve,
             attachment_location,
             input_attachment_index,
+            robustness,
+            depth_bias_representation,
+            color_write_enable,
+            color_blend_advanced,
             binaries,
         })
     }
@@ -2568,6 +2602,7 @@ pub struct ComputePipeline {
     pub indirect: Option<PipelineIndirectBuffer>,
     pub subpass_shading: Option<SubpassShadingPipeline>,
     pub binaries: Vec<ObjectId>,
+    pub robustness: Option<PipelineRobustness>,
 }
 
 impl ComputePipeline {
@@ -2596,7 +2631,9 @@ impl ComputePipeline {
         put_vec(writer, &self.binaries, |writer, id| {
             writer.u32(id.raw());
             Ok(())
-        })
+        })?;
+        put_pipeline_robustness(writer, self.robustness.as_ref());
+        Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -2620,6 +2657,7 @@ impl ComputePipeline {
             false => None,
         };
         let binaries = get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?;
+        let robustness = get_pipeline_robustness(reader)?;
         Ok(Self {
             layout,
             stage,
@@ -2628,6 +2666,7 @@ impl ComputePipeline {
             indirect,
             subpass_shading,
             binaries,
+            robustness,
         })
     }
 }
@@ -2809,6 +2848,7 @@ pub struct RayTracingPipeline {
     pub library_interface: Option<RayTracingPipelineInterface>,
     pub allow_cluster_acceleration_structure: bool,
     pub binaries: Vec<ObjectId>,
+    pub robustness: Option<PipelineRobustness>,
     pub nv: bool,
 }
 
@@ -2852,6 +2892,7 @@ impl RayTracingPipeline {
             writer.u32(id.raw());
             Ok(())
         })?;
+        put_pipeline_robustness(writer, self.robustness.as_ref());
         writer.bool(self.nv);
         Ok(())
     }
@@ -2876,6 +2917,7 @@ impl RayTracingPipeline {
             },
             allow_cluster_acceleration_structure: reader.bool()?,
             binaries: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+            robustness: get_pipeline_robustness(reader)?,
             nv: reader.bool()?,
         })
     }

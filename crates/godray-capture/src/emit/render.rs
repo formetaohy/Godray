@@ -53,6 +53,13 @@ pub fn attachment(info: &vk::RenderingAttachmentInfo<'_>, depth_stencil: bool) -
         flags: u32,
     }
     const STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO: i32 = 1_000_630_002;
+    let feedback_loop = unsafe {
+        crate::ffi::chain_find::<godray_model::vulkan::creation::AttachmentFeedbackLoopInfoExt>(
+            info.p_next,
+            godray_model::vulkan::creation::STRUCTURE_TYPE_ATTACHMENT_FEEDBACK_LOOP_INFO_EXT,
+        )
+    }
+    .is_some_and(|pointer| unsafe { (*pointer).feedback_loop_enable != 0 });
     let flags = unsafe {
         crate::ffi::chain_find::<RenderingAttachmentFlagsInfo>(
             info.p_next,
@@ -86,6 +93,7 @@ pub fn attachment(info: &vk::RenderingAttachmentInfo<'_>, depth_stencil: bool) -
         resolve_layout: info.resolve_image_layout.as_raw() as u32,
         layout: info.image_layout.as_raw() as u32,
         flags,
+        feedback_loop,
         load_op: info.load_op.as_raw() as u32,
         store_op: info.store_op.as_raw() as u32,
         clear,

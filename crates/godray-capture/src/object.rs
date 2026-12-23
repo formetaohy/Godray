@@ -199,6 +199,19 @@ fn image_create_chain_node_size(structure_type: i32) -> Option<usize> {
         {
             size_of::<godray_model::vulkan::extended_flags::ImageStencilUsage2CreateInfoKhr>()
         }
+        value
+            if value
+                == vk::StructureType::IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT.as_raw() =>
+        {
+            size_of::<vk::ImageDrmFormatModifierListCreateInfoEXT<'static>>()
+        }
+        value
+            if value
+                == vk::StructureType::IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT
+                    .as_raw() =>
+        {
+            size_of::<vk::ImageDrmFormatModifierExplicitCreateInfoEXT<'static>>()
+        }
         _ => return None,
     })
 }
@@ -3448,6 +3461,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             flags: u64::from(godray_model::vulkan::swapchain_image_flags(template.flags)),
             create_flags2: false,
             tiling: vk::ImageTiling::OPTIMAL.as_raw() as u32,
+            drm_format_modifier: None,
             image_type: vk::ImageType::TYPE_2D.as_raw() as u32,
             sharing_mode: vk::SharingMode::EXCLUSIVE.as_raw() as u32,
             queue_families: Vec::new(),
