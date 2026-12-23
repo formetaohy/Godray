@@ -773,6 +773,20 @@ formats! {
     R16G16Sfixed5Nv = 1000464000, "R16G16_SFIXED5_NV", color(4, false, &[ch(Red, Sfixed5, 16, 0), ch(Green, Sfixed5, 16, 16)]);
     A1B5G5R5UnormPack16Khr = 1000470000, "A1B5G5R5_UNORM_PACK16_KHR", color(2, false, &[ch(Alpha, Unorm, 1, 15), ch(Blue, Unorm, 5, 10), ch(Green, Unorm, 5, 5), ch(Red, Unorm, 5, 0)]);
     A8UnormKhr = 1000470001, "A8_UNORM_KHR", color(1, false, &[ch(Alpha, Unorm, 8, 0)]);
+    R10X6UintPack16Arm = 1000609000, "R10X6_UINT_PACK16_ARM", color(2, false, &[ch(Red, Uint, 10, 6), ch(X, Uint, 6, 0)]);
+    R10X6G10X6Uint2Pack16Arm = 1000609001, "R10X6G10X6_UINT_2PACK16_ARM", color(4, false, &[ch(Red, Uint, 10, 6), ch(X, Uint, 6, 0), ch(Green, Uint, 10, 22), ch(X, Uint, 6, 16)]);
+    R10X6G10X6B10X6A10X6Uint4Pack16Arm = 1000609002, "R10X6G10X6B10X6A10X6_UINT_4PACK16_ARM", color(8, false, &[ch(Red, Uint, 10, 6), ch(X, Uint, 6, 0), ch(Green, Uint, 10, 22), ch(X, Uint, 6, 16), ch(Blue, Uint, 10, 38), ch(X, Uint, 6, 32), ch(Alpha, Uint, 10, 54), ch(X, Uint, 6, 48)]);
+    R12X4UintPack16Arm = 1000609003, "R12X4_UINT_PACK16_ARM", color(2, false, &[ch(Red, Uint, 12, 4), ch(X, Uint, 4, 0)]);
+    R12X4G12X4Uint2Pack16Arm = 1000609004, "R12X4G12X4_UINT_2PACK16_ARM", color(4, false, &[ch(Red, Uint, 12, 4), ch(X, Uint, 4, 0), ch(Green, Uint, 12, 20), ch(X, Uint, 4, 16)]);
+    R12X4G12X4B12X4A12X4Uint4Pack16Arm = 1000609005, "R12X4G12X4B12X4A12X4_UINT_4PACK16_ARM", color(8, false, &[ch(Red, Uint, 12, 4), ch(X, Uint, 4, 0), ch(Green, Uint, 12, 20), ch(X, Uint, 4, 16), ch(Blue, Uint, 12, 36), ch(X, Uint, 4, 32), ch(Alpha, Uint, 12, 52), ch(X, Uint, 4, 48)]);
+    R14X2UintPack16Arm = 1000609006, "R14X2_UINT_PACK16_ARM", color(2, false, &[ch(Red, Uint, 14, 2), ch(X, Uint, 2, 0)]);
+    R14X2G14X2Uint2Pack16Arm = 1000609007, "R14X2G14X2_UINT_2PACK16_ARM", color(4, false, &[ch(Red, Uint, 14, 2), ch(X, Uint, 2, 0), ch(Green, Uint, 14, 18), ch(X, Uint, 2, 16)]);
+    R14X2G14X2B14X2A14X2Uint4Pack16Arm = 1000609008, "R14X2G14X2B14X2A14X2_UINT_4PACK16_ARM", color(8, false, &[ch(Red, Uint, 14, 2), ch(X, Uint, 2, 0), ch(Green, Uint, 14, 18), ch(X, Uint, 2, 16), ch(Blue, Uint, 14, 34), ch(X, Uint, 2, 32), ch(Alpha, Uint, 14, 50), ch(X, Uint, 2, 48)]);
+    R14X2UnormPack16Arm = 1000609009, "R14X2_UNORM_PACK16_ARM", color(2, false, &[ch(Red, Unorm, 14, 2), ch(X, Unorm, 2, 0)]);
+    R14X2G14X2Unorm2Pack16Arm = 1000609010, "R14X2G14X2_UNORM_2PACK16_ARM", color(4, false, &[ch(Red, Unorm, 14, 2), ch(X, Unorm, 2, 0), ch(Green, Unorm, 14, 18), ch(X, Unorm, 2, 16)]);
+    R14X2G14X2B14X2A14X2Unorm4Pack16Arm = 1000609011, "R14X2G14X2B14X2A14X2_UNORM_4PACK16_ARM", color(8, false, &[ch(Red, Unorm, 14, 2), ch(X, Unorm, 2, 0), ch(Green, Unorm, 14, 18), ch(X, Unorm, 2, 16), ch(Blue, Unorm, 14, 34), ch(X, Unorm, 2, 32), ch(Alpha, Unorm, 14, 50), ch(X, Unorm, 2, 48)]);
+    G14X2B14X2R14X22Plane420Unorm3Pack16Arm = 1000609012, "G14X2_B14X2R14X2_2PLANE_420_UNORM_3PACK16_ARM", planar(2, 2, 2, 14, 2, 2);
+    G14X2B14X2R14X22Plane422Unorm3Pack16Arm = 1000609013, "G14X2_B14X2R14X2_2PLANE_422_UNORM_3PACK16_ARM", planar(2, 2, 1, 14, 2, 2);
 }
 
 impl PixelFormat {
@@ -981,4 +995,39 @@ pub(crate) fn half_to_f32(bits: u16) -> f32 {
     };
 
     f32::from_bits(pattern)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_pack_formats_decode_packed_components() {
+        let uint = PixelFormat::from_vulkan_code(1000609006).expect("R14X2_UINT_PACK16_ARM");
+        let channels = uint
+            .aspect_channels(ImageAspect::Color)
+            .expect("R14X2 channels");
+        assert_eq!(channels[0].value(&[0xfd, 0x3f]), 4095.0);
+
+        let unorm = PixelFormat::from_vulkan_code(1000609009).expect("R14X2_UNORM_PACK16_ARM");
+        let channels = unorm
+            .aspect_channels(ImageAspect::Color)
+            .expect("R14X2 UNORM channels");
+        assert!((channels[0].value(&[0xfc, 0x3f]) - 4095.0 / 16383.0).abs() < 1e-12);
+
+        let planar = PixelFormat::from_vulkan_code(1000609012).expect("G14X2_B14X2R14X2_420_ARM");
+        assert_eq!(planar.plane_count(), Some(2));
+        let chroma = planar
+            .plane_layout(ImageAspect::Plane1)
+            .expect("14-bit chroma plane");
+        assert_eq!(
+            (
+                chroma.channels,
+                chroma.channel_bytes,
+                chroma.channel_bits,
+                chroma.channel_shift
+            ),
+            (2, 2, 14, 2)
+        );
+    }
 }

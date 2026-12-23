@@ -519,44 +519,48 @@ impl Disassembly {
             {
                 continue;
             }
+            let mut undef_line = false;
+            let expected: Option<&[u16]> = if trimmed.contains("OpTypeOpaque") {
+                Some(&[5387])
+            } else if trimmed.contains("OpTypeFloat") {
+                Some(&[22])
+            } else if trimmed.contains("OpConstant ") || trimmed.contains("OpConstant\t") {
+                Some(&[43])
+            } else if trimmed.contains("OpSpecConstant ") || trimmed.contains("OpSpecConstant\t") {
+                Some(&[50])
+            } else if trimmed.contains("OpCooperativeMatrixLoadKHR") {
+                Some(&[5450])
+            } else if trimmed.contains("OpUndef") {
+                undef_line = true;
+                Some(&[])
+            } else if trimmed.contains("OpCooperativeVectorOuterProductAccumulateNV") {
+                Some(&[5454])
+            } else if trimmed.contains("OpReturnValue") {
+                Some(&[5121])
+            } else {
+                None
+            };
             let replacement = if self.replacements.is_empty() {
                 None
+            } else if let Some(expected) = expected {
+                trimmed
+                    .split(|c: char| c.is_whitespace() || c == ',' || c == ')' || c == '(')
+                    .filter_map(|token| {
+                        token
+                            .strip_prefix('%')
+                            .and_then(|id| id.parse::<u32>().ok())
+                            .and_then(|id| self.replacements.get(&id))
+                    })
+                    .find(|(opcode, _)| {
+                        if undef_line {
+                            !matches!(*opcode, 22 | 43 | 50 | 5387 | 5450 | 5454)
+                        } else {
+                            expected.contains(opcode)
+                        }
+                    })
+                    .map(|(_, text)| text)
             } else {
-                let expected: &[u16] = if trimmed.contains("OpTypeOpaque") {
-                    &[5387]
-                } else if trimmed.contains("OpTypeFloat") {
-                    &[22]
-                } else if trimmed.contains("OpConstant ") || trimmed.contains("OpConstant\t") {
-                    &[43]
-                } else if trimmed.contains("OpSpecConstant ")
-                    || trimmed.contains("OpSpecConstant\t")
-                {
-                    &[50]
-                } else if trimmed.contains("OpCooperativeMatrixLoadKHR") {
-                    &[5450]
-                } else if trimmed.contains("OpUndef") {
-                    &[4195, 5121, 5147, 5148, 5363, 5367, 5368, 5451, 5452, 5453]
-                } else if trimmed.contains("OpCooperativeVectorOuterProductAccumulateNV") {
-                    &[5454]
-                } else if trimmed.contains("OpReturnValue") {
-                    &[5121]
-                } else {
-                    &[]
-                };
-                if expected.is_empty() {
-                    None
-                } else {
-                    trimmed
-                        .split(|c: char| c.is_whitespace() || c == ',' || c == ')' || c == '(')
-                        .filter_map(|token| {
-                            token
-                                .strip_prefix('%')
-                                .and_then(|id| id.parse::<u32>().ok())
-                                .and_then(|id| self.replacements.get(&id))
-                        })
-                        .find(|(opcode, _)| expected.contains(opcode))
-                        .map(|(_, text)| text)
-                }
+                None
             };
             match replacement {
                 Some(raw) => {
@@ -778,6 +782,12 @@ fn collect_features(module: &Module, edits: &PreservedEdits, types: &TypeIndex) 
             ) {
                 features.insert(name);
             }
+            if value == crate::raw::CAPABILITY_DOT_PRODUCT_BFLOAT16_ACC_VALVE {
+                features.insert("BFloat16TypeKHR");
+            }
+            if value == crate::raw::CAPABILITY_DOT_PRODUCT_FLOAT8_ACC_FLOAT32_VALVE {
+                features.insert("Float8EXT");
+            }
         }
     }
     for instruction in edits.capability_instructions() {
@@ -791,6 +801,12 @@ fn collect_features(module: &Module, edits: &PreservedEdits, types: &TypeIndex) 
                 cooperative_matrix2,
             ) {
                 features.insert(name);
+            }
+            if *value == crate::raw::CAPABILITY_DOT_PRODUCT_BFLOAT16_ACC_VALVE {
+                features.insert("BFloat16TypeKHR");
+            }
+            if *value == crate::raw::CAPABILITY_DOT_PRODUCT_FLOAT8_ACC_FLOAT32_VALVE {
+                features.insert("Float8EXT");
             }
         }
     }

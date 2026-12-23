@@ -2510,6 +2510,53 @@ fn vulkan_image_tiling_control_probe_captures_replays_hardware() {
 }
 
 #[test]
+fn vulkan_internally_synchronized_queues_probe_captures_replays_hardware() {
+    let directory = support::TempDir::new("vulkan-internally-synchronized-queues");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "vulkan",
+        "internally-synchronized-queues",
+        "vk_internally_synchronized_queues",
+        &[],
+        &[],
+    ) else {
+        return;
+    };
+    let capture_path = directory.path().join("sync-queues.dray");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if !target.capture_or_skip(&capture_path, 1, 30) {
+        return;
+    }
+    drop(target);
+
+    support::run_ok(
+        &registry,
+        &["validate", &capture_arg],
+        "internally synchronized queues validation",
+    );
+    let summary = support::run_ok(
+        &registry,
+        &["summary", &capture_arg],
+        "internally synchronized queues summary",
+    );
+    assert!(
+        summary.contains("INTERNALLY_SYNCHRONIZED_BIT_KHR"),
+        "summary omits the internally synchronized queue flag:\n{summary}"
+    );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &capture_arg, "--validate"],
+        "internally synchronized queues replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validate active messages=0"),
+        "internally synchronized queues replay is not clean:\n{replay}"
+    );
+}
+
+#[test]
 fn vulkan_cluster_acceleration_structure_probe_captures_replays_hardware() {
     let directory = support::TempDir::new("vulkan-cluster-acceleration-structure");
     let registry = directory.path().join("registry");

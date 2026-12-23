@@ -461,6 +461,15 @@ fn replay_ignored_device_extension(name: &str) -> bool {
             | "VK_EXT_texture_compression_astc_hdr"
             | "VK_ANDROID_external_memory_android_hardware_buffer"
             | "VK_ANDROID_native_buffer"
+            | "VK_GOOGLE_hdr_SMPTE_ST_2094_50_metadata"
+            | "VK_HUAWEI_hdr_vivid"
+            | "VK_NV_private_data_base_handle"
+            | "VK_EXT_external_semaphore_drm_syncobj"
+            | "VK_QCOM_queue_perf_hint"
+            | "VK_SEC_throttle_hint"
+            | "VK_NV_internal_handle"
+            | "VK_INTEL_device_info"
+            | "VK_NV_present_barrier"
     )
 }
 
@@ -482,6 +491,19 @@ fn replay_ignored_feature(structure: u32) -> Option<(&'static str, &'static str)
             "multisampled-render-to-swapchain",
             "VK_EXT_multisampled_render_to_swapchain",
         ),
+        1_000_590_000 => ("hdr-vivid", "VK_HUAWEI_hdr_vivid"),
+        1_000_718_000 => (
+            "hdr-smpte-st-209450",
+            "VK_GOOGLE_hdr_SMPTE_ST_2094_50_metadata",
+        ),
+        1_000_707_000 => ("private-data-base-handle", "VK_NV_private_data_base_handle"),
+        1_000_677_000 => (
+            "external-semaphore-drm-syncobj",
+            "VK_EXT_external_semaphore_drm_syncobj",
+        ),
+        1_000_302_001 => ("queue-perf-hint", "VK_QCOM_queue_perf_hint"),
+        1_000_674_000 => ("throttle-hint", "VK_SEC_throttle_hint"),
+        1_000_292_000 => ("present-barrier", "VK_NV_present_barrier"),
         _ => return None,
     })
 }
@@ -1325,6 +1347,9 @@ impl Profile {
                     self.blocks
                         .retain(|block| block.structure_type != structure);
                     self.capability_unavailable(warnings, diagnostics, rule);
+                    if rule.extension == "VK_KHR_internally_synchronized_queues" {
+                        self.clear_internally_synchronized_queues();
+                    }
                 }
             }
         }
@@ -1350,7 +1375,7 @@ impl Profile {
             .retain(|block| replay_ignored_feature(block.structure_type).is_none());
         for (capability, extension) in active {
             let message = format!(
-                "the replay device does not enable {extension} during replay, so replay drops its captured presentation features"
+                "the replay device does not enable {extension} during replay, so replay drops its captured features that do not affect replay"
             );
             Self::degrade(
                 warnings,
@@ -1425,6 +1450,9 @@ impl Profile {
             self.blocks
                 .retain(|block| block.structure_type != feature_structure);
             self.capability_unavailable(warnings, diagnostics, rule);
+            if rule.extension == "VK_KHR_internally_synchronized_queues" {
+                self.clear_internally_synchronized_queues();
+            }
         }
         if self
             .enabled_extensions
@@ -1524,6 +1552,9 @@ impl Profile {
                     self.blocks
                         .retain(|block| block.structure_type != feature_structure);
                     self.capability_unavailable(warnings, diagnostics, rule);
+                    if rule.extension == "VK_KHR_internally_synchronized_queues" {
+                        self.clear_internally_synchronized_queues();
+                    }
                 }
             }
             return Ok(());
@@ -1809,6 +1840,13 @@ impl Profile {
 
     pub fn queues(&self) -> &[DeviceQueue] {
         &self.queues
+    }
+
+    fn clear_internally_synchronized_queues(&mut self) {
+        const INTERNALLY_SYNCHRONIZED_BIT_KHR: u32 = 4;
+        for queue in &mut self.queues {
+            queue.flags &= !INTERNALLY_SYNCHRONIZED_BIT_KHR;
+        }
     }
 
     pub fn extensions(&self, available: &[String]) -> Result<Vec<String>, Error> {
@@ -2404,24 +2442,129 @@ mod tests {
 
         let mut presentation = profile(
             API_VERSION_1_4,
-            &["VK_EXT_present_timing", "VK_KHR_present_id"],
+            &[
+                "VK_EXT_present_timing",
+                "VK_KHR_present_id",
+                "VK_GOOGLE_hdr_SMPTE_ST_2094_50_metadata",
+                "VK_HUAWEI_hdr_vivid",
+                "VK_NV_private_data_base_handle",
+                "VK_EXT_external_semaphore_drm_syncobj",
+                "VK_NV_present_barrier",
+            ],
             vec![
                 FeatureBlock::of(1_000_208_000, "present timing", vec![1, 0, 0]),
                 FeatureBlock::of(1_000_294_001, "present id", vec![1]),
+                FeatureBlock::of(1_000_718_000, "hdr smpte", vec![1]),
+                FeatureBlock::of(1_000_590_000, "hdr vivid", vec![1]),
+                FeatureBlock::of(1_000_707_000, "private data base handle", vec![1]),
+                FeatureBlock::of(1_000_677_000, "external semaphore syncobj", vec![1]),
+                FeatureBlock::of(1_000_292_000, "present barrier", vec![1]),
             ],
         );
         let mut warnings = Vec::new();
         let mut diagnostics = Vec::new();
         presentation.relax_extensions(&[], &mut warnings, &mut diagnostics);
-        assert!(diagnostics.iter().any(|diagnostic| {
-            diagnostic.capability == "present-timing"
-                && diagnostic.code == godray_model::capability::CODE_REPLAY_DEGRADED
-        }));
-        assert!(diagnostics.iter().any(|diagnostic| {
-            diagnostic.capability == "present-id"
-                && diagnostic.code == godray_model::capability::CODE_REPLAY_DEGRADED
-        }));
+        for capability in [
+            "present-timing",
+            "present-id",
+            "hdr-smpte-st-209450",
+            "hdr-vivid",
+            "private-data-base-handle",
+            "external-semaphore-drm-syncobj",
+            "present-barrier",
+        ] {
+            assert!(
+                diagnostics.iter().any(|diagnostic| {
+                    diagnostic.capability == capability
+                        && diagnostic.code == godray_model::capability::CODE_REPLAY_DEGRADED
+                }),
+                "missing degraded diagnostic for {capability}: {diagnostics:?}"
+            );
+        }
         assert!(presentation.enabled_extensions.is_empty());
         assert!(presentation.blocks.is_empty());
+
+        let mut conversion = profile(
+            API_VERSION_1_4,
+            &[
+                "VK_KHR_cooperative_matrix",
+                "VK_QCOM_cooperative_matrix_conversion",
+            ],
+            vec![
+                FeatureBlock::of(1_000_506_000, "cooperative matrix", vec![1, 0]),
+                FeatureBlock::of(1_000_172_000, "cooperative matrix conversion", vec![1]),
+            ],
+        );
+        conversion
+            .used_features
+            .push("CooperativeMatrixConversionQCOM".to_owned());
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        conversion.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "cooperative-matrix-conversion"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_REQUIRED
+        }));
+        assert!(
+            !conversion
+                .enabled_extensions
+                .iter()
+                .any(|name| name == "VK_QCOM_cooperative_matrix_conversion")
+        );
+        assert!(
+            !conversion
+                .blocks
+                .iter()
+                .any(|block| block.structure_type == 1_000_172_000)
+        );
+
+        let mut mixed = profile(
+            API_VERSION_1_4,
+            &["VK_VALVE_shader_mixed_float_dot_product"],
+            vec![FeatureBlock::of(
+                1_000_673_000,
+                "mixed float dot product",
+                vec![0, 0, 0, 1],
+            )],
+        );
+        mixed
+            .used_features
+            .push("DotProductFloat8AccFloat32VALVE".to_owned());
+        mixed.used_features.push("Float8EXT".to_owned());
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        mixed.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "shader-mixed-float-dot-product"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_REQUIRED
+        }));
+        assert!(mixed.enabled_extensions.is_empty());
+        assert!(mixed.blocks.is_empty());
+
+        let mut queues = profile(
+            API_VERSION_1_4,
+            &["VK_KHR_internally_synchronized_queues"],
+            vec![FeatureBlock::of(
+                1_000_504_000,
+                "internally synchronized queues",
+                vec![1],
+            )],
+        );
+        queues.queues = vec![DeviceQueue {
+            index: 0,
+            flags: 4,
+            count: 1,
+            priorities: vec![1.0],
+        }];
+        let mut warnings = Vec::new();
+        let mut diagnostics = Vec::new();
+        queues.relax_extensions(&[], &mut warnings, &mut diagnostics);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.capability == "internally-synchronized-queues"
+                && diagnostic.code == godray_model::capability::CODE_REPLAY_DEGRADED
+        }));
+        assert!(queues.enabled_extensions.is_empty());
+        assert!(queues.blocks.is_empty());
+        assert_eq!(queues.queues[0].flags, 0);
     }
 }

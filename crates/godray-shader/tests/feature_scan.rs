@@ -198,4 +198,49 @@ fn shader_feature_scan_recognizes_shader_clock_and_early_late_extensions() {
             .iter()
             .any(|feature| feature == "ShaderInvocationReorderNV")
     );
+    let mut conversion = instruction(17, &[4496]);
+    conversion.extend(instruction(
+        10,
+        &string_words("SPV_QCOM_cooperative_matrix_conversion"),
+    ));
+    let features =
+        scan_features(&module(&conversion)).expect("cooperative matrix conversion features");
+    assert!(
+        features
+            .iter()
+            .any(|feature| feature == "CooperativeMatrixConversionQCOM")
+    );
+    let mut mixed = instruction(17, &[6912]);
+    mixed.extend(instruction(17, &[6914]));
+    mixed.extend(instruction(17, &[6915]));
+    mixed.extend(instruction(
+        10,
+        &string_words("SPV_VALVE_mixed_float_dot_product"),
+    ));
+    let words = module(&mixed);
+    let features = scan_features(&words).expect("mixed float dot product features");
+    for feature in [
+        "DotProductFloat16AccFloat32VALVE",
+        "DotProductBFloat16AccVALVE",
+        "DotProductFloat8AccFloat32VALVE",
+        "BFloat16TypeKHR",
+        "Float8EXT",
+    ] {
+        assert!(
+            features.iter().any(|candidate| candidate == feature),
+            "missing mixed float dot product feature {feature}: {features:?}"
+        );
+    }
+    let disassembled = module(&instruction(6917, &[2, 8, 9, 10, 11]));
+    let text = godray_shader::Disassembly::parse(&disassembled)
+        .expect("raw opcode disassembly")
+        .text();
+    assert!(
+        text.contains("%8 = OpFDot2MixAcc16VALVE %2 %9 %10 %11"),
+        "raw result opcode is missing from disassembly:\n{text}"
+    );
+    assert!(
+        !text.contains("OpUndef"),
+        "raw result opcode stayed opaque:\n{text}"
+    );
 }

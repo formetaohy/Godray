@@ -960,13 +960,27 @@ impl PreservedEdits {
     }
 
     pub fn raw_disassembly_entries(&self) -> impl Iterator<Item = (u32, u16, String)> + '_ {
-        self.raw
-            .instructions
-            .iter()
-            .filter_map(|(&id, instruction)| {
-                let text = crate::raw::text(instruction);
-                (!text.is_empty()).then_some((id, instruction.opcode, text))
-            })
+        let mut entries = Vec::new();
+        for (&id, instruction) in &self.raw.instructions {
+            let text = crate::raw::text(instruction);
+            if !text.is_empty() {
+                entries.push((id, instruction.opcode, text));
+            }
+        }
+        for (&id, words) in &self.undef {
+            let Some(&header) = words.first() else {
+                continue;
+            };
+            let instruction = RawInstruction {
+                opcode: (header & 0xffff) as u16,
+                words: words.clone(),
+            };
+            let text = crate::raw::text(&instruction);
+            if !text.is_empty() {
+                entries.push((id, instruction.opcode, text));
+            }
+        }
+        entries.into_iter()
     }
 }
 

@@ -42,6 +42,7 @@ mod vk_execution_graph;
 mod vk_external_compute_queue;
 mod vk_host_write;
 mod vk_image_tiling_control;
+mod vk_internally_synchronized_queues;
 mod vk_maintenance;
 mod vk_maintenance5;
 mod vk_opacity_micromap;
@@ -110,6 +111,10 @@ const PROBES: &[Probe] = &[
     ("vk_external_compute_queue", vk_external_compute_queue::main),
     ("vk_host_write", vk_host_write::main),
     ("vk_image_tiling_control", vk_image_tiling_control::main),
+    (
+        "vk_internally_synchronized_queues",
+        vk_internally_synchronized_queues::main,
+    ),
     ("vk_maintenance5", vk_maintenance5::main),
     ("vk_maintenance", vk_maintenance::main),
     ("vk_opacity_micromap_khr", vk_opacity_micromap_khr::main),

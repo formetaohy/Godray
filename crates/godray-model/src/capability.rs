@@ -295,6 +295,9 @@ const SHADER_TILE_IMAGE_FEATURES: i32 = 1_000_395_000;
 const RAY_TRACING_INVOCATION_REORDER_NV_FEATURES: i32 = 1_000_490_000;
 const RAY_TRACING_INVOCATION_REORDER_EXT_FEATURES: i32 = 1_000_581_000;
 const VERTEX_ADDRESS_BINDING_UNRESTRICTED_FEATURES: i32 = 1_000_679_000;
+const COOPERATIVE_MATRIX_CONVERSION_FEATURES: i32 = 1_000_172_000;
+const SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES: i32 = 1_000_673_000;
+const INTERNALLY_SYNCHRONIZED_QUEUES_FEATURES: i32 = 1_000_504_000;
 
 pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
     VulkanCapabilityRule {
@@ -661,6 +664,38 @@ pub const VULKAN_CAPABILITY_RULES: &[VulkanCapabilityRule] = &[
         action: CapabilityAction::ClearFeature,
         message: "the replay device does not support VK_EXT_vertex_address_binding_unrestricted, so replay drops unrestricted vertex buffer address binding",
         requires: &["VK_KHR_device_address_commands"],
+        requirements: &[],
+    },
+    VulkanCapabilityRule {
+        capability: "cooperative-matrix-conversion",
+        extension: "VK_QCOM_cooperative_matrix_conversion",
+        feature_structure: COOPERATIVE_MATRIX_CONVERSION_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_QCOM_cooperative_matrix_conversion, so replay clears cooperative matrix conversion features that the captured shaders do not use",
+        requires: &["VK_KHR_cooperative_matrix"],
+        requirements: &[requirement("CooperativeMatrixConversionQCOM", &[0])],
+    },
+    VulkanCapabilityRule {
+        capability: "shader-mixed-float-dot-product",
+        extension: "VK_VALVE_shader_mixed_float_dot_product",
+        feature_structure: SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES,
+        action: CapabilityAction::RequireSupport,
+        message: "the replay device does not support VK_VALVE_shader_mixed_float_dot_product, so replay clears mixed float dot product features that the captured shaders do not use",
+        requires: &[],
+        requirements: &[
+            requirement("DotProductFloat16AccFloat32VALVE", &[0]),
+            requirement("DotProductFloat16AccFloat16VALVE", &[1]),
+            requirement("DotProductBFloat16AccVALVE", &[2]),
+            requirement("DotProductFloat8AccFloat32VALVE", &[3]),
+        ],
+    },
+    VulkanCapabilityRule {
+        capability: "internally-synchronized-queues",
+        extension: "VK_KHR_internally_synchronized_queues",
+        feature_structure: INTERNALLY_SYNCHRONIZED_QUEUES_FEATURES,
+        action: CapabilityAction::ClearFeature,
+        message: "the replay device does not support VK_KHR_internally_synchronized_queues, so replay creates captured queues with external synchronization",
+        requires: &[],
         requirements: &[],
     },
 ];

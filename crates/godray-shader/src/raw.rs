@@ -20,6 +20,11 @@ pub(crate) const CAPABILITY_TILE_IMAGE_DEPTH_READ_ACCESS_EXT: u32 = 4167;
 pub(crate) const CAPABILITY_TILE_IMAGE_STENCIL_READ_ACCESS_EXT: u32 = 4168;
 pub(crate) const CAPABILITY_SHADER_INVOCATION_REORDER_NV: u32 = 5383;
 pub(crate) const CAPABILITY_SHADER_INVOCATION_REORDER_EXT: u32 = 5388;
+pub(crate) const CAPABILITY_COOPERATIVE_MATRIX_CONVERSION_QCOM: u32 = 4496;
+pub(crate) const CAPABILITY_DOT_PRODUCT_FLOAT16_ACC_FLOAT32_VALVE: u32 = 6912;
+pub(crate) const CAPABILITY_DOT_PRODUCT_FLOAT16_ACC_FLOAT16_VALVE: u32 = 6913;
+pub(crate) const CAPABILITY_DOT_PRODUCT_BFLOAT16_ACC_VALVE: u32 = 6914;
+pub(crate) const CAPABILITY_DOT_PRODUCT_FLOAT8_ACC_FLOAT32_VALVE: u32 = 6915;
 pub(crate) const DECORATION_UTF_ENCODED_KHR: u32 = 5145;
 
 const OP_TYPE_FLOAT: u16 = 22;
@@ -33,6 +38,13 @@ const OP_COOPERATIVE_VECTOR_MATRIX_MUL_EXT: u16 = 5451;
 const OP_COOPERATIVE_VECTOR_MATRIX_MUL_ADD_EXT: u16 = 5452;
 const OP_COOPERATIVE_VECTOR_OUTER_PRODUCT_EXT: u16 = 5453;
 const OP_COOPERATIVE_VECTOR_MATRIX_ACCUMULATE_EXT: u16 = 5454;
+const OP_BIT_CAST_ARRAY_QCOM: u16 = 4497;
+const OP_COMPOSITE_CONSTRUCT_COOP_MAT_QCOM: u16 = 4540;
+const OP_COMPOSITE_EXTRACT_COOP_MAT_QCOM: u16 = 4541;
+const OP_EXTRACT_SUB_ARRAY_QCOM: u16 = 4542;
+const OP_FDOT2_MIX_ACC32_VALVE: u16 = 6916;
+const OP_FDOT2_MIX_ACC16_VALVE: u16 = 6917;
+const OP_FDOT4_MIX_ACC32_VALVE: u16 = 6918;
 pub(crate) const OP_ABORT_KHR: u16 = 5121;
 pub(crate) const OP_CONSTANT_DATA_KHR: u16 = 5147;
 pub(crate) const OP_SPEC_CONSTANT_DATA_KHR: u16 = 5148;
@@ -149,11 +161,53 @@ const RAW_OPCODES: &[RawOpcode] = &[
         shape: RawShape::Managed,
         write_pointer_word: None,
     },
+    RawOpcode {
+        opcode: OP_BIT_CAST_ARRAY_QCOM,
+        name: Some("OpBitCastArrayQCOM"),
+        shape: RawShape::Result,
+        write_pointer_word: None,
+    },
+    RawOpcode {
+        opcode: OP_COMPOSITE_CONSTRUCT_COOP_MAT_QCOM,
+        name: Some("OpCompositeConstructCoopMatQCOM"),
+        shape: RawShape::Result,
+        write_pointer_word: None,
+    },
+    RawOpcode {
+        opcode: OP_COMPOSITE_EXTRACT_COOP_MAT_QCOM,
+        name: Some("OpCompositeExtractCoopMatQCOM"),
+        shape: RawShape::Result,
+        write_pointer_word: None,
+    },
+    RawOpcode {
+        opcode: OP_EXTRACT_SUB_ARRAY_QCOM,
+        name: Some("OpExtractSubArrayQCOM"),
+        shape: RawShape::Result,
+        write_pointer_word: None,
+    },
+    RawOpcode {
+        opcode: OP_FDOT2_MIX_ACC32_VALVE,
+        name: Some("OpFDot2MixAcc32VALVE"),
+        shape: RawShape::Result,
+        write_pointer_word: None,
+    },
+    RawOpcode {
+        opcode: OP_FDOT2_MIX_ACC16_VALVE,
+        name: Some("OpFDot2MixAcc16VALVE"),
+        shape: RawShape::Result,
+        write_pointer_word: None,
+    },
+    RawOpcode {
+        opcode: OP_FDOT4_MIX_ACC32_VALVE,
+        name: Some("OpFDot4MixAcc32VALVE"),
+        shape: RawShape::Result,
+        write_pointer_word: None,
+    },
 ];
 
 const RAW_OPCODE_LIST: &[u16] = &[
     4505, 4537, 4538, 4545, 5158, 5159, 5193, 5194, 5195, 5196, 5197, 5198, 5199, 5200, 5201, 5296,
-    6208, 6217, 6219, 6258, 6259, 6267, 6424, 6916, 6917, 6918,
+    6208, 6217, 6219, 6258, 6259, 6267, 6424,
 ];
 
 pub(crate) fn spec(opcode: u16) -> Option<RawOpcode> {
@@ -693,11 +747,21 @@ pub(crate) fn text(instruction: &RawInstruction) -> String {
             }
         }
         _ => {
-            let rest = operands(&words[1..]);
-            if rest.is_empty() {
-                name.to_owned()
+            if shape(instruction.opcode) == Some(RawShape::Result) && words.len() >= 3 {
+                let rest = operands(&words[3..]);
+                let prefix = format!("%{} = {name} %{}", words[2], words[1]);
+                if rest.is_empty() {
+                    prefix
+                } else {
+                    format!("{prefix} {rest}")
+                }
             } else {
-                format!("{name} {rest}")
+                let rest = operands(&words[1..]);
+                if rest.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{name} {rest}")
+                }
             }
         }
     }
@@ -730,6 +794,11 @@ pub(crate) fn capability_feature(
         CAPABILITY_TILE_IMAGE_STENCIL_READ_ACCESS_EXT => "TileImageStencilReadAccessEXT",
         CAPABILITY_SHADER_INVOCATION_REORDER_NV => "ShaderInvocationReorderNV",
         CAPABILITY_SHADER_INVOCATION_REORDER_EXT => "ShaderInvocationReorderEXT",
+        CAPABILITY_COOPERATIVE_MATRIX_CONVERSION_QCOM => "CooperativeMatrixConversionQCOM",
+        CAPABILITY_DOT_PRODUCT_FLOAT16_ACC_FLOAT32_VALVE => "DotProductFloat16AccFloat32VALVE",
+        CAPABILITY_DOT_PRODUCT_FLOAT16_ACC_FLOAT16_VALVE => "DotProductFloat16AccFloat16VALVE",
+        CAPABILITY_DOT_PRODUCT_BFLOAT16_ACC_VALVE => "DotProductBFloat16AccVALVE",
+        CAPABILITY_DOT_PRODUCT_FLOAT8_ACC_FLOAT32_VALVE => "DotProductFloat8AccFloat32VALVE",
         4201 => "CooperativeMatrixLayoutsARM",
         4212 => "Float8EXT",
         4213 => "Float8CooperativeMatrixEXT",
@@ -779,6 +848,10 @@ pub(crate) fn opcode_feature(opcode: u16) -> Option<&'static str> {
         OP_CONSTANT_DATA_KHR | OP_SPEC_CONSTANT_DATA_KHR => Some("ConstantDataKHR"),
         OP_BITCAST_EXTRACT_EXT => Some("BitcastExtractEXT"),
         OP_COOPERATIVE_MATRIX_GET_COORDINATE_EXT => Some("CooperativeMatrixGetCoordinateEXT"),
+        OP_BIT_CAST_ARRAY_QCOM
+        | OP_COMPOSITE_CONSTRUCT_COOP_MAT_QCOM
+        | OP_COMPOSITE_EXTRACT_COOP_MAT_QCOM
+        | OP_EXTRACT_SUB_ARRAY_QCOM => Some("CooperativeMatrixConversionQCOM"),
         _ => None,
     }
 }
