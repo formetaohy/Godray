@@ -678,7 +678,7 @@ pub(crate) enum Command {
         calls: bool,
         #[command(flatten)]
         filter: EventFilterArgs,
-        #[arg(long, help = "Stop after this many entries")]
+        #[arg(long, help = "Stop after this many entries or calls")]
         limit: Option<usize>,
     },
     #[command(about = "List captured frames and their event summaries")]

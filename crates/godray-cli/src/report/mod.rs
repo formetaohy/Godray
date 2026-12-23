@@ -9,7 +9,7 @@ use godray_shader::{Disassembly, Reflection};
 use crate::format::{bytes, decimal, duration, flag, quote, short};
 use godray_query::adapter::vulkan::report::stage_summary;
 pub use godray_query::adapter::vulkan::report::{
-    event, label, pipelines, pixel_name, queue_text, submissions, usage,
+    event, label, pipelines, queue_text, submissions, usage,
 };
 
 mod detail_object;

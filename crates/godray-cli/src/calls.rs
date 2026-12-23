@@ -139,7 +139,11 @@ pub fn view(
     Ok(view)
 }
 
-pub fn text(capture: &Capture, frame: u32) -> Result<String, godray_frame::Error> {
-    let view = view(capture, frame)?;
+pub fn text(
+    capture: &Capture,
+    frame: u32,
+    limit: Option<usize>,
+) -> Result<String, godray_frame::Error> {
+    let view = view(capture, frame)?.limited(limit);
     Ok(godray_query::view::calls_text(&view))
 }

@@ -59,6 +59,33 @@ fn interpolation_flags(column: &GeometryStageColumnView) -> String {
     flags.join(",")
 }
 
+fn arrays_match(
+    from_stage: &str,
+    to_stage: &str,
+    output: &GeometryStageColumnView,
+    input: &GeometryStageColumnView,
+) -> bool {
+    if output.array == input.array {
+        return true;
+    }
+    drops_patch_array(from_stage, to_stage, output, input)
+}
+
+fn drops_patch_array(
+    from_stage: &str,
+    to_stage: &str,
+    output: &GeometryStageColumnView,
+    input: &GeometryStageColumnView,
+) -> bool {
+    if from_stage == "tessellation-control" && to_stage == "tessellation-evaluation" {
+        return true;
+    }
+    from_stage == "vertex"
+        && to_stage == "tessellation-control"
+        && output.array.is_none()
+        && input.array.is_some()
+}
+
 fn compare_pair(
     event: u32,
     from: &GeometryStageView,
@@ -99,7 +126,7 @@ fn compare_pair(
         let input_format = input.format.as_deref().unwrap_or("-");
         let mut type_matches = output_format == input_format
             && output.components == input.components
-            && output.array == input.array;
+            && arrays_match(&from.stage, &to.stage, output, input);
         if type_matches && let (Some(left), Some(right)) = (&output.semantic, &input.semantic) {
             type_matches = left.eq_ignore_ascii_case(right);
         }
@@ -333,5 +360,64 @@ mod tests {
 
         let duplicated = dedupe_interface_findings([findings.clone(), findings.clone()].concat());
         assert_eq!(duplicated.len(), findings.len());
+    }
+
+    fn array_column(
+        name: &str,
+        format: &str,
+        components: u8,
+        array: Option<u32>,
+    ) -> GeometryStageColumnView {
+        GeometryStageColumnView {
+            array,
+            ..column(name, 0, format, components, false, true)
+        }
+    }
+
+    #[test]
+    fn tessellation_patch_arrays_match_across_stages() {
+        let vertex = stage(
+            "vertex",
+            Vec::new(),
+            vec![array_column("control_position", "float3", 3, None)],
+        );
+        let control = stage(
+            "tessellation-control",
+            vec![array_column("control_position", "float3", 3, Some(32))],
+            vec![array_column("evaluation_position", "float3", 3, Some(4))],
+        );
+        let evaluation = stage(
+            "tessellation-evaluation",
+            vec![array_column("evaluation_position", "float3", 3, Some(32))],
+            Vec::new(),
+        );
+        let findings = interface_findings(9, &[vertex, control, evaluation]);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.code != "type-mismatch"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn tessellation_array_size_mismatch_still_reports_between_other_stages() {
+        let vertex = stage(
+            "vertex",
+            Vec::new(),
+            vec![array_column("color", "float4", 4, Some(2))],
+        );
+        let fragment = stage(
+            "fragment",
+            vec![array_column("color", "float4", 4, Some(4))],
+            Vec::new(),
+        );
+        let findings = interface_findings(3, &[vertex, fragment]);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.code == "type-mismatch"),
+            "{findings:?}"
+        );
     }
 }

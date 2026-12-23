@@ -407,7 +407,7 @@ impl MemoryReport {
             let _ = write!(out, " placement={}", resource.placement.name());
             match &resource.placement {
                 MemoryPlacement::Allocated { heap, offset } => {
-                    let _ = write!(out, " heap={}", heap.raw());
+                    let _ = write!(out, " memory={}", heap.raw());
                     if let Some(offset) = offset {
                         let _ = write!(out, " offset={offset}");
                     }

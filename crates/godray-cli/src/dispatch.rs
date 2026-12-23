@@ -183,7 +183,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             let index = select_frame(&entry.borrow(), &capture, frame)?;
             if calls {
                 let data = entry.borrow();
-                crate::calls::text(&data, index)?
+                crate::calls::text(&data, index, limit)?
             } else {
                 let filter = filter.build()?;
                 let frame = session.frame(&capture, index)?;
@@ -370,23 +370,22 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 }
                 None => None,
             };
-            let readback = match image
+            let readback = image
                 .map(godray_core::ObjectId::from_raw)
                 .or_else(|| boundary.and_then(|boundary| boundary.resource))
-                .or_else(|| data.presented_image(index))
-            {
-                Some(target) => target,
-                None => match event {
-                    Some(event) => return Err(Error::MissingEventTarget { event }),
-                    None => return Err(Error::NoPresentedImage(capture.clone())),
-                },
-            };
+                .or_else(|| data.presented_image(index));
+            if out.is_some() && readback.is_none() {
+                return Err(match event {
+                    Some(event) => Error::MissingEventTarget { event },
+                    None => Error::NoPresentedImage(capture.clone()),
+                });
+            }
             if has_override_inputs {
                 data.attach_content(&capture, |frame, id, stage| {
                     frame == index
                         && match stage {
                             ContentStage::Start => true,
-                            ContentStage::End => !no_compare || id == readback,
+                            ContentStage::End => !no_compare || Some(id) == readback,
                         }
                 })?;
                 for input in &content_inputs {
@@ -448,7 +447,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 profile: false,
                 profile_counters: false,
                 boundary,
-                target: Some(readback),
+                target: readback,
                 frame: Some(index),
                 variant: None,
                 overrides,
@@ -468,7 +467,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                             frame == index
                                 && match stage {
                                     ContentStage::Start => true,
-                                    ContentStage::End => !no_compare || id == readback,
+                                    ContentStage::End => !no_compare || Some(id) == readback,
                                 }
                         })
                     };
@@ -488,13 +487,17 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 note(format!("heatmaps {} files={written}", directory.display()));
             }
             if let Some(path) = out.as_ref() {
+                let image = report
+                    .image
+                    .as_ref()
+                    .ok_or(Error::Replay(godray_replay::Error::NoPresentedImage))?;
                 content::write_image(
-                    report.width,
-                    report.height,
+                    image.width,
+                    image.height,
                     1,
-                    report.format,
-                    report.aspect,
-                    &report.pixels,
+                    image.format,
+                    image.aspect,
+                    &image.pixels,
                     path,
                     force,
                 )?;

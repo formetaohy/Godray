@@ -50,9 +50,9 @@ pub use error::Error;
 pub use federation::Federation;
 pub use overrides::Overrides;
 pub use replay::{
-    Boundary, BufferRange, BufferRead, Comparison, Options, ProbeResult, Profile, ProfileSpan,
-    QueryComparison, Report, ValidationReport, merge_validation, profile_frame, read_buffers,
-    read_content, replay, replay_with_federation,
+    Boundary, BufferRange, BufferRead, Comparison, ImageReadback, Options, ProbeResult, Profile,
+    ProfileSpan, QueryComparison, Report, ValidationReport, merge_validation, profile_frame,
+    read_buffers, read_content, replay, replay_with_federation,
 };
 
 pub(crate) fn load_device_proc<T>(

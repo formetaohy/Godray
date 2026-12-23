@@ -3,14 +3,15 @@ use super::*;
 pub fn replay(report: &godray_replay::Report, capture: &Capture, output: Option<&Path>) -> String {
     let mut out = String::new();
     out.push_str(&format!("device {}\n", quote(&report.device)));
-    out.push_str(&format!(
-        "image {} {}x{} {} {}\n",
-        report.image.raw(),
-        report.width,
-        report.height,
-        pixel_name(report.format),
-        report.aspect.name()
-    ));
+    if let Some(image) = &report.image {
+        out.push_str(&crate::content::image_line(
+            image.image,
+            image.width,
+            image.height,
+            image.format,
+            image.aspect,
+        ));
+    }
     out.push_str(&format!(
         "replayed submits={} cbs={}\n",
         report.submissions, report.command_buffers

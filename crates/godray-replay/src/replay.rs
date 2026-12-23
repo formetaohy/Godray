@@ -220,14 +220,19 @@ struct SecondaryKey {
 }
 
 #[derive(Clone, Debug)]
-pub struct Report {
-    pub device: String,
+pub struct ImageReadback {
     pub image: ObjectId,
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
     pub aspect: godray_image::ImageAspect,
     pub pixels: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Report {
+    pub device: String,
+    pub image: Option<ImageReadback>,
     pub comparison: Option<Comparison>,
     pub queries: QueryComparison,
     pub warnings: Vec<String>,
@@ -304,7 +309,10 @@ fn finish_replay(
     let target = options
         .target
         .or_else(|| options.boundary.and_then(|boundary| boundary.resource));
-    let readback = replayer.readback(capture, frame, target)?;
+    let readback = match target {
+        Some(target) => Some(replayer.readback(capture, frame, target)?),
+        None => replayer.readback_presented(capture, frame)?,
+    };
     let overrides_active = !options.overrides.is_empty() || !options.state.is_empty();
     if overrides_active && options.compare {
         replayer.warnings.push(
@@ -367,12 +375,7 @@ fn finish_replay(
     );
     let report = Report {
         device: replayer.federation.name(),
-        image: readback.image,
-        width: readback.width,
-        height: readback.height,
-        format: readback.format,
-        aspect: readback.aspect,
-        pixels: readback.pixels,
+        image: readback.map(Readback::into_image),
         comparison,
         queries,
         warnings: std::mem::take(&mut replayer.warnings),
@@ -12497,18 +12500,23 @@ impl Replayer {
             .collect())
     }
 
+    fn readback_presented(
+        &mut self,
+        capture: &Capture,
+        frame: u32,
+    ) -> Result<Option<Readback>, Error> {
+        match capture.presented_image(frame) {
+            Some(image) => self.readback(capture, frame, image).map(Some),
+            None => Ok(None),
+        }
+    }
+
     fn readback(
         &mut self,
         capture: &Capture,
         frame: u32,
-        target: Option<ObjectId>,
+        image: ObjectId,
     ) -> Result<Readback, Error> {
-        let image = match target {
-            Some(image) => image,
-            None => capture
-                .presented_image(frame)
-                .ok_or(Error::NoPresentedImage)?,
-        };
         let snapshot = self.read_content(capture, frame, image)?;
         let Content::Image {
             format,
@@ -12916,6 +12924,19 @@ struct Readback {
     format: PixelFormat,
     aspect: godray_image::ImageAspect,
     pixels: Vec<u8>,
+}
+
+impl Readback {
+    fn into_image(self) -> ImageReadback {
+        ImageReadback {
+            image: self.image,
+            width: self.width,
+            height: self.height,
+            format: self.format,
+            aspect: self.aspect,
+            pixels: self.pixels,
+        }
+    }
 }
 
 pub(crate) struct ReadbackBuffer {

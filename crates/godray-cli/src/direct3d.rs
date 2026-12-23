@@ -72,7 +72,7 @@ pub(crate) fn dispatch(
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(if *calls {
-                godray_query::view::calls_text(&calls_view(&data, index))
+                godray_query::view::calls_text(&calls_view(&data, index).limited(*limit))
             } else {
                 let filter = filter.build()?;
                 let query = godray_query::adapter::direct3d::query_frame(&data, index);
