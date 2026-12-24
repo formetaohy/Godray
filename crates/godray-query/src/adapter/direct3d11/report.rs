@@ -742,9 +742,49 @@ fn command_accesses(
         _ => {}
     }
     if is_graphics_draw_command(command) {
-        push_views(capture, &mut out, &state.render_targets, Access::Write);
-        if let Some(depth) = state.depth_stencil {
-            push_view(capture, &mut out, depth, Access::Write);
+        if state.sample_mask != 0 {
+            let blend = d3d11_blend_desc(capture, state);
+            for (slot, view) in state.render_targets.iter().enumerate() {
+                let Some(view) = view else {
+                    continue;
+                };
+                let target = if blend.independent_blend_enable {
+                    blend.render_targets.get(slot)
+                } else {
+                    blend.render_targets.first()
+                };
+                if target.is_none_or(|target| target.render_target_write_mask & 0xf != 0) {
+                    push_view(capture, &mut out, *view, Access::Write);
+                }
+            }
+            let depth_stencil = d3d11_depth_stencil_desc(capture, state);
+            if let Some(view) = state.depth_stencil {
+                let flags = capture.views.get(&view).map_or(0, |entry| entry.desc.flags);
+                let depth_read = depth_stencil.depth_enable;
+                let depth_write =
+                    depth_read && depth_stencil.depth_write_mask != 0 && flags & 1 == 0;
+                let stencil_read = depth_stencil.stencil_enable;
+                let stencil_ops_write = [depth_stencil.front_face, depth_stencil.back_face]
+                    .iter()
+                    .any(|face| {
+                        face.stencil_fail_op != 1
+                            || face.stencil_depth_fail_op != 1
+                            || face.stencil_pass_op != 1
+                    });
+                let stencil_write = stencil_read
+                    && depth_stencil.stencil_write_mask != 0
+                    && stencil_ops_write
+                    && flags & 2 == 0;
+                let access = match (depth_read || stencil_read, depth_write || stencil_write) {
+                    (true, true) => Some(Access::ReadWrite),
+                    (true, false) => Some(Access::Read),
+                    (false, true) => Some(Access::Write),
+                    (false, false) => None,
+                };
+                if let Some(access) = access {
+                    push_view(capture, &mut out, view, access);
+                }
+            }
         }
         let mapped =
             dynamic.map(|dynamic| super::access::map_event_access(capture, state, dynamic));

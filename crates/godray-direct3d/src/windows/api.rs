@@ -28,6 +28,33 @@ pub struct ReplayOutcome {
     pub readback: BTreeMap<ObjectId, Vec<u8>>,
 }
 
+#[derive(Clone, Debug)]
+pub struct PixelProbeTarget {
+    pub resource: ObjectId,
+    pub subresource: u32,
+    pub x: u32,
+    pub y: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct PixelProbeEvent {
+    pub event: u32,
+    pub targets: Vec<PixelProbeTarget>,
+    pub variants: Vec<ReplayVariantKind>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PixelProbeOutcome {
+    pub pixels: BTreeMap<(u32, ObjectId), Vec<u8>>,
+    pub variants: BTreeMap<u32, Vec<PixelVariantPixels>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PixelVariantPixels {
+    pub kind: ReplayVariantKind,
+    pub pixels: BTreeMap<ObjectId, Vec<u8>>,
+}
+
 pub const INSTRUMENTATION_METRICS: [(&str, &str); 11] = [
     ("iaVertices", "Input assembler vertices"),
     ("iaPrimitives", "Input assembler primitives"),

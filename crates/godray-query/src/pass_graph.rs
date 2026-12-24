@@ -136,6 +136,16 @@ fn analyze(frame: &Frame, passes: &PassesView) -> PassGraph {
             continue;
         }
         let pass = scope_for(&scopes, event.id);
+        if event.kind == EventKind::Discard {
+            for access in &event.accesses {
+                if access.access.is_write()
+                    && let Some(previous) = writers.get_mut(&access.resource)
+                {
+                    previous.consumed = true;
+                }
+            }
+            continue;
+        }
         for access in &event.accesses {
             if access.access == Access::State {
                 continue;

@@ -219,6 +219,15 @@ pub fn replay_d3d11(
     backend::Backend::replay_d3d11(capture, frame, options)
 }
 
+pub fn history_probe_d3d11(
+    capture: &crate::d3d11::Capture,
+    frame: u32,
+    requests: &[PixelProbeEvent],
+    validate: bool,
+) -> Result<PixelProbeOutcome, crate::file::Error> {
+    backend::Backend::history_probe_d3d11(capture, frame, requests, validate)
+}
+
 pub fn shader_trace_d3d11(
     capture: &crate::d3d11::Capture,
     frame: u32,

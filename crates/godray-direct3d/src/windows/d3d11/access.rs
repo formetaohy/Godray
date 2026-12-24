@@ -459,7 +459,6 @@ fn dynamic_access_frame_selected(
             continue;
         }
         let event_start_bytes = total_bytes;
-        let mut chosen = 0u32;
         let mut direct = Vec::new();
         let mut probe_stages = Vec::new();
         let mut event_fallback = false;
@@ -470,11 +469,10 @@ fn dynamic_access_frame_selected(
                     godray_shader::access::dxbc(&shader.bytecode).filter(|access| access.complete)
                 })
                 .clone();
-            let reserved = combined_used | chosen;
             let base_offset = total_bytes;
             let instrumented = match godray_shader::dxbc::access_trace::instrument_reserved_offset(
                 &shader.bytecode,
-                reserved,
+                combined_used,
                 base_offset,
             ) {
                 Ok(instrumented) => instrumented,
@@ -504,7 +502,6 @@ fn dynamic_access_frame_selected(
                 event_fallback = true;
                 break;
             };
-            chosen |= 1 << instrumented.uav_slot;
             total_bytes = next_bytes;
             probe_stages.push(PlannedAccessStage {
                 stage,

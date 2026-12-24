@@ -24,8 +24,9 @@ use super::{content, msaa, translate};
 use crate::d3d11::{Capture, planar_layout};
 use crate::file::Error;
 use crate::windows::{
-    Comparison, ComparisonDifference, Profile, ProfilePhase, ReplayOptions, ReplayOutcome,
-    ReplayVariant, ReplayVariantKind, ValidationReport,
+    Comparison, ComparisonDifference, PixelProbeEvent, PixelProbeOutcome, PixelProbeTarget,
+    PixelVariantPixels, Profile, ProfilePhase, ReplayOptions, ReplayOutcome, ReplayVariant,
+    ReplayVariantKind, ValidationReport,
 };
 
 pub(super) fn windows_error(message: impl Into<String>) -> Error {
@@ -493,9 +494,27 @@ pub(super) struct SceneAccessBatch {
     pub(super) events: BTreeMap<u32, Vec<SceneAccessBatchStage>>,
 }
 
+struct HistoryEventConfig {
+    targets: Vec<PixelProbeTarget>,
+    variants: Vec<ReplayVariantKind>,
+}
+
+struct SceneHistoryBatch {
+    events: BTreeMap<u32, HistoryEventConfig>,
+    pixels: BTreeMap<(u32, ObjectId), Vec<u8>>,
+    variants: BTreeMap<u32, Vec<PixelVariantPixels>>,
+}
+
+struct RenderTargetCopy {
+    resource: ID3D11Resource,
+    copy: ID3D11Resource,
+}
+
 struct AccessBatchRestore {
     shaders: Vec<(md::ShaderStage, *mut c_void, Vec<*mut c_void>)>,
-    views: Vec<(bool, u32, Option<ID3D11UnorderedAccessView>)>,
+    compute: bool,
+    start_slot: u32,
+    old_views: Vec<Option<ID3D11UnorderedAccessView>>,
 }
 
 unsafe fn set_context_shader(
@@ -743,6 +762,8 @@ pub(super) struct Scene {
     pub(super) probe: Option<SceneProbe>,
     pub(super) overdraw_batch: Option<SceneOverdrawBatch>,
     pub(super) access_batch: Option<SceneAccessBatch>,
+    history_batch: Option<SceneHistoryBatch>,
+    history_executing: bool,
     pub(super) hull_mirror: Option<SceneHullMirror>,
     pub(super) vertex_mirror: Option<SceneVertexMirror>,
     pub(super) statistics: Option<SceneStatistics>,
@@ -828,6 +849,8 @@ impl Scene {
             probe: None,
             overdraw_batch: None,
             access_batch: None,
+            history_batch: None,
+            history_executing: false,
             hull_mirror: None,
             vertex_mirror: None,
             statistics: None,
@@ -3956,6 +3979,163 @@ impl Scene {
         raw
     }
 
+    fn probe_history_targets(
+        &self,
+        context: &ID3D11DeviceContext,
+        targets: &[PixelProbeTarget],
+    ) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
+        let mut pixels = BTreeMap::new();
+        for target in targets {
+            if pixels.contains_key(&target.resource) {
+                continue;
+            }
+            let desc = self.descriptor(target.resource)?.clone();
+            let raw = self.resource_raw(target.resource)?;
+            let data = unsafe {
+                content::read_pixel(
+                    &self.device,
+                    context,
+                    raw,
+                    &desc,
+                    target.subresource,
+                    target.x,
+                    target.y,
+                )
+            }
+            .map_err(|message| {
+                windows_error(format!(
+                    "Direct3D 11 history pixel read for resource {} failed: {message}",
+                    target.resource.raw()
+                ))
+            })?;
+            pixels.insert(target.resource, data);
+        }
+        Ok(pixels)
+    }
+
+    fn snapshot_render_targets(
+        &self,
+        context: &ID3D11DeviceContext,
+    ) -> Result<Vec<RenderTargetCopy>, Error> {
+        let mut targets: [Option<ID3D11RenderTargetView>;
+            D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT as usize] = std::array::from_fn(|_| None);
+        let mut depth: Option<ID3D11DepthStencilView> = None;
+        unsafe {
+            context.OMGetRenderTargets(Some(&mut targets[..]), Some(std::ptr::from_mut(&mut depth)))
+        };
+        let mut copies = Vec::new();
+        let mut seen = Vec::new();
+        for view in targets.iter().flatten() {
+            let resource = unsafe { view.GetResource() }.map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 history render target view has no resource: {error}"
+                ))
+            })?;
+            self.push_render_target_copy(context, resource, &mut seen, &mut copies)?;
+        }
+        if let Some(view) = &depth {
+            let resource = unsafe { view.GetResource() }.map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 history depth stencil view has no resource: {error}"
+                ))
+            })?;
+            self.push_render_target_copy(context, resource, &mut seen, &mut copies)?;
+        }
+        Ok(copies)
+    }
+
+    fn push_render_target_copy(
+        &self,
+        context: &ID3D11DeviceContext,
+        resource: ID3D11Resource,
+        seen: &mut Vec<*mut c_void>,
+        copies: &mut Vec<RenderTargetCopy>,
+    ) -> Result<(), Error> {
+        let raw = Interface::as_raw(&resource);
+        if seen.contains(&raw) {
+            return Ok(());
+        }
+        seen.push(raw);
+        if let Ok(texture) = resource.cast::<ID3D11Texture2D>() {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { texture.GetDesc(&mut desc) };
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = 0;
+            let mut snapshot: Option<ID3D11Texture2D> = None;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut snapshot))
+            }
+            .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 history render target snapshot failed: {error}"
+                ))
+            })?;
+            let copy = ID3D11Resource::from(snapshot.ok_or_else(|| {
+                windows_error("Direct3D 11 history render target snapshot returned no texture")
+            })?);
+            unsafe { context.CopyResource(&copy, &resource) };
+            copies.push(RenderTargetCopy { resource, copy });
+            return Ok(());
+        }
+        if let Ok(texture) = resource.cast::<ID3D11Texture1D>() {
+            let mut desc = D3D11_TEXTURE1D_DESC::default();
+            unsafe { texture.GetDesc(&mut desc) };
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = 0;
+            let mut snapshot: Option<ID3D11Texture1D> = None;
+            unsafe {
+                self.device
+                    .CreateTexture1D(&desc, None, Some(&mut snapshot))
+            }
+            .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 history render target snapshot failed: {error}"
+                ))
+            })?;
+            let copy = ID3D11Resource::from(snapshot.ok_or_else(|| {
+                windows_error("Direct3D 11 history render target snapshot returned no texture")
+            })?);
+            unsafe { context.CopyResource(&copy, &resource) };
+            copies.push(RenderTargetCopy { resource, copy });
+            return Ok(());
+        }
+        if let Ok(texture) = resource.cast::<ID3D11Texture3D>() {
+            let mut desc = D3D11_TEXTURE3D_DESC::default();
+            unsafe { texture.GetDesc(&mut desc) };
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = 0;
+            let mut snapshot: Option<ID3D11Texture3D> = None;
+            unsafe {
+                self.device
+                    .CreateTexture3D(&desc, None, Some(&mut snapshot))
+            }
+            .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 history render target snapshot failed: {error}"
+                ))
+            })?;
+            let copy = ID3D11Resource::from(snapshot.ok_or_else(|| {
+                windows_error("Direct3D 11 history render target snapshot returned no texture")
+            })?);
+            unsafe { context.CopyResource(&copy, &resource) };
+            copies.push(RenderTargetCopy { resource, copy });
+        }
+        Ok(())
+    }
+
+    fn restore_render_targets(context: &ID3D11DeviceContext, copies: &[RenderTargetCopy]) {
+        for copy in copies {
+            unsafe { context.CopyResource(&copy.resource, &copy.copy) };
+        }
+    }
+
     fn apply_variant(
         &mut self,
         capture: &Capture,
@@ -4105,8 +4285,79 @@ impl Scene {
             return Ok(None);
         }
         let uav_raw = Interface::as_raw(&batch.uav);
+        let compute = stages
+            .iter()
+            .all(|probe| probe.stage == md::ShaderStage::Compute);
+        if !compute
+            && stages
+                .iter()
+                .any(|probe| probe.stage == md::ShaderStage::Compute)
+        {
+            return Err(windows_error(
+                "Direct3D 11 access batch event mixes compute and graphics stages",
+            ));
+        }
+        let start_slot = stages
+            .iter()
+            .map(|probe| probe.slot)
+            .min()
+            .unwrap_or_default();
+        let end_slot = stages
+            .iter()
+            .map(|probe| probe.slot)
+            .max()
+            .unwrap_or_default();
+        let count = end_slot
+            .checked_sub(start_slot)
+            .and_then(|span| span.checked_add(1))
+            .ok_or_else(|| windows_error("Direct3D 11 access batch UAV slot range overflows"))?;
+        let slot_count = count as usize;
+        let mut old_raws = vec![std::ptr::null_mut(); slot_count];
+        let bound_raws = vec![uav_raw; slot_count];
+        unsafe {
+            if compute {
+                (vtable.CSGetUnorderedAccessViews)(
+                    context_raw,
+                    start_slot,
+                    count,
+                    old_raws.as_mut_ptr(),
+                );
+                (vtable.CSSetUnorderedAccessViews)(
+                    context_raw,
+                    start_slot,
+                    count,
+                    bound_raws.as_ptr(),
+                    std::ptr::null(),
+                );
+            } else {
+                (vtable.OMGetRenderTargetsAndUnorderedAccessViews)(
+                    context_raw,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    start_slot,
+                    count,
+                    old_raws.as_mut_ptr(),
+                );
+                (vtable.OMSetRenderTargetsAndUnorderedAccessViews)(
+                    context_raw,
+                    D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    start_slot,
+                    count,
+                    bound_raws.as_ptr(),
+                    std::ptr::null(),
+                );
+            }
+        }
+        let old_views = old_raws
+            .into_iter()
+            .map(|raw| {
+                (!raw.is_null()).then(|| unsafe { ID3D11UnorderedAccessView::from_raw(raw) })
+            })
+            .collect();
         let mut restore_shaders = Vec::with_capacity(stages.len());
-        let mut restore_views = Vec::with_capacity(stages.len());
         for probe in stages {
             let original_shader = self.shader_raw(probe.shader, probe.stage)?;
             let instances = self.bound.instances(probe.stage).to_vec();
@@ -4117,53 +4368,6 @@ impl Scene {
                     None => std::ptr::null_mut(),
                 });
             }
-            let compute = probe.stage == md::ShaderStage::Compute;
-            let mut old_uav_raw: *mut c_void = std::ptr::null_mut();
-            if compute {
-                unsafe {
-                    (vtable.CSGetUnorderedAccessViews)(
-                        context_raw,
-                        probe.slot,
-                        1,
-                        &mut old_uav_raw,
-                    );
-                    (vtable.CSSetUnorderedAccessViews)(
-                        context_raw,
-                        probe.slot,
-                        1,
-                        &uav_raw,
-                        std::ptr::null(),
-                    );
-                }
-            } else {
-                unsafe {
-                    (vtable.OMGetRenderTargetsAndUnorderedAccessViews)(
-                        context_raw,
-                        0,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        probe.slot,
-                        1,
-                        &mut old_uav_raw,
-                    );
-                    (vtable.OMSetRenderTargetsAndUnorderedAccessViews)(
-                        context_raw,
-                        D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
-                        std::ptr::null(),
-                        std::ptr::null_mut(),
-                        probe.slot,
-                        1,
-                        &uav_raw,
-                        std::ptr::null(),
-                    );
-                }
-            }
-            restore_views.push((
-                compute,
-                probe.slot,
-                (!old_uav_raw.is_null())
-                    .then(|| unsafe { ID3D11UnorderedAccessView::from_raw(old_uav_raw) }),
-            ));
             unsafe {
                 set_context_shader(
                     context_raw,
@@ -4182,7 +4386,9 @@ impl Scene {
         }
         Ok(Some(AccessBatchRestore {
             shaders: restore_shaders,
-            views: restore_views,
+            compute,
+            start_slot,
+            old_views,
         }))
     }
 
@@ -4208,31 +4414,35 @@ impl Scene {
                 );
             }
         }
-        for (compute, slot, old_uav) in restore.views {
-            let old_raw = old_uav
-                .as_ref()
-                .map_or(std::ptr::null_mut(), Interface::as_raw);
-            unsafe {
-                if compute {
-                    (vtable.CSSetUnorderedAccessViews)(
-                        context_raw,
-                        slot,
-                        1,
-                        &old_raw,
-                        std::ptr::null(),
-                    );
-                } else {
-                    (vtable.OMSetRenderTargetsAndUnorderedAccessViews)(
-                        context_raw,
-                        D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
-                        std::ptr::null(),
-                        std::ptr::null_mut(),
-                        slot,
-                        1,
-                        &old_raw,
-                        std::ptr::null(),
-                    );
-                }
+        let old_raws: Vec<*mut c_void> = restore
+            .old_views
+            .iter()
+            .map(|view| {
+                view.as_ref()
+                    .map_or(std::ptr::null_mut(), Interface::as_raw)
+            })
+            .collect();
+        let count = restore.old_views.len().try_into().unwrap_or(u32::MAX);
+        unsafe {
+            if restore.compute {
+                (vtable.CSSetUnorderedAccessViews)(
+                    context_raw,
+                    restore.start_slot,
+                    count,
+                    old_raws.as_ptr(),
+                    std::ptr::null(),
+                );
+            } else {
+                (vtable.OMSetRenderTargetsAndUnorderedAccessViews)(
+                    context_raw,
+                    D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    restore.start_slot,
+                    count,
+                    old_raws.as_ptr(),
+                    std::ptr::null(),
+                );
             }
         }
     }
@@ -4389,6 +4599,47 @@ impl Scene {
                             std::ptr::null(),
                         );
                     },
+                }
+            }
+            let history_variants = if is_main_context && !self.history_executing {
+                self.history_batch
+                    .as_ref()
+                    .and_then(|batch| batch.events.get(&event))
+                    .filter(|config| !config.variants.is_empty())
+                    .map(|config| (config.targets.clone(), config.variants.clone()))
+            } else {
+                None
+            };
+            if let Some((targets, kinds)) = history_variants {
+                let copies = self.snapshot_render_targets(context)?;
+                let mut results = Vec::with_capacity(kinds.len());
+                for kind in kinds {
+                    let Some(applied) = self.apply_variant(capture, context, kind)? else {
+                        results.push(PixelVariantPixels {
+                            kind,
+                            pixels: BTreeMap::new(),
+                        });
+                        continue;
+                    };
+                    self.history_executing = true;
+                    let outcome = self.execute_commands(
+                        capture,
+                        context,
+                        std::slice::from_ref(command),
+                        None,
+                        None,
+                        None,
+                    );
+                    self.history_executing = false;
+                    outcome?;
+                    flush_context(context);
+                    let pixels = self.probe_history_targets(context, &targets)?;
+                    Self::restore_variant(context, applied)?;
+                    Self::restore_render_targets(context, &copies);
+                    results.push(PixelVariantPixels { kind, pixels });
+                }
+                if let Some(batch) = self.history_batch.as_mut() {
+                    batch.variants.insert(event, results);
                 }
             }
             let active_variant = variant.filter(|target| target.event == event);
@@ -5832,6 +6083,24 @@ impl Scene {
             if is_main_context {
                 self.track_bound_state(capture, command)?;
             }
+            let history_targets = if is_main_context && !self.history_executing {
+                self.history_batch
+                    .as_ref()
+                    .and_then(|batch| batch.events.get(&event))
+                    .map(|config| config.targets.clone())
+                    .filter(|targets| !targets.is_empty())
+            } else {
+                None
+            };
+            if let Some(targets) = history_targets {
+                flush_context(context);
+                let pixels = self.probe_history_targets(context, &targets)?;
+                if let Some(batch) = self.history_batch.as_mut() {
+                    for (resource, bytes) in pixels {
+                        batch.pixels.insert((event, resource), bytes);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -6504,6 +6773,84 @@ pub fn replay(
     Ok(ReplayOutcome {
         comparison,
         readback,
+    })
+}
+
+pub fn history_probe(
+    capture: &Capture,
+    frame: u32,
+    requests: &[PixelProbeEvent],
+    validate: bool,
+) -> Result<PixelProbeOutcome, Error> {
+    if capture
+        .event_edits
+        .keys()
+        .any(|(edit_frame, _, _)| *edit_frame == frame)
+    {
+        return Err(windows_error(
+            "content edits by event cannot be combined with history probing",
+        ));
+    }
+    let frame_entry = capture.check_replayable(frame)?;
+    let mut events: BTreeMap<u32, HistoryEventConfig> = BTreeMap::new();
+    for request in requests {
+        if usize::try_from(request.event).is_err()
+            || request.event as usize > frame_entry.commands.len()
+        {
+            return Err(windows_error(format!(
+                "Direct3D 11 history probe event {} is past the {} recorded commands",
+                request.event,
+                frame_entry.commands.len()
+            )));
+        }
+        let entry = events
+            .entry(request.event)
+            .or_insert_with(|| HistoryEventConfig {
+                targets: Vec::new(),
+                variants: Vec::new(),
+            });
+        for target in &request.targets {
+            if !entry
+                .targets
+                .iter()
+                .any(|existing| existing.resource == target.resource)
+            {
+                entry.targets.push(target.clone());
+            }
+        }
+        for kind in &request.variants {
+            if !entry.variants.contains(kind) {
+                entry.variants.push(*kind);
+            }
+        }
+    }
+    let mut scene = Scene::new(capture, validate)?;
+    scene.apply_initial_tile_mappings(capture, frame)?;
+    scene.upload_start(capture, frame)?;
+    let context = scene.context.clone();
+    let mut pixels = BTreeMap::new();
+    if let Some(config) = events.remove(&0) {
+        flush_context(&context);
+        let read = scene.probe_history_targets(&context, &config.targets)?;
+        for (resource, bytes) in read {
+            pixels.insert((0, resource), bytes);
+        }
+    }
+    scene.history_batch = Some(SceneHistoryBatch {
+        events,
+        pixels: BTreeMap::new(),
+        variants: BTreeMap::new(),
+    });
+    scene.execute_commands(capture, &context, &frame_entry.commands, None, None, None)?;
+    flush_context(&context);
+    let mut batch = scene
+        .history_batch
+        .take()
+        .expect("Direct3D 11 history batch is installed");
+    pixels.extend(std::mem::take(&mut batch.pixels));
+    Ok(PixelProbeOutcome {
+        pixels,
+        variants: batch.variants,
     })
 }
 

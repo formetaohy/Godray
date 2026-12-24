@@ -84,6 +84,120 @@ pub fn pixel_readings(
     Ok(readings)
 }
 
+pub fn pixel_readings_from_element(
+    capture: &Capture,
+    resource: ObjectId,
+    element: &[u8],
+    aspect: ImageAspect,
+    mip: u32,
+    layer: u32,
+    x: u32,
+    y: u32,
+) -> Result<Vec<HistoryReading>, Error> {
+    let entry = capture.resource(resource)?;
+    let format = resource_format(&entry.resource.kind).ok_or_else(|| {
+        d3d_error(format!(
+            "Direct3D 11 texture format has no pixel decoder for resource {}",
+            resource.raw()
+        ))
+    })?;
+    let layout = format.aspect_layout(aspect).ok_or_else(|| {
+        d3d_error(format!(
+            "Direct3D 11 format {format} has no {} aspect",
+            aspect.name()
+        ))
+    })?;
+    let (width, height) = match &entry.resource.kind {
+        md::ResourceKind::Texture2D(texture) => {
+            if mip >= texture.mip_levels.max(1) || layer >= texture.array_size.max(1) {
+                return Err(Error::MissingSubresource {
+                    id: resource.raw(),
+                    mip,
+                    layer,
+                });
+            }
+            (
+                (texture.width >> mip).max(1),
+                (texture.height >> mip).max(1),
+            )
+        }
+        md::ResourceKind::Texture1D(texture) => {
+            if mip >= texture.mip_levels.max(1) || layer >= texture.array_size.max(1) {
+                return Err(Error::MissingSubresource {
+                    id: resource.raw(),
+                    mip,
+                    layer,
+                });
+            }
+            ((texture.width >> mip).max(1), 1)
+        }
+        md::ResourceKind::Texture3D(_) => {
+            return Err(d3d_error(
+                "Direct3D 11 single element pixel reading does not support 3D textures",
+            ));
+        }
+        md::ResourceKind::Buffer(_) => {
+            return Err(d3d_error(format!(
+                "Direct3D 11 resource {} is a buffer and has no pixels",
+                resource.raw()
+            )));
+        }
+    };
+    let window = layout
+        .texel_window(aspect, [width, height, 1], x, y)
+        .ok_or_else(|| {
+            d3d_error(format!(
+                "Direct3D 11 pixel {x},{y} lies outside {width}x{height}"
+            ))
+        })?;
+    let (offset, len) = if format.combines_depth_stencil() {
+        match aspect {
+            ImageAspect::Depth => (0usize, layout.element_bytes as usize),
+            ImageAspect::Stencil => match format {
+                PixelFormat::D24UnormS8Uint => (3usize, 1usize),
+                PixelFormat::D32SfloatS8Uint => (4usize, 1usize),
+                _ => {
+                    return Err(d3d_error(format!(
+                        "Direct3D 11 format {format} has no packed stencil byte layout"
+                    )));
+                }
+            },
+            _ => {
+                return Err(d3d_error(format!(
+                    "Direct3D 11 format {format} has no {} aspect",
+                    aspect.name()
+                )));
+            }
+        }
+    } else {
+        (0usize, layout.element_bytes as usize)
+    };
+    let bytes = element.get(offset..offset + len).ok_or_else(|| {
+        d3d_error(format!(
+            "Direct3D 11 pixel element for resource {} is truncated",
+            resource.raw()
+        ))
+    })?;
+    let mut masked = [0u8; 4];
+    let bytes = if format == PixelFormat::D24UnormS8Uint
+        && aspect == ImageAspect::Depth
+        && len == masked.len()
+    {
+        masked.copy_from_slice(bytes);
+        masked[3] = 0;
+        &masked[..]
+    } else {
+        bytes
+    };
+    let reading = godray_frame::history::Reading::of(resource, bytes, format, aspect, window)
+        .map_err(|error| d3d_error(format!("Direct3D 11 pixel read failed: {error}")))?;
+    Ok(vec![HistoryReading::new(
+        reading.bytes(),
+        reading.value(),
+        reading.channels(),
+    )])
+}
+
 pub fn texel_data(
     capture: &Capture,
     resource: ObjectId,

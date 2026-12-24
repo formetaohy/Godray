@@ -676,6 +676,76 @@ unsafe fn write_planar_contents(
     Ok(())
 }
 
+pub(super) unsafe fn read_pixel(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    resource: *mut c_void,
+    desc: &md::ResourceDesc,
+    subresource: u32,
+    x: u32,
+    y: u32,
+) -> Result<Vec<u8>, String> {
+    let md::ResourceKind::Texture2D(texture) = &desc.kind else {
+        return Err("Direct3D 11 pixel probe requires a 2D texture".to_owned());
+    };
+    if texture.sample_count > 1 {
+        return Err("Direct3D 11 pixel probe does not support multisampled textures".to_owned());
+    }
+    if planar_layout(&desc.kind)?.is_some() {
+        return Err("Direct3D 11 pixel probe does not support planar textures".to_owned());
+    }
+    let format = desc
+        .kind
+        .pixel_format()
+        .ok_or_else(|| "Direct3D 11 pixel probe format has no pixel layout".to_owned())?;
+    let block = format.block();
+    if block.width != 1 || block.height != 1 {
+        return Err("Direct3D 11 pixel probe does not support block compressed formats".to_owned());
+    }
+    let slices = resource_layout(&desc.kind)?;
+    let slice = slices
+        .iter()
+        .find(|slice| slice.subresource == subresource)
+        .ok_or_else(|| format!("Direct3D 11 subresource {subresource} is out of range"))?;
+    if x >= slice.width || y >= slice.height {
+        return Err(format!(
+            "Direct3D 11 pixel {x},{y} lies outside {}x{}",
+            slice.width, slice.height
+        ));
+    }
+    let (_, mut probe) = staging_desc(desc);
+    let md::ResourceKind::Texture2D(probe_texture) = &mut probe.kind else {
+        unreachable!("staging texture stays a 2D texture")
+    };
+    probe_texture.width = 1;
+    probe_texture.height = 1;
+    probe_texture.mip_levels = 1;
+    probe_texture.array_size = 1;
+    let staging = unsafe { create_resource(device, &probe)? };
+    let source = unsafe { resource_view(resource) };
+    let region = D3D11_BOX {
+        left: x,
+        top: y,
+        front: 0,
+        right: x + 1,
+        bottom: y + 1,
+        back: 1,
+    };
+    unsafe {
+        context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &*source, subresource, Some(&region));
+    }
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    unsafe {
+        context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(|error| format!("pixel staging Map failed: {error}"))?;
+    }
+    let bytes = format_row_bytes(&desc.kind, 1)? as usize;
+    let data = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), bytes) }.to_vec();
+    unsafe { context.Unmap(&staging, 0) };
+    Ok(data)
+}
+
 pub(super) unsafe fn read_contents(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
