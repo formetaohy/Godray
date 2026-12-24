@@ -391,7 +391,7 @@ impl Internal {
             )
         }
         .map_err(windows_error("CreateCommandList"))?;
-        unsafe { list.Close() }.map_err(windows_error("Close"))?;
+        unsafe { list.Close() }.map_err(windows_error("Close internal command list"))?;
         let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
             .map_err(windows_error("CreateFence"))?;
         Ok(Self {
@@ -416,7 +416,7 @@ impl Internal {
     }
 
     fn close(&self) -> Result<(), Error> {
-        unsafe { self.list.Close() }.map_err(windows_error("Close"))
+        unsafe { self.list.Close() }.map_err(windows_error("Close internal command list"))
     }
 
     fn finish(&mut self) -> Result<(), Error> {
@@ -649,37 +649,15 @@ struct TraceState {
     root_parameter: u32,
     root_signature: ID3D12RootSignature,
     buffer: ID3D12Resource,
-    upload: ID3D12Resource,
     size: u64,
     binding: TraceBinding,
-    batch: Option<TraceBatchTarget>,
-}
-
-enum TraceBatchTarget {
-    Overdraw {
-        initialize: bool,
-        tag_offset: u64,
-    },
-    Slice {
-        initialize: bool,
-        offset: u64,
-        total: u64,
-    },
+    address_offset: u64,
 }
 
 #[derive(Clone, Copy)]
-enum TraceBatchPlacement<'a> {
-    Overdraw {
-        shared: &'a TraceBatchShared,
-        initialize: bool,
-        tag_offset: u64,
-    },
-    Slice {
-        shared: &'a TraceBatchShared,
-        initialize: bool,
-        offset: u64,
-        total: u64,
-    },
+struct TraceBatchPlacement<'a> {
+    shared: &'a TraceBatchShared,
+    offset: u64,
 }
 
 struct TraceBatch {
@@ -691,7 +669,6 @@ struct TraceBatch {
 
 struct TraceBatchShared {
     buffer: ID3D12Resource,
-    upload: ID3D12Resource,
 }
 
 struct TraceBatchSlot {
@@ -2331,6 +2308,20 @@ impl ReplayState {
                 .meta_commands
                 .insert(id, unsafe { ID3D12MetaCommand::from_raw(raw) });
         }
+        let used_pipelines: BTreeSet<ObjectId> = frame_ref
+            .into_iter()
+            .flat_map(|frame| frame.submissions.iter())
+            .filter_map(|submission| match submission {
+                md::Submission::Execute { commands, .. } => Some(commands.iter()),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|command| match command {
+                md::Command::SetPipelineState { pipeline } => *pipeline,
+                md::Command::ClearState { pipeline } => *pipeline,
+                _ => None,
+            })
+            .collect();
         for (&id, desc) in &capture.pipelines {
             let requires_patch = desc.requires_patch_topology();
             let mut desc = desc.clone();
@@ -2342,10 +2333,13 @@ impl ReplayState {
                     effective.logic_op = None;
                 }
             }
-            desc.apply_state_override(&effective);
             if requires_patch {
                 state.patch_pipelines.insert(id);
             }
+            if !used_pipelines.contains(&id) {
+                continue;
+            }
+            desc.apply_state_override(&effective);
             apply_default_psdb(
                 &mut state,
                 capture.psdb_bindings.get(&id).copied().flatten(),
@@ -6105,85 +6099,9 @@ fn apply_trace(
     list: &ID3D12GraphicsCommandList,
     trace: &TraceState,
 ) -> Result<(), Error> {
-    let raw = Interface::as_raw(&trace.buffer);
-    let base_address = unsafe { trace.buffer.GetGPUVirtualAddress() };
-    let address = match &trace.batch {
-        Some(TraceBatchTarget::Overdraw {
-            initialize,
-            tag_offset,
-        }) => {
-            if *initialize {
-                unsafe {
-                    list.CopyBufferRegion(
-                        &trace.buffer,
-                        0,
-                        &trace.upload,
-                        *tag_offset,
-                        godray_shader::overdraw::LOG_HEADER_BYTES,
-                    )
-                };
-                let barrier = transition_barrier(
-                    raw,
-                    0,
-                    D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
-                    0,
-                );
-                unsafe { list.ResourceBarrier(&[barrier]) };
-            } else {
-                let to_dest = transition_barrier(
-                    raw,
-                    0,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
-                    D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
-                    0,
-                );
-                unsafe { list.ResourceBarrier(&[to_dest]) };
-                unsafe {
-                    list.CopyBufferRegion(&trace.buffer, 4, &trace.upload, *tag_offset + 4, 4)
-                };
-                let to_uav = transition_barrier(
-                    raw,
-                    0,
-                    D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
-                    0,
-                );
-                unsafe { list.ResourceBarrier(&[to_uav]) };
-            }
-            base_address
-        }
-        Some(TraceBatchTarget::Slice {
-            initialize,
-            offset,
-            total,
-        }) => {
-            if *initialize {
-                unsafe { list.CopyBufferRegion(&trace.buffer, 0, &trace.upload, 0, *total) };
-                let barrier = transition_barrier(
-                    raw,
-                    0,
-                    D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
-                    0,
-                );
-                unsafe { list.ResourceBarrier(&[barrier]) };
-            }
-            base_address + *offset
-        }
-        None => {
-            unsafe { list.CopyBufferRegion(&trace.buffer, 0, &trace.upload, 0, trace.size) };
-            let barrier = transition_barrier(
-                raw,
-                0,
-                D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
-                0,
-            );
-            unsafe { list.ResourceBarrier(&[barrier]) };
-            base_address
-        }
-    };
+    let address = unsafe { trace.buffer.GetGPUVirtualAddress() }
+        .checked_add(trace.address_offset)
+        .ok_or_else(|| Error::Windows("Direct3D 12 trace address overflows".to_owned()))?;
     match &trace.binding {
         TraceBinding::Pipeline { pipeline, compute } => {
             unsafe { list.SetPipelineState(pipeline) };
@@ -6998,41 +6916,14 @@ fn build_trace_state_finish(
                     .to_owned(),
             ));
         }
-        let (shared, target) = match placement {
-            TraceBatchPlacement::Overdraw {
-                shared,
-                initialize,
-                tag_offset,
-            } => (
-                shared,
-                TraceBatchTarget::Overdraw {
-                    initialize,
-                    tag_offset,
-                },
-            ),
-            TraceBatchPlacement::Slice {
-                shared,
-                initialize,
-                offset,
-                total,
-            } => (
-                shared,
-                TraceBatchTarget::Slice {
-                    initialize,
-                    offset,
-                    total,
-                },
-            ),
-        };
         return Ok(TraceState {
             event: plan.event,
             root_parameter,
             root_signature,
-            buffer: shared.buffer.clone(),
-            upload: shared.upload.clone(),
+            buffer: placement.shared.buffer.clone(),
             size,
             binding,
-            batch: Some(target),
+            address_offset: placement.offset,
         });
     }
     let buffer = create_trace_buffer(&state.device, size)?;
@@ -7060,16 +6951,38 @@ fn build_trace_state_finish(
         counter.fill(0);
     }
     map_write(&upload, &initial)?;
+    prime_trace_buffer(state, &buffer, &upload, size)?;
     Ok(TraceState {
         event: plan.event,
         root_parameter,
         root_signature,
         buffer,
-        upload,
         size,
         binding,
-        batch: None,
+        address_offset: 0,
     })
+}
+
+fn prime_trace_buffer(
+    state: &mut ReplayState,
+    buffer: &ID3D12Resource,
+    upload: &ID3D12Resource,
+    bytes: u64,
+) -> Result<(), Error> {
+    state.internal.begin()?;
+    let list = state.internal.list.clone();
+    unsafe { list.CopyBufferRegion(buffer, 0, upload, 0, bytes) };
+    let raw = Interface::as_raw(buffer);
+    let barrier = transition_barrier(
+        raw,
+        0,
+        D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+        0,
+    );
+    unsafe { list.ResourceBarrier(&[barrier]) };
+    state.internal.close()?;
+    state.internal.finish()
 }
 
 fn create_mesh_mirror_pipeline(
@@ -7553,16 +7466,6 @@ fn apply_mesh_mirror(
     list: &ID3D12GraphicsCommandList,
     mirror: &MirrorState,
 ) -> Result<(), Error> {
-    unsafe { list.CopyBufferRegion(&mirror.buffer, 0, &mirror.upload, 0, mirror.size) };
-    let raw = Interface::as_raw(&mirror.buffer);
-    let barrier = transition_barrier(
-        raw,
-        0,
-        D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
-        0,
-    );
-    unsafe { list.ResourceBarrier(&[barrier]) };
     if let Some(binding) = mirror.bindings.first() {
         match binding {
             MirrorBinding::Pipeline(pipeline) => unsafe { list.SetPipelineState(pipeline) },
@@ -7576,6 +7479,16 @@ fn apply_mesh_mirror(
     let address = unsafe { mirror.buffer.GetGPUVirtualAddress() };
     unsafe { list.SetGraphicsRootUnorderedAccessView(mirror.root_parameter, address) };
     Ok(())
+}
+
+fn prime_mesh_mirror(state: &mut ReplayState) -> Result<(), Error> {
+    let Some(mirror) = state.mesh.as_ref() else {
+        return Ok(());
+    };
+    let buffer = mirror.buffer.clone();
+    let upload = mirror.upload.clone();
+    let size = mirror.size;
+    prime_trace_buffer(state, &buffer, &upload, size)
 }
 
 fn record_mesh_passes(
@@ -7982,6 +7895,7 @@ pub fn mesh_shader_capture(
         let mut first = ReplayState::create(capture, frame, validate)?;
         initialize_frame_state(&mut first, capture, frame)?;
         prepare_mesh_shader_mirror(&mut first, capture, &plan, false, plan.task_buffer_bytes)?;
+        prime_mesh_mirror(&mut first)?;
         upload_start(&mut first, capture, frame)?;
         run_commands_until(&mut first, capture, frame, frame_ref, Some(event), None)?;
         let bytes = read_mesh_mirror(&mut first)?;
@@ -8042,6 +7956,7 @@ pub fn mesh_shader_capture(
     let mut state = ReplayState::create(capture, frame, validate)?;
     initialize_frame_state(&mut state, capture, frame)?;
     prepare_mesh_shader_mirror(&mut state, capture, &plan, true, mesh_buffer_bytes)?;
+    prime_mesh_mirror(&mut state)?;
     upload_start(&mut state, capture, frame)?;
     run_commands_until(&mut state, capture, frame, frame_ref, Some(event), None)?;
     let bytes = read_mesh_mirror(&mut state)?;
@@ -8216,6 +8131,7 @@ pub fn mesh_capture(
     let mut state = ReplayState::create(capture, frame, validate)?;
     initialize_frame_state(&mut state, capture, frame)?;
     prepare_mesh_mirror(&mut state, capture, &plan)?;
+    prime_mesh_mirror(&mut state)?;
     upload_start(&mut state, capture, frame)?;
     run_commands_until(&mut state, capture, frame, frame_ref, Some(event), None)?;
     let bytes = read_mesh_mirror(&mut state)?;
@@ -11939,6 +11855,8 @@ fn run_commands_until(
                 }
                 .map_err(windows_error("CreateCommandList"))?;
                 apply_initial_state_override(state, &list)?;
+                state.graphics.in_render_pass = false;
+                let partial = allowed < commands.len();
                 let mut profile_first: Option<u32> = None;
                 let mut profile_end = 0u32;
                 let mut counter_first: Option<u32> = None;
@@ -12123,7 +12041,19 @@ fn run_commands_until(
                         };
                     }
                 }
-                unsafe { list.Close() }.map_err(windows_error("Close"))?;
+                if partial && state.graphics.in_render_pass {
+                    let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+                        Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+                    })?;
+                    unsafe { list4.EndRenderPass() };
+                    state.graphics.in_render_pass = false;
+                }
+                unsafe { list.Close() }.map_err(|error| {
+                    Error::Windows(format!(
+                        "Close command list failed after event {event} (partial={partial}, render_pass={}): {error}",
+                        state.graphics.in_render_pass
+                    ))
+                })?;
                 let raw = Interface::as_raw(&list);
                 unsafe { execute_lists(&queue_object, &[raw]) };
                 state
@@ -12838,7 +12768,7 @@ pub fn shader_overdraw(
         event,
         width,
         height,
-        tag: 0,
+        tag: event,
         plan,
     }];
     run_overdraw_batch(capture, frame, &planned, validate)
@@ -12950,7 +12880,7 @@ pub fn shader_overdraw_batch(
                                 event,
                                 width,
                                 height,
-                                tag: position as u32,
+                                tag: event,
                                 plan,
                             });
                         }
@@ -13067,35 +12997,20 @@ fn run_overdraw_batch_inner(
     let capacity = godray_shader::overdraw::log_capacity();
     let buffer_bytes = godray_shader::overdraw::log_buffer_bytes(capacity)
         .map_err(|error| Error::Windows(format!("Direct3D 12 overdraw log buffer: {error}")))?;
-    let tag_stride = 8u64;
-    let tags_bytes = u64::try_from(plans.len())
-        .ok()
-        .and_then(|count| count.checked_mul(tag_stride))
-        .ok_or_else(|| Error::Windows("Direct3D 12 overdraw tag table overflows".to_owned()))?;
+    let header_bytes = godray_shader::overdraw::LOG_HEADER_BYTES;
     let mut state = ReplayState::create(capture, frame, validate)?;
     initialize_frame_state(&mut state, capture, frame)?;
     let buffer = create_trace_buffer(&state.device, buffer_bytes)?;
     let upload = create_buffer(
         &state.device,
         md::HeapType::Upload,
-        tags_bytes.max(1),
+        header_bytes,
         D3D12_RESOURCE_STATE_GENERIC_READ,
     )?;
-    let mut tags = vec![
-        0u8;
-        usize::try_from(tags_bytes.max(1)).map_err(|_| {
-            Error::Windows("Direct3D 12 overdraw tag table does not fit this host".to_owned())
-        })?
-    ];
-    for (index, planned) in plans.iter().enumerate() {
-        let start = index * tag_stride as usize;
-        tags[start..start + 4].fill(0);
-        tags[start + 4..start + 8].copy_from_slice(&planned.tag.to_le_bytes());
-    }
-    map_write(&upload, &tags)?;
+    map_write(&upload, &vec![0u8; header_bytes as usize])?;
+    prime_trace_buffer(&mut state, &buffer, &upload, header_bytes)?;
     let shared = TraceBatchShared {
         buffer: buffer.clone(),
-        upload,
     };
     let mut results: Vec<Result<godray_model::OverdrawSamples, String>> = plans
         .iter()
@@ -13105,19 +13020,13 @@ fn run_overdraw_batch_inner(
     let mut traces = BTreeMap::new();
     let mut pipeline_cache = TracePipelineCache::new();
     for (plan_index, planned) in plans.iter().enumerate() {
-        let initialize = traces.is_empty();
-        let tag_offset = u64::try_from(plan_index)
-            .ok()
-            .and_then(|index| index.checked_mul(tag_stride))
-            .unwrap_or(0);
         match build_trace_state(
             &mut state,
             capture,
             &planned.plan,
-            Some(TraceBatchPlacement::Overdraw {
+            Some(TraceBatchPlacement {
                 shared: &shared,
-                initialize,
-                tag_offset,
+                offset: 0,
             }),
             Some(&mut pipeline_cache),
         ) {
@@ -13607,19 +13516,18 @@ fn run_access_batch(
         Error::Windows("Direct3D 12 dynamic access batch does not fit this host".to_owned())
     })?;
     map_write(&upload, &vec![0u8; zero_bytes])?;
+    prime_trace_buffer(&mut state, &buffer, &upload, total)?;
+    drop(upload);
     let shared = TraceBatchShared {
         buffer: buffer.clone(),
-        upload,
     };
     let mut traces = BTreeMap::new();
     let mut slots = Vec::with_capacity(requests.len());
     let mut pipeline_cache = TracePipelineCache::new();
-    for (index, (request, &(offset, size))) in requests.iter().zip(&placements).enumerate() {
-        let placement = TraceBatchPlacement::Slice {
+    for (request, &(offset, size)) in requests.iter().zip(&placements) {
+        let placement = TraceBatchPlacement {
             shared: &shared,
-            initialize: index == 0,
             offset,
-            total,
         };
         let trace = build_trace_state(
             &mut state,
@@ -13982,7 +13890,7 @@ fn plan_profile(
                 }
                 ProfileCommand::PassBegin => {
                     if let md::Command::BeginRenderPass { flags, .. } = command
-                        && flags & 3 != 0
+                        && flags & 6 != 0
                     {
                         return Err(Error::Windows(
                             "Direct3D 12 profile cannot measure suspended or resumed render passes"

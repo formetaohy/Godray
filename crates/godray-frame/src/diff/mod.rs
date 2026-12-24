@@ -94,35 +94,25 @@ impl Catalog {
     pub fn canonical(&self, text: &str) -> String {
         let bytes = text.as_bytes();
         let mut out = String::with_capacity(text.len());
+        let mut copy_start = 0usize;
         let mut index = 0usize;
         let mut quoted = false;
         while index < bytes.len() {
             let byte = bytes[index];
             if quoted {
                 if byte == b'\\' && index + 1 < bytes.len() {
-                    let next = text[index + 1..]
-                        .chars()
-                        .next()
-                        .expect("godray text keeps a character at every boundary");
-                    out.push('\\');
-                    out.push(next);
-                    index += 1 + next.len_utf8();
+                    index += 1;
+                    index += utf8_width(bytes[index]);
                     continue;
                 }
                 if byte == b'"' {
                     quoted = false;
                 }
-                let character = text[index..]
-                    .chars()
-                    .next()
-                    .expect("godray text keeps a character at every boundary");
-                out.push(character);
-                index += character.len_utf8();
+                index += 1;
                 continue;
             }
             if byte == b'"' {
                 quoted = true;
-                out.push('"');
                 index += 1;
                 continue;
             }
@@ -137,10 +127,14 @@ impl Catalog {
                     && bytes[end] == b')'
                     && let Ok(raw) = text[start..end].parse::<u32>()
                 {
+                    out.push_str(&text[copy_start..index]);
                     out.push_str(&self.label(ObjectId::from_raw(raw)));
                     index = end + 1;
+                    copy_start = index;
                     continue;
                 }
+                index += 1;
+                continue;
             }
             if byte == b'#'
                 && index + 1 < bytes.len()
@@ -156,19 +150,17 @@ impl Catalog {
                 {
                     let id = ObjectId::from_raw(raw);
                     if self.keys.contains_key(&id) {
+                        out.push_str(&text[copy_start..index]);
                         out.push_str(&self.label(id));
                         index = end;
+                        copy_start = index;
                         continue;
                     }
                 }
             }
-            let character = text[index..]
-                .chars()
-                .next()
-                .expect("godray text keeps a character at every boundary");
-            out.push(character);
-            index += character.len_utf8();
+            index += 1;
         }
+        out.push_str(&text[copy_start..]);
         out
     }
 
@@ -183,6 +175,18 @@ impl Catalog {
                 canonical.len()
             )
         }
+    }
+}
+
+fn utf8_width(byte: u8) -> usize {
+    if byte < 0x80 {
+        1
+    } else if byte < 0xE0 {
+        2
+    } else if byte < 0xF0 {
+        3
+    } else {
+        4
     }
 }
 
@@ -797,6 +801,9 @@ fn field_differences(
     left: &[(String, String)],
     right: &[(String, String)],
 ) -> Vec<FieldDifference> {
+    if left == right {
+        return Vec::new();
+    }
     let left: BTreeMap<&str, &str> = left
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()))

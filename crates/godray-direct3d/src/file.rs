@@ -1598,7 +1598,9 @@ impl Capture {
             }
             md::Command::SetGraphicsRootBufferView { resource, .. }
             | md::Command::SetComputeRootBufferView { resource, .. } => {
-                self.require_resource(*resource)?;
+                if !resource.is_none() {
+                    self.require_resource(*resource)?;
+                }
             }
             md::Command::IASetVertexBuffers { views, .. } => {
                 for view in views {

@@ -16,8 +16,9 @@ pub fn instrument_log(
     height: u32,
     reserved_uav_slots: &UavRanges,
     capacity: u32,
+    tag: u32,
 ) -> Result<Instrumented> {
-    instrument_shader(ir, width, height, reserved_uav_slots, capacity)
+    instrument_shader(ir, width, height, reserved_uav_slots, capacity, tag)
 }
 
 fn instrument_shader(
@@ -26,6 +27,7 @@ fn instrument_shader(
     height: u32,
     reserved_uav_slots: &UavRanges,
     capacity: u32,
+    tag: u32,
 ) -> Result<Instrumented> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;
@@ -46,7 +48,15 @@ fn instrument_shader(
             "overdraw instrumentation requires a pixel shader".to_owned(),
         ));
     }
-    instrument_module(module, entry, reserved_uav_slots, width, height, capacity)
+    instrument_module(
+        module,
+        entry,
+        reserved_uav_slots,
+        width,
+        height,
+        capacity,
+        tag,
+    )
 }
 
 pub fn instrument_log_library(
@@ -57,6 +67,7 @@ pub fn instrument_log_library(
     height: u32,
     reserved_uav_slots: &UavRanges,
     capacity: u32,
+    tag: u32,
 ) -> Result<Instrumented> {
     if stage != TraceStage::Fragment {
         return Err(Error::DxilUnsupported(
@@ -67,7 +78,15 @@ pub fn instrument_log_library(
     let start = module_start(&lines)?;
     let module = ModuleText::parse(&lines[start..])?;
     let entry = module.library_entry(export, stage)?;
-    instrument_module(module, entry, reserved_uav_slots, width, height, capacity)
+    instrument_module(
+        module,
+        entry,
+        reserved_uav_slots,
+        width,
+        height,
+        capacity,
+        tag,
+    )
 }
 
 fn instrument_module(
@@ -77,6 +96,7 @@ fn instrument_module(
     width: u32,
     height: u32,
     capacity: u32,
+    tag: u32,
 ) -> Result<Instrumented> {
     crate::overdraw::buffer_bytes(width, height)?;
     let buffer_bytes = crate::overdraw::log_buffer_bytes(capacity)?;
@@ -98,10 +118,6 @@ fn instrument_module(
     module.ensure_declaration(
         "declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32)",
         "nounwind",
-    );
-    module.ensure_declaration(
-        "declare %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32, %dx.types.Handle, i32, i32)",
-        "nounwind readonly",
     );
     module.ensure_declaration(
         "declare void @dx.op.bufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8)",
@@ -193,16 +209,11 @@ fn instrument_module(
             "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %ob.address, i32 undef, i32 %ob.index, i32 undef, i32 undef, i32 undef, i8 1)"
                 .to_owned(),
         );
-        body.push(
-            "  %ob.tagret = call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle %tr.h, i32 4, i32 undef)"
-                .to_owned(),
-        );
-        body.push("  %ob.tagvalue = extractvalue %dx.types.ResRet.i32 %ob.tagret, 0".to_owned());
         body.push("  %ob.tag = add i32 %ob.address, 4".to_owned());
-        body.push(
-            "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %ob.tag, i32 undef, i32 %ob.tagvalue, i32 undef, i32 undef, i32 undef, i8 1)"
-                .to_owned(),
-        );
+        body.push(format!(
+            "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %ob.tag, i32 undef, i32 {}, i32 undef, i32 undef, i32 undef, i8 1)",
+            tag as i32
+        ));
     }
     body.extend(code);
     super::text::renumber_body(&mut body);
