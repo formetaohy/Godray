@@ -58,9 +58,10 @@ impl Spools {
                 spool: self.frames,
             },
         ];
-        let written = write_owned_limited(output, api, sections, max_bytes)?;
+        write_owned_limited(output, api, sections, max_bytes)?;
+        let written = std::fs::metadata(output)?.len();
         Ok(Rewrite {
-            written: written.stats.stored_bytes,
+            written,
             original,
             recordings_kept,
             recordings_total,

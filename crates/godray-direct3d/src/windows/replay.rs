@@ -2006,7 +2006,16 @@ impl ReplayState {
         }
         video::create_objects(&mut state, capture)?;
         for (&id, heap_desc) in &capture.heaps {
-            let desc = resource::heap_desc_to_windows(heap_desc);
+            let mut desc = resource::heap_desc_to_windows(heap_desc);
+            desc.Flags = D3D12_HEAP_FLAGS(
+                desc.Flags.0 & !(D3D12_HEAP_FLAG_SHARED.0 | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER.0),
+            );
+            let unit = if desc.Alignment == 0 {
+                65536
+            } else {
+                desc.Alignment
+            };
+            desc.SizeInBytes = desc.SizeInBytes.div_ceil(unit).saturating_mul(unit);
             let raw_device = Interface::as_raw(&state.device);
             let vtable = device_vtable(&state.device);
             let mut raw: *mut c_void = std::ptr::null_mut();
@@ -2030,8 +2039,16 @@ impl ReplayState {
             };
             if result.0 < 0 || raw.is_null() {
                 return Err(Error::Windows(format!(
-                    "CreateHeap failed: 0x{:08x}",
-                    result.0
+                    "CreateHeap failed: 0x{:08x} heap={id} size={} alignment={} flags=0x{:x} type={} pool={} cpu_page=0x{:x} creation_node={} visible_node={}",
+                    result.0,
+                    heap_desc.size,
+                    heap_desc.alignment,
+                    heap_desc.flags,
+                    heap_desc.heap_type,
+                    heap_desc.memory_pool,
+                    heap_desc.cpu_page_property,
+                    heap_desc.creation_node_mask,
+                    heap_desc.visible_node_mask
                 )));
             }
             let heap = unsafe { ID3D12Heap::from_raw(raw) };

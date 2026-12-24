@@ -396,14 +396,19 @@ pub struct Difference {
     pub first_event: Option<EventDivergence>,
     pub event_count: usize,
     pub moved_events: Vec<EventMove>,
+    pub moved_count: usize,
     pub only_left_events: Vec<EventPresence>,
     pub only_right_events: Vec<EventPresence>,
+    pub only_left_event_count: usize,
+    pub only_right_event_count: usize,
     pub resource_divergences: Vec<ResourceDivergence>,
     pub resource_count: usize,
     pub content_divergences: Vec<ContentDivergence>,
     pub content_count: usize,
     pub only_left: Vec<String>,
     pub only_right: Vec<String>,
+    pub only_left_count: usize,
+    pub only_right_count: usize,
 }
 
 pub fn compare(
@@ -464,6 +469,8 @@ pub fn compare(
             align::Step::Inserted(index) => right_unmatched.push(index),
         }
     }
+    let mut moved_all = Vec::new();
+    let mut left_only_events = Vec::new();
     let mut pending_right: BTreeMap<String, VecDeque<usize>> = BTreeMap::new();
     for index in right_unmatched {
         pending_right
@@ -478,7 +485,7 @@ pub fn compare(
                 &left.events[left_index].fields,
                 &right.events[right_index].fields,
             );
-            difference.moved_events.push(EventMove {
+            moved_all.push(EventMove {
                 left_index,
                 right_index,
                 left: event_display_label(&left.events[left_index]),
@@ -486,7 +493,7 @@ pub fn compare(
                 fields: fields.into_iter().take(limits.divergences).collect(),
             });
         } else {
-            difference.only_left_events.push(EventPresence {
+            left_only_events.push(EventPresence {
                 index: left_index,
                 label: event_display_label(&left.events[left_index]),
             });
@@ -497,19 +504,25 @@ pub fn compare(
         .flat_map(|queue| queue.iter().copied())
         .collect();
     right_only.sort_unstable();
-    for index in right_only {
-        difference.only_right_events.push(EventPresence {
+    let mut right_only_events: Vec<EventPresence> = right_only
+        .into_iter()
+        .map(|index| EventPresence {
             index,
             label: event_display_label(&right.events[index]),
-        });
-    }
-    difference.only_left_events.sort_by_key(|event| event.index);
-    difference
-        .only_right_events
-        .sort_by_key(|event| event.index);
-    difference
-        .moved_events
-        .sort_by_key(|event| event.left_index);
+        })
+        .collect();
+    left_only_events.sort_by_key(|event| event.index);
+    right_only_events.sort_by_key(|event| event.index);
+    moved_all.sort_by_key(|event| event.left_index);
+    difference.moved_count = moved_all.len();
+    difference.only_left_event_count = left_only_events.len();
+    difference.only_right_event_count = right_only_events.len();
+    moved_all.truncate(limits.divergences);
+    left_only_events.truncate(limits.divergences);
+    right_only_events.truncate(limits.divergences);
+    difference.moved_events = moved_all;
+    difference.only_left_events = left_only_events;
+    difference.only_right_events = right_only_events;
     let left_resources: BTreeMap<String, &ResourceDigest> = left
         .resources
         .iter()
@@ -522,7 +535,10 @@ pub fn compare(
         .collect();
     for (label, left_resource) in &left_resources {
         let Some(right_resource) = right_resources.get(label) else {
-            difference.only_left.push(label.clone());
+            difference.only_left_count += 1;
+            if difference.only_left.len() < limits.divergences {
+                difference.only_left.push(label.clone());
+            }
             continue;
         };
         let fields = field_differences(&left_resource.fields, &right_resource.fields);
@@ -546,22 +562,25 @@ pub fn compare(
                 .find(|content| content.stage == stage);
             let (Some(left_stage), Some(right_stage)) = (left_stage, right_stage) else {
                 if left_stage.is_some() != right_stage.is_some() {
-                    difference.content_count += 1;
-                    difference.content_divergences.push(ContentDivergence {
-                        key: label.clone(),
-                        stage: stage.name(),
-                        slot: None,
-                        left: left_stage
-                            .map(|content| content.segments.len().to_string())
-                            .unwrap_or_else(|| "absent".to_owned()),
-                        right: right_stage
-                            .map(|content| content.segments.len().to_string())
-                            .unwrap_or_else(|| "absent".to_owned()),
-                        first_difference: None,
-                        differing_bytes: None,
-                        image: None,
-                        image_error: None,
-                    });
+                    record_content_divergence(
+                        &mut difference,
+                        limits.divergences,
+                        ContentDivergence {
+                            key: label.clone(),
+                            stage: stage.name(),
+                            slot: None,
+                            left: left_stage
+                                .map(|content| content.segments.len().to_string())
+                                .unwrap_or_else(|| "absent".to_owned()),
+                            right: right_stage
+                                .map(|content| content.segments.len().to_string())
+                                .unwrap_or_else(|| "absent".to_owned()),
+                            first_difference: None,
+                            differing_bytes: None,
+                            image: None,
+                            image_error: None,
+                        },
+                    );
                 }
                 continue;
             };
@@ -571,18 +590,21 @@ pub fn compare(
                     .iter()
                     .find(|segment| segment.slot == left_segment.slot)
                 else {
-                    difference.content_count += 1;
-                    difference.content_divergences.push(ContentDivergence {
-                        key: label.clone(),
-                        stage: stage.name(),
-                        slot: Some(left_segment.slot.label()),
-                        left: format!("{:016x}", left_segment.hash),
-                        right: "missing".to_owned(),
-                        first_difference: None,
-                        differing_bytes: None,
-                        image: None,
-                        image_error: None,
-                    });
+                    record_content_divergence(
+                        &mut difference,
+                        limits.divergences,
+                        ContentDivergence {
+                            key: label.clone(),
+                            stage: stage.name(),
+                            slot: Some(left_segment.slot.label()),
+                            left: format!("{:016x}", left_segment.hash),
+                            right: "missing".to_owned(),
+                            first_difference: None,
+                            differing_bytes: None,
+                            image: None,
+                            image_error: None,
+                        },
+                    );
                     continue;
                 };
                 if left_segment.hash == right_segment.hash {
@@ -606,18 +628,21 @@ pub fn compare(
                 {
                     continue;
                 }
-                difference.content_count += 1;
-                difference.content_divergences.push(ContentDivergence {
-                    key: label.clone(),
-                    stage: stage.name(),
-                    slot: Some(left_segment.slot.label()),
-                    left: format!("{:016x}", left_segment.hash),
-                    right: format!("{:016x}", right_segment.hash),
-                    first_difference: comparison.first,
-                    differing_bytes: comparison.differing_bytes,
-                    image: comparison.image,
-                    image_error: comparison.image_error,
-                });
+                record_content_divergence(
+                    &mut difference,
+                    limits.divergences,
+                    ContentDivergence {
+                        key: label.clone(),
+                        stage: stage.name(),
+                        slot: Some(left_segment.slot.label()),
+                        left: format!("{:016x}", left_segment.hash),
+                        right: format!("{:016x}", right_segment.hash),
+                        first_difference: comparison.first,
+                        differing_bytes: comparison.differing_bytes,
+                        image: comparison.image,
+                        image_error: comparison.image_error,
+                    },
+                );
             }
             for right_segment in &right_stage.segments {
                 if left_stage
@@ -627,36 +652,53 @@ pub fn compare(
                 {
                     continue;
                 }
-                difference.content_count += 1;
-                difference.content_divergences.push(ContentDivergence {
-                    key: label.clone(),
-                    stage: stage.name(),
-                    slot: Some(right_segment.slot.label()),
-                    left: "missing".to_owned(),
-                    right: format!("{:016x}", right_segment.hash),
-                    first_difference: None,
-                    differing_bytes: None,
-                    image: None,
-                    image_error: None,
-                });
+                record_content_divergence(
+                    &mut difference,
+                    limits.divergences,
+                    ContentDivergence {
+                        key: label.clone(),
+                        stage: stage.name(),
+                        slot: Some(right_segment.slot.label()),
+                        left: "missing".to_owned(),
+                        right: format!("{:016x}", right_segment.hash),
+                        first_difference: None,
+                        differing_bytes: None,
+                        image: None,
+                        image_error: None,
+                    },
+                );
             }
         }
     }
     for label in right_resources.keys() {
         if !left_resources.contains_key(label) {
-            difference.only_right.push(label.clone());
+            difference.only_right_count += 1;
+            if difference.only_right.len() < limits.divergences {
+                difference.only_right.push(label.clone());
+            }
         }
     }
     difference.identical = difference.structure.is_empty()
         && difference.event_count == 0
-        && difference.moved_events.is_empty()
-        && difference.only_left_events.is_empty()
-        && difference.only_right_events.is_empty()
+        && difference.moved_count == 0
+        && difference.only_left_event_count == 0
+        && difference.only_right_event_count == 0
         && difference.resource_count == 0
         && difference.content_count == 0
-        && difference.only_left.is_empty()
-        && difference.only_right.is_empty();
+        && difference.only_left_count == 0
+        && difference.only_right_count == 0;
     difference
+}
+
+fn record_content_divergence(
+    difference: &mut Difference,
+    limit: usize,
+    divergence: ContentDivergence,
+) {
+    difference.content_count += 1;
+    if difference.content_divergences.len() < limit {
+        difference.content_divergences.push(divergence);
+    }
 }
 
 fn event_match_key(event: &EventDigest) -> String {

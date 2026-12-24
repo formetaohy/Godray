@@ -1067,19 +1067,28 @@ pub(super) fn box_for_subresource(
 ) -> Result<(D3D11_BOX, [u32; 3], u32), String> {
     match &desc.kind {
         md::ResourceKind::Buffer(buffer) => {
-            if destination_box.is_some() {
-                return Err("Direct3D 11 buffer UpdateSubresource cannot carry a box".to_owned());
-            }
+            let (left, right) = match destination_box {
+                Some(rect) => {
+                    if rect.right <= rect.left || rect.right > buffer.byte_width {
+                        return Err(format!(
+                            "Direct3D 11 buffer box [{}, {}) is outside the {}-byte buffer",
+                            rect.left, rect.right, buffer.byte_width
+                        ));
+                    }
+                    (rect.left, rect.right)
+                }
+                None => (0, buffer.byte_width),
+            };
             Ok((
                 D3D11_BOX {
-                    left: 0,
+                    left,
                     top: 0,
                     front: 0,
-                    right: buffer.byte_width,
+                    right,
                     bottom: 1,
                     back: 1,
                 },
-                [buffer.byte_width, 1, 1],
+                [right - left, 1, 1],
                 0,
             ))
         }
@@ -1179,19 +1188,28 @@ pub(super) unsafe fn apply_update(
         return Ok(());
     }
     match &desc.kind {
-        md::ResourceKind::Buffer(buffer) => {
-            if destination_box.is_some() {
-                return Err("Direct3D 11 buffer UpdateSubresource cannot carry a box".to_owned());
-            }
-            if data.len() != buffer.byte_width as usize {
+        md::ResourceKind::Buffer(_) => {
+            let (rect, extent, _) = box_for_subresource(desc, subresource, destination_box)?;
+            let expected = extent[0] as usize;
+            if data.len() != expected {
                 return Err(format!(
-                    "Direct3D 11 buffer UpdateSubresource has {} bytes, expected {}",
-                    data.len(),
-                    buffer.byte_width
+                    "Direct3D 11 buffer UpdateSubresource has {} bytes, expected {expected}",
+                    data.len()
                 ));
             }
+            let box_pointer = match destination_box {
+                Some(_) => &rect as *const D3D11_BOX,
+                None => std::ptr::null(),
+            };
             unsafe {
-                context.UpdateSubresource(&*view, 0, None, data.as_ptr().cast::<c_void>(), 0, 0);
+                context.UpdateSubresource(
+                    &*view,
+                    0,
+                    Some(box_pointer),
+                    data.as_ptr().cast::<c_void>(),
+                    0,
+                    0,
+                );
             }
             Ok(())
         }

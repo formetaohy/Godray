@@ -1987,6 +1987,7 @@ unsafe extern "system" fn wrapper_query_interface(
     if riid.is_null() || output.is_null() {
         return HRESULT(-2147467261);
     }
+    unsafe { *output = std::ptr::null_mut() };
     let wrapper = unsafe { wrapper_from(this) };
     let iid = unsafe { &*riid };
     if wrapper.kind == Kind::Device && crate::windows::capture::is_dxgi_device_iid(iid) {
@@ -10535,9 +10536,6 @@ unsafe extern "system" fn context_copy_subresource_region(
     );
 }
 
-const UNSUPPORTED_COPY_BOX_ERROR: &str =
-    "Direct3D 11 UpdateSubresource sub-box capture requires another update";
-
 unsafe fn canonical_update_data(
     desc: &md::ResourceDesc,
     subresource: u32,
@@ -10548,19 +10546,25 @@ unsafe fn canonical_update_data(
 ) -> Result<Vec<u8>, String> {
     match &desc.kind {
         md::ResourceKind::Buffer(buffer) => {
-            if destination_box.is_some() {
-                return Err(UNSUPPORTED_COPY_BOX_ERROR.to_owned());
-            }
-            if buffer.byte_width == 0 {
+            let length = match destination_box {
+                Some(rect) => {
+                    if rect.right <= rect.left || rect.right > buffer.byte_width {
+                        return Err(format!(
+                            "Direct3D 11 buffer UpdateSubresource box [{}, {}) is outside the {}-byte buffer",
+                            rect.left, rect.right, buffer.byte_width
+                        ));
+                    }
+                    (rect.right - rect.left) as usize
+                }
+                None => buffer.byte_width as usize,
+            };
+            if length == 0 {
                 return Ok(Vec::new());
             }
             if source.is_null() {
                 return Err("Direct3D 11 buffer UpdateSubresource has a null source".to_owned());
             }
-            Ok(unsafe {
-                std::slice::from_raw_parts(source.cast::<u8>(), buffer.byte_width as usize)
-            }
-            .to_vec())
+            Ok(unsafe { std::slice::from_raw_parts(source.cast::<u8>(), length) }.to_vec())
         }
         kind => {
             if let Some(layout) = planar_layout(kind)? {

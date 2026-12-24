@@ -83,13 +83,15 @@ pub fn diff(
     row("resources", difference.resources);
     row("operations", difference.operations);
     out.push_str(&format!(
-        "eventDivergences {}\nmovedEvents {}\nonlyLeftEvents {}\nonlyRightEvents {}\nresourceDivergences {}\ncontentDivergences {}\n",
+        "eventDivergences {}\nmovedEvents {}\nonlyLeftEvents {}\nonlyRightEvents {}\nresourceDivergences {}\ncontentDivergences {}\nonlyLeftResources {}\nonlyRightResources {}\n",
         difference.event_count,
-        difference.moved_events.len(),
-        difference.only_left_events.len(),
-        difference.only_right_events.len(),
+        difference.moved_count,
+        difference.only_left_event_count,
+        difference.only_right_event_count,
         difference.resource_count,
-        difference.content_count
+        difference.content_count,
+        difference.only_left_count,
+        difference.only_right_count
     ));
     for message in &difference.structure {
         out.push_str(&format!("structure {}\n", quote(message)));

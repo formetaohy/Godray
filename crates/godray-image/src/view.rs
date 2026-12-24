@@ -126,9 +126,16 @@ impl<'a> ImageView<'a> {
         let row_bytes = self.row_bytes() as usize;
         let rows = self.layout.element_rows(self.extent) as usize;
         let stride = self.row_pitch as usize;
-        let mut bytes = Vec::with_capacity(row_bytes.saturating_mul(rows));
-        for row in self.data.chunks(stride).take(rows) {
-            bytes.extend_from_slice(row.get(..row_bytes).unwrap_or(row));
+        let plane_stride = usize::try_from(self.plane_bytes()).unwrap_or(usize::MAX);
+        let slices = self.extent[2] as usize;
+        let mut bytes = Vec::with_capacity(row_bytes.saturating_mul(rows).saturating_mul(slices));
+        for index in 0..slices {
+            let start = index.saturating_mul(plane_stride);
+            let end = start.saturating_add(plane_stride);
+            let plane = self.data.get(start..end).unwrap_or(&[]);
+            for row in plane.chunks(stride).take(rows) {
+                bytes.extend_from_slice(row.get(..row_bytes).unwrap_or(row));
+            }
         }
         bytes
     }

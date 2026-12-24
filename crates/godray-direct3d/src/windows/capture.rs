@@ -3667,6 +3667,7 @@ unsafe extern "system" fn wrapper_query_interface(
     if riid.is_null() || output.is_null() {
         return HRESULT(-2147467261);
     }
+    unsafe { *output = std::ptr::null_mut() };
     let wrapper = unsafe { wrapper_from(this) };
     let iid = unsafe { &*riid };
     if wrapper.kind == Kind::Device

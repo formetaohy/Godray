@@ -79,8 +79,8 @@ pub(crate) fn rewrite_capture(
             spool: frames,
         },
     ];
-    let written = write_owned_limited(output, api, sections, max_bytes)
-        .map(|written| written.stats.stored_bytes)?;
+    write_owned_limited(output, api, sections, max_bytes)?;
+    let written = std::fs::metadata(output)?.len();
     Ok(Rewrite {
         written,
         original,
