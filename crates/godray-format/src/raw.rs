@@ -151,18 +151,109 @@ impl RawFile {
         let Some(section) = self.directory.find(crate::section::SectionKind::Objects) else {
             return Err(Error::MissingEnvironment);
         };
-        let chunks = self.scan(section)?;
-        for index in 0..chunks.len() {
-            if chunks[index].id != crate::chunk::ids::CAPTURE_ENVIRONMENT {
-                continue;
+        if section.end() > self.file_len {
+            return Err(Error::SectionBeyondFile {
+                section: section.kind.name(),
+                end: section.end(),
+                file: self.file_len,
+            });
+        }
+        self.file
+            .seek(SeekFrom::Start(section.offset))
+            .map_err(Error::Io)?;
+        let mut position = section.offset;
+        while position < section.end() {
+            let mut raw = [0u8; CHUNK_HEADER_LEN];
+            read_exact(&mut self.file, &mut raw)?;
+            let header = parse_raw_header(&raw)?;
+            validate_chunk_sizes(&header)?;
+            let payload_offset = position.saturating_add(CHUNK_HEADER_LEN as u64);
+            validate_chunk_span(&header, payload_offset, self.file_len)?;
+            let end = payload_offset.saturating_add(u64::from(header.stored_len));
+            if end > section.end() {
+                return Err(Error::ChunkCrossesSection {
+                    id: header.id,
+                    section: section.kind.name(),
+                    offset: position,
+                });
             }
-            let (payload, _) = self.assembled_payload(&chunks, index)?;
-            let mut reader = godray_core::binary::Reader::new(&payload);
-            let environment = godray_core::CaptureEnvironment::decode(&mut reader)?;
-            reader.finish()?;
-            return Ok(environment);
+            if header.id == crate::chunk::ids::CAPTURE_ENVIRONMENT {
+                let (payload, _) = self.read_fragmented_payload(&header, section.end())?;
+                let mut reader = godray_core::binary::Reader::new(&payload);
+                let environment = godray_core::CaptureEnvironment::decode(&mut reader)?;
+                reader.finish()?;
+                return Ok(environment);
+            }
+            position = end;
+            self.file
+                .seek(SeekFrom::Start(position))
+                .map_err(Error::Io)?;
+        }
+        if position != section.end() {
+            return Err(Error::SectionUndersized(section.kind.name()));
         }
         Err(Error::MissingEnvironment)
+    }
+
+    fn read_fragmented_payload(
+        &mut self,
+        first: &RawHeader,
+        limit: u64,
+    ) -> Result<(Vec<u8>, usize), Error> {
+        if first.part != 0 {
+            return Err(Error::ChunkFlags { id: first.id });
+        }
+        let mut stored = vec![0u8; first.stored_len as usize];
+        read_exact(&mut self.file, &mut stored)?;
+        let mut payload = decode_payload(first, stored)?;
+        if first.flags & FLAG_FRAGMENT == 0 || first.last {
+            return Ok((payload, 1));
+        }
+        let mut consumed = 1usize;
+        loop {
+            let position = self.file.stream_position().map_err(Error::Io)?;
+            if position >= limit {
+                return Err(Error::TruncatedFragment { id: first.id });
+            }
+            let mut raw = [0u8; CHUNK_HEADER_LEN];
+            read_exact(&mut self.file, &mut raw)?;
+            let header = parse_raw_header(&raw)?;
+            validate_chunk_sizes(&header)?;
+            let payload_offset = position.saturating_add(CHUNK_HEADER_LEN as u64);
+            validate_chunk_span(&header, payload_offset, self.file_len)?;
+            let end = payload_offset.saturating_add(u64::from(header.stored_len));
+            if end > limit {
+                return Err(Error::ChunkCrossesSection {
+                    id: header.id,
+                    section: "objects",
+                    offset: position,
+                });
+            }
+            let expected = u16::try_from(consumed).map_err(|_| Error::FragmentOverflow {
+                id: first.id,
+                part: u16::MAX,
+            })?;
+            if header.id != first.id || header.flags & FLAG_FRAGMENT == 0 || header.part != expected
+            {
+                return Err(Error::ChunkFlags { id: header.id });
+            }
+            let mut stored = vec![0u8; header.stored_len as usize];
+            read_exact(&mut self.file, &mut stored)?;
+            let part = decode_payload(&header, stored)?;
+            let total = (payload.len() as u64).saturating_add(part.len() as u64);
+            if total > MAX_RECORD_BYTES {
+                return Err(Error::RecordTooLarge {
+                    id: first.id,
+                    size: total,
+                    limit: MAX_RECORD_BYTES,
+                });
+            }
+            payload.extend_from_slice(&part);
+            consumed += 1;
+            if header.last {
+                return Ok((payload, consumed));
+            }
+        }
     }
 
     pub fn read_range(&mut self, offset: u64, len: u64) -> Result<Vec<u8>, Error> {

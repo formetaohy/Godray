@@ -229,7 +229,11 @@ pub(crate) fn dispatch(
                 let data = entry.borrow();
                 let stack = event
                     .command
-                    .and_then(|key| data.command_stacks.get(&key))
+                    .and_then(|(recording, command)| {
+                        data.command_stacks
+                            .get(&recording)
+                            .and_then(|stacks| stacks.get(command as usize))
+                    })
                     .and_then(|stack| data.stacks.get(stack));
                 Ok(Some(crate::stack::text(
                     "event", *event_id, stack, symbols,

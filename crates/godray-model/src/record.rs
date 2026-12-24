@@ -350,10 +350,10 @@ pub enum Record {
         resource: ObjectId,
         stack: u32,
     },
-    CommandStack {
+    CommandStacks {
         recording: u32,
         command: u32,
-        stack: u32,
+        stacks: Vec<u32>,
     },
 }
 
@@ -420,7 +420,7 @@ impl Record {
             Self::Warning(_) => ids::WARNING,
             Self::CallStack { .. } => ids::CALL_STACK,
             Self::ResourceStack { .. } => ids::RESOURCE_STACK,
-            Self::CommandStack { .. } => ids::COMMAND_STACK,
+            Self::CommandStacks { .. } => ids::COMMAND_STACK,
         }
     }
 
@@ -631,14 +631,17 @@ impl Record {
                 writer.u32(resource.raw());
                 writer.u32(*stack);
             }
-            Self::CommandStack {
+            Self::CommandStacks {
                 recording,
                 command,
-                stack,
+                stacks,
             } => {
                 writer.u32(*recording);
                 writer.u32(*command);
-                writer.u32(*stack);
+                put_vec(&mut writer, stacks, |writer, stack| {
+                    writer.u32(*stack);
+                    Ok(())
+                })?;
             }
         }
         Ok(writer.finish())
@@ -856,10 +859,10 @@ impl Record {
                 stack: reader.u32()?,
             }
         } else if id == ids::COMMAND_STACK {
-            Self::CommandStack {
+            Self::CommandStacks {
                 recording: reader.u32()?,
                 command: reader.u32()?,
-                stack: reader.u32()?,
+                stacks: get_vec(&mut reader, |reader| Ok(reader.u32()?))?,
             }
         } else {
             return Err(crate::error::Error::UnknownChunk(id));

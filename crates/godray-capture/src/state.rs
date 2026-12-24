@@ -1184,6 +1184,8 @@ pub struct RecordingBuffer {
     pub block: godray_model::CommandBlockEncoder,
     pub sink: crate::blockpipe::BlockSink,
     pub commands: u32,
+    pub stack_batch: Vec<u32>,
+    pub stack_batch_start: u32,
     pub state: RecordingState,
     pub submitted: bool,
     pub superseded: bool,
@@ -1251,13 +1253,15 @@ impl RecordingBuffer {
             self.seal();
         }
         self.state.commands = self.commands;
-        let stack = tables().capture_stack();
-        if stack != 0 {
-            tables().push_meta_record(godray_model::Record::CommandStack {
-                recording: self.recording,
-                command: self.commands,
-                stack,
-            });
+        if tables().capturing() {
+            let stack = tables().capture_stack();
+            if self.stack_batch.is_empty() {
+                self.stack_batch_start = self.commands;
+            }
+            self.stack_batch.push(stack);
+            if self.stack_batch.len() >= STACK_BATCH_COMMANDS {
+                self.flush_stacks();
+            }
         }
         let state = &mut self.state;
         let result = self.block.emit(|writer| write(state, writer));
@@ -1265,7 +1269,20 @@ impl RecordingBuffer {
         result
     }
 
+    pub fn flush_stacks(&mut self) {
+        if self.stack_batch.is_empty() {
+            return;
+        }
+        let stacks = std::mem::take(&mut self.stack_batch);
+        tables().push_final_meta_record(godray_model::Record::CommandStacks {
+            recording: self.recording,
+            command: self.stack_batch_start,
+            stacks,
+        });
+    }
+
     pub fn seal(&mut self) {
+        self.flush_stacks();
         self.sink.drain(&mut self.stream);
         if self.block.commands() == 0 {
             return;
@@ -2067,6 +2084,7 @@ pub struct StackTable {
 }
 
 pub const OBJECT_SPOOL_SHARDS: usize = 16;
+pub const STACK_BATCH_COMMANDS: usize = 4096;
 
 pub const CAPTURE_INACTIVE: u8 = 0;
 pub const CAPTURE_ACTIVE: u8 = 1;
@@ -2321,6 +2339,14 @@ impl Tables {
         if !self.capturing() {
             return;
         }
+        if let Err(error) = self.append_meta_record(record) {
+            self.fault(format!(
+                "capture metadata record could not be stored: {error}"
+            ));
+        }
+    }
+
+    pub fn push_final_meta_record(&self, record: Record) {
         if let Err(error) = self.append_meta_record(record) {
             self.fault(format!(
                 "capture metadata record could not be stored: {error}"
@@ -2868,7 +2894,7 @@ fn record_is_persistent(record: &Record) -> bool {
             | Record::IndirectAccelerationLayout { .. }
             | Record::CallStack { .. }
             | Record::ResourceStack { .. }
-            | Record::CommandStack { .. }
+            | Record::CommandStacks { .. }
     )
 }
 

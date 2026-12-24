@@ -2637,6 +2637,8 @@ pub fn begin_recording_shared(
         ),
         sink: tables().blockpipe.sink(recording),
         commands: 0,
+        stack_batch: Vec::with_capacity(crate::state::STACK_BATCH_COMMANDS),
+        stack_batch_start: 0,
         state: crate::state::RecordingState::new(colors),
         submitted: false,
         superseded: false,

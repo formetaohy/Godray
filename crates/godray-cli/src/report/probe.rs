@@ -82,6 +82,14 @@ fn messages_text_kind(
     out
 }
 
+fn shader_part(shader: godray_core::ObjectId) -> String {
+    if shader.is_none() {
+        String::new()
+    } else {
+        format!(" shader {shader}")
+    }
+}
+
 pub fn shader_trace(trace: &godray_replay::trace::Trace) -> String {
     shader_trace_filtered(trace, &[])
 }
@@ -139,8 +147,9 @@ pub fn shader_trace_filtered(
             format!("trace shaderObject {} {header}\n", trace.pipeline)
         } else {
             format!(
-                "trace pipeline {} shader {} {header}\n",
-                trace.pipeline, trace.shader
+                "trace pipeline {}{} {header}\n",
+                trace.pipeline,
+                shader_part(trace.shader)
             )
         }
     } else if trace.shader_object {
@@ -159,9 +168,9 @@ pub fn shader_trace_filtered(
         )
     } else {
         format!(
-            "trace pipeline {} shader {} stage {}{group} invocation {} records {} capacity {} truncated {}\n",
+            "trace pipeline {}{} stage {}{group} invocation {} records {} capacity {} truncated {}\n",
             trace.pipeline,
-            trace.shader,
+            shader_part(trace.shader),
             trace.stage.name(),
             trace
                 .scope

@@ -7601,12 +7601,93 @@ impl<'a> Walker<'a> {
         image_span(self.capture, attachment.image, attachment.subresource)
     }
 
-    fn resolve_span(&self, attachment: &EventAttachment, resolve: ObjectId) -> ResourceSpan {
-        image_span(
-            self.capture,
-            resolve,
-            attachment.resolve_subresource.or(attachment.subresource),
+    fn attachment_span_in_area(
+        &self,
+        attachment: &EventAttachment,
+        clipped: Option<(u32, u32, u32, u32)>,
+    ) -> ResourceSpan {
+        if attachment.image.is_none() || attachment.subresource.is_none() {
+            return self.attachment_span(attachment);
+        }
+        let Some((mip_levels, array_layers)) = self.capture.image_layout_levels(attachment.image)
+        else {
+            return self.attachment_span(attachment);
+        };
+        let range = attachment
+            .subresource
+            .expect("checked above")
+            .normalized(mip_levels, array_layers);
+        if range.level_count != 1 {
+            return self.attachment_span(attachment);
+        }
+        let [x, y, width, height] = self.render_area;
+        if width == 0 || height == 0 {
+            return self.attachment_span(attachment);
+        }
+        let (x, y, width, height) = match clipped {
+            Some(area) => area,
+            None => (x, y, width, height),
+        };
+        ResourceSpan::image_region(range, [x, y, 0], [width, height, 1])
+    }
+
+    fn draw_attachment_area(&self, attachment: &EventAttachment) -> ResourceSpan {
+        let narrow = attachment.usage.contains(AttachmentUsage::COLOR)
+            || attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL);
+        if !narrow {
+            return self.attachment_span(attachment);
+        }
+        let [x, y, width, height] = self.render_area;
+        if width == 0 || height == 0 {
+            return self.attachment_span_in_area(attachment, None);
+        }
+        if self.state.scissors.is_empty() {
+            return self.attachment_span_in_area(attachment, None);
+        }
+        let left = i64::from(x);
+        let top = i64::from(y);
+        let right = left + i64::from(width);
+        let bottom = top + i64::from(height);
+        let mut bounds: Option<(i64, i64, i64, i64)> = None;
+        for scissor in &self.state.scissors {
+            if scissor.extent[0] == 0 || scissor.extent[1] == 0 {
+                continue;
+            }
+            let left = left.max(i64::from(scissor.offset[0]));
+            let top = top.max(i64::from(scissor.offset[1]));
+            let right = right.min(i64::from(scissor.offset[0]) + i64::from(scissor.extent[0]));
+            let bottom = bottom.min(i64::from(scissor.offset[1]) + i64::from(scissor.extent[1]));
+            if left >= right || top >= bottom {
+                continue;
+            }
+            bounds = Some(match bounds {
+                None => (left, top, right, bottom),
+                Some((l, t, r, b)) => (l.min(left), t.min(top), r.max(right), b.max(bottom)),
+            });
+        }
+        let Some((left, top, right, bottom)) = bounds else {
+            return self.attachment_span_in_area(attachment, Some((0, 0, 0, 0)));
+        };
+        self.attachment_span_in_area(
+            attachment,
+            Some((
+                left as u32,
+                top as u32,
+                (right - left) as u32,
+                (bottom - top) as u32,
+            )),
         )
+    }
+
+    fn attachment_render_span(&self, attachment: &EventAttachment) -> ResourceSpan {
+        self.attachment_span_in_area(attachment, None)
+    }
+
+    fn resolve_render_span(&self, attachment: &EventAttachment, resolve: ObjectId) -> ResourceSpan {
+        let mut span_attachment = *attachment;
+        span_attachment.image = resolve;
+        span_attachment.subresource = attachment.resolve_subresource.or(attachment.subresource);
+        self.attachment_span_in_area(&span_attachment, None)
     }
 
     fn attachment_access_edge(&self, attachment: &EventAttachment, edges: &mut Vec<ResourceEdge>) {
@@ -7662,8 +7743,12 @@ impl<'a> Walker<'a> {
             detail = detail.combine(crate::access::SHADING_RATE_READ_DETAIL);
         }
         edges.push(
-            ResourceEdge::accessed_span(attachment.image, access, self.attachment_span(attachment))
-                .detailed(detail),
+            ResourceEdge::accessed_span(
+                attachment.image,
+                access,
+                self.draw_attachment_area(attachment),
+            )
+            .detailed(detail),
         );
     }
 
@@ -7734,7 +7819,7 @@ impl<'a> Walker<'a> {
                 true => crate::access::DEPTH_STENCIL_READ_DETAIL,
                 false => crate::access::COLOR_ATTACHMENT_READ_DETAIL,
             };
-            let span = self.attachment_span(attachment);
+            let span = self.attachment_render_span(attachment);
             let loads = [attachment.load_op, attachment.stencil_load_op];
             if loads.contains(&ATTACHMENT_LOAD_CLEAR) {
                 edges.push(ResourceEdge::write_span(attachment.image, span).detailed(write_detail));
@@ -7761,7 +7846,7 @@ impl<'a> Walker<'a> {
                 true => crate::access::DEPTH_STENCIL_WRITE_DETAIL,
                 false => crate::access::COLOR_ATTACHMENT_WRITE_DETAIL,
             };
-            let span = self.attachment_span(attachment);
+            let span = self.attachment_render_span(attachment);
             let stores = [attachment.store_op, attachment.stencil_store_op];
             if stores.contains(&ATTACHMENT_STORE_STORE) {
                 edges.push(ResourceEdge::write_span(attachment.image, span).detailed(write_detail));
@@ -7785,7 +7870,8 @@ impl<'a> Walker<'a> {
             if attachment.image.is_none() {
                 continue;
             }
-            let span = self.attachment_span(attachment);
+            let full = self.attachment_span(attachment);
+            let span = self.attachment_render_span(attachment);
             let depth = attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL);
             let rate = attachment.usage.contains(AttachmentUsage::SHADING_RATE)
                 || attachment.usage.contains(AttachmentUsage::DENSITY_MAP);
@@ -7797,7 +7883,7 @@ impl<'a> Walker<'a> {
             }
             if rate {
                 edges.push(
-                    ResourceEdge::read_span(attachment.image, span)
+                    ResourceEdge::read_span(attachment.image, full)
                         .detailed(crate::access::SHADING_RATE_READ_DETAIL),
                 );
             }
@@ -7820,8 +7906,11 @@ impl<'a> Walker<'a> {
                 };
                 edges.push(ResourceEdge::read_span(attachment.image, span).detailed(read_detail));
                 edges.push(
-                    ResourceEdge::write_span(resolve, self.resolve_span(attachment, resolve))
-                        .detailed(write_detail),
+                    ResourceEdge::write_span(
+                        resolve,
+                        self.resolve_render_span(attachment, resolve),
+                    )
+                    .detailed(write_detail),
                 );
             }
         }
@@ -7834,7 +7923,7 @@ impl<'a> Walker<'a> {
             if attachment.image.is_none() {
                 continue;
             }
-            let span = self.attachment_span(attachment);
+            let span = self.attachment_render_span(attachment);
             if attachment.usage.contains(AttachmentUsage::INPUT) {
                 edges.push(
                     ResourceEdge::read_span(attachment.image, span)
@@ -7873,12 +7962,18 @@ impl<'a> Walker<'a> {
                     false => crate::access::COLOR_ATTACHMENT_WRITE_DETAIL,
                 };
                 edges.push(
-                    ResourceEdge::read_span(attachment.image, self.attachment_span(attachment))
-                        .detailed(read_detail),
+                    ResourceEdge::read_span(
+                        attachment.image,
+                        self.attachment_render_span(attachment),
+                    )
+                    .detailed(read_detail),
                 );
                 edges.push(
-                    ResourceEdge::write_span(resolve, self.resolve_span(attachment, resolve))
-                        .detailed(write_detail),
+                    ResourceEdge::write_span(
+                        resolve,
+                        self.resolve_render_span(attachment, resolve),
+                    )
+                    .detailed(write_detail),
                 );
             }
         }
@@ -7975,14 +8070,20 @@ impl<'a> Walker<'a> {
                 };
                 if reads {
                     edges.push(
-                        ResourceEdge::read_span(attachment.image, self.attachment_span(attachment))
-                            .detailed(read_detail),
+                        ResourceEdge::read_span(
+                            attachment.image,
+                            self.attachment_render_span(attachment),
+                        )
+                        .detailed(read_detail),
                     );
                 }
                 if writes {
                     edges.push(
-                        ResourceEdge::write_span(resolve, self.resolve_span(attachment, resolve))
-                            .detailed(write_detail),
+                        ResourceEdge::write_span(
+                            resolve,
+                            self.resolve_render_span(attachment, resolve),
+                        )
+                        .detailed(write_detail),
                     );
                 }
                 continue;

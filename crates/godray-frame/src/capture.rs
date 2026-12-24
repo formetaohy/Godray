@@ -431,7 +431,7 @@ pub struct Capture {
     pub indirect_acceleration_layouts: BTreeMap<(u32, u32), godray_model::vulkan::ExecutionLayout>,
     pub stacks: BTreeMap<u32, CallStack>,
     pub resource_stacks: BTreeMap<ObjectId, u32>,
-    pub command_stacks: BTreeMap<(u32, u32), u32>,
+    pub command_stacks: std::collections::HashMap<u32, Vec<u32>>,
     pub annotations: Annotations,
     pub blockers: Vec<String>,
     command_cache: CommandCache,
@@ -811,7 +811,7 @@ impl Capture {
             indirect_acceleration_layouts: BTreeMap::new(),
             stacks: BTreeMap::new(),
             resource_stacks: BTreeMap::new(),
-            command_stacks: BTreeMap::new(),
+            command_stacks: std::collections::HashMap::new(),
             annotations: Annotations::default(),
             blockers: Vec::new(),
             command_cache: CommandCache::default(),
@@ -1427,12 +1427,21 @@ impl Capture {
                 Record::ResourceStack { resource, stack } => {
                     capture.resource_stacks.insert(resource, stack);
                 }
-                Record::CommandStack {
+                Record::CommandStacks {
                     recording,
                     command,
-                    stack,
+                    stacks,
                 } => {
-                    capture.command_stacks.insert((recording, command), stack);
+                    let entry = capture.command_stacks.entry(recording).or_default();
+                    let start = command as usize;
+                    if entry.len() < start {
+                        entry.resize(start, 0);
+                    }
+                    let end = start + stacks.len();
+                    if entry.len() < end {
+                        entry.resize(end, 0);
+                    }
+                    entry[start..end].copy_from_slice(&stacks);
                 }
             }
         }
