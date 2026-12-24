@@ -1503,14 +1503,19 @@ fn collect_validation(info: &ID3D12InfoQueue) -> Result<ValidationReport, Error>
             String::from_utf8_lossy(&bytes[..end]).into_owned()
         };
         let severity = if message.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
-            report.errors += 1;
             "error"
         } else if message.Severity == D3D12_MESSAGE_SEVERITY_WARNING {
             "warning"
         } else {
             "info"
         };
-        report.messages.push(format!("{severity} {description}"));
+        let message = format!("{severity} {description}");
+        if !report.messages.contains(&message) {
+            if severity == "error" {
+                report.errors += 1;
+            }
+            report.messages.push(message);
+        }
     }
     Ok(report)
 }

@@ -8,8 +8,8 @@ use super::cache::Cache;
 use super::state::D3d12State;
 use crate::EventKind;
 use crate::pipeline::{
-    PipelineIssue, VertexAttribute, VertexBuffer, dedupe_pipeline_issues, draw_state_issues,
-    unbound_binding_issues, vertex_input_issues,
+    PipelineIssue, VertexAttribute, VertexBuffer, dedupe_pipeline_issues,
+    draw_state_issues_with_depth_rule, unbound_binding_issues, vertex_input_issues,
 };
 
 fn vertex_layout(
@@ -134,7 +134,7 @@ pub fn pipeline_issues_cached(
             )
         {
             if rasterized {
-                issues.extend(draw_state_issues(event_id, &report));
+                issues.extend(draw_state_issues_with_depth_rule(event_id, &report, false));
                 issues.extend(vertex_issues(
                     capture, frame, event_id, command, &state, cache,
                 ));

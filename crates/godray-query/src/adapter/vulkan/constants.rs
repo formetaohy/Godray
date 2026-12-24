@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use godray_core::ObjectId;
-use godray_frame::{Capture, Event, EventKind, Frame, FrameOp, PushConstantRange, ResolvedBinding};
-use godray_model::vulkan::{Object, PipelineStage};
+use godray_frame::{Capture, Event, EventKind, Frame, PushConstantRange, ResolvedBinding};
+use godray_model::vulkan::{ContentStage, Object, PipelineStage};
 use godray_shader::{Binding, BindingKind, ShaderStage};
 
 use crate::adapter::Error;
@@ -229,6 +229,16 @@ fn written_before(model: &Frame, event_id: u32, buffer: ObjectId) -> bool {
     })
 }
 
+fn written_after(model: &Frame, event_id: u32, buffer: ObjectId) -> bool {
+    model.events.iter().any(|candidate| {
+        candidate.id.raw() > event_id
+            && candidate
+                .edges
+                .iter()
+                .any(|edge| edge.resource == buffer && edge.access.writes())
+    })
+}
+
 pub fn constants_text(
     capture: &mut Capture,
     path: &Path,
@@ -315,9 +325,7 @@ pub fn constants_report_with_dynamic(
     let mut constant_rows = Vec::new();
     let mut stage_access = BTreeMap::new();
     let mut ranges: BTreeMap<(ObjectId, u64, u64), Option<Vec<u8>>> = BTreeMap::new();
-    let host_writes = capture
-        .frame_ops_for(frame_index)
-        .any(|operation| matches!(operation, FrameOp::HostWrite(_)));
+    let mut snapshot_stages: BTreeMap<(ObjectId, u64, u64), ContentStage> = BTreeMap::new();
     let mut replay_ranges = Vec::new();
     for stage in &stages {
         if stage_filter.is_some_and(|requested| requested != stage.stage) {
@@ -430,17 +438,42 @@ pub fn constants_report_with_dynamic(
                 };
                 let effective_size = effective_size(descriptor.offset, requested, limit);
                 let key = (resource, descriptor.offset, effective_size);
-                if effective_size > 0 {
-                    let replay = host_writes || written_before(model, event_id, resource);
-                    if let Entry::Vacant(slot) = ranges.entry(key) {
-                        slot.insert(None);
-                        if replay {
-                            replay_ranges.push(godray_replay::BufferRange {
-                                buffer: resource,
-                                offset: descriptor.offset,
-                                size: effective_size,
-                            });
+                if effective_size > 0
+                    && let Entry::Vacant(slot) = ranges.entry(key)
+                {
+                    slot.insert(None);
+                    let before = written_before(model, event_id, resource);
+                    let after = written_after(model, event_id, resource);
+                    let snapshot = if before {
+                        (!after
+                            && capture
+                                .content_summary(frame_index, resource, ContentStage::End)
+                                .is_some())
+                        .then_some(ContentStage::End)
+                    } else if capture
+                        .content_summary(frame_index, resource, ContentStage::Start)
+                        .is_some()
+                    {
+                        Some(ContentStage::Start)
+                    } else if !after
+                        && capture
+                            .content_summary(frame_index, resource, ContentStage::End)
+                            .is_some()
+                    {
+                        Some(ContentStage::End)
+                    } else {
+                        None
+                    };
+                    match snapshot {
+                        Some(stage) => {
+                            snapshot_stages.insert(key, stage);
                         }
+                        None if before => replay_ranges.push(godray_replay::BufferRange {
+                            buffer: resource,
+                            offset: descriptor.offset,
+                            size: effective_size,
+                        }),
+                        None => {}
                     }
                 }
                 constant_rows.push((bindings.len(), stage.stage, descriptor.array_index));
@@ -563,11 +596,18 @@ pub fn constants_report_with_dynamic(
             }
         }
     }
-    let needed: BTreeSet<(ObjectId, u64, u64)> = ranges.keys().copied().collect();
+    let snapshot_resources: BTreeSet<(ObjectId, ContentStage)> = snapshot_stages
+        .iter()
+        .map(|((resource, _, _), stage)| (*resource, *stage))
+        .collect();
+    let replayed = !replay_ranges.is_empty();
     capture.attach_content(path, |frame_id, resource, stage| {
         frame_id == frame_index
-            && stage == godray_model::ContentStage::Start
-            && needed.iter().any(|(id, _, _)| *id == resource)
+            && (if replayed {
+                stage == ContentStage::Start || snapshot_resources.contains(&(resource, stage))
+            } else {
+                snapshot_resources.contains(&(resource, stage))
+            })
     })?;
     if !replay_ranges.is_empty() {
         let probe = godray_replay::read_buffers(
@@ -604,9 +644,13 @@ pub fn constants_report_with_dynamic(
             continue;
         }
         let (resource, offset, size) = *key;
+        let stage = snapshot_stages
+            .get(key)
+            .copied()
+            .unwrap_or(ContentStage::Start);
         let data = capture
             .resource_content(frame_index, resource)
-            .and_then(|content| content.at(godray_model::ContentStage::Start))
+            .and_then(|content| content.at(stage))
             .and_then(|snapshot| match &snapshot.content {
                 godray_model::vulkan::Content::Buffer { data, .. } => {
                     let start = usize::try_from(offset).ok()?;

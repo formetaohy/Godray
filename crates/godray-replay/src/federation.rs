@@ -84,7 +84,9 @@ unsafe extern "system" fn validation_message(
             labels.join("|")
         }
     );
-    if let Ok(mut messages) = messages.lock() {
+    if let Ok(mut messages) = messages.lock()
+        && !messages.contains(&entry)
+    {
         messages.push(entry);
     }
     vk::FALSE

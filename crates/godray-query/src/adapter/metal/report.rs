@@ -511,7 +511,15 @@ pub fn query_frame_cached(
         return result;
     };
     let mut state = MetalFrameState::new();
+    let mut depth = 0u32;
     for (index, command) in entry.commands.iter().enumerate() {
+        let closes_scope = matches!(
+            command,
+            md::Command::PopDebugGroup | md::Command::EndEncoding
+        );
+        if closes_scope {
+            depth = depth.saturating_sub(1);
+        }
         state.apply(command);
         let event_id = index as u32 + 1;
         let mapped = traces
@@ -633,10 +641,22 @@ pub fn query_frame_cached(
         )
         .with_accesses(accesses)
         .with_pipeline(pipeline)
-        .with_execution(0, 0, 1);
+        .with_execution(depth, 0, 1);
         event.dynamic = dynamic;
         if let Some(draw) = direct_draw_parameters(command) {
             event.draw = Some(draw);
+        }
+        let opens_scope = matches!(
+            command,
+            md::Command::PushDebugGroup { .. }
+                | md::Command::BeginRenderPass(_)
+                | md::Command::BeginCompute
+                | md::Command::BeginBlit
+                | md::Command::BeginAccelerationStructure
+                | md::Command::BeginMachineLearning
+        );
+        if opens_scope {
+            depth = depth.saturating_add(1);
         }
         result.events.push(event);
     }

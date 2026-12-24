@@ -165,8 +165,12 @@ pub fn query_frame_cached(
         return result;
     };
     let mut state = D3d11DrawState::default();
+    let mut depth = 0u32;
     for (index, command) in entry.commands.iter().enumerate() {
         let event_id = index as u32 + 1;
+        if matches!(command, md::Command::EndEvent) {
+            depth = depth.saturating_sub(1);
+        }
         let mut dynamic = Vec::new();
         let accesses = command_accesses(
             capture,
@@ -183,7 +187,7 @@ pub fn query_frame_cached(
             crate::adapter::direct3d11::command_description(command),
         )
         .with_accesses(accesses)
-        .with_execution(0, 0, 1);
+        .with_execution(depth, 0, 1);
         event.dynamic = dynamic;
         if matches!(command, md::Command::ExecuteCommandList { .. })
             && super::command_contains_draw(capture, command)
@@ -192,6 +196,9 @@ pub fn query_frame_cached(
         }
         if let Some(draw) = direct_draw_parameters(command) {
             event.draw = Some(draw);
+        }
+        if matches!(command, md::Command::BeginEvent { .. }) {
+            depth = depth.saturating_add(1);
         }
         result.events.push(event);
     }
@@ -2270,6 +2277,7 @@ fn geometry_output(
         ));
     }
     let stages = geometry_stages(capture, frame, event);
+    let vertex_semantics = vertex_input_semantics(&stages);
     if let Some(out) = out {
         let (text, export) = crate::adapter::direct3d11::mesh::export_obj_text(
             capture, frame, event, validate, instance, out, stage, cage, force,
@@ -2292,7 +2300,15 @@ fn geometry_output(
         })?;
     let mut buffers = EventBuffers::new(capture, frame, event, position, &writes);
     let (state, command) = d3d11_state(capture, frame, event)?;
-    let input = geometry_input(capture, frame, event, command, &state, &mut buffers)?;
+    let input = geometry_input(
+        capture,
+        frame,
+        event,
+        command,
+        &state,
+        &mut buffers,
+        vertex_semantics.as_deref(),
+    )?;
     buffers.ensure(&input.ranges())?;
     let selection = crate::geometry::Selection {
         instance,
@@ -2404,6 +2420,7 @@ pub fn geometry_issues_with_query(
         return Ok(Vec::new());
     };
     let mut state = D3d11DrawState::default();
+    let mut cache = super::cache::Cache::new(capture);
     let mut issues = Vec::new();
     for (position, command) in entry.commands.iter().enumerate() {
         let Some(event) = query.events.get(position) else {
@@ -2413,8 +2430,18 @@ pub fn geometry_issues_with_query(
             event.kind,
             crate::EventKind::Draw | crate::EventKind::ExecuteIndirect
         ) {
+            let stages = interface_stages_for_state(&state, &mut cache);
+            let vertex_semantics = vertex_input_semantics(&stages);
             let mut buffers = EventBuffers::new(capture, frame, event.id, position, &writes);
-            let input = geometry_input(capture, frame, event.id, command, &state, &mut buffers);
+            let input = geometry_input(
+                capture,
+                frame,
+                event.id,
+                command,
+                &state,
+                &mut buffers,
+                vertex_semantics.as_deref(),
+            );
             if let Ok(input) = input
                 && buffers.ensure(&input.ranges()).is_ok()
             {
@@ -2447,9 +2474,31 @@ pub fn geometry_issues_with_query(
     Ok(issues)
 }
 
+fn vertex_input_semantics(stages: &[crate::view::GeometryStageView]) -> Option<Vec<String>> {
+    let stage = stages.iter().find(|stage| stage.stage == "vertex")?;
+    Some(
+        stage
+            .inputs
+            .iter()
+            .filter(|column| column.builtin.is_none())
+            .filter_map(|column| column.semantic.clone())
+            .collect(),
+    )
+}
+
+fn input_semantic_used(element: &md::InputElement, semantics: Option<&[String]>) -> bool {
+    semantics.is_none_or(|semantics| {
+        let semantic = format!("{}{}", element.semantic_name, element.semantic_index);
+        semantics
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(&semantic))
+    })
+}
+
 fn draw_state_parts(
     capture: &Capture,
     state: &D3d11DrawState,
+    semantics: Option<&[String]>,
 ) -> Result<
     (
         Vec<crate::geometry::Attribute>,
@@ -2467,41 +2516,44 @@ fn draw_state_parts(
         ))
     })?;
     let mut next_offset: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut attributes = Vec::with_capacity(layout.elements.len());
-    for (location, element) in layout.elements.iter().enumerate() {
+    let mut used = Vec::new();
+    for element in &layout.elements {
+        let offset = if element.aligned_byte_offset == u32::MAX {
+            *next_offset.entry(element.input_slot).or_insert(0)
+        } else {
+            element.aligned_byte_offset
+        };
+        let pixel_format = PixelFormat::from_dxgi_code(element.format);
+        let end = offset.saturating_add(pixel_format.map_or(0, |format| format.block().bytes));
+        next_offset.insert(element.input_slot, end);
+        if input_semantic_used(element, semantics) {
+            used.push((element, offset));
+        }
+    }
+    let mut attributes = Vec::with_capacity(used.len());
+    for (location, (element, offset)) in used.iter().enumerate() {
         let format = PixelFormat::from_dxgi_code(element.format).ok_or_else(|| {
             d3d_error(format!(
                 "vertex attribute {location} uses Direct3D 11 format 0x{:x}, which geometry cannot decode",
                 element.format
             ))
         })?;
-        let offset = if element.aligned_byte_offset == u32::MAX {
-            *next_offset.entry(element.input_slot).or_insert(0)
-        } else {
-            element.aligned_byte_offset
-        };
-        let end = offset
-            .checked_add(format.block().bytes)
-            .ok_or_else(|| d3d_error("Direct3D 11 input layout offset overflow"))?;
-        next_offset.insert(element.input_slot, end);
         attributes.push(crate::geometry::Attribute {
             location: location as u32,
             binding: element.input_slot,
-            offset: u64::from(offset),
+            offset: u64::from(*offset),
             format,
         });
     }
     let mut bindings = Vec::new();
     for (slot, binding) in &state.vertex_buffers {
-        let per_instance = layout
-            .elements
+        let per_instance = used
             .iter()
-            .any(|element| element.input_slot == *slot && element.input_slot_class == 1);
-        let divisor = layout
-            .elements
+            .any(|(element, _)| element.input_slot == *slot && element.input_slot_class == 1);
+        let divisor = used
             .iter()
-            .filter(|element| element.input_slot == *slot)
-            .map(|element| element.instance_data_step_rate.max(1))
+            .filter(|(element, _)| element.input_slot == *slot)
+            .map(|(element, _)| element.instance_data_step_rate.max(1))
             .max()
             .unwrap_or(1);
         bindings.push(crate::geometry::Binding {
@@ -2580,6 +2632,7 @@ fn command_draw(
     state: &D3d11DrawState,
     buffers: &mut EventBuffers<'_>,
     prefix: &[md::Command],
+    semantics: Option<&[String]>,
 ) -> Result<GeometryDraw, Error> {
     let (indexed, indirect, parameters) = match command {
         md::Command::Draw { .. }
@@ -2647,7 +2700,7 @@ fn command_draw(
             return Err(d3d_error(format!("event {event} is not a draw")));
         }
     };
-    let (attributes, bindings) = draw_state_parts(capture, state)?;
+    let (attributes, bindings) = draw_state_parts(capture, state, semantics)?;
     let index = geometry_index(state, event, indexed)?;
     Ok(GeometryDraw {
         parameters,
@@ -2672,6 +2725,7 @@ fn collect_command_list_draws(
     prefix: &mut Vec<md::Command>,
     depth: u32,
     out: &mut Vec<GeometryDraw>,
+    semantics: Option<&[String]>,
 ) -> Result<(), Error> {
     if depth >= 8 {
         return Err(d3d_error(
@@ -2702,6 +2756,7 @@ fn collect_command_list_draws(
                     &mut inner_prefix,
                     depth + 1,
                     out,
+                    semantics,
                 )?;
                 if !*restore_state {
                     *state = inner;
@@ -2710,7 +2765,7 @@ fn collect_command_list_draws(
             }
             _ if geometry_draw_command(command) => {
                 out.push(command_draw(
-                    capture, frame, event, command, state, buffers, prefix,
+                    capture, frame, event, command, state, buffers, prefix, semantics,
                 )?);
                 prefix.push(command.clone());
             }
@@ -2730,6 +2785,7 @@ fn geometry_input(
     command: &md::Command,
     state: &D3d11DrawState,
     buffers: &mut EventBuffers<'_>,
+    semantics: Option<&[String]>,
 ) -> Result<crate::geometry::Input, Error> {
     let mut draws = Vec::new();
     match command {
@@ -2751,6 +2807,7 @@ fn geometry_input(
                 &mut prefix,
                 0,
                 &mut draws,
+                semantics,
             )?;
             if draws.is_empty() {
                 return Err(d3d_error(format!("event {event} issues no draw")));
@@ -2767,7 +2824,7 @@ fn geometry_input(
                 &[]
             };
             draws.push(command_draw(
-                capture, frame, event, command, state, buffers, prefix,
+                capture, frame, event, command, state, buffers, prefix, semantics,
             )?);
         }
         _ => return Err(d3d_error(format!("event {event} is not a draw"))),

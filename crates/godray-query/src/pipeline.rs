@@ -194,8 +194,17 @@ pub fn vertex_input_issues(
 }
 
 pub fn draw_state_issues(event: u32, report: &DrawReport) -> Vec<PipelineIssue> {
+    draw_state_issues_with_depth_rule(event, report, true)
+}
+
+pub fn draw_state_issues_with_depth_rule(
+    event: u32,
+    report: &DrawReport,
+    depth_requires_attachment: bool,
+) -> Vec<PipelineIssue> {
     let mut issues = Vec::new();
-    if let Some(depth) = &report.depth_stencil
+    if depth_requires_attachment
+        && let Some(depth) = &report.depth_stencil
         && report.depth.is_none()
         && !report.render_targets.is_empty()
     {
@@ -373,6 +382,9 @@ mod tests {
             ]
         );
         assert!(issues.iter().all(|issue| issue.event == 7));
+        let relaxed = draw_state_issues_with_depth_rule(7, &report, false);
+        let relaxed_codes: Vec<&str> = relaxed.iter().map(|issue| issue.code).collect();
+        assert_eq!(relaxed_codes, ["empty-viewport", "empty-scissor"]);
 
         report.depth = Some(crate::AttachmentReport {
             label: "depth".to_owned(),

@@ -118,8 +118,23 @@ pub fn query_frame_cached(
     };
     let mut state = D3d12State::new(capture, frame);
     let owners: Vec<(u32, u64)> = entry.command_owners().collect();
+    let mut depth = 0u32;
+    let mut owner: Option<(u32, u64)> = None;
     for (index, command) in entry.commands().enumerate() {
         let event_id = index as u32 + 1;
+        let current_owner = owners.get(index).copied();
+        if current_owner != owner {
+            owner = current_owner;
+            depth = 0;
+        }
+        let closes_scope = matches!(command, md::Command::EndRenderPass)
+            || matches!(
+                command,
+                md::Command::Marker(marker) if marker.kind == md::MarkerKind::End
+            );
+        if closes_scope {
+            depth = depth.saturating_sub(1);
+        }
         let (raw_accesses, dynamic) = event_accesses(
             capture,
             frame,
@@ -145,6 +160,7 @@ pub fn query_frame_cached(
         )
         .with_accesses(accesses)
         .with_pipeline(pipeline);
+        event.depth = Some(depth);
         if let Some((queue, sequence)) = owners.get(index) {
             event.queue = Some(*queue);
             event.submission = Some(*sequence);
@@ -152,6 +168,14 @@ pub fn query_frame_cached(
         event.dynamic = dynamic;
         if let Some(draw) = direct_draw_parameters(command) {
             event.draw = Some(draw);
+        }
+        let opens_scope = matches!(command, md::Command::BeginRenderPass { .. })
+            || matches!(
+                command,
+                md::Command::Marker(marker) if marker.kind == md::MarkerKind::Begin
+            );
+        if opens_scope {
+            depth = depth.saturating_add(1);
         }
         result.events.push(event);
         state.apply(command);
