@@ -40,9 +40,8 @@ fn swizzle_linear(linear: &[u8]) -> Result<Vec<u8>, String> {
     let mut output = vec![0u8; 65536];
     for y in 0..SWIZZLE_HEIGHT {
         for x in 0..SWIZZLE_WIDTH {
-            let tile_index = (y / 32) * 2 + (x / 32);
-            let within = deposit_bits(x * element_bytes, x_bytes_mask) + deposit_bits(y, y_mask);
-            let destination = (tile_index * 65536 + within) as usize;
+            let within = deposit_bits(x * element_bytes, x_bytes_mask) | deposit_bits(y, y_mask);
+            let destination = within as usize;
             if destination + element_bytes as usize > output.len() {
                 return Err("swizzle destination escaped the tile".to_owned());
             }

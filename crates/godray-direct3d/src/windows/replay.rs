@@ -69,12 +69,19 @@ struct D3d12Profiler {
     counters: Option<D3d12ProfileCounters>,
 }
 
+type BufferPatchMap = BTreeMap<ObjectId, BTreeSet<u64>>;
+type BufferScanMap = BTreeMap<ObjectId, BTreeSet<(u64, u64)>>;
+type HostWritePatchMap = BTreeMap<(usize, ObjectId), Vec<(u64, Vec<u8>)>>;
+
 #[derive(Default)]
 struct Relocation {
     addresses: BTreeMap<u64, (u64, u64)>,
     inverse_addresses: BTreeMap<u64, (u64, u64)>,
     identifiers: BTreeMap<[u8; 32], [u8; 32]>,
     inverse_identifiers: BTreeMap<[u8; 32], [u8; 32]>,
+    buffer_patches: BTreeMap<ObjectId, Vec<u64>>,
+    buffer_scan: BTreeMap<ObjectId, Vec<(u64, u64)>>,
+    host_write_patches: HostWritePatchMap,
 }
 
 fn lookup_address(map: &BTreeMap<u64, (u64, u64)>, value: u64) -> Option<u64> {
@@ -165,51 +172,143 @@ impl Relocation {
         Ok(())
     }
 
-    fn rewrite(
+    fn rewrite_identifiers(
         data: &mut [u8],
         base_offset: u64,
-        addresses: &BTreeMap<u64, (u64, u64)>,
         identifiers: &BTreeMap<[u8; 32], [u8; 32]>,
     ) {
-        if addresses.is_empty() && identifiers.is_empty() {
+        if identifiers.is_empty() || data.len() < 32 {
             return;
         }
         let alignment = ((8 - (base_offset % 8)) % 8) as usize;
         let mut offset = alignment;
-        while offset + 8 <= data.len() {
-            if !addresses.is_empty() {
-                let value = u64::from_le_bytes(
-                    data[offset..offset + 8]
-                        .try_into()
-                        .expect("eight byte address slice"),
-                );
-                if let Some(target) = lookup_address(addresses, value) {
-                    data[offset..offset + 8].copy_from_slice(&target.to_le_bytes());
-                }
-            }
-            if !identifiers.is_empty() && offset + 32 <= data.len() {
-                let key: [u8; 32] = data[offset..offset + 32]
-                    .try_into()
-                    .expect("thirty-two byte identifier slice");
-                if let Some(target) = identifiers.get(&key) {
-                    data[offset..offset + 32].copy_from_slice(target);
-                }
+        while offset + 32 <= data.len() {
+            let key: [u8; 32] = data[offset..offset + 32]
+                .try_into()
+                .expect("thirty-two byte identifier slice");
+            if let Some(target) = identifiers.get(&key) {
+                data[offset..offset + 32].copy_from_slice(target);
             }
             offset += 8;
         }
     }
 
-    fn forward(&self, data: &mut [u8], base_offset: u64) {
-        Self::rewrite(data, base_offset, &self.addresses, &self.identifiers);
+    fn patch_address_at(
+        data: &mut [u8],
+        base_offset: u64,
+        position: u64,
+        addresses: &BTreeMap<u64, (u64, u64)>,
+    ) {
+        let Some(relative) = position
+            .checked_sub(base_offset)
+            .and_then(|value| usize::try_from(value).ok())
+        else {
+            return;
+        };
+        let Some(end) = relative.checked_add(8) else {
+            return;
+        };
+        let Some(slice) = data.get(relative..end) else {
+            return;
+        };
+        let value = u64::from_le_bytes(slice.try_into().expect("eight byte address slice"));
+        if let Some(target) = lookup_address(addresses, value) {
+            data[relative..end].copy_from_slice(&target.to_le_bytes());
+        }
     }
 
-    fn inverse(&self, data: &mut [u8], base_offset: u64) {
-        Self::rewrite(
-            data,
-            base_offset,
-            &self.inverse_addresses,
-            &self.inverse_identifiers,
-        );
+    fn scan_addresses(
+        data: &mut [u8],
+        base_offset: u64,
+        ranges: &[(u64, u64)],
+        skipped: Option<&[u64]>,
+        addresses: &BTreeMap<u64, (u64, u64)>,
+    ) {
+        if addresses.is_empty() || data.len() < 8 {
+            return;
+        }
+        let data_end = base_offset.saturating_add(data.len() as u64);
+        for &(start, end) in ranges {
+            let start = start.max(base_offset);
+            let end = end.min(data_end);
+            let mut absolute = start.div_ceil(8).saturating_mul(8);
+            while absolute.saturating_add(8) <= end {
+                let skip =
+                    skipped.is_some_and(|positions| positions.binary_search(&absolute).is_ok());
+                if !skip {
+                    let relative = usize::try_from(absolute - base_offset).expect("window offset");
+                    let value = u64::from_le_bytes(
+                        data[relative..relative + 8]
+                            .try_into()
+                            .expect("eight byte address slice"),
+                    );
+                    if let Some(target) = lookup_address(addresses, value) {
+                        data[relative..relative + 8].copy_from_slice(&target.to_le_bytes());
+                    }
+                }
+                absolute = absolute.saturating_add(8);
+            }
+        }
+    }
+
+    fn patch_buffer(&self, resource: ObjectId, data: &mut [u8], inverse: bool) {
+        let (addresses, identifiers) = if inverse {
+            (&self.inverse_addresses, &self.inverse_identifiers)
+        } else {
+            (&self.addresses, &self.identifiers)
+        };
+        Self::rewrite_identifiers(data, 0, identifiers);
+        let positions = self.buffer_patches.get(&resource).map(Vec::as_slice);
+        if let Some(positions) = positions {
+            for &position in positions {
+                Self::patch_address_at(data, 0, position, addresses);
+            }
+        }
+        if let Some(ranges) = self.buffer_scan.get(&resource) {
+            Self::scan_addresses(data, 0, ranges, positions, addresses);
+        }
+    }
+
+    fn patch_host_write(
+        &self,
+        resource: ObjectId,
+        base_offset: u64,
+        data: &mut [u8],
+    ) -> Result<(), Error> {
+        Self::rewrite_identifiers(data, base_offset, &self.identifiers);
+        let data_end = base_offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| Error::Windows("Direct3D 12 host write range overflows".to_owned()))?;
+        let positions = self.buffer_patches.get(&resource).map(Vec::as_slice);
+        if let Some(positions) = positions {
+            for &position in positions {
+                let end = position.checked_add(8).ok_or_else(|| {
+                    Error::Windows(format!(
+                        "Direct3D 12 relocated address at offset {position} of buffer #{} overflows",
+                        resource.raw()
+                    ))
+                })?;
+                if end <= base_offset || position >= data_end {
+                    continue;
+                }
+                if position < base_offset || end > data_end {
+                    continue;
+                }
+                Self::patch_address_at(data, base_offset, position, &self.addresses);
+            }
+        }
+        if let Some(ranges) = self.buffer_scan.get(&resource) {
+            let clipped: Vec<(u64, u64)> = ranges
+                .iter()
+                .filter_map(|&(start, end)| {
+                    let start = start.max(base_offset);
+                    let end = end.min(data_end);
+                    (start < end).then_some((start, end))
+                })
+                .collect();
+            Self::scan_addresses(data, base_offset, &clipped, positions, &self.addresses);
+        }
+        Ok(())
     }
 
     fn program_identifier(
@@ -2662,6 +2761,7 @@ fn build_relocation(
 ) -> Result<Relocation, Error> {
     let mut relocation = Relocation::default();
     let mut captured_owners: BTreeMap<u64, ObjectId> = BTreeMap::new();
+    let mut captured_ranges: BTreeMap<u64, (u64, ObjectId)> = BTreeMap::new();
     let frame_resources = frame_resource_ids(capture, frame);
     for (&resource, &captured_base) in &capture.buffer_addresses {
         if !frame_resources.contains(&resource) {
@@ -2673,6 +2773,15 @@ fn build_relocation(
         let Some(size) = entry.desc.buffer_size() else {
             continue;
         };
+        if captured_base != 0
+            && let Some(size) = capture
+                .resources
+                .get(&resource)
+                .and_then(|entry| entry.resource.buffer_size())
+            && size != 0
+        {
+            captured_ranges.insert(captured_base, (size, resource));
+        }
         if captured_base == 0 || entry.gpu_base == 0 {
             continue;
         }
@@ -2707,11 +2816,705 @@ fn build_relocation(
         }
         relocation.insert_address(captured_base, entry.gpu_base, size)?;
     }
+    let mut declared = declare_buffer_patches(capture, frame, &captured_ranges)?;
+    propagate_buffer_metadata(&declared.copies, &mut declared.patches, &mut declared.scans);
+    relocation.buffer_patches = declared
+        .patches
+        .into_iter()
+        .filter(|(_, positions)| !positions.is_empty())
+        .map(|(resource, positions)| (resource, positions.into_iter().collect()))
+        .collect();
+    relocation.buffer_scan = declared
+        .scans
+        .into_iter()
+        .filter(|(_, ranges)| !ranges.is_empty())
+        .map(|(resource, ranges)| (resource, ranges.into_iter().collect()))
+        .collect();
+    relocation.host_write_patches = declare_host_write_patches(capture, frame, &relocation)?;
     for ((state_object, kind, name), captured) in &capture.state_object_identifiers {
         let replay = replay_identifier(state, *state_object, *kind, name)?;
         relocation.insert_identifier(captured, &replay)?;
     }
     Ok(relocation)
+}
+
+fn declare_host_write_patches(
+    capture: &Capture,
+    frame: u32,
+    relocation: &Relocation,
+) -> Result<HostWritePatchMap, Error> {
+    let mut patches: HostWritePatchMap = BTreeMap::new();
+    if relocation.buffer_patches.is_empty() {
+        return Ok(patches);
+    }
+    let Some(frame_entry) = capture.frames.get(&frame) else {
+        return Ok(patches);
+    };
+    struct Field {
+        offset: u64,
+        bytes: Option<Vec<u8>>,
+    }
+    let mut fields: BTreeMap<ObjectId, Vec<Field>> = BTreeMap::new();
+    for (&resource, positions) in &relocation.buffer_patches {
+        let content = capture
+            .content(frame, resource, ContentStage::Start)
+            .or_else(|| capture.content(frame, resource, ContentStage::End));
+        fields.insert(
+            resource,
+            positions
+                .iter()
+                .map(|&offset| Field {
+                    offset,
+                    bytes: content.and_then(|data| {
+                        let start = usize::try_from(offset).ok()?;
+                        let end = start.checked_add(8)?;
+                        Some(data.get(start..end)?.to_vec())
+                    }),
+                })
+                .collect(),
+        );
+    }
+    for (submission_index, submission) in frame_entry.submissions.iter().enumerate() {
+        let md::Submission::HostWrite {
+            resource,
+            offset,
+            data,
+        } = submission
+        else {
+            continue;
+        };
+        let Some(entries) = fields.get_mut(resource) else {
+            continue;
+        };
+        let data_end = offset.saturating_add(data.len() as u64);
+        for field in entries.iter_mut() {
+            let field_end = field.offset.saturating_add(8);
+            let overlap_start = field.offset.max(*offset);
+            let overlap_end = field_end.min(data_end);
+            if overlap_start >= overlap_end {
+                continue;
+            }
+            let field_bytes = match field.bytes.as_mut() {
+                Some(bytes) => bytes,
+                None if overlap_start == field.offset && overlap_end == field_end => {
+                    let start = usize::try_from(overlap_start - *offset).expect("overlap start");
+                    let end = start + 8;
+                    field.bytes = Some(data[start..end].to_vec());
+                    continue;
+                }
+                None => {
+                    return Err(Error::Windows(format!(
+                        "Direct3D 12 host write at offset {offset} to buffer #{} partially updates a relocated device address at offset {} without captured buffer content to reconstruct the field",
+                        resource.raw(),
+                        field.offset
+                    )));
+                }
+            };
+            let field_start = usize::try_from(overlap_start - field.offset).expect("field start");
+            let field_length = usize::try_from(overlap_end - overlap_start).expect("field length");
+            let data_start = usize::try_from(overlap_start - *offset).expect("data start");
+            field_bytes[field_start..field_start + field_length]
+                .copy_from_slice(&data[data_start..data_start + field_length]);
+            if overlap_start != field.offset || overlap_end != field_end {
+                let captured = u64::from_le_bytes(
+                    field_bytes
+                        .as_slice()
+                        .try_into()
+                        .expect("eight field bytes"),
+                );
+                let replacement = lookup_address(&relocation.addresses, captured)
+                    .unwrap_or(captured)
+                    .to_le_bytes()
+                    .to_vec();
+                patches
+                    .entry((submission_index, *resource))
+                    .or_default()
+                    .push((field.offset, replacement));
+            }
+        }
+    }
+    Ok(patches)
+}
+
+#[derive(Clone, Copy)]
+struct BufferCopyEdge {
+    source: ObjectId,
+    destination: ObjectId,
+    source_offset: u64,
+    destination_offset: u64,
+    size: u64,
+}
+
+fn buffer_content(capture: &Capture, frame: u32, resource: ObjectId) -> Option<&[u8]> {
+    capture
+        .content(frame, resource, ContentStage::End)
+        .or_else(|| capture.content(frame, resource, ContentStage::Start))
+}
+
+fn read_u64_at(data: &[u8], offset: u64) -> Option<u64> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(8)?;
+    Some(u64::from_le_bytes(
+        data.get(start..end)?.try_into().expect("eight bytes"),
+    ))
+}
+
+fn read_u32_at(data: &[u8], offset: u64) -> Option<u32> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(4)?;
+    Some(u32::from_le_bytes(
+        data.get(start..end)?.try_into().expect("four bytes"),
+    ))
+}
+
+fn locate_captured_address(
+    ranges: &BTreeMap<u64, (u64, ObjectId)>,
+    address: u64,
+) -> Option<(ObjectId, u64)> {
+    let (&base, &(size, resource)) = ranges.range(..=address).next_back()?;
+    (address - base < size).then_some((resource, address - base))
+}
+
+fn add_buffer_patch(patches: &mut BufferPatchMap, resource: ObjectId, offset: u64) {
+    patches.entry(resource).or_default().insert(offset);
+}
+
+fn add_buffer_scan(scans: &mut BufferScanMap, resource: ObjectId, start: u64, end: u64) {
+    if end > start {
+        scans.entry(resource).or_default().insert((start, end));
+    }
+}
+
+fn declare_sbt_payload_scans(
+    scans: &mut BufferScanMap,
+    resource: ObjectId,
+    offset: u64,
+    size: u64,
+    stride: u64,
+) {
+    if size == 0 {
+        return;
+    }
+    if stride == 0 {
+        if size > 32 {
+            add_buffer_scan(
+                scans,
+                resource,
+                offset.saturating_add(32),
+                offset.saturating_add(size),
+            );
+        }
+        return;
+    }
+    let count = size / stride;
+    for index in 0..count {
+        let Some(base) = offset.checked_add(index.saturating_mul(stride)) else {
+            break;
+        };
+        let remaining = size - index.saturating_mul(stride);
+        let record_end = base.saturating_add(stride.min(remaining));
+        if record_end > base.saturating_add(32) {
+            add_buffer_scan(scans, resource, base.saturating_add(32), record_end);
+        }
+    }
+}
+
+fn declare_dispatch_rays_scans(desc: &md::DispatchRaysDesc, scans: &mut BufferScanMap) {
+    if let Some(range) = desc.ray_generation {
+        declare_sbt_payload_scans(
+            scans,
+            range.address.resource,
+            range.address.offset,
+            range.size,
+            0,
+        );
+    }
+    for table in [desc.miss, desc.hit_group, desc.callable]
+        .into_iter()
+        .flatten()
+    {
+        declare_sbt_payload_scans(
+            scans,
+            table.address.resource,
+            table.address.offset,
+            table.size,
+            table.stride,
+        );
+    }
+}
+
+fn declare_indirect_dispatch_rays_scans(
+    capture: &Capture,
+    frame: u32,
+    argument_buffer: ObjectId,
+    record_offset: u64,
+    captured_ranges: &BTreeMap<u64, (u64, ObjectId)>,
+    scans: &mut BufferScanMap,
+) -> Result<(), Error> {
+    let content = buffer_content(capture, frame, argument_buffer).ok_or_else(|| {
+        Error::Windows(format!(
+            "Direct3D 12 indirect DispatchRays argument buffer #{} has no captured content, so its shader binding tables cannot be relocated",
+            argument_buffer.raw()
+        ))
+    })?;
+    let fields = [
+        (
+            std::mem::offset_of!(D3D12_DISPATCH_RAYS_DESC, RayGenerationShaderRecord) as u64,
+            false,
+        ),
+        (
+            std::mem::offset_of!(D3D12_DISPATCH_RAYS_DESC, MissShaderTable) as u64,
+            true,
+        ),
+        (
+            std::mem::offset_of!(D3D12_DISPATCH_RAYS_DESC, HitGroupTable) as u64,
+            true,
+        ),
+        (
+            std::mem::offset_of!(D3D12_DISPATCH_RAYS_DESC, CallableShaderTable) as u64,
+            true,
+        ),
+    ];
+    let range_size_offset =
+        std::mem::offset_of!(D3D12_GPU_VIRTUAL_ADDRESS_RANGE, SizeInBytes) as u64;
+    let range_stride_offset =
+        std::mem::offset_of!(D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE, StrideInBytes) as u64;
+    for (field_offset, strided) in fields {
+        let base = record_offset.checked_add(field_offset).ok_or_else(|| {
+            Error::Windows("Direct3D 12 indirect DispatchRays argument offset overflows".to_owned())
+        })?;
+        let address = read_u64_at(content, base).ok_or_else(|| {
+            Error::Windows(format!(
+                "Direct3D 12 indirect DispatchRays argument in buffer #{} does not cover the shader binding table address at offset {base}",
+                argument_buffer.raw()
+            ))
+        })?;
+        let size = read_u64_at(content, base.saturating_add(range_size_offset)).ok_or_else(|| {
+            Error::Windows(format!(
+                "Direct3D 12 indirect DispatchRays argument in buffer #{} does not cover the shader binding table size at offset {base}",
+                argument_buffer.raw()
+            ))
+        })?;
+        let stride = if strided {
+            read_u64_at(content, base.saturating_add(range_stride_offset)).ok_or_else(|| {
+                Error::Windows(format!(
+                    "Direct3D 12 indirect DispatchRays argument in buffer #{} does not cover the shader binding table stride at offset {base}",
+                    argument_buffer.raw()
+                ))
+            })?
+        } else {
+            0
+        };
+        if address == 0 || size == 0 {
+            continue;
+        }
+        let (resource, offset) = locate_captured_address(captured_ranges, address).ok_or_else(|| {
+            Error::Windows(format!(
+                "Direct3D 12 indirect DispatchRays shader binding table address {address:#x} is not owned by any captured frame buffer"
+            ))
+        })?;
+        declare_sbt_payload_scans(scans, resource, offset, size, stride);
+    }
+    Ok(())
+}
+
+fn indirect_pointer_offsets(signature: &md::CommandSignature) -> (Vec<u64>, bool) {
+    let mut offsets = Vec::new();
+    let mut cursor = 0u64;
+    let mut has_dispatch_rays = false;
+    for argument in &signature.arguments {
+        let bytes = match argument {
+            md::IndirectArgument::Draw
+            | md::IndirectArgument::Dispatch
+            | md::IndirectArgument::DispatchMesh => 12,
+            md::IndirectArgument::DrawIndexed => 16,
+            md::IndirectArgument::IndexBuffer => {
+                offsets.push(cursor);
+                16
+            }
+            md::IndirectArgument::VertexBuffer { .. } => {
+                offsets.push(cursor);
+                16
+            }
+            md::IndirectArgument::ConstantBufferView { .. }
+            | md::IndirectArgument::ShaderResourceView { .. }
+            | md::IndirectArgument::UnorderedAccessView { .. } => {
+                offsets.push(cursor);
+                8
+            }
+            md::IndirectArgument::Constant { count, .. } => u64::from(*count).saturating_mul(4),
+            md::IndirectArgument::IncrementingConstant { .. } => 4,
+            md::IndirectArgument::DispatchRays => {
+                has_dispatch_rays = true;
+                for offset in [
+                    std::mem::offset_of!(D3D12_DISPATCH_RAYS_DESC, RayGenerationShaderRecord),
+                    std::mem::offset_of!(D3D12_DISPATCH_RAYS_DESC, MissShaderTable),
+                    std::mem::offset_of!(D3D12_DISPATCH_RAYS_DESC, HitGroupTable),
+                    std::mem::offset_of!(D3D12_DISPATCH_RAYS_DESC, CallableShaderTable),
+                ] {
+                    offsets.push(cursor.saturating_add(offset as u64));
+                }
+                std::mem::size_of::<D3D12_DISPATCH_RAYS_DESC>() as u64
+            }
+        };
+        cursor = cursor.saturating_add(bytes.max(1));
+    }
+    (offsets, has_dispatch_rays)
+}
+
+#[derive(Default)]
+struct DeclaredBufferMetadata {
+    patches: BufferPatchMap,
+    scans: BufferScanMap,
+    copies: Vec<BufferCopyEdge>,
+}
+
+fn declare_buffer_patches(
+    capture: &Capture,
+    frame: u32,
+    captured_ranges: &BTreeMap<u64, (u64, ObjectId)>,
+) -> Result<DeclaredBufferMetadata, Error> {
+    let mut patches: BufferPatchMap = BTreeMap::new();
+    let mut scans: BufferScanMap = BTreeMap::new();
+    let mut copies = Vec::new();
+    let Some(entry) = capture.frames.get(&frame) else {
+        return Ok(DeclaredBufferMetadata {
+            patches,
+            scans,
+            copies,
+        });
+    };
+    for command in entry.commands() {
+        match command {
+            md::Command::BuildRaytracingAccelerationStructure { build } => {
+                if let md::AccelerationStructureInputs::TopLevel {
+                    descs_layout,
+                    num_descs,
+                    instance_descs: Some(address),
+                    ..
+                } = &build.inputs
+                {
+                    if *num_descs == 0 {
+                        continue;
+                    }
+                    if *descs_layout == 0 {
+                        for index in 0..*num_descs {
+                            let offset = address
+                                .offset
+                                .checked_add(u64::from(index).saturating_mul(64))
+                                .and_then(|value| value.checked_add(56))
+                                .ok_or_else(|| {
+                                    Error::Windows(
+                                        "Direct3D 12 instance descriptor offset overflows"
+                                            .to_owned(),
+                                    )
+                                })?;
+                            add_buffer_patch(&mut patches, address.resource, offset);
+                        }
+                    } else {
+                        let content = buffer_content(capture, frame, address.resource).ok_or_else(
+                            || {
+                                Error::Windows(format!(
+                                    "Direct3D 12 instance pointer buffer #{} has no captured content, so its acceleration structure references cannot be relocated",
+                                    address.resource.raw()
+                                ))
+                            },
+                        )?;
+                        for index in 0..*num_descs {
+                            let slot = address
+                                .offset
+                                .checked_add(u64::from(index).saturating_mul(8))
+                                .ok_or_else(|| {
+                                    Error::Windows(
+                                        "Direct3D 12 instance pointer offset overflows".to_owned(),
+                                    )
+                                })?;
+                            add_buffer_patch(&mut patches, address.resource, slot);
+                            let pointer = read_u64_at(content, slot).ok_or_else(|| {
+                                Error::Windows(format!(
+                                    "Direct3D 12 instance pointer buffer #{} does not cover offset {slot}",
+                                    address.resource.raw()
+                                ))
+                            })?;
+                            if pointer == 0 {
+                                continue;
+                            }
+                            let (target, target_offset) =
+                                locate_captured_address(captured_ranges, pointer).ok_or_else(
+                                    || {
+                                        Error::Windows(format!(
+                                            "Direct3D 12 instance pointer {pointer:#x} is not owned by any captured frame buffer"
+                                        ))
+                                    },
+                                )?;
+                            let field = target_offset.checked_add(56).ok_or_else(|| {
+                                Error::Windows(
+                                    "Direct3D 12 instance acceleration structure field overflows"
+                                        .to_owned(),
+                                )
+                            })?;
+                            add_buffer_patch(&mut patches, target, field);
+                        }
+                    }
+                }
+            }
+            md::Command::DispatchRays { desc } => declare_dispatch_rays_scans(desc, &mut scans),
+            md::Command::ExecuteIndirect {
+                command_signature,
+                max_command_count,
+                argument_buffer,
+                argument_buffer_offset,
+                count_buffer,
+                count_buffer_offset,
+            } => {
+                let Some(signature) = capture.command_signatures.get(command_signature) else {
+                    continue;
+                };
+                let (pointer_offsets, has_dispatch_rays) = indirect_pointer_offsets(signature);
+                if pointer_offsets.is_empty() && !has_dispatch_rays {
+                    continue;
+                }
+                let stride = u64::from(signature.byte_stride);
+                if stride == 0 {
+                    continue;
+                }
+                let count = match count_buffer {
+                    Some(buffer) => buffer_content(capture, frame, *buffer)
+                        .and_then(|content| read_u32_at(content, *count_buffer_offset))
+                        .map_or(*max_command_count, |count| count.min(*max_command_count)),
+                    None => *max_command_count,
+                };
+                let buffer_size = capture
+                    .resources
+                    .get(argument_buffer)
+                    .and_then(|entry| entry.resource.buffer_size());
+                for index in 0..u64::from(count) {
+                    let Some(record) =
+                        argument_buffer_offset.checked_add(index.saturating_mul(stride))
+                    else {
+                        break;
+                    };
+                    if let Some(size) = buffer_size
+                        && record.saturating_add(stride) > size
+                    {
+                        break;
+                    }
+                    for &pointer_offset in &pointer_offsets {
+                        add_buffer_patch(
+                            &mut patches,
+                            *argument_buffer,
+                            record.saturating_add(pointer_offset),
+                        );
+                    }
+                    if has_dispatch_rays {
+                        declare_indirect_dispatch_rays_scans(
+                            capture,
+                            frame,
+                            *argument_buffer,
+                            record,
+                            captured_ranges,
+                            &mut scans,
+                        )?;
+                    }
+                }
+            }
+            md::Command::SetProgram {
+                program:
+                    md::SetProgram::WorkGraph {
+                        node_local_root_arguments_table: Some(table),
+                        ..
+                    },
+            } => {
+                add_buffer_scan(
+                    &mut scans,
+                    table.address.resource,
+                    table.address.offset,
+                    table.address.offset.saturating_add(table.size),
+                );
+            }
+            md::Command::CopyBufferRegion {
+                destination,
+                destination_offset,
+                source,
+                source_offset,
+                size,
+            } => {
+                if *size > 0 {
+                    copies.push(BufferCopyEdge {
+                        source: *source,
+                        destination: *destination,
+                        source_offset: *source_offset,
+                        destination_offset: *destination_offset,
+                        size: *size,
+                    });
+                }
+            }
+            md::Command::CopyBufferRegions { regions } => {
+                for region in regions {
+                    if region.size > 0 {
+                        copies.push(BufferCopyEdge {
+                            source: region.source,
+                            destination: region.destination,
+                            source_offset: region.source_offset,
+                            destination_offset: region.destination_offset,
+                            size: region.size,
+                        });
+                    }
+                }
+            }
+            md::Command::CopyResource {
+                destination,
+                source,
+            } => {
+                if let Some(size) = copy_resource_size(capture, *source, *destination) {
+                    copies.push(BufferCopyEdge {
+                        source: *source,
+                        destination: *destination,
+                        source_offset: 0,
+                        destination_offset: 0,
+                        size,
+                    });
+                }
+            }
+            md::Command::CopyResources { pairs } => {
+                for pair in pairs {
+                    if let Some(size) = copy_resource_size(capture, pair.source, pair.destination) {
+                        copies.push(BufferCopyEdge {
+                            source: pair.source,
+                            destination: pair.destination,
+                            source_offset: 0,
+                            destination_offset: 0,
+                            size,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(DeclaredBufferMetadata {
+        patches,
+        scans,
+        copies,
+    })
+}
+
+fn copy_resource_size(capture: &Capture, source: ObjectId, destination: ObjectId) -> Option<u64> {
+    let source_size = capture.resources.get(&source)?.resource.buffer_size()?;
+    let destination_size = capture
+        .resources
+        .get(&destination)?
+        .resource
+        .buffer_size()?;
+    let size = source_size.min(destination_size);
+    (size > 0).then_some(size)
+}
+
+fn propagate_buffer_metadata(
+    copies: &[BufferCopyEdge],
+    patches: &mut BufferPatchMap,
+    scans: &mut BufferScanMap,
+) {
+    if copies.is_empty() {
+        return;
+    }
+    let mut by_source: BTreeMap<ObjectId, Vec<usize>> = BTreeMap::new();
+    let mut by_destination: BTreeMap<ObjectId, Vec<usize>> = BTreeMap::new();
+    for (index, edge) in copies.iter().enumerate() {
+        by_source.entry(edge.source).or_default().push(index);
+        by_destination
+            .entry(edge.destination)
+            .or_default()
+            .push(index);
+    }
+    let mut queue: std::collections::VecDeque<ObjectId> = std::collections::VecDeque::new();
+    let mut queued: BTreeSet<ObjectId> = BTreeSet::new();
+    for &resource in patches.keys().chain(scans.keys()) {
+        if queued.insert(resource) {
+            queue.push_back(resource);
+        }
+    }
+    while let Some(resource) = queue.pop_front() {
+        queued.remove(&resource);
+        let resource_patches: Vec<u64> = patches
+            .get(&resource)
+            .map(|entries| entries.iter().copied().collect())
+            .unwrap_or_default();
+        let resource_scans: Vec<(u64, u64)> = scans
+            .get(&resource)
+            .map(|entries| entries.iter().copied().collect())
+            .unwrap_or_default();
+        for &index in by_source.get(&resource).into_iter().flatten() {
+            let edge = copies[index];
+            let source_end = edge.source_offset.saturating_add(edge.size);
+            let mut changed = false;
+            for &position in &resource_patches {
+                if position < edge.source_offset || position >= source_end {
+                    continue;
+                }
+                let mapped = edge
+                    .destination_offset
+                    .saturating_add(position - edge.source_offset);
+                if patches.entry(edge.destination).or_default().insert(mapped) {
+                    changed = true;
+                }
+            }
+            for &(start, end) in &resource_scans {
+                let start = start.max(edge.source_offset);
+                let end = end.min(source_end);
+                if start >= end {
+                    continue;
+                }
+                let mapped = (
+                    edge.destination_offset
+                        .saturating_add(start - edge.source_offset),
+                    edge.destination_offset
+                        .saturating_add(end - edge.source_offset),
+                );
+                if scans.entry(edge.destination).or_default().insert(mapped) {
+                    changed = true;
+                }
+            }
+            if changed && queued.insert(edge.destination) {
+                queue.push_back(edge.destination);
+            }
+        }
+        for &index in by_destination.get(&resource).into_iter().flatten() {
+            let edge = copies[index];
+            let destination_end = edge.destination_offset.saturating_add(edge.size);
+            let mut changed = false;
+            for &position in &resource_patches {
+                if position < edge.destination_offset || position >= destination_end {
+                    continue;
+                }
+                let mapped = edge
+                    .source_offset
+                    .saturating_add(position - edge.destination_offset);
+                if patches.entry(edge.source).or_default().insert(mapped) {
+                    changed = true;
+                }
+            }
+            for &(start, end) in &resource_scans {
+                let start = start.max(edge.destination_offset);
+                let end = end.min(destination_end);
+                if start >= end {
+                    continue;
+                }
+                let mapped = (
+                    edge.source_offset
+                        .saturating_add(start - edge.destination_offset),
+                    edge.source_offset
+                        .saturating_add(end - edge.destination_offset),
+                );
+                if scans.entry(edge.source).or_default().insert(mapped) {
+                    changed = true;
+                }
+            }
+            if changed && queued.insert(edge.source) {
+                queue.push_back(edge.source);
+            }
+        }
+    }
 }
 
 fn push_warning(warnings: &mut Vec<String>, message: &str) -> bool {
@@ -4178,7 +4981,7 @@ fn upload_contents(state: &mut ReplayState, contents: &[(ObjectId, &[u8])]) -> R
             .ok_or(Error::MissingResource { resource: id.raw() })?;
         if entry.desc.is_buffer() {
             let mut data = data.to_vec();
-            state.relocation.forward(&mut data, 0);
+            state.relocation.patch_buffer(id, &mut data, false);
             let size = entry.desc.buffer_size().unwrap_or(0);
             if data.len() as u64 != size {
                 return Err(Error::Windows(format!(
@@ -7493,7 +8296,7 @@ fn record_event_edit(
             )));
         }
         let mut payload = data.to_vec();
-        state.relocation.forward(&mut payload, 0);
+        state.relocation.patch_buffer(resource, &mut payload, false);
         if desc.heap.is_cpu_write_combine() {
             map_write(&resource_object, &payload)?;
             return Ok(());
@@ -10781,6 +11584,7 @@ fn apply_host_write(
     resource: ObjectId,
     offset: u64,
     data: &[u8],
+    submission: Option<usize>,
 ) -> Result<(), Error> {
     let entry = state
         .resources
@@ -10795,10 +11599,24 @@ fn apply_host_write(
             resource.raw()
         )));
     }
-    let resource = entry.resource.clone();
+    let resource_object = entry.resource.clone();
     let mut data = data.to_vec();
-    state.relocation.forward(&mut data, offset);
-    map_write_range(&resource, offset, &data)
+    state
+        .relocation
+        .patch_host_write(resource, offset, &mut data)?;
+    map_write_range(&resource_object, offset, &data)?;
+    if let Some(submission) = submission {
+        for (field_offset, bytes) in state
+            .relocation
+            .host_write_patches
+            .get(&(submission, resource))
+            .into_iter()
+            .flatten()
+        {
+            map_write_range(&resource_object, *field_offset, bytes)?;
+        }
+    }
+    Ok(())
 }
 
 fn apply_host_texture_write(
@@ -10914,7 +11732,7 @@ fn run_video_prefix_commands(state: &mut ReplayState, frame_entry: &Frame) -> Re
                 resource,
                 offset,
                 data,
-            } => apply_host_write(state, *resource, *offset, data)?,
+            } => apply_host_write(state, *resource, *offset, data, None)?,
             md::Submission::HostTextureWrite {
                 resource,
                 subresource,
@@ -11023,7 +11841,7 @@ fn run_commands_until(
     variant: Option<crate::windows::ReplayVariant>,
 ) -> Result<(), Error> {
     let mut event = 0u32;
-    for submission in &frame_entry.submissions {
+    for (submission_index, submission) in frame_entry.submissions.iter().enumerate() {
         if stop_after.is_some_and(|limit| event >= limit) {
             break;
         }
@@ -11032,7 +11850,7 @@ fn run_commands_until(
                 resource,
                 offset,
                 data,
-            } => apply_host_write(state, *resource, *offset, data)?,
+            } => apply_host_write(state, *resource, *offset, data, Some(submission_index))?,
             md::Submission::HostTextureWrite {
                 resource,
                 subresource,
@@ -11406,7 +12224,7 @@ fn invert_readback(
             .is_some_and(|resource| resource.resource.is_buffer())
             && let Some(bytes) = data.get_mut(id)
         {
-            state.relocation.inverse(bytes, 0);
+            state.relocation.patch_buffer(*id, bytes, true);
         }
     }
 }
@@ -11798,9 +12616,29 @@ pub fn replay(
         )
     } else {
         run_commands(&mut state, capture, frame, frame_ref)?;
+        let driver_scratch: BTreeSet<ObjectId> = frame_ref
+            .commands()
+            .filter_map(|command| match command {
+                md::Command::SetProgram {
+                    program:
+                        md::SetProgram::WorkGraph {
+                            backing_memory: Some(range),
+                            ..
+                        },
+                } => Some(range.address.resource),
+                md::Command::BuildRaytracingAccelerationStructure { build } => {
+                    build.scratch.map(|address| address.resource)
+                }
+                _ => None,
+            })
+            .collect();
         let mut ids: BTreeSet<ObjectId> = requested.clone();
         if options.compare {
-            ids.extend(crate::file::content_end_resources(capture, frame));
+            ids.extend(
+                crate::file::content_end_resources(capture, frame)
+                    .into_iter()
+                    .filter(|id| !driver_scratch.contains(id)),
+            );
         }
         let ids: Vec<ObjectId> = ids.into_iter().collect();
         let actual = read_contents(&mut state, &ids)?;
@@ -11810,23 +12648,10 @@ pub fn replay(
         };
         if options.compare {
             let timestamp_ranges = timestamp_query_ranges(frame_ref);
-            let work_graph_scratch: BTreeSet<ObjectId> = frame_ref
-                .commands()
-                .filter_map(|command| match command {
-                    md::Command::SetProgram {
-                        program:
-                            md::SetProgram::WorkGraph {
-                                backing_memory: Some(range),
-                                ..
-                            },
-                    } => Some(range.address.resource),
-                    _ => None,
-                })
-                .collect();
             let mut excluded_bytes = 0u64;
             let mut excluded_spans = 0usize;
             for id in ids {
-                if work_graph_scratch.contains(&id) {
+                if driver_scratch.contains(&id) {
                     continue;
                 }
                 let Some(captured) = capture.content(frame, id, ContentStage::End) else {
@@ -11843,7 +12668,7 @@ pub fn replay(
                     .get(&id)
                     .is_some_and(|resource| resource.resource.is_buffer())
                 {
-                    state.relocation.forward(&mut expected, 0);
+                    state.relocation.patch_buffer(id, &mut expected, false);
                 }
                 let ranges = timestamp_ranges.get(&id).map(Vec::as_slice).unwrap_or(&[]);
                 let compared = compare_excluding_details(actual_data, &expected, ranges);
@@ -11928,7 +12753,7 @@ pub fn replay(
                     .get(id)
                     .is_some_and(|resource| resource.resource.is_buffer())
                 {
-                    state.relocation.inverse(&mut data, 0);
+                    state.relocation.patch_buffer(*id, &mut data, true);
                 }
                 Some((*id, data))
             })
