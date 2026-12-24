@@ -238,9 +238,7 @@ fn history_output(
             resource: image.raw(),
         });
     }
-    capture.attach_content(path, |candidate, _, stage| {
-        candidate == frame && stage == godray_model::ContentStage::Start
-    })?;
+    capture.attach_content(path, |candidate, _, _| candidate == frame)?;
     let report = godray_replay::history::history(
         capture,
         godray_replay::history::Args {

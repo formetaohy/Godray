@@ -4165,8 +4165,9 @@ fn upload_contents(state: &mut ReplayState, contents: &[(ObjectId, &[u8])]) -> R
         },
         Msaa {
             id: ObjectId,
-            staging: ID3D12Resource,
+            staging: Option<ID3D12Resource>,
             plan: MsaaPlan,
+            zero: bool,
         },
     }
     let mut jobs = Vec::new();
@@ -4208,8 +4209,18 @@ fn upload_contents(state: &mut ReplayState, contents: &[(ObjectId, &[u8])]) -> R
                     data.len()
                 )));
             }
-            let staging = create_restore_staging(&state.device, data)?;
-            jobs.push(Job::Msaa { id, staging, plan });
+            let zero = data.iter().all(|byte| *byte == 0);
+            let staging = if zero {
+                None
+            } else {
+                Some(create_restore_staging(&state.device, data)?)
+            };
+            jobs.push(Job::Msaa {
+                id,
+                staging,
+                plan,
+                zero,
+            });
         } else {
             let (layouts, total) =
                 texture_layouts(&state.device, &entry.desc).map_err(Error::Windows)?;
@@ -4345,7 +4356,12 @@ fn upload_contents(state: &mut ReplayState, contents: &[(ObjectId, &[u8])]) -> R
                     }
                 }
             }
-            Job::Msaa { id, staging, plan } => {
+            Job::Msaa {
+                id,
+                staging,
+                plan,
+                zero,
+            } => {
                 let entry = state.resources.get(id).expect("replay resource exists");
                 let resource_raw = Interface::as_raw(&entry.resource);
                 let desc = entry.desc.clone();
@@ -4370,10 +4386,12 @@ fn upload_contents(state: &mut ReplayState, contents: &[(ObjectId, &[u8])]) -> R
                     target_layout,
                     true,
                 )?;
-                let content_va = unsafe { staging.GetGPUVirtualAddress() };
+                let content_va = staging
+                    .as_ref()
+                    .map(|staging| unsafe { staging.GetGPUVirtualAddress() });
                 let multisampler = state.multisampler()?;
                 let heaps = multisampler
-                    .record_restore(&device, &list, resource_raw, &desc, plan, content_va)
+                    .record_restore(&device, &list, resource_raw, &desc, plan, content_va, *zero)
                     .map_err(Error::Windows)?;
                 keep.extend(heaps);
                 record_resource_transition(
@@ -7529,7 +7547,15 @@ fn record_event_edit(
                 data.len()
             )));
         }
-        let staging = create_restore_staging(&state.device, data)?;
+        let zero = data.iter().all(|byte| *byte == 0);
+        let staging = if zero {
+            None
+        } else {
+            Some(create_restore_staging(&state.device, data)?)
+        };
+        let content_va = staging
+            .as_ref()
+            .map(|staging| unsafe { staging.GetGPUVirtualAddress() });
         let (target_state, target_layout) = match &plan.kind {
             multisample::MsaaKind::Color { .. } => {
                 (D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32, 2u32)
@@ -7550,11 +7576,10 @@ fn record_event_edit(
             target_layout,
             true,
         )?;
-        let content_va = unsafe { staging.GetGPUVirtualAddress() };
         let device = state.device.clone();
         let heaps = state
             .multisampler()?
-            .record_restore(&device, list, resource_raw, &desc, &plan, content_va)
+            .record_restore(&device, list, resource_raw, &desc, &plan, content_va, zero)
             .map_err(Error::Windows)?;
         record_resource_transition(
             list,
@@ -7568,7 +7593,9 @@ fn record_event_edit(
             false,
         )?;
         restore_graphics_state(state, list)?;
-        state.keep_alive.push(Box::new(staging));
+        if let Some(staging) = staging {
+            state.keep_alive.push(Box::new(staging));
+        }
         for heap in heaps {
             state.keep_alive.push(Box::new(heap));
         }

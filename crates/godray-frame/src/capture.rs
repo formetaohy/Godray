@@ -822,7 +822,11 @@ impl Capture {
     }
 
     pub fn load_metadata(path: &Path) -> Result<Self, Error> {
-        Self::load_with(path, Verification::Structural, &[])
+        Self::load_with_options(path, Verification::Structural, &[], None, true)
+    }
+
+    pub fn load_metadata_unannotated(path: &Path) -> Result<Self, Error> {
+        Self::load_with_options(path, Verification::Structural, &[], None, false)
     }
 
     pub fn load_verified(path: &Path) -> Result<Self, Error> {
@@ -1103,7 +1107,7 @@ impl Capture {
         verification: Verification,
         skipped: &[godray_format::SectionKind],
     ) -> Result<Self, Error> {
-        Self::load_with_sink(path, verification, skipped, None)
+        Self::load_with_options(path, verification, skipped, None, true)
     }
 
     fn load_with_sink(
@@ -1111,6 +1115,16 @@ impl Capture {
         verification: Verification,
         skipped: &[godray_format::SectionKind],
         sink: Option<Box<dyn godray_format::ContentSink>>,
+    ) -> Result<Self, Error> {
+        Self::load_with_options(path, verification, skipped, sink, true)
+    }
+
+    fn load_with_options(
+        path: &Path,
+        verification: Verification,
+        skipped: &[godray_format::SectionKind],
+        sink: Option<Box<dyn godray_format::ContentSink>>,
+        apply_annotations: bool,
     ) -> Result<Self, Error> {
         let mut reader = CaptureReader::open_with_sink(path, verification, sink)?;
         for kind in skipped {
@@ -1422,8 +1436,10 @@ impl Capture {
                 }
             }
         }
-        for (object, name) in capture.annotations.renames() {
-            capture.objects.rename(*object, name.clone());
+        if apply_annotations {
+            for (object, name) in capture.annotations.renames() {
+                capture.objects.rename(*object, name.clone());
+            }
         }
         let stats = reader.stats();
         capture.file_bytes = reader.file_len();

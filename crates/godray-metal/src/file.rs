@@ -118,6 +118,18 @@ pub struct Capture {
 
 impl Capture {
     pub fn load(path: &Path, verification: Verification) -> Result<Self, Error> {
+        Self::load_with(path, verification, true)
+    }
+
+    pub fn load_unannotated(path: &Path, verification: Verification) -> Result<Self, Error> {
+        Self::load_with(path, verification, false)
+    }
+
+    fn load_with(
+        path: &Path,
+        verification: Verification,
+        apply_annotations: bool,
+    ) -> Result<Self, Error> {
         let mut reader = CaptureReader::open(path, verification)?;
         let api = reader.api();
         if api != GraphicsApi::Metal {
@@ -667,10 +679,12 @@ impl Capture {
             &capture.content_reuses,
         )
         .map_err(|error| Error::Metal(format!("metal {error}")))?;
-        for (object, name) in capture.annotations.renames() {
-            capture.names.insert(*object, name.clone());
-            if let Some(resource) = capture.resources.get_mut(object) {
-                resource.resource.name = name.clone();
+        if apply_annotations {
+            for (object, name) in capture.annotations.renames() {
+                capture.names.insert(*object, name.clone());
+                if let Some(resource) = capture.resources.get_mut(object) {
+                    resource.resource.name = name.clone();
+                }
             }
         }
         let stats = reader.stats();

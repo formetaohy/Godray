@@ -7,8 +7,8 @@ struct PSOut {
 };
 
 PSOut main(float4 position : SV_Position) {
-    uint x = uint(position.x);
-    uint y = uint(position.y);
+    uint x = min(uint(position.x), p_width - 1u);
+    uint y = min(uint(position.y), p_height - 1u);
     uint index = y * p_width + x;
     uint byte_offset = p_byte_base + p_sample * p_stride + index;
     uint word = src.Load(byte_offset & ~3u);

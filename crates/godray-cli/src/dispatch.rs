@@ -603,9 +603,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             let entry = session.load(&capture)?;
             let index = select_frame(&entry.borrow(), &capture, frame)?;
             let mut data = entry.borrow_mut();
-            data.attach_content(&capture, |frame, _, stage| {
-                frame == index && stage == ContentStage::Start
-            })?;
+            data.attach_content(&capture, |frame, _, _| frame == index)?;
             let (profile, validation) = godray_replay::profile_frame(
                 &data,
                 &godray_replay::Options {

@@ -1397,6 +1397,24 @@ fn scene_input(capture: &Capture, frame: &Frame) -> Result<Input, Error> {
             }
         }
     }
+    for (structure, chain) in &capture.acceleration_builds {
+        if chain.is_empty() || capture.objects.get(*structure).is_none() {
+            continue;
+        }
+        let key = StructureKey {
+            id: *structure,
+            offset: 0,
+        };
+        if latest.contains_key(&key) {
+            continue;
+        }
+        let Some(build) = chain.last() else {
+            continue;
+        };
+        let structure = structure_input(capture, 0, build)?;
+        latest.insert(structure.key, structure.clone());
+        structures.entry(structure.key).or_default().push(structure);
+    }
     input.structures = structures.into_values().flatten().collect();
     Ok(input)
 }

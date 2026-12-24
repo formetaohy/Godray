@@ -77,6 +77,18 @@ pub struct Capture {
 
 impl Capture {
     pub fn load(path: &Path, verification: Verification) -> Result<Self, Error> {
+        Self::load_with(path, verification, true)
+    }
+
+    pub fn load_unannotated(path: &Path, verification: Verification) -> Result<Self, Error> {
+        Self::load_with(path, verification, false)
+    }
+
+    fn load_with(
+        path: &Path,
+        verification: Verification,
+        apply_annotations: bool,
+    ) -> Result<Self, Error> {
         let mut reader = CaptureReader::open(path, verification)?;
         let api = reader.api();
         if api != GraphicsApi::Direct3D11 {
@@ -594,8 +606,10 @@ impl Capture {
                 )));
             }
         }
-        for (object, name) in capture.annotations.renames() {
-            capture.names.insert(*object, name.clone());
+        if apply_annotations {
+            for (object, name) in capture.annotations.renames() {
+                capture.names.insert(*object, name.clone());
+            }
         }
         let stats = reader.stats();
         capture.stats = stats;

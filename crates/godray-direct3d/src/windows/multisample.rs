@@ -620,13 +620,14 @@ pub(crate) struct Multisampler {
 fn root_signature(
     device: &ID3D12Device,
     parameters: &[D3D12_ROOT_PARAMETER],
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> Result<ID3D12RootSignature, String> {
     let descriptor = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
         pParameters: parameters.as_ptr(),
         NumStaticSamplers: 0,
         pStaticSamplers: std::ptr::null(),
-        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        Flags: flags,
     };
     let mut blob: Option<ID3DBlob> = None;
     let mut error: Option<ID3DBlob> = None;
@@ -712,7 +713,8 @@ impl Multisampler {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
         ];
-        let compute_root = root_signature(device, &compute_parameters)?;
+        let compute_root =
+            root_signature(device, &compute_parameters, D3D12_ROOT_SIGNATURE_FLAG_NONE)?;
         let graphics_parameters = [
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
@@ -736,7 +738,11 @@ impl Multisampler {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
         ];
-        let graphics_root = root_signature(device, &graphics_parameters)?;
+        let graphics_root = root_signature(
+            device,
+            &graphics_parameters,
+            D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        )?;
         Ok(Self {
             compute_root,
             graphics_root,
@@ -1029,7 +1035,8 @@ impl Multisampler {
         resource_raw: *mut c_void,
         desc: &md::ResourceDesc,
         plan: &MsaaPlan,
-        content_va: u64,
+        content_va: Option<u64>,
+        zero: bool,
     ) -> Result<Vec<ID3D12DescriptorHeap>, String> {
         let md::ResourceKind::Texture(texture) = &desc.kind else {
             return Err("resource is not a texture".to_owned());
@@ -1054,12 +1061,16 @@ impl Multisampler {
         };
         let vtable = device_vtable(device);
         let mut keep = Vec::new();
-        unsafe {
-            list.SetGraphicsRootSignature(&self.graphics_root);
-            list.SetGraphicsRootShaderResourceView(0, content_va);
-            list.RSSetViewports(&[viewport]);
-            list.RSSetScissorRects(&[scissor]);
-            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        if !zero {
+            let content_va =
+                content_va.ok_or_else(|| "multisample restore content is missing".to_owned())?;
+            unsafe {
+                list.SetGraphicsRootSignature(&self.graphics_root);
+                list.SetGraphicsRootShaderResourceView(0, content_va);
+                list.RSSetViewports(&[viewport]);
+                list.RSSetScissorRects(&[scissor]);
+                list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            }
         }
         match &plan.kind {
             MsaaKind::Color {
@@ -1106,6 +1117,15 @@ impl Multisampler {
                     }
                 }
                 keep.push(heap);
+                for layer in 0..layers {
+                    let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: cpu_start.ptr + layer as usize * increment as usize,
+                    };
+                    unsafe { list.ClearRenderTargetView(handle, &[0.0; 4], None) };
+                }
+                if zero {
+                    return Ok(keep);
+                }
                 let pipeline = self.restore_color_pipeline(
                     device,
                     RestoreColorKey {
@@ -1191,6 +1211,22 @@ impl Multisampler {
                     }
                 }
                 keep.push(heap);
+                for layer in 0..layers {
+                    let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: cpu_start.ptr + layer as usize * increment as usize,
+                    };
+                    unsafe {
+                        let flags = if stencil_format.is_some() {
+                            D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL
+                        } else {
+                            D3D12_CLEAR_FLAG_DEPTH
+                        };
+                        list.ClearDepthStencilView(handle, flags, 0.0, 0, None);
+                    }
+                }
+                if zero {
+                    return Ok(keep);
+                }
                 let depth_pipeline = self.restore_depth_pipeline(
                     device,
                     RestoreDepthKey {

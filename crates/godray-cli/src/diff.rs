@@ -120,7 +120,8 @@ impl Side {
         let api = godray_format::RawFile::open(path)?.api;
         match api {
             GraphicsApi::Direct3D12 => {
-                let capture = godray_direct3d::file::Capture::load(path, Verification::Complete)?;
+                let capture =
+                    godray_direct3d::file::Capture::load_unannotated(path, Verification::Complete)?;
                 let index = capture.select_frame(frame)?;
                 let digest = d3d12_digest(&capture, index, content);
                 Ok(Self {
@@ -130,7 +131,10 @@ impl Side {
                 })
             }
             GraphicsApi::Direct3D11 => {
-                let capture = godray_direct3d::d3d11::Capture::load(path, Verification::Complete)?;
+                let capture = godray_direct3d::d3d11::Capture::load_unannotated(
+                    path,
+                    Verification::Complete,
+                )?;
                 let index = capture.select_frame(frame)?;
                 let digest = d3d11_digest(&capture, index, content);
                 Ok(Self {
@@ -140,7 +144,8 @@ impl Side {
                 })
             }
             GraphicsApi::Metal => {
-                let capture = godray_metal::file::Capture::load(path, Verification::Complete)?;
+                let capture =
+                    godray_metal::file::Capture::load_unannotated(path, Verification::Complete)?;
                 let index = capture.select_frame(frame)?;
                 let digest = metal_digest(&capture, index, content);
                 Ok(Self {
@@ -150,7 +155,7 @@ impl Side {
                 })
             }
             GraphicsApi::Vulkan => {
-                let mut capture = godray_frame::Capture::load_metadata(path)?;
+                let mut capture = godray_frame::Capture::load_metadata_unannotated(path)?;
                 let index = crate::select_frame(&capture, path, frame)?;
                 if content {
                     capture.attach_content(path, |candidate, _, _| candidate == index)?;

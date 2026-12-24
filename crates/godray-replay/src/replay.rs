@@ -13799,13 +13799,43 @@ fn prestate_order(
             }
         }
     }
+    let mut frame_builds: BTreeMap<ObjectId, Vec<&AccelerationStructureBuild>> = BTreeMap::new();
+    for (_, build) in scan.positioned_builds() {
+        frame_builds
+            .entry(build.destination)
+            .or_default()
+            .push(build);
+    }
     let mut restore: BTreeMap<ObjectId, Vec<AccelerationStructureBuild>> = BTreeMap::new();
     for (structure, chain) in &capture.acceleration_builds {
-        if built.contains(structure)
-            || chain.is_empty()
+        if chain.is_empty()
             || capture.objects.get(*structure).is_none()
             || !reachable.contains(structure)
         {
+            continue;
+        }
+        if built.contains(structure) {
+            let builds = frame_builds
+                .get(structure)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let first = scan
+                .positioned_builds()
+                .iter()
+                .filter(|(_, build)| build.destination == *structure)
+                .min_by_key(|(position, _)| *position)
+                .map(|(_, build)| build.mode);
+            let updates = first.is_some_and(|mode| mode != 0);
+            if !updates {
+                continue;
+            }
+            if chain.len() <= builds.len() {
+                return Err(Error::UnsupportedCapture(format!(
+                    "acceleration structure #{structure} is updated in the captured frame, but the capture holds no earlier build to restore its prior content from"
+                )));
+            }
+            let prefix = chain[..chain.len() - builds.len()].to_vec();
+            restore.insert(*structure, prefix);
             continue;
         }
         restore.insert(*structure, chain.clone());
