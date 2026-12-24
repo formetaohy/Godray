@@ -91,13 +91,21 @@ pub(crate) fn dispatch(
             } else {
                 let filter = filter.build()?;
                 let query = godray_query::adapter::metal::query_frame(&data, index);
-                godray_query::view::events_text(&query, &filter, *draws, *limit)
+                godray_query::view::events_text(
+                    &query,
+                    &filter,
+                    *draws,
+                    *limit,
+                    |queue| format!("q{queue}"),
+                    |_| None,
+                )
             }))
         }
         Command::Resources {
             capture,
             kind,
             event,
+            limit,
             ..
         } => {
             if !crate::is_api(capture, GraphicsApi::Metal)? {
@@ -105,7 +113,7 @@ pub(crate) fn dispatch(
             }
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(resources_text(&data, index, kind, *event)?))
+            Ok(Some(resources_text(&data, index, kind, *event, *limit)?))
         }
         Command::Stack {
             capture,
@@ -566,6 +574,7 @@ pub(crate) fn dispatch(
             find,
             stage,
             limit,
+            modules,
         } => {
             if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
@@ -574,7 +583,7 @@ pub(crate) fn dispatch(
             if let Some(directory) = disassemble {
                 let written = disassemble_libraries(&data, directory, *force)?;
                 crate::note(format!("ll {} files={written}", directory.display()));
-                let text = shaders_text(&data, dump.as_deref(), *force)?;
+                let text = shaders_text(&data, dump.as_deref(), *force, *modules)?;
                 return Ok(Some(text));
             }
             if let Some(pattern) = find {
@@ -586,7 +595,7 @@ pub(crate) fn dispatch(
                     &shaders,
                 )));
             }
-            let text = shaders_text(&data, dump.as_deref(), *force)?;
+            let text = shaders_text(&data, dump.as_deref(), *force, *modules)?;
             Ok(Some(text))
         }
         Command::Reflection {
@@ -598,10 +607,10 @@ pub(crate) fn dispatch(
                 return Ok(None);
             }
             let data = session.metal(capture)?;
-            Ok(Some(godray_query::adapter::metal::reflection_text(
-                &data,
-                shader.as_deref(),
-            )))
+            Ok(Some(
+                godray_query::adapter::metal::reflection_text(&data, shader.as_deref())
+                    .map_err(|error| Error::ResourceKind(error.to_string()))?,
+            ))
         }
         Command::Constants {
             capture,
@@ -713,12 +722,14 @@ pub(crate) fn dispatch(
             )?;
             Ok(Some(output))
         }
-        Command::Pipelines { capture, .. } => {
+        Command::Pipelines { capture, limit } => {
             if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
-            Ok(Some(godray_query::adapter::metal::pipelines_text(&data)))
+            Ok(Some(godray_query::adapter::metal::pipelines_text(
+                &data, *limit,
+            )))
         }
         Command::Instrumentation {
             capture,
@@ -846,14 +857,14 @@ pub(crate) fn dispatch(
                 )),
             }
         }
-        Command::Submissions { capture, .. } => {
+        Command::Submissions { capture, limit, .. } => {
             if !crate::is_api(capture, GraphicsApi::Metal)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(godray_query::adapter::metal::submissions_text(
-                &data, index,
+                &data, index, *limit,
             )))
         }
         Command::Fault { capture, .. } => {
@@ -1118,10 +1129,17 @@ pub(crate) fn dispatch(
     }
 }
 
-fn shaders_text(capture: &Capture, dump: Option<&Path>, force: bool) -> Result<String, Error> {
-    use std::fmt::Write as _;
-    let mut out = String::from("owner stage bytes detail language source lines\n");
-    let mut line_rows = Vec::new();
+fn shaders_text(
+    capture: &Capture,
+    dump: Option<&Path>,
+    force: bool,
+    limit: Option<usize>,
+) -> Result<String, Error> {
+    let mut listing = godray_query::listing::Listing::new(
+        "shaders",
+        "owner stage bytes detail language source lines",
+    )
+    .limit(limit);
     for (id, library) in &capture.libraries {
         let functions: Vec<String> = capture
             .functions
@@ -1142,25 +1160,21 @@ fn shaders_text(capture: &Capture, dump: Option<&Path>, force: bool) -> Result<S
             "metallib"
         };
         let debug_info = godray_query::adapter::metal::shader_debug_info(capture, *id, library);
-        let _ = writeln!(
-            out,
-            "library:{} {} {} {} {}",
-            id.raw(),
-            stage,
-            library.data.len(),
-            detail,
-            godray_query::view::debug_columns(debug_info.as_ref())
+        let owner = format!("library:{}", id.raw());
+        listing.row_with(
+            || {
+                format!(
+                    "{owner} {} {} {} {}",
+                    stage,
+                    library.data.len(),
+                    detail,
+                    godray_query::view::debug_columns(debug_info.as_ref())
+                )
+            },
+            || godray_query::view::debug_line_rows(&owner, debug_info.as_ref()),
         );
-        line_rows.extend(godray_query::view::debug_line_rows(
-            &format!("library:{}", id.raw()),
-            debug_info.as_ref(),
-        ));
     }
-    for row in line_rows {
-        out.push_str(&row);
-        out.push('\n');
-    }
-    let _ = writeln!(out, "shaders {}", capture.libraries.len());
+    let text = listing.text();
     if let Some(directory) = dump {
         if !capture
             .libraries
@@ -1184,7 +1198,7 @@ fn shaders_text(capture: &Capture, dump: Option<&Path>, force: bool) -> Result<S
         }
         crate::note(format!("metal {} files={written}", directory.display()));
     }
-    Ok(out)
+    Ok(text)
 }
 
 fn shader_disassembly(capture: &Capture) -> Result<Vec<godray_query::adapter::ShaderText>, Error> {
@@ -1834,6 +1848,7 @@ fn resources_text(
     frame: u32,
     kind: &[String],
     used_by: Option<u32>,
+    limit: Option<usize>,
 ) -> Result<String, Error> {
     let selected_resources: Option<std::collections::BTreeSet<ObjectId>> =
         used_by.and_then(|event| {
@@ -1965,7 +1980,7 @@ fn resources_text(
         };
         resources.push(resource.id, kind, name, detail);
     }
-    resources.text(kind).map_err(Error::ResourceKind)
+    resources.text(kind, limit).map_err(Error::ResourceKind)
 }
 
 fn acceleration_detail(acceleration: &md::AccelerationStructureDesc) -> String {

@@ -173,27 +173,38 @@ pub(crate) fn dispatch(
             severity,
             category,
             event,
+            limit,
             ..
         } => {
             let filter = crate::build_diagnostic_filter(severity, category, *event)?;
-            let view = diagnostics(capture, frame, &filter, session)?;
+            let mut view = diagnostics(capture, frame, &filter, session)?;
+            view.keep(*limit);
             Ok(Some(godray_query::diagnostics_text(&view)))
         }
         Command::Sync {
-            capture, filter, ..
+            capture,
+            filter,
+            limit,
+            ..
         } => {
+            let selected = filter.kinds().to_vec();
             let filter = filter.build()?;
-            let report = sync(capture, frame, &filter, session)?;
+            let mut report = sync(capture, frame, &filter, session)?
+                .resolve_kinds(&selected)
+                .map_err(|error| Error::SyncFilter(error.to_string()))?;
+            report.keep(*limit);
             Ok(Some(report.text()))
         }
         Command::Audit {
             capture,
             severity,
             fail_on,
+            limit,
             ..
         } => {
             let report = audit_report(capture, frame, session)?;
-            let filtered = report.filtered((*severity).into());
+            let mut filtered = report.filtered((*severity).into());
+            filtered.keep(*limit);
             let text = godray_query::audit_text(&filtered);
             if let Some(threshold) = fail_on {
                 let threshold: godray_query::AuditSeverity = (*threshold).into();

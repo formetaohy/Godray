@@ -1,11 +1,11 @@
 use super::*;
 
-pub fn shaders(capture: &Capture) -> String {
-    let mut out = String::from(
-        "id words label entries bindings pushConstants usedBy language source lines\n",
-    );
-    let mut rows = 0usize;
-    let mut line_rows = Vec::new();
+pub fn shaders(capture: &Capture, limit: Option<usize>) -> String {
+    let mut listing = godray_query::listing::Listing::new(
+        "shaders",
+        "id words label entries bindings pushConstants usedBy language source lines",
+    )
+    .limit(limit);
     for entry in capture.objects.iter() {
         let (words, code, fallback_entry) = match &entry.object {
             Object::Shader(shader) => (shader.code.clone(), None, None),
@@ -25,59 +25,6 @@ pub fn shaders(capture: &Capture) -> String {
             }
             _ => continue,
         };
-        let used = shader_usage(capture, entry.id);
-        let (entries, bindings, push_constants) = if words.is_empty() {
-            (
-                fallback_entry.unwrap_or_else(|| "-".to_owned()),
-                "-".to_owned(),
-                "-".to_owned(),
-            )
-        } else {
-            match Reflection::parse(&words) {
-                Ok(reflection) => (
-                    reflection
-                        .entry_points
-                        .iter()
-                        .map(|point| match point.workgroup_size {
-                            [x, y, z] if x != 0 || y != 0 || z != 0 => format!(
-                                "{}:{}[{}x{}x{}]",
-                                point.stage.name().replace(' ', "_"),
-                                point.name,
-                                x,
-                                y,
-                                z
-                            ),
-                            _ => format!("{}:{}", point.stage.name().replace(' ', "_"), point.name),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(","),
-                    {
-                        reflection
-                            .bindings
-                            .iter()
-                            .map(|binding| {
-                                format!(
-                                    "{}:{}={}",
-                                    binding.group,
-                                    binding.binding,
-                                    binding.kind.name().replace(' ', "_")
-                                )
-                            })
-                            .chain(reflection.heap_bindings.iter().map(|binding| {
-                                format!(
-                                    "heap.{}={}",
-                                    binding.heap.name(),
-                                    binding.kind.name().replace(' ', "_")
-                                )
-                            }))
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    },
-                    reflection.push_constant_bytes.to_string(),
-                ),
-                Err(error) => (format!("error:{error}"), "-".to_owned(), "-".to_owned()),
-            }
-        };
         let debug_info =
             (!words.is_empty()).then(|| godray_shader::debug::spirv_debug_info(&words));
         let owner = if matches!(entry.object, Object::ShaderObject(_)) {
@@ -85,39 +32,89 @@ pub fn shaders(capture: &Capture) -> String {
         } else {
             format!("shader:{}", entry.id.raw())
         };
-        line_rows.extend(godray_query::view::debug_line_rows(
-            &owner,
-            debug_info.as_ref(),
-        ));
-        out.push_str(&format!(
-            "{} {} {} {} {} {} {} {}\n",
-            entry.id.raw(),
-            code.unwrap_or(words.len()),
-            if entry.name.is_empty() {
-                "-".to_owned()
-            } else {
-                quote(&entry.name)
+        let used = shader_usage(capture, entry.id);
+        listing.row_with(
+            || {
+                let (entries, bindings, push_constants) = if words.is_empty() {
+                    (
+                        fallback_entry.unwrap_or_else(|| "-".to_owned()),
+                        "-".to_owned(),
+                        "-".to_owned(),
+                    )
+                } else {
+                    match Reflection::parse(&words) {
+                        Ok(reflection) => (
+                            reflection
+                                .entry_points
+                                .iter()
+                                .map(|point| match point.workgroup_size {
+                                    [x, y, z] if x != 0 || y != 0 || z != 0 => format!(
+                                        "{}:{}[{}x{}x{}]",
+                                        point.stage.name().replace(' ', "_"),
+                                        point.name,
+                                        x,
+                                        y,
+                                        z
+                                    ),
+                                    _ => format!(
+                                        "{}:{}",
+                                        point.stage.name().replace(' ', "_"),
+                                        point.name
+                                    ),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            {
+                                reflection
+                                    .bindings
+                                    .iter()
+                                    .map(|binding| {
+                                        format!(
+                                            "{}:{}={}",
+                                            binding.group,
+                                            binding.binding,
+                                            binding.kind.name().replace(' ', "_")
+                                        )
+                                    })
+                                    .chain(reflection.heap_bindings.iter().map(|binding| {
+                                        format!(
+                                            "heap.{}={}",
+                                            binding.heap.name(),
+                                            binding.kind.name().replace(' ', "_")
+                                        )
+                                    }))
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            },
+                            reflection.push_constant_bytes.to_string(),
+                        ),
+                        Err(error) => (format!("error:{error}"), "-".to_owned(), "-".to_owned()),
+                    }
+                };
+                format!(
+                    "{} {} {} {} {} {} {} {}",
+                    entry.id.raw(),
+                    code.unwrap_or(words.len()),
+                    if entry.name.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        quote(&entry.name)
+                    },
+                    if entries.is_empty() { "-" } else { &entries },
+                    if bindings.is_empty() { "-" } else { &bindings },
+                    push_constants,
+                    if used.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        used.join(",")
+                    },
+                    godray_query::view::debug_columns(debug_info.as_ref())
+                )
             },
-            if entries.is_empty() { "-" } else { &entries },
-            if bindings.is_empty() { "-" } else { &bindings },
-            push_constants,
-            if used.is_empty() {
-                "-".to_owned()
-            } else {
-                used.join(",")
-            },
-            godray_query::view::debug_columns(debug_info.as_ref())
-        ));
-        rows += 1;
+            || godray_query::view::debug_line_rows(&owner, debug_info.as_ref()),
+        );
     }
-    for row in line_rows {
-        out.push_str(&row);
-        out.push('\n');
-    }
-    if rows == 0 {
-        out.push_str("shaders 0\n");
-    }
-    out
+    listing.text()
 }
 
 pub fn shaders_view(capture: &Capture) -> godray_query::view::ShadersView {

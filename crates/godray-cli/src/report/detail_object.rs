@@ -1,88 +1,33 @@
 use super::*;
 use crate::Error;
 
-pub fn events(
-    capture: &Capture,
-    frame: &Frame,
-    filter: &godray_query::EventFilter,
-    only_draws: bool,
-    limit: Option<usize>,
-) -> String {
-    let query = godray_query::adapter::vulkan::query_frame(capture, frame);
-    let allowed: Option<BTreeSet<u32>> = (!filter.is_empty()).then(|| {
-        query
-            .events
+pub fn event_dependency(frame: &Frame, event: u32) -> Option<String> {
+    let position = frame
+        .events
+        .binary_search_by_key(&event, |candidate| candidate.id.raw())
+        .ok()?;
+    let event = frame.events.get(position)?;
+    if event.kind != EventKind::Queue {
+        return None;
+    }
+    let tree = frame.queue_of(position)?;
+    if tree.dependencies.is_empty() {
+        return None;
+    }
+    Some(
+        tree.dependencies
             .iter()
-            .filter(|event| filter.matches(event))
-            .map(|event| event.id)
-            .collect()
-    });
-    let matches = |event: &godray_frame::Event| {
-        (!only_draws || matches!(event.kind, EventKind::Draw | EventKind::Dispatch))
-            && allowed
-                .as_ref()
-                .is_none_or(|allowed| allowed.contains(&event.id.raw()))
-    };
-    let mut out = String::new();
-    out.push_str("event depth kind queue submit [p=] [dep=] label\n");
-    let mut shown = 0usize;
-    let total = frame.events.iter().filter(|event| matches(event)).count();
-    for (position, event) in frame.events.iter().enumerate() {
-        if !matches(event) {
-            continue;
-        }
-        if let Some(limit) = limit
-            && shown >= limit
-        {
-            break;
-        }
-        let mut line = format!(
-            "{} {} {} {} {}",
-            event.id.raw(),
-            event.depth,
-            event.kind.name(),
-            queue_text(capture, event.queue),
-            event.submission
-        );
-        let pipeline = event.pipeline.map(|pipeline| label(capture, pipeline));
-        if let Some(pipeline) = pipeline {
-            line.push_str(&format!(" p={pipeline}"));
-        }
-        if event.kind == EventKind::Queue
-            && let Some(tree) = frame.queue_of(position)
-            && !tree.dependencies.is_empty()
-        {
-            line.push_str(" dep=");
-            line.push_str(
-                &tree
-                    .dependencies
-                    .iter()
-                    .map(|dependency| {
-                        format!(
-                            "q{}:{}:{}",
-                            dependency.producer,
-                            dependency.semaphore.raw(),
-                            dependency.value
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
-        }
-        line.push(' ');
-        line.push_str(&quote(&event.label));
-        out.push_str(&line);
-        out.push('\n');
-        shown += 1;
-    }
-    if total == 0 {
-        out.push_str("events 0\n");
-    } else if shown < total {
-        out.push_str(&format!("more {}\nevents {total}\n", total - shown));
-    } else {
-        out.push_str(&format!("events {total}\n"));
-    }
-    out
+            .map(|dependency| {
+                format!(
+                    "q{}:{}:{}",
+                    dependency.producer,
+                    dependency.semaphore.raw(),
+                    dependency.value
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+    )
 }
 
 pub fn resources(
@@ -90,6 +35,7 @@ pub fn resources(
     frame: u32,
     kind: &[String],
     filter: Option<&BTreeSet<godray_core::ObjectId>>,
+    limit: Option<usize>,
 ) -> Result<String, Error> {
     let mut resources = godray_query::Resources::new();
     for entry in capture.objects.iter() {
@@ -118,7 +64,7 @@ pub fn resources(
             text,
         );
     }
-    resources.text(kind).map_err(Error::ResourceKind)
+    resources.text(kind, limit).map_err(Error::ResourceKind)
 }
 
 pub fn layout_summary(capture: &Capture, id: godray_core::ObjectId) -> String {

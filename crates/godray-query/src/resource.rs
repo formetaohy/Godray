@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use godray_core::ObjectId;
 
 use crate::adapter::format::quote;
+use crate::listing::{Listing, vocabulary};
 
 const FAMILIES: &[&str] = &[
     "buffer",
@@ -113,17 +114,6 @@ fn matches(filter: &str, kind: &str) -> bool {
     filter == kind || family(filter) == family(kind)
 }
 
-fn vocabulary(kinds: &BTreeSet<String>) -> String {
-    let mut families = kinds.iter().map(|kind| family(kind)).collect::<Vec<_>>();
-    families.sort_unstable();
-    families.dedup();
-    let kinds = kinds.iter().cloned().collect::<Vec<_>>().join(" ");
-    format!(
-        "this capture holds {kinds}; families {}",
-        families.join(" ")
-    )
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourceRow {
     pub id: ObjectId,
@@ -168,7 +158,7 @@ impl Resources {
         self.rows.push(ResourceRow::new(id, kind, name, detail));
     }
 
-    pub fn text(&self, kinds: &[String]) -> Result<String, String> {
+    pub fn text(&self, kinds: &[String], limit: Option<usize>) -> Result<String, String> {
         let filters = kinds
             .iter()
             .map(|kind| resolve_filter(kind))
@@ -183,36 +173,34 @@ impl Resources {
                 || FAMILIES.contains(&filter.as_str());
             if !resolvable {
                 return Err(format!(
-                    "unknown resource kind {filter:?}; {}",
-                    vocabulary(&known)
+                    "unknown resource kind {filter:?}; this capture holds {}; families {}",
+                    vocabulary(known.iter().cloned()),
+                    vocabulary(known.iter().map(|kind| family(kind).to_owned()))
                 ));
             }
         }
-        let mut out = String::from("id kind label detail\n");
-        let mut shown = 0usize;
+        let mut listing = Listing::new("resources", "id kind label detail")
+            .limit(limit)
+            .available(self.rows.len());
         for row in &self.rows {
             if !filters.is_empty() && !filters.iter().any(|filter| matches(filter, &row.kind)) {
                 continue;
             }
-            shown += 1;
-            out.push_str(&format!(
-                "{} {} {} {}\n",
-                row.id.raw(),
-                row.kind,
-                if row.name.is_empty() {
-                    "-".to_owned()
-                } else {
-                    quote(&row.name)
-                },
-                row.detail
-            ));
+            listing.row(|| {
+                format!(
+                    "{} {} {} {}",
+                    row.id.raw(),
+                    row.kind,
+                    if row.name.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        quote(&row.name)
+                    },
+                    row.detail
+                )
+            });
         }
-        if filters.is_empty() {
-            out.push_str(&format!("resources {shown}\n"));
-        } else {
-            out.push_str(&format!("resources {shown} of {}\n", self.rows.len()));
-        }
-        Ok(out)
+        Ok(listing.text())
     }
 }
 
@@ -229,7 +217,7 @@ mod tests {
     }
 
     fn listed(resources: &Resources, kind: &str) -> String {
-        resources.text(&[kind.to_owned()]).unwrap()
+        resources.text(&[kind.to_owned()], None).unwrap()
     }
 
     #[test]
@@ -273,7 +261,7 @@ mod tests {
 
     #[test]
     fn unknown_kind_fails_fast_and_names_the_vocabulary() {
-        let error = sample().text(&["bogus".to_owned()]).unwrap_err();
+        let error = sample().text(&["bogus".to_owned()], None).unwrap_err();
         assert!(error.contains("unknown resource kind \"bogus\""), "{error}");
         assert!(error.contains("buffer"), "{error}");
     }
@@ -282,5 +270,20 @@ mod tests {
     fn filtered_text_reports_the_summary_count() {
         let text = listed(&sample(), "texture");
         assert!(text.contains("resources 1 of 3"), "{text}");
+    }
+
+    #[test]
+    fn limit_truncates_rows_and_keeps_the_total_visible() {
+        let text = sample().text(&["buffer".to_owned()], Some(1)).unwrap();
+        assert!(!text.contains("more "), "{text}");
+        let text = sample().text(&[], Some(2)).unwrap();
+        assert!(text.contains("more 1\n"), "{text}");
+        assert!(text.contains("resources 3\n"), "{text}");
+    }
+
+    #[test]
+    fn empty_listing_reports_zero_without_a_header() {
+        let text = Resources::new().text(&[], None).unwrap();
+        assert_eq!(text, "resources 0\n");
     }
 }

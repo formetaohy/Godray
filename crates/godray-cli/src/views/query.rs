@@ -138,7 +138,7 @@ pub(crate) fn diagnostics(
     filter: &godray_query::DiagnosticFilter,
     session: &mut crate::session::Session,
 ) -> Result<godray_query::DiagnosticsView, Error> {
-    Ok(match capture_api(capture)? {
+    let view = match capture_api(capture)? {
         GraphicsApi::Vulkan => {
             let entry = session.load(capture)?;
             let index = select_frame(&entry.borrow(), capture, frame)?;
@@ -161,7 +161,10 @@ pub(crate) fn diagnostics(
             let index = data.select_frame(frame)?;
             godray_query::adapter::metal::diagnostics_report(&data, index, filter)
         }
-    })
+    };
+    view.resolve_categories(&filter.categories)
+        .map_err(|error| Error::DiagnosticFilter(error.to_string()))?;
+    Ok(view)
 }
 
 pub(crate) fn sync(

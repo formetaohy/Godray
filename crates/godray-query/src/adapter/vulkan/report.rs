@@ -1696,26 +1696,25 @@ fn pipeline_rows(capture: &Capture) -> Vec<PipelineRow> {
     rows
 }
 
-pub fn pipelines(capture: &Capture) -> String {
+pub fn pipelines(capture: &Capture, limit: Option<usize>) -> String {
     let rows = pipeline_rows(capture);
-    if rows.is_empty() {
-        return "pipelines 0\n".to_owned();
-    }
-    let mut out = String::from("id kind stages detail\n");
+    let mut listing = crate::listing::Listing::new("pipelines", "id kind detail").limit(limit);
     for row in &rows {
-        if row.stages.is_empty() {
-            out.push_str(&format!("{} {} {}\n", row.id.raw(), row.kind, row.detail));
-        } else {
-            out.push_str(&format!(
-                "{} {} {} {}\n",
-                row.id.raw(),
-                row.kind,
-                row.stages,
-                row.detail
-            ));
-        }
+        listing.row(|| {
+            if row.stages.is_empty() {
+                format!("{} {} {}", row.id.raw(), row.kind, row.detail)
+            } else {
+                format!(
+                    "{} {} {} {}",
+                    row.id.raw(),
+                    row.kind,
+                    row.stages,
+                    row.detail
+                )
+            }
+        });
     }
-    out
+    listing.text()
 }
 
 pub fn pipelines_info(capture: &Capture) -> Vec<crate::PipelineInfo> {
@@ -2203,22 +2202,20 @@ fn submission_rows(capture: &Capture, frame: u32) -> Vec<SubmissionRow> {
     rows
 }
 
-pub fn submissions(capture: &Capture, frame: u32) -> String {
+pub fn submissions(capture: &Capture, frame: u32, limit: Option<usize>) -> String {
     let rows = submission_rows(capture, frame);
-    if rows.is_empty() {
-        return "submissions 0\n".to_owned();
-    }
-    let mut out = String::from("seq kind queue family detail\n");
+    let mut listing =
+        crate::listing::Listing::new("submissions", "seq kind queue family detail").limit(limit);
     for row in &rows {
-        match &row.family {
-            Some(family) => out.push_str(&format!(
-                "{} {} {} {} {}\n",
-                row.sequence, row.kind, row.queue, family, row.detail
-            )),
-            None => out.push_str(&format!("{} {} {}\n", row.sequence, row.kind, row.detail)),
-        }
+        listing.row(|| {
+            let family = row.family.as_deref().unwrap_or("-");
+            format!(
+                "{} {} {} {family} {}",
+                row.sequence, row.kind, row.queue, row.detail
+            )
+        });
     }
-    out
+    listing.text()
 }
 
 pub fn submissions_info(capture: &Capture, frame: u32) -> Vec<crate::SubmissionInfo> {
@@ -2826,8 +2823,8 @@ pub fn usage_text(
     Ok(usage(capture, frame, resource))
 }
 
-pub fn pipelines_text(capture: &Capture) -> String {
-    pipelines(capture)
+pub fn pipelines_text(capture: &Capture, limit: Option<usize>) -> String {
+    pipelines(capture, limit)
 }
 
 pub fn instrumentation(capture: &Capture) -> String {
@@ -2979,6 +2976,6 @@ pub fn shader_instrumentation_text(
     out
 }
 
-pub fn submissions_text(capture: &Capture, frame: u32) -> String {
-    submissions(capture, frame)
+pub fn submissions_text(capture: &Capture, frame: u32, limit: Option<usize>) -> String {
+    submissions(capture, frame, limit)
 }

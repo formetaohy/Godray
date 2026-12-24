@@ -12,19 +12,13 @@ use std::fs;
 
 fn event_id<'a>(events: &'a str, kind: &str) -> Option<&'a str> {
     events.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let first = fields.next()?;
-        if first == "event" {
-            let id = fields.next()?;
-            let label = fields.next()?;
-            label
-                .to_ascii_lowercase()
-                .starts_with(&kind.to_ascii_lowercase())
-                .then_some(id)
-        } else {
-            fields.next()?;
-            (fields.next()? == kind).then_some(first)
-        }
+        let rest = line.strip_prefix("event ")?;
+        let id = rest.split_whitespace().next()?;
+        let label = line.split(" label=").nth(1)?.trim_matches('"');
+        label
+            .to_ascii_lowercase()
+            .starts_with(&kind.to_ascii_lowercase())
+            .then_some(id)
     })
 }
 
@@ -3586,17 +3580,11 @@ fn d3d11_last_draw_event(registry: &std::path::Path, capture: &std::path::Path) 
         .lines()
         .rev()
         .find_map(|line| {
-            let mut fields = line.split_whitespace();
-            let first = fields.next()?;
-            if first == "event" {
-                fields.next()?.parse::<u32>().ok()
-            } else {
-                first.parse::<u32>().ok().filter(|_| {
-                    fields
-                        .next()
-                        .is_some_and(|label| label.to_ascii_lowercase().starts_with("draw"))
-                })
-            }
+            let rest = line.strip_prefix("event ")?;
+            let id = rest.split_whitespace().next()?;
+            let label = line.split(" label=").nth(1)?.trim_matches('"');
+            (label.to_ascii_lowercase().starts_with("draw") || line.contains("kind=execute"))
+                .then(|| id.parse::<u32>().ok())?
         })
         .unwrap_or_else(|| panic!("capture omits draw events:\n{listing}"))
 }
@@ -4355,9 +4343,11 @@ fn direct3d11_geometry_probe_modes_export_query_and_replay_hardware() {
         d3d11_replay_clean(&registry, &markers_path, "markers replay");
         let events = support::run_ok(&registry, &["events", &capture_arg], "marker events");
         for expected in [
-            "begin-event \"frame pass\" 0",
-            "marker \"before draw\" 0",
-            "marker \"after draw\" 0",
+            "begin-event",
+            "frame pass",
+            "marker",
+            "before draw",
+            "after draw",
             "end-event",
             "draw-instanced",
         ] {
@@ -4374,7 +4364,7 @@ fn direct3d11_geometry_probe_modes_export_query_and_replay_hardware() {
         assert!(
             draws.contains("draw-instanced")
                 && !draws.contains("begin-event")
-                && !draws.contains("marker "),
+                && !draws.contains("kind=marker"),
             "marker --draws filter:\n{draws}"
         );
     }

@@ -391,6 +391,20 @@ impl Frame {
             .iter()
             .flat_map(|submission| submission.commands().iter())
     }
+
+    pub fn command_owners(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
+        self.submissions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, submission)| match submission {
+                md::Submission::Execute { queue, commands } => {
+                    let sequence = index as u64 + 1;
+                    Some(std::iter::repeat_n((queue.raw(), sequence), commands.len()))
+                }
+                _ => None,
+            })
+            .flatten()
+    }
 }
 
 #[derive(Clone, Debug)]

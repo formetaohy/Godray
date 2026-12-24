@@ -13,8 +13,20 @@ pub struct DiagnosticFilter {
 }
 
 impl DiagnosticFilter {
-    fn matches(&self, message: &DiagnosticMessage) -> bool {
+    fn matches_scope(&self, message: &DiagnosticMessage) -> bool {
         if !self.severities.is_empty() && !self.severities.contains(&message.severity) {
+            return false;
+        }
+        if let Some(event) = self.event
+            && message.event != Some(event)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn matches(&self, message: &DiagnosticMessage) -> bool {
+        if !self.matches_scope(message) {
             return false;
         }
         if !self.categories.is_empty() {
@@ -26,11 +38,6 @@ impl DiagnosticFilter {
             {
                 return false;
             }
-        }
-        if let Some(event) = self.event
-            && message.event != Some(event)
-        {
-            return false;
         }
         true
     }
@@ -85,6 +92,30 @@ pub struct DiagnosticsView {
     pub diagnostics: Vec<DiagnosticView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub faults: Vec<DiagnosticFaultView>,
+    #[serde(skip)]
+    pub categories: Vec<String>,
+    #[serde(skip)]
+    pub omitted: usize,
+}
+
+impl DiagnosticsView {
+    pub fn keep(&mut self, limit: Option<usize>) {
+        if let Some(limit) = limit {
+            self.omitted = self.diagnostics.len().saturating_sub(limit);
+            self.diagnostics.truncate(limit);
+        }
+    }
+
+    pub fn resolve_categories(
+        &self,
+        requested: &[String],
+    ) -> Result<Vec<String>, crate::listing::UnknownKind> {
+        crate::listing::resolve_vocabulary(
+            "diagnostic category",
+            requested,
+            self.categories.clone(),
+        )
+    }
 }
 
 fn matches_fault(message: &DiagnosticMessage, fault: &FaultSource) -> bool {
@@ -97,6 +128,22 @@ pub fn diagnostics_view(
     faults: &[FaultSource],
     filter: &DiagnosticFilter,
 ) -> DiagnosticsView {
+    let messages = messages.into_iter().collect::<Vec<_>>();
+    let mut categories = Vec::new();
+    for message in &messages {
+        if message
+            .frame
+            .is_some_and(|message_frame| message_frame != frame)
+        {
+            continue;
+        }
+        if !filter.matches_scope(message) {
+            continue;
+        }
+        categories.push(message.category.clone());
+    }
+    categories.sort_unstable();
+    categories.dedup();
     let selected_faults: Vec<&FaultSource> = faults
         .iter()
         .filter(|fault| fault.frame.is_none_or(|value| value == frame))
@@ -159,6 +206,8 @@ pub fn diagnostics_view(
         counts,
         diagnostics,
         faults,
+        categories,
+        omitted: 0,
     }
 }
 
@@ -208,6 +257,9 @@ pub fn diagnostics_text(view: &DiagnosticsView) -> String {
             quote(&fault.description),
             fault.diagnostics
         );
+    }
+    if view.omitted > 0 {
+        let _ = writeln!(out, "more diagnostics={}", view.omitted);
     }
     out
 }

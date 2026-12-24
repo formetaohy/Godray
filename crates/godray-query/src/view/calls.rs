@@ -43,22 +43,15 @@ impl CallsView {
 }
 
 pub fn text(view: &CallsView) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::from("seq queue depth call\n");
+    let mut listing =
+        crate::listing::Listing::new("calls", "seq queue depth call").total(view.total);
     for call in &view.calls {
-        let _ = writeln!(
-            out,
+        listing.push(format!(
             "{} {} {} {}",
             call.sequence, call.queue, call.depth, call.call
-        );
+        ));
     }
-    if view.calls.len() < view.total {
-        let _ = writeln!(out, "more {}", view.total - view.calls.len());
-    }
-    if view.total == 0 {
-        out.push_str("calls 0\n");
-    }
-    out
+    listing.text()
 }
 
 #[cfg(test)]

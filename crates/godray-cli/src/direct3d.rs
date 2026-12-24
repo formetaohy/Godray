@@ -76,13 +76,21 @@ pub(crate) fn dispatch(
             } else {
                 let filter = filter.build()?;
                 let query = godray_query::adapter::direct3d::query_frame(&data, index);
-                godray_query::view::events_text(&query, &filter, *draws, *limit)
+                godray_query::view::events_text(
+                    &query,
+                    &filter,
+                    *draws,
+                    *limit,
+                    |queue| godray_query::adapter::direct3d::queue_text(&data, queue),
+                    |_| None,
+                )
             }))
         }
         Command::Resources {
             capture,
             kind,
             event,
+            limit,
             ..
         } => {
             if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
@@ -90,7 +98,7 @@ pub(crate) fn dispatch(
             }
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(resources_text(&data, index, kind, *event)?))
+            Ok(Some(resources_text(&data, index, kind, *event, *limit)?))
         }
         Command::Content {
             capture,
@@ -649,14 +657,14 @@ pub(crate) fn dispatch(
                 )?))
             }
         }
-        Command::Submissions { capture, .. } => {
+        Command::Submissions { capture, limit, .. } => {
             if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(godray_query::adapter::direct3d::submissions_text(
-                &data, index,
+                &data, index, *limit,
             )))
         }
         Command::Instrumentation {
@@ -802,12 +810,14 @@ pub(crate) fn dispatch(
                 &data, index,
             )))
         }
-        Command::Pipelines { capture, .. } => {
+        Command::Pipelines { capture, limit } => {
             if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
-            Ok(Some(godray_query::adapter::direct3d::pipelines_text(&data)))
+            Ok(Some(godray_query::adapter::direct3d::pipelines_text(
+                &data, *limit,
+            )))
         }
         Command::Databases { capture, .. } => {
             if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
@@ -1139,6 +1149,7 @@ pub(crate) fn dispatch(
             find,
             stage,
             limit,
+            modules,
         } => {
             if !crate::is_api(capture, GraphicsApi::Direct3D12)? {
                 return Ok(None);
@@ -1158,6 +1169,7 @@ pub(crate) fn dispatch(
                 dump.as_deref(),
                 disassemble.as_deref(),
                 *force,
+                *modules,
             )?))
         }
         Command::Reflection {
@@ -1169,11 +1181,14 @@ pub(crate) fn dispatch(
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
-            Ok(Some(godray_query::adapter::direct3d::reflection_text(
-                &data,
-                shader.as_deref(),
-                &debug.pdb_dir,
-            )))
+            Ok(Some(
+                godray_query::adapter::direct3d::reflection_text(
+                    &data,
+                    shader.as_deref(),
+                    &debug.pdb_dir,
+                )
+                .map_err(|error| Error::ResourceKind(error.to_string()))?,
+            ))
         }
         Command::Constants {
             capture,
@@ -1397,6 +1412,7 @@ fn resources_text(
     frame: u32,
     kind: &[String],
     used_by: Option<u32>,
+    limit: Option<usize>,
 ) -> Result<String, Error> {
     let selected_resources: Option<std::collections::BTreeSet<ObjectId>> =
         used_by.and_then(|event| {
@@ -1464,5 +1480,5 @@ fn resources_text(
             detail,
         );
     }
-    resources.text(kind).map_err(Error::ResourceKind)
+    resources.text(kind, limit).map_err(Error::ResourceKind)
 }

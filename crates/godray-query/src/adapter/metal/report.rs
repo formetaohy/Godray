@@ -632,7 +632,8 @@ pub fn query_frame_cached(
             crate::adapter::metal::command_description(command),
         )
         .with_accesses(accesses)
-        .with_pipeline(pipeline);
+        .with_pipeline(pipeline)
+        .with_execution(0, 0, 1);
         event.dynamic = dynamic;
         if let Some(draw) = direct_draw_parameters(command) {
             event.draw = Some(draw);
@@ -4174,8 +4175,8 @@ pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
     pipelines
 }
 
-pub fn pipelines_text(capture: &Capture) -> String {
-    crate::adapter::query_report::pipelines_text(&pipelines(capture))
+pub fn pipelines_text(capture: &Capture, limit: Option<usize>) -> String {
+    crate::adapter::query_report::pipelines_text(&pipelines(capture), limit)
 }
 
 pub fn shader_instrumentation_text(
@@ -4226,7 +4227,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
             family: None,
             sequence: 1,
             kind: "execute".to_owned(),
-            queue: "0".to_owned(),
+            queue: "q0".to_owned(),
             detail: format!("commands {}", entry.commands.len()),
         });
     }
@@ -4242,8 +4243,8 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
     rows
 }
 
-pub fn submissions_text(capture: &Capture, frame: u32) -> String {
-    crate::adapter::query_report::submissions_text(&submissions(capture, frame))
+pub fn submissions_text(capture: &Capture, frame: u32, limit: Option<usize>) -> String {
+    crate::adapter::query_report::submissions_text(&submissions(capture, frame), limit)
 }
 
 fn metal_load_action(action: u32) -> String {

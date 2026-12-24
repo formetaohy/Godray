@@ -117,6 +117,7 @@ pub fn query_frame_cached(
         return result;
     };
     let mut state = D3d12State::new(capture, frame);
+    let owners: Vec<(u32, u64)> = entry.command_owners().collect();
     for (index, command) in entry.commands().enumerate() {
         let event_id = index as u32 + 1;
         let (raw_accesses, dynamic) = event_accesses(
@@ -144,6 +145,10 @@ pub fn query_frame_cached(
         )
         .with_accesses(accesses)
         .with_pipeline(pipeline);
+        if let Some((queue, sequence)) = owners.get(index) {
+            event.queue = Some(*queue);
+            event.submission = Some(*sequence);
+        }
         event.dynamic = dynamic;
         if let Some(draw) = direct_draw_parameters(command) {
             event.draw = Some(draw);
@@ -4943,32 +4948,30 @@ pub fn shaders_text(
     dump: Option<&Path>,
     disassemble: Option<&Path>,
     force: bool,
+    limit: Option<usize>,
 ) -> Result<String, Error> {
-    use std::fmt::Write as _;
     let entries = shader_entries(capture);
-    let mut out = String::from("owner stage bytes detail language source lines\n");
-    let mut line_rows = Vec::new();
+    let mut listing =
+        crate::listing::Listing::new("shaders", "owner stage bytes detail language source lines")
+            .limit(limit);
     for entry in &entries {
         let debug_info = shader_debug_info(capture, entry.bytes);
-        let _ = writeln!(
-            out,
-            "{} {} {} {} {}",
-            entry.owner,
-            entry.stage,
-            entry.bytes.len(),
-            entry.detail,
-            crate::view::debug_columns(debug_info.as_ref())
+        let owner = format!("{}:{}", entry.owner, entry.stage);
+        listing.row_with(
+            || {
+                format!(
+                    "{} {} {} {} {}",
+                    entry.owner,
+                    entry.stage,
+                    entry.bytes.len(),
+                    entry.detail,
+                    crate::view::debug_columns(debug_info.as_ref())
+                )
+            },
+            || crate::view::debug_line_rows(&owner, debug_info.as_ref()),
         );
-        line_rows.extend(crate::view::debug_line_rows(
-            &format!("{}:{}", entry.owner, entry.stage),
-            debug_info.as_ref(),
-        ));
     }
-    for row in line_rows {
-        out.push_str(&row);
-        out.push('\n');
-    }
-    let _ = writeln!(out, "shaders {}", entries.len());
+    let text = listing.text();
     if let Some(directory) = dump {
         std::fs::create_dir_all(directory)?;
         let mut written = 0usize;
@@ -5028,7 +5031,7 @@ pub fn shaders_text(
         };
         eprintln!("{label} {} files={written}", directory.display());
     }
-    Ok(out)
+    Ok(text)
 }
 
 pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
@@ -5303,7 +5306,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
                 family: None,
                 sequence,
                 kind: "execute".to_owned(),
-                queue: queue.raw().to_string(),
+                queue: super::queue_text(capture, queue.raw()),
                 detail: format!("commands {}", commands.len()),
             },
             md::Submission::Signal {
@@ -5314,7 +5317,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
                 family: None,
                 sequence,
                 kind: "signal".to_owned(),
-                queue: queue.raw().to_string(),
+                queue: super::queue_text(capture, queue.raw()),
                 detail: format!("fence {} value {value}", fence.raw()),
             },
             md::Submission::Wait {
@@ -5325,7 +5328,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
                 family: None,
                 sequence,
                 kind: "wait".to_owned(),
-                queue: queue.raw().to_string(),
+                queue: super::queue_text(capture, queue.raw()),
                 detail: format!("fence {} value {value}", fence.raw()),
             },
             md::Submission::Marker { queue, marker } => SubmissionInfo {
@@ -5337,14 +5340,14 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
                     md::MarkerKind::End => "marker-end",
                 }
                 .to_owned(),
-                queue: queue.raw().to_string(),
+                queue: super::queue_text(capture, queue.raw()),
                 detail: crate::adapter::direct3d::marker_detail(marker),
             },
             md::Submission::UpdateTileMappings { queue, update } => SubmissionInfo {
                 family: None,
                 sequence,
                 kind: "update-tile-mappings".to_owned(),
-                queue: queue.raw().to_string(),
+                queue: super::queue_text(capture, queue.raw()),
                 detail: format!(
                     "resource {} regions {} ranges {}",
                     update.resource.raw(),
@@ -5356,7 +5359,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
                 family: None,
                 sequence,
                 kind: "copy-tile-mappings".to_owned(),
-                queue: queue.raw().to_string(),
+                queue: super::queue_text(capture, queue.raw()),
                 detail: format!(
                     "{} -> {} tiles {}",
                     copy.source.raw(),
@@ -5561,12 +5564,12 @@ pub fn timing(capture: &Capture, frame: u32) -> Option<TimingInfo> {
     })
 }
 
-pub fn pipelines_text(capture: &Capture) -> String {
-    crate::adapter::query_report::pipelines_text(&pipelines(capture))
+pub fn pipelines_text(capture: &Capture, limit: Option<usize>) -> String {
+    crate::adapter::query_report::pipelines_text(&pipelines(capture), limit)
 }
 
-pub fn submissions_text(capture: &Capture, frame: u32) -> String {
-    crate::adapter::query_report::submissions_text(&submissions(capture, frame))
+pub fn submissions_text(capture: &Capture, frame: u32, limit: Option<usize>) -> String {
+    crate::adapter::query_report::submissions_text(&submissions(capture, frame), limit)
 }
 
 pub fn timing_text(capture: &Capture, frame: u32) -> String {

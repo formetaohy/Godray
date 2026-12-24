@@ -564,13 +564,15 @@ pub(crate) fn dispatch(
                 &data, &model,
             )))
         }
-        Command::Pipelines { capture, .. } => {
+        Command::Pipelines { capture, limit } => {
             if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
             let entry = session.load(capture)?;
             let data = entry.borrow();
-            Ok(Some(godray_query::adapter::vulkan::pipelines_text(&data)))
+            Ok(Some(godray_query::adapter::vulkan::pipelines_text(
+                &data, *limit,
+            )))
         }
         Command::Instrumentation {
             capture,
@@ -690,7 +692,7 @@ pub(crate) fn dispatch(
                 )),
             }
         }
-        Command::Submissions { capture, .. } => {
+        Command::Submissions { capture, limit, .. } => {
             if !crate::is_api(capture, GraphicsApi::Vulkan)? {
                 return Ok(None);
             }
@@ -698,7 +700,7 @@ pub(crate) fn dispatch(
             let index = select_frame(&entry.borrow(), capture, frame)?;
             let data = entry.borrow();
             Ok(Some(godray_query::adapter::vulkan::submissions_text(
-                &data, index,
+                &data, index, *limit,
             )))
         }
         _ => Ok(None),

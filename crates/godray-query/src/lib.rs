@@ -10,6 +10,7 @@ pub mod flow;
 pub mod frame;
 pub mod geometry;
 pub mod history;
+pub mod listing;
 pub mod memory;
 pub mod overdraw;
 pub mod overlap;
@@ -51,6 +52,7 @@ pub use history::{
     HistorySampleChange, HistorySnapshot, HistoryTests, HistoryVariantResult, HistoryWriter,
     QueryError, history,
 };
+pub use listing::{Listing, UnknownKind, resolve_vocabulary};
 pub use memory::{MemoryAllocation, MemoryPlacement, MemoryReport, MemoryResource, MemoryTotals};
 pub use overdraw::{
     OverdrawDiagnostic, OverdrawEventInput, OverdrawEventReport, OverdrawPassReport,

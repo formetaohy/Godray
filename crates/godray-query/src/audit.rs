@@ -107,6 +107,8 @@ pub struct AuditReport {
     pub total: usize,
     pub counts: AuditCounts,
     pub findings: Vec<AuditFinding>,
+    #[serde(skip)]
+    pub omitted: usize,
 }
 
 impl AuditReport {
@@ -135,6 +137,14 @@ impl AuditReport {
             total: findings.len(),
             counts,
             findings,
+            omitted: 0,
+        }
+    }
+
+    pub fn keep(&mut self, limit: Option<usize>) {
+        if let Some(limit) = limit {
+            self.omitted = self.findings.len().saturating_sub(limit);
+            self.findings.truncate(limit);
         }
     }
 }
@@ -342,6 +352,7 @@ pub fn audit_report(frame: u32, input: AuditInput<'_>) -> AuditReport {
         total: findings.len(),
         counts,
         findings,
+        omitted: 0,
     }
 }
 
@@ -384,6 +395,9 @@ pub fn audit_text(report: &AuditReport) -> String {
             quote(&finding.code),
             quote(&finding.message)
         );
+    }
+    if report.omitted > 0 {
+        let _ = writeln!(out, "more findings={}", report.omitted);
     }
     out
 }

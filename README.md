@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="Godray" width="160" />
+  <img src="assets/logo.svg" alt="Godray" width="256" />
 </p>
 
 <h1 align="center">Godray</h1>

@@ -123,6 +123,27 @@ impl EventView {
                 .collect(),
         }
     }
+
+    pub fn row(&self, queue: &str, depend: Option<&str>) -> String {
+        let depth = self
+            .depth
+            .map_or_else(|| "-".to_owned(), |depth| depth.to_string());
+        let mut row = format!(
+            "event {} kind={} depth={depth} queue={queue}",
+            self.id, self.kind
+        );
+        if let Some(pipeline) = self.pipeline {
+            row.push_str(&format!(" pipeline={pipeline}"));
+        }
+        if let Some(depend) = depend {
+            row.push_str(&format!(" dep={depend}"));
+        }
+        row.push_str(&format!(
+            " label={}",
+            crate::adapter::format::quote(&self.label)
+        ));
+        row
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -154,34 +175,38 @@ pub fn is_dispatch(kind: EventKind) -> bool {
     )
 }
 
+fn matching_events<'a>(
+    frame: &'a Frame,
+    filter: &crate::EventFilter,
+    only_draws: bool,
+) -> Vec<&'a Event> {
+    frame
+        .events
+        .iter()
+        .filter(|event| !only_draws || event.is_draw_like())
+        .filter(|event| filter.matches(event))
+        .collect()
+}
+
 pub fn events_text(
     frame: &Frame,
     filter: &crate::EventFilter,
     only_draws: bool,
     limit: Option<usize>,
+    queue: impl Fn(u32) -> String,
+    depend: impl Fn(&Event) -> Option<String>,
 ) -> String {
-    use std::fmt::Write as _;
-    let matching: Vec<&Event> = frame
-        .events
-        .iter()
-        .filter(|event| !only_draws || event.is_draw_like())
-        .filter(|event| filter.matches(event))
-        .collect();
-    let total = matching.len();
-    let mut out = String::new();
-    let mut written = 0usize;
-    for event in &matching {
-        if limit.is_some_and(|limit| written >= limit) {
-            break;
-        }
-        written += 1;
-        let _ = writeln!(out, "event {} {}", event.id, event.label);
+    let events = matching_events(frame, filter, only_draws);
+    let mut listing = crate::listing::Listing::new("events", "event kind depth queue label")
+        .limit(limit)
+        .total(events.len());
+    for event in &events {
+        listing.row(|| {
+            let queue = event.queue.map_or_else(|| "-".to_owned(), &queue);
+            EventView::new(event).row(&queue, depend(event).as_deref())
+        });
     }
-    if written < total {
-        let _ = writeln!(out, "more {}", total - written);
-    }
-    out.push_str(&format!("events {total}\n"));
-    out
+    listing.text()
 }
 
 pub fn events_view(
@@ -190,12 +215,7 @@ pub fn events_view(
     only_draws: bool,
     limit: Option<usize>,
 ) -> EventsView {
-    let matching: Vec<&Event> = frame
-        .events
-        .iter()
-        .filter(|event| !only_draws || event.is_draw_like())
-        .filter(|event| filter.matches(event))
-        .collect();
+    let matching = matching_events(frame, filter, only_draws);
     let total = matching.len();
     let events = matching
         .into_iter()

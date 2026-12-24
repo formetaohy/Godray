@@ -36,8 +36,9 @@ pub use reflection::reflection_text as vulkan_reflection_text;
 pub use reflection::words_of_object as shader_object_words;
 pub use report::{
     draw_report, draw_text, instrumentation, instrumentation_text, instrumentation_view,
-    overdraw_target_candidates, pipelines_info, pipelines_text, shader_instrumentation_text,
-    submissions_info, submissions_text, usage_dynamic, usage_text, usage_text_dynamic,
+    overdraw_target_candidates, pipelines_info, pipelines_text, queue_text,
+    shader_instrumentation_text, submissions_info, submissions_text, usage_dynamic, usage_text,
+    usage_text_dynamic,
 };
 pub use sbt::sbt_text;
 pub use stageio::{interface_findings_cached, interface_stages, interface_stages_cached};

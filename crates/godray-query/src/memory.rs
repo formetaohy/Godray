@@ -226,6 +226,10 @@ pub struct MemoryReport {
     pub totals: MemoryTotals,
     pub allocations: Vec<MemoryAllocation>,
     pub resources: Vec<MemoryResource>,
+    #[serde(skip)]
+    pub omitted_allocations: usize,
+    #[serde(skip)]
+    pub omitted_resources: usize,
 }
 
 fn union_bytes(mut spans: Vec<(u64, u64)>) -> u64 {
@@ -338,6 +342,8 @@ impl MemoryReport {
             totals,
             allocations,
             resources,
+            omitted_allocations: 0,
+            omitted_resources: 0,
         }
     }
 
@@ -356,9 +362,18 @@ impl MemoryReport {
                 .cmp(&left.bytes)
                 .then_with(|| left.id.raw().cmp(&right.id.raw()))
         });
+        result.omitted_resources = result.resources.len().saturating_sub(limit);
+        result.omitted_allocations = result.allocations.len().saturating_sub(limit);
         result.resources.truncate(limit);
         result.allocations.truncate(limit);
         result
+    }
+
+    pub fn omitted(&self) -> String {
+        crate::listing::more(&[
+            ("allocations", self.omitted_allocations),
+            ("resources", self.omitted_resources),
+        ])
     }
 
     pub fn text(&self) -> String {
@@ -421,6 +436,7 @@ impl MemoryReport {
             }
             out.push('\n');
         }
+        out.push_str(&self.omitted());
         out
     }
 }

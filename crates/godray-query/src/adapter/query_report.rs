@@ -1034,34 +1034,31 @@ pub(crate) fn history_text(history: &History) -> String {
     out
 }
 
-pub(crate) fn pipelines_text(pipelines: &[PipelineInfo]) -> String {
-    let mut out = String::from("id kind stages detail\n");
+pub(crate) fn pipelines_text(pipelines: &[PipelineInfo], limit: Option<usize>) -> String {
+    let mut listing = crate::listing::Listing::new("pipelines", "id kind detail").limit(limit);
     for pipeline in pipelines {
-        out.push_str(&format!("{} {}", pipeline.id.raw(), pipeline.kind));
-        for (key, value) in &pipeline.fields {
-            out.push_str(&format!(" {key}={value}"));
-        }
-        out.push('\n');
+        listing.row(|| {
+            let mut row = format!("{} {}", pipeline.id.raw(), pipeline.kind);
+            for (key, value) in &pipeline.fields {
+                row.push_str(&format!(" {key}={value}"));
+            }
+            row
+        });
     }
-    if pipelines.is_empty() {
-        out.push_str("pipelines 0\n");
-    }
-    out
+    listing.text()
 }
 
-pub(crate) fn submissions_text(submissions: &[SubmissionInfo]) -> String {
-    let mut out = String::from("seq kind queue detail\n");
+pub(crate) fn submissions_text(submissions: &[SubmissionInfo], limit: Option<usize>) -> String {
+    let mut listing =
+        crate::listing::Listing::new("submissions", "seq kind queue family detail").limit(limit);
     for submission in submissions {
-        let _ = writeln!(
-            out,
-            "{} {} {} {}",
+        let family = submission.family.as_deref().unwrap_or("-");
+        listing.push(format!(
+            "{} {} {} {family} {}",
             submission.sequence, submission.kind, submission.queue, submission.detail
-        );
+        ));
     }
-    if submissions.is_empty() {
-        out.push_str("submissions 0\n");
-    }
-    out
+    listing.text()
 }
 
 pub fn shader_counters_text(

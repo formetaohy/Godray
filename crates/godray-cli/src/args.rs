@@ -316,9 +316,12 @@ impl SyncFilterArgs {
             event: self.event,
             from: self.from,
             to: self.to,
-            kinds: self.kind.clone(),
             layout: self.layout.clone(),
         })
+    }
+
+    pub(crate) fn kinds(&self) -> &[String] {
+        &self.kind
     }
 }
 
@@ -773,6 +776,11 @@ pub(crate) enum Command {
             help = "Only show messages recorded for this event id"
         )]
         event: Option<u32>,
+        #[arg(
+            long,
+            help = "Keep at most this many messages; the summary still reports the full count"
+        )]
+        limit: Option<usize>,
     },
     #[command(
         about = "Report capture blockers, API diagnostics, faults, sync issues and unused targets"
@@ -794,6 +802,11 @@ pub(crate) enum Command {
             help = "Exit with code 3 when any finding reaches this severity"
         )]
         fail_on: Option<AuditSeverityArg>,
+        #[arg(
+            long,
+            help = "Keep at most this many findings; the summary still reports the full count"
+        )]
+        limit: Option<usize>,
     },
     #[command(about = "Show the call stack recorded for an event or resource")]
     Stack {
@@ -835,6 +848,11 @@ pub(crate) enum Command {
         kind: Vec<String>,
         #[arg(long, help = "Only list resources read or written by this event")]
         event: Option<u32>,
+        #[arg(
+            long,
+            help = "Keep at most this many resources; the summary still reports the full count"
+        )]
+        limit: Option<usize>,
     },
     #[command(about = "Summarize captured resource memory footprints, heaps and aliasing")]
     Memory {
@@ -901,6 +919,11 @@ pub(crate) enum Command {
         capture: PathBuf,
         #[command(flatten)]
         filter: SyncFilterArgs,
+        #[arg(
+            long,
+            help = "Keep at most this many operations; the summary still reports the full count"
+        )]
+        limit: Option<usize>,
     },
     #[command(about = "Export captured buffer or image content")]
     Content {
@@ -1487,6 +1510,11 @@ pub(crate) enum Command {
             help = "Keep at most this many matching lines"
         )]
         limit: usize,
+        #[arg(
+            long,
+            help = "Keep at most this many shader modules when listing; the summary still reports the full count"
+        )]
+        modules: Option<usize>,
     },
     #[command(about = "Show shader reflection layouts and resource bindings")]
     Reflection {
@@ -1516,7 +1544,14 @@ pub(crate) enum Command {
         debug: ShaderDebugArgs,
     },
     #[command(about = "List pipelines")]
-    Pipelines { capture: PathBuf },
+    Pipelines {
+        capture: PathBuf,
+        #[arg(
+            long,
+            help = "Keep at most this many pipelines; the summary still reports the full count"
+        )]
+        limit: Option<usize>,
+    },
     #[command(about = "Show Direct3D 12 state object database capture state and operations")]
     Databases { capture: PathBuf },
     #[command(about = "Report shader instrumentation metrics and captured values")]
@@ -1602,6 +1637,11 @@ pub(crate) enum Command {
         #[command(flatten)]
         frame: FrameArg,
         capture: PathBuf,
+        #[arg(
+            long,
+            help = "Keep at most this many submissions; the summary still reports the full count"
+        )]
+        limit: Option<usize>,
     },
     #[command(about = "Verify a capture file")]
     Validate { capture: PathBuf },

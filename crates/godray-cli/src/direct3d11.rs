@@ -69,13 +69,21 @@ pub(crate) fn dispatch(
             } else {
                 let filter = filter.build()?;
                 let query = godray_query::adapter::direct3d11::query_frame(&data, index);
-                godray_query::view::events_text(&query, &filter, *draws, *limit)
+                godray_query::view::events_text(
+                    &query,
+                    &filter,
+                    *draws,
+                    *limit,
+                    |queue| format!("q{queue}"),
+                    |_| None,
+                )
             }))
         }
         Command::Resources {
             capture,
             kind,
             event,
+            limit,
             ..
         } => {
             if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
@@ -83,7 +91,7 @@ pub(crate) fn dispatch(
             }
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(resources_text(&data, index, kind, *event)?))
+            Ok(Some(resources_text(&data, index, kind, *event, *limit)?))
         }
         Command::Stack {
             capture,
@@ -689,6 +697,7 @@ pub(crate) fn dispatch(
             find,
             stage,
             limit,
+            modules,
         } => {
             if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
@@ -703,7 +712,13 @@ pub(crate) fn dispatch(
                     &shaders,
                 )));
             }
-            let text = shaders_text(&data, dump.as_deref(), disassemble.as_deref(), *force)?;
+            let text = shaders_text(
+                &data,
+                dump.as_deref(),
+                disassemble.as_deref(),
+                *force,
+                *modules,
+            )?;
             Ok(Some(text))
         }
         Command::Reflection {
@@ -715,11 +730,14 @@ pub(crate) fn dispatch(
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
-            Ok(Some(godray_query::adapter::direct3d11::reflection_text(
-                &data,
-                shader.as_deref(),
-                &debug.pdb_dir,
-            )))
+            Ok(Some(
+                godray_query::adapter::direct3d11::reflection_text(
+                    &data,
+                    shader.as_deref(),
+                    &debug.pdb_dir,
+                )
+                .map_err(|error| Error::ResourceKind(error.to_string()))?,
+            ))
         }
         Command::Constants {
             capture,
@@ -833,13 +851,13 @@ pub(crate) fn dispatch(
                 *force,
             )?))
         }
-        Command::Pipelines { capture, .. } => {
+        Command::Pipelines { capture, limit } => {
             if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
             Ok(Some(godray_query::adapter::direct3d11::pipelines_text(
-                &data,
+                &data, *limit,
             )))
         }
         Command::Instrumentation {
@@ -966,14 +984,14 @@ pub(crate) fn dispatch(
                 )),
             }
         }
-        Command::Submissions { capture, .. } => {
+        Command::Submissions { capture, limit, .. } => {
             if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(godray_query::adapter::direct3d11::submissions_text(
-                &data, index,
+                &data, index, *limit,
             )))
         }
         Command::Fault { capture, .. } => {
@@ -1155,30 +1173,33 @@ fn shaders_text(
     dump: Option<&Path>,
     disassemble: Option<&Path>,
     force: bool,
+    limit: Option<usize>,
 ) -> Result<String, Error> {
-    use std::fmt::Write as _;
-    let mut out = String::from("owner stage bytes detail language source lines\n");
-    let mut line_rows = Vec::new();
+    let mut listing = godray_query::listing::Listing::new(
+        "shaders",
+        "owner stage bytes detail language source lines",
+    )
+    .limit(limit);
     for shader in godray_query::adapter::direct3d11::shaders_view(capture)
         .shaders
         .iter()
     {
-        let _ = writeln!(
-            out,
-            "{} {} {} {} {}",
-            shader.owner,
-            shader.stage.as_deref().unwrap_or("-"),
-            shader.bytes,
-            shader.detail.as_deref().unwrap_or("-"),
-            shader.debug_columns()
+        let owner = shader.owner.clone();
+        listing.row_with(
+            || {
+                format!(
+                    "{} {} {} {} {}",
+                    shader.owner,
+                    shader.stage.as_deref().unwrap_or("-"),
+                    shader.bytes,
+                    shader.detail.as_deref().unwrap_or("-"),
+                    shader.debug_columns()
+                )
+            },
+            || shader.line_rows(&owner),
         );
-        line_rows.extend(shader.line_rows(&shader.owner));
     }
-    for row in line_rows {
-        out.push_str(&row);
-        out.push('\n');
-    }
-    let _ = writeln!(out, "shaders {}", capture.shaders.len());
+    let text = listing.text();
     if let Some(directory) = dump {
         std::fs::create_dir_all(directory)?;
         let mut written = 0usize;
@@ -1212,7 +1233,7 @@ fn shaders_text(
         }
         crate::note(format!("dxbcasm {} files={written}", directory.display()));
     }
-    Ok(out)
+    Ok(text)
 }
 
 fn calls_view(capture: &d3d11::Capture, frame: u32) -> godray_query::view::CallsView {
@@ -1233,6 +1254,7 @@ fn resources_text(
     frame: u32,
     kind: &[String],
     used_by: Option<u32>,
+    limit: Option<usize>,
 ) -> Result<String, Error> {
     let selected_resources: Option<std::collections::BTreeSet<ObjectId>> =
         used_by.and_then(|event| {
@@ -1315,7 +1337,7 @@ fn resources_text(
             detail,
         );
     }
-    resources.text(kind).map_err(Error::ResourceKind)
+    resources.text(kind, limit).map_err(Error::ResourceKind)
 }
 
 type SelectedTexture<'a> = (&'a [u8], PixelFormat, ImageAspect, [u32; 3], u32);

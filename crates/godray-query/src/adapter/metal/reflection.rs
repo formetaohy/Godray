@@ -177,7 +177,10 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
         .collect()
 }
 
-pub fn reflection_text(capture: &Capture, filter: Option<&str>) -> String {
-    let shaders = crate::reflection::filtered(reflection(capture), filter);
-    crate::reflection::reflection_text(&shaders)
+pub fn reflection_text(
+    capture: &Capture,
+    filter: Option<&str>,
+) -> Result<String, crate::listing::UnknownKind> {
+    let shaders = crate::reflection::filtered(reflection(capture), filter)?;
+    Ok(crate::reflection::reflection_text(&shaders))
 }

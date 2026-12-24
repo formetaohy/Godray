@@ -46,6 +46,24 @@ pub use report::*;
 pub use sbt::sbt_text;
 pub use sync::sync_report;
 
+pub fn queue_text(capture: &godray_direct3d::file::Capture, queue: u32) -> String {
+    let name = match capture
+        .queues
+        .get(&godray_core::ObjectId::from_raw(queue))
+        .map(|queue| queue.desc.queue_type)
+    {
+        Some(0) => "direct",
+        Some(1) => "bundle",
+        Some(2) => "compute",
+        Some(3) => "copy",
+        Some(4) => "video-decode",
+        Some(5) => "video-process",
+        Some(6) => "video-encode",
+        _ => return format!("q{queue}"),
+    };
+    format!("q{queue}({name})")
+}
+
 pub(crate) fn reflect_bytecode(
     bytecode: &[u8],
     stage: godray_shader::reflect::ShaderStage,

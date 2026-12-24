@@ -173,14 +173,27 @@ pub fn matches_filter(label: &str, filter: &str) -> bool {
     label == filter || label.split(':').any(|part| part == filter)
 }
 
-pub fn filtered(shaders: Vec<ShaderReflection>, filter: Option<&str>) -> Vec<ShaderReflection> {
-    shaders
+pub fn filtered(
+    shaders: Vec<ShaderReflection>,
+    filter: Option<&str>,
+) -> Result<Vec<ShaderReflection>, crate::listing::UnknownKind> {
+    let Some(filter) = filter else {
+        return Ok(shaders);
+    };
+    if !shaders
+        .iter()
+        .any(|shader| matches_filter(&shader.label, filter))
+    {
+        return Err(crate::listing::UnknownKind::new(
+            "shader",
+            filter,
+            shaders.iter().map(|shader| shader.label.clone()),
+        ));
+    }
+    Ok(shaders
         .into_iter()
-        .filter(|shader| match filter {
-            Some(filter) => matches_filter(&shader.label, filter),
-            None => true,
-        })
-        .collect()
+        .filter(|shader| matches_filter(&shader.label, filter))
+        .collect())
 }
 
 pub fn reflection_text(shaders: &[ShaderReflection]) -> String {

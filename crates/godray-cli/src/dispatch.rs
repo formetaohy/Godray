@@ -189,13 +189,22 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 let frame = session.frame(&capture, index)?;
                 let data = entry.borrow();
                 report::issues(&frame);
-                report::events(&data, &frame, &filter, draws, limit)
+                let query = godray_query::adapter::vulkan::query_frame(&data, &frame);
+                godray_query::view::events_text(
+                    &query,
+                    &filter,
+                    draws,
+                    limit,
+                    |queue| godray_query::adapter::vulkan::queue_text(&data, queue),
+                    |event| report::event_dependency(&frame, event.id),
+                )
             }
         }
         Command::Resources {
             capture,
             kind,
             event,
+            limit,
             ..
         } => {
             let entry = session.load(&capture)?;
@@ -224,7 +233,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 None => None,
             };
             let data = entry.borrow();
-            report::resources(&data, index, &kind, filter.as_ref())?
+            report::resources(&data, index, &kind, filter.as_ref(), limit)?
         }
         Command::Content {
             capture,
@@ -712,6 +721,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             find,
             stage,
             limit,
+            modules,
         } => {
             let entry = session.load(&capture)?;
             let data = entry.borrow();
@@ -719,7 +729,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 let shaders = report::vulkan_shader_disassembly(&data)?;
                 search::text(&pattern, limit, stage.map(search::trace_stage), &shaders)
             } else {
-                let text = report::shaders(&data);
+                let text = report::shaders(&data, modules);
                 if let Some(directory) = dump {
                     let written = report::dump_shaders(&data, &directory, force)?;
                     note(format!("spirv {} files={written}", directory.display()));
@@ -739,6 +749,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             let entry = session.load(&capture)?;
             let data = entry.borrow();
             godray_query::adapter::vulkan::vulkan_reflection_text(&data, shader.as_deref())
+                .map_err(|error| Error::ResourceKind(error.to_string()))?
         }
         Command::Validate { capture, .. } => {
             let data = Capture::load_verified(&capture)?;

@@ -182,7 +182,8 @@ pub fn query_frame_cached(
             event_kind(command),
             crate::adapter::direct3d11::command_description(command),
         )
-        .with_accesses(accesses);
+        .with_accesses(accesses)
+        .with_execution(0, 0, 1);
         event.dynamic = dynamic;
         if matches!(command, md::Command::ExecuteCommandList { .. })
             && super::command_contains_draw(capture, command)
@@ -2888,8 +2889,8 @@ fn desc_name(desc: &md::ClassInstanceDesc) -> &str {
     }
 }
 
-pub fn pipelines_text(capture: &Capture) -> String {
-    crate::adapter::query_report::pipelines_text(&pipelines(capture))
+pub fn pipelines_text(capture: &Capture, limit: Option<usize>) -> String {
+    crate::adapter::query_report::pipelines_text(&pipelines(capture), limit)
 }
 
 pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
@@ -2900,7 +2901,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
         family: None,
         sequence: 1,
         kind: "execute".to_owned(),
-        queue: "0".to_owned(),
+        queue: "q0".to_owned(),
         detail: format!("commands {}", entry.commands.len()),
     }];
     if let Some(present) = entry.present {
@@ -2922,8 +2923,8 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
     rows
 }
 
-pub fn submissions_text(capture: &Capture, frame: u32) -> String {
-    crate::adapter::query_report::submissions_text(&submissions(capture, frame))
+pub fn submissions_text(capture: &Capture, frame: u32, limit: Option<usize>) -> String {
+    crate::adapter::query_report::submissions_text(&submissions(capture, frame), limit)
 }
 
 pub fn timing(capture: &Capture, frame: u32) -> Option<TimingInfo> {

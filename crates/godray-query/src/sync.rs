@@ -127,7 +127,6 @@ pub struct SyncFilter {
     pub event: Option<u32>,
     pub from: Option<u32>,
     pub to: Option<u32>,
-    pub kinds: Vec<String>,
     pub layout: Option<String>,
 }
 
@@ -142,14 +141,6 @@ impl SyncFilter {
 
     fn matches_operation(&self, row: &SyncOperation) -> bool {
         if !self.matches_scope(row.event, row.resource) {
-            return false;
-        }
-        if !self.kinds.is_empty()
-            && !self
-                .kinds
-                .iter()
-                .any(|kind| kind.eq_ignore_ascii_case(row.kind))
-        {
             return false;
         }
         if let Some(layout) = self.layout.as_deref() {
@@ -184,6 +175,10 @@ pub struct SyncReport {
     pub frame: u32,
     pub operations: Vec<SyncOperation>,
     pub diagnostics: Vec<SyncDiagnostic>,
+    #[serde(skip)]
+    pub totals: (usize, usize),
+    #[serde(skip)]
+    pub omitted: String,
 }
 
 impl SyncReport {
@@ -192,22 +187,66 @@ impl SyncReport {
             frame,
             operations: Vec::new(),
             diagnostics: Vec::new(),
+            totals: (0, 0),
+            omitted: String::new(),
         }
+    }
+
+    fn recount(&mut self) {
+        self.totals = (self.operations.len(), self.diagnostics.len());
     }
 
     pub fn filtered(mut self, filter: &SyncFilter) -> Self {
         self.operations.retain(|row| filter.matches_operation(row));
         self.diagnostics
             .retain(|row| filter.matches_diagnostic(row));
+        self.recount();
         self
+    }
+
+    pub fn kinds(&self) -> Vec<String> {
+        let mut kinds = self
+            .operations
+            .iter()
+            .map(|row| row.kind.to_owned())
+            .collect::<Vec<_>>();
+        kinds.sort_unstable();
+        kinds.dedup();
+        kinds
+    }
+
+    pub fn keep(&mut self, limit: Option<usize>) -> String {
+        self.recount();
+        let mut counts = Vec::new();
+        if let Some(limit) = limit {
+            counts.push(("operations", self.operations.len().saturating_sub(limit)));
+            counts.push(("diagnostics", self.diagnostics.len().saturating_sub(limit)));
+            self.operations.truncate(limit);
+            self.diagnostics.truncate(limit);
+        }
+        self.omitted = crate::listing::more(&counts);
+        self.omitted.clone()
+    }
+
+    pub fn resolve_kinds(
+        mut self,
+        requested: &[String],
+    ) -> Result<Self, crate::listing::UnknownKind> {
+        if requested.is_empty() {
+            return Ok(self);
+        }
+        let selected =
+            crate::listing::resolve_vocabulary("sync operation kind", requested, self.kinds())?;
+        self.operations
+            .retain(|row| selected.iter().any(|kind| *kind == row.kind));
+        self.recount();
+        Ok(self)
     }
 
     pub fn text(&self) -> String {
         let mut out = format!(
             "sync frame={} operations={} diagnostics={}\n",
-            self.frame,
-            self.operations.len(),
-            self.diagnostics.len()
+            self.frame, self.totals.0, self.totals.1
         );
         for row in &self.operations {
             let _ = write!(out, "op event={} kind={}", row.event, row.kind);
@@ -270,6 +309,7 @@ impl SyncReport {
             }
             let _ = writeln!(out, " message={}", quote(&row.message));
         }
+        out.push_str(&self.omitted);
         out
     }
 }
