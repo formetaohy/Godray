@@ -16,10 +16,37 @@ pub enum Error {
     Format(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriggerApi {
+    Vulkan,
+    Direct3d,
+    Metal,
+}
+
+impl TriggerApi {
+    fn code(self) -> u8 {
+        match self {
+            Self::Vulkan => 1,
+            Self::Direct3d => 2,
+            Self::Metal => 3,
+        }
+    }
+
+    fn from_code(code: u8) -> Result<Self, Error> {
+        match code {
+            1 => Ok(Self::Vulkan),
+            2 => Ok(Self::Direct3d),
+            3 => Ok(Self::Metal),
+            other => Err(Error::Format(format!("invalid trigger api code {other}"))),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trigger {
     pub id: u64,
     pub path: PathBuf,
+    pub api: Option<TriggerApi>,
     pub skip: u32,
     pub frames: u32,
     pub max_bytes: Option<u64>,
@@ -136,7 +163,7 @@ impl<'a> Decoder<'a> {
     }
 }
 
-const TRIGGER_MAGIC: &[u8] = b"LCT1";
+const TRIGGER_MAGIC: &[u8] = b"LCT2";
 const RESULT_MAGIC: &[u8] = b"LCR1";
 const STATUS_MAGIC: &[u8] = b"LCS1";
 const TARGET_MAGIC: &[u8] = b"LCG1";
@@ -157,6 +184,7 @@ impl Trigger {
                 out.u64(0);
             }
         }
+        out.u8(self.api.map_or(0, TriggerApi::code));
         out.bytes(&path::encode(&self.path));
         out.finish()
     }
@@ -168,6 +196,11 @@ impl Trigger {
         let skip = input.u32()?;
         let has_limit = input.u8()?;
         let limit = input.u64()?;
+        let api_code = input.u8()?;
+        let api = match api_code {
+            0 => None,
+            code => Some(TriggerApi::from_code(code)?),
+        };
         let path = path::decode(input.bytes()?).map_err(Error::Format)?;
         input.finish()?;
         let max_bytes = match has_limit {
@@ -192,6 +225,7 @@ impl Trigger {
         Ok(Self {
             id,
             path,
+            api,
             skip,
             frames,
             max_bytes,

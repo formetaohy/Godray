@@ -9285,18 +9285,22 @@ impl Replayer {
         &self,
         attachment: &Attachment,
     ) -> Result<vk::RenderingAttachmentInfo<'_>, Error> {
-        let view = *self
-            .scene
-            .views
-            .get(&attachment.view)
-            .ok_or(Error::MissingObject(attachment.view.raw()))?;
+        let view = if attachment.view.is_none() {
+            vk::ImageView::null()
+        } else {
+            *self
+                .scene
+                .views
+                .get(&attachment.view)
+                .ok_or(Error::MissingObject(attachment.view.raw()))?
+        };
         let resolve = match attachment.resolve_view {
-            Some(view) => *self
+            Some(view) if !view.is_none() => *self
                 .scene
                 .views
                 .get(&view)
                 .ok_or(Error::MissingObject(view.raw()))?,
-            None => vk::ImageView::null(),
+            _ => vk::ImageView::null(),
         };
         Ok(vk::RenderingAttachmentInfo::default()
             .image_view(view)

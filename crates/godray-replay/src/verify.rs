@@ -1866,7 +1866,21 @@ fn plan_resource<'a>(
         (Content::Memory { ranges: after, .. }, _) => {
             for segment in memory_final_segments(after) {
                 let base = planner.items.len();
-                planner.memory(id, segment.offset, segment.data, skips.to_vec())?;
+                let start = segment.offset;
+                let end = start.saturating_add(segment.data.len() as u64);
+                let segment_skips: Vec<SkipSpan> = skips
+                    .iter()
+                    .filter_map(|span| {
+                        let span_start = span.offset.max(start);
+                        let span_end = span.offset.saturating_add(span.width).min(end);
+                        (span_start < span_end).then(|| SkipSpan {
+                            offset: span_start - start,
+                            width: span_end - span_start,
+                            kind: span.kind,
+                        })
+                    })
+                    .collect();
+                planner.memory(id, segment.offset, segment.data, segment_skips)?;
                 reads.extend(base..planner.items.len());
             }
         }

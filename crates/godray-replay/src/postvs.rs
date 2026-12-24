@@ -700,12 +700,16 @@ fn extract_vertex_with_stage(
         span: span as u32,
         vertex_base: low as u32,
         instance_base: first_instance,
+        instance_span: instance_span as u32,
     };
     let code = crate::shader_probe::stage_code(capture, &plan.stage)?;
     let instrumented = godray_shader::vsout::instrument_vertex(&code, &mapping, None)
         .map_err(|error| Error::UnsupportedCapture(format!("vertex instrumentation: {error}")))?;
     let stride = u64::from(instrumented.output.stride);
-    let size = total
+    let reserved = total
+        .checked_add(1)
+        .ok_or_else(|| Error::UnsupportedCapture("vertex export size overflow".to_owned()))?;
+    let size = reserved
         .checked_mul(stride)
         .ok_or_else(|| Error::UnsupportedCapture("vertex export size overflow".to_owned()))?;
     let instrumentation = Instrumentation {

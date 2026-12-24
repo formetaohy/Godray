@@ -1793,7 +1793,7 @@ impl<'a> LayoutSolver<'a> {
                 }
                 round_up(end, alignment)
             }
-            TypeNode::Pointer { pointee, .. } => self.size(pointee),
+            TypeNode::Pointer { .. } => Some(8),
             TypeNode::RuntimeArray { .. } => Some(0),
             TypeNode::Image { .. }
             | TypeNode::Sampler
@@ -1838,7 +1838,7 @@ impl<'a> LayoutSolver<'a> {
                 }
                 Some(alignment)
             }
-            TypeNode::Pointer { pointee, .. } => self.alignment(pointee),
+            TypeNode::Pointer { .. } => Some(8),
             TypeNode::Bool => Some(4),
             TypeNode::RuntimeArray { element } => self.alignment(element),
             TypeNode::Image { .. }
@@ -2032,6 +2032,10 @@ impl<'a> LayoutBuilder<'a> {
                     row_major,
                 })
             }
+            TypeNode::Pointer { .. } => Some(LayoutType::Scalar(ScalarType {
+                kind: ScalarKind::UnsignedInt,
+                width: 64,
+            })),
             TypeNode::Array { element, length } => {
                 let element_layout = self.build(element, matrix)?;
                 let stride = array_stride(self.decorations, self.constants, type_id)

@@ -589,6 +589,11 @@ pub(crate) enum Command {
         out: Option<PathBuf>,
         #[arg(
             long,
+            help = "Only capture frames from this graphics API; defaults to whichever API loads first"
+        )]
+        api: Option<CaptureApi>,
+        #[arg(
+            long,
             default_value_t = 0,
             help = "Number of presented frames to skip before capturing"
         )]

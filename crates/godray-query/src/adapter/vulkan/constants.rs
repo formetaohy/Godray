@@ -523,8 +523,13 @@ pub fn constants_report_with_dynamic(
                 continue;
             };
             let size = layout.size();
-            let bytes =
-                push_constant_bytes(event, stage.flags, block.bank, block.member_offset, size);
+            let bytes = push_constant_bytes(
+                event,
+                stage.flags,
+                block.bank,
+                block.member_offset,
+                layout.extent(),
+            );
             let issue = bytes.is_none().then(|| {
                 if block.bank == 0 && block.member_offset == 0 {
                     "push constants are not bound for this stage".to_owned()

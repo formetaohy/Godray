@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -10,8 +10,9 @@ use godray_model::vulkan::layout::{
     REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, UNDEFINED_LAYOUT, aspect_flag,
 };
 use godray_model::vulkan::{
-    ContentStage, HostEvent, ImageLayout, Object, Present, Recording, RecordingBegin,
-    RecordingInheritance, RenderingInheritance, SemaphoreSignal, Submission, SubmissionKind,
+    ContentStage, DescriptorContent, HostEvent, ImageLayout, Object, Present, Recording,
+    RecordingBegin, RecordingInheritance, RenderingInheritance, SemaphoreSignal, Submission,
+    SubmissionKind,
 };
 
 pub use crate::emit::view_range_shared;
@@ -268,7 +269,7 @@ impl Layer {
         let Some(control) = godray_control::global() else {
             return;
         };
-        let Some(trigger) = control.try_claim() else {
+        let Some(trigger) = control.try_claim(godray_control::TriggerApi::Vulkan) else {
             return;
         };
         let natural = if self.frame_submitted {
@@ -307,6 +308,42 @@ impl Layer {
         tables().set_request(Some(request.clone()));
         self.request = Some(request);
         self.capture_id = Some(trigger.id);
+        let mut baseline: HashSet<ObjectId> = tables().pending_read().keys().copied().collect();
+        for state in tables()
+            .descriptor_sets
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+        {
+            for binding in state.bindings.iter() {
+                match &binding.content {
+                    DescriptorContent::Buffer { buffer, .. }
+                    | DescriptorContent::TexelBufferRange { buffer, .. }
+                    | DescriptorContent::DeviceAddress { buffer, .. } => {
+                        baseline.insert(*buffer);
+                    }
+                    DescriptorContent::Image { view, sampler, .. } => {
+                        baseline.insert(*view);
+                        if let Some(sampler) = sampler {
+                            baseline.insert(*sampler);
+                        }
+                    }
+                    DescriptorContent::TexelBuffer { view }
+                    | DescriptorContent::Tensor { view } => {
+                        baseline.insert(*view);
+                    }
+                    DescriptorContent::AccelerationStructure {
+                        acceleration_structure,
+                    } => {
+                        baseline.insert(*acceleration_structure);
+                    }
+                    DescriptorContent::Unused | DescriptorContent::InlineUniform { .. } => {}
+                }
+            }
+        }
+        self.baseline_objects = baseline;
+        self.warning_mark = tables().warning_count();
+        self.blocker_mark = tables().blocker_count();
     }
 
     pub fn record_host_event(&mut self, event: ObjectId, set: bool) {
@@ -602,9 +639,15 @@ impl Layer {
                 self.frame_queries.entry(pool).or_default().extend(indices);
             }
         }
-        self.commit_descriptor_snapshots(scan.descriptor_sets);
-        let descriptor_sequence =
-            self.commit_descriptor_buffer_snapshots(scan.descriptor_buffers, scan.write_generation);
+        let captures_frame = self.captures_frame();
+        if captures_frame {
+            self.commit_descriptor_snapshots(scan.descriptor_sets);
+        }
+        let descriptor_sequence = if captures_frame {
+            self.commit_descriptor_buffer_snapshots(scan.descriptor_buffers, scan.write_generation)
+        } else {
+            self.descriptor_sequence
+        };
         let queue_id = self.queue_id_or_none(queue);
         let queue_data = crate::state::queue_data_of(queue);
         if captures_frame
@@ -1184,7 +1227,17 @@ impl Layer {
             return Vec::new();
         }
         let submitted = crate::scan::frame_resource_set(&self.frame_recordings);
-        let reachable: BTreeSet<u32> = tables().recordings_read().keys().copied().collect();
+        let reachable: BTreeSet<u32> = {
+            let recordings = tables().recordings_read();
+            recordings
+                .iter()
+                .filter_map(|(id, entry)| {
+                    crate::state::lock_recording(entry)
+                        .referenced
+                        .then_some(*id)
+                })
+                .collect()
+        };
         let resources = tables().resources_read();
         let mut shown = Vec::new();
         let mut total = 0usize;
@@ -2264,6 +2317,69 @@ impl Layer {
         self.release_capture_state();
     }
 
+    pub fn object_keep_set(&self) -> HashSet<ObjectId> {
+        let mut keep = self.baseline_objects.clone();
+        keep.extend(self.frame.iter());
+        keep.extend(self.host_written.iter().copied());
+        keep.extend(Self::bda_targets());
+        keep.extend(crate::state::discovered_targets());
+        keep.extend(tables().pending_read().keys().copied());
+        keep.extend(crate::state::host_descriptor_resources());
+        keep.extend(crate::state::optical_flow_resources());
+        {
+            let sets = tables()
+                .descriptor_sets
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for state in sets.values() {
+                for binding in state.bindings.iter() {
+                    match &binding.content {
+                        DescriptorContent::Buffer { buffer, .. }
+                        | DescriptorContent::TexelBufferRange { buffer, .. }
+                        | DescriptorContent::DeviceAddress { buffer, .. } => {
+                            keep.insert(*buffer);
+                        }
+                        DescriptorContent::Image { view, sampler, .. } => {
+                            keep.insert(*view);
+                            if let Some(sampler) = sampler {
+                                keep.insert(*sampler);
+                            }
+                        }
+                        DescriptorContent::TexelBuffer { view }
+                        | DescriptorContent::Tensor { view } => {
+                            keep.insert(*view);
+                        }
+                        DescriptorContent::AccelerationStructure {
+                            acceleration_structure,
+                        } => {
+                            keep.insert(*acceleration_structure);
+                        }
+                        DescriptorContent::Unused | DescriptorContent::InlineUniform { .. } => {}
+                    }
+                }
+            }
+        }
+        let mut extra = BTreeSet::new();
+        crate::state::acceleration_inputs(&mut extra);
+        crate::state::micromap_inputs(&mut extra);
+        keep.extend(extra);
+        let references = tables()
+            .object_references
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut pending: Vec<ObjectId> = keep.iter().copied().collect();
+        while let Some(id) = pending.pop() {
+            if let Some(children) = references.get(&id) {
+                for &child in children {
+                    if keep.insert(child) {
+                        pending.push(child);
+                    }
+                }
+            }
+        }
+        keep
+    }
+
     pub fn rearm_session(&mut self) {
         tables().set_request(None);
         self.request = None;
@@ -2298,6 +2414,7 @@ impl Layer {
         self.frame_used_resources.clear();
         self.frame_waited_semaphores.clear();
         self.content_stats.clear();
+        self.baseline_objects.clear();
         crate::state::clear_descriptor_resolve_cache();
         crate::state::clear_optical_flow_resources();
         crate::state::clear_dirty_queues();
@@ -2345,6 +2462,11 @@ impl Layer {
         self.frame.clear();
         self.frame_queries.clear();
         tables().pending_write().clear();
+        tables()
+            .object_references
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         tables().resources_write().clear();
         tables().handles().clear();
         *tables().addresses_write() = crate::state::AddressTable::default();

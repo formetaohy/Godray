@@ -178,11 +178,17 @@ pub fn decode_geometry_mirror(
     crate::streamgeom::assemble_mesh(&output, &rows, primitives)
 }
 
-pub fn mapping(span: u32, vertex_base: u32, instance_base: u32) -> VertexMapping {
+pub fn mapping(
+    span: u32,
+    vertex_base: u32,
+    instance_base: u32,
+    instance_span: u32,
+) -> VertexMapping {
     VertexMapping {
         span,
         vertex_base,
         instance_base,
+        instance_span,
     }
 }
 

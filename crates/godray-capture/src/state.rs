@@ -2035,6 +2035,7 @@ pub struct Tables {
     pub handles: HandleTable,
     pub referenced: ReferencedSet,
     pub pending: RwLock<BTreeMap<ObjectId, PendingObject>>,
+    pub object_references: RwLock<HashMap<ObjectId, Vec<ObjectId>>>,
     pub resources: RwLock<HashMap<ObjectId, ResourceEntry>>,
     pub descriptor_sets: RwLock<BTreeMap<ObjectId, DescriptorSetState>>,
     pub descriptor_writes: RwLock<DescriptorWriteTable>,
@@ -2161,6 +2162,7 @@ impl Tables {
             handles: HandleTable::new(),
             referenced: ReferencedSet::new(),
             pending: RwLock::new(BTreeMap::new()),
+            object_references: RwLock::new(HashMap::new()),
             resources: RwLock::new(HashMap::new()),
             descriptor_sets: RwLock::new(BTreeMap::new()),
             descriptor_writes: RwLock::new(DescriptorWriteTable {
@@ -2395,15 +2397,18 @@ impl Tables {
 
     pub fn snapshot_object_spools(
         &self,
+        keep: &HashSet<ObjectId>,
     ) -> Result<godray_format::ChunkSpool, godray_format::Error> {
         let mut merged = godray_format::ChunkSpool::new(&self.spool);
         for shard in &self.object_spools {
-            let spool = shard
+            let mut spool = shard
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if spool.is_empty() && !spool.is_faulted() {
                 continue;
             }
+            let filtered = spool.filter(|id, payload| keep_object_record(id, payload, keep))?;
+            *spool = filtered;
             let copy = spool.duplicate()?;
             drop(spool);
             merged.merge(copy)?;
@@ -2417,7 +2422,8 @@ impl Tables {
             }
             let taken = std::mem::replace(&mut *spool, godray_format::ChunkSpool::new(&self.spool));
             drop(spool);
-            merged.merge(taken)?;
+            let filtered = taken.filter(|id, payload| keep_object_record(id, payload, keep))?;
+            merged.merge(filtered)?;
         }
         Ok(merged)
     }
@@ -2534,12 +2540,28 @@ impl Tables {
         guard.1.get(mark..).unwrap_or(&[]).to_vec()
     }
 
+    pub fn warning_count(&self) -> usize {
+        let guard = self
+            .warnings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.1.len()
+    }
+
     pub fn blockers_since(&self, mark: usize) -> Vec<String> {
         let guard = self
             .blockers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.1.get(mark..).unwrap_or(&[]).to_vec()
+    }
+
+    pub fn blocker_count(&self) -> usize {
+        let guard = self
+            .blockers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.1.len()
     }
 
     pub fn push_diagnostic(&self, message: godray_model::DiagnosticMessage) {
@@ -2898,6 +2920,40 @@ fn record_is_persistent(record: &Record) -> bool {
     )
 }
 
+fn keep_object_record(
+    id: godray_format::ChunkId,
+    payload: &[u8],
+    keep: &HashSet<ObjectId>,
+) -> bool {
+    let Ok(record) = Record::decode(id, payload) else {
+        return true;
+    };
+    let owner = match &record {
+        Record::ObjectCreated { id, .. }
+        | Record::ObjectNamed { id, .. }
+        | Record::ObjectMemory { id, .. } => Some(*id),
+        Record::ObjectDestroyed(id) => Some(*id),
+        Record::DescriptorSetSnapshot { set, .. } => Some(*set),
+        Record::DescriptorBufferSet { buffer, .. } => Some(*buffer),
+        Record::ShaderGroupHandles { pipeline, .. } => Some(*pipeline),
+        Record::ImageViewHandle(handle) => Some(handle.key.view),
+        Record::ImageViewAddress(address) => Some(address.view),
+        Record::BufferAddress { buffer, .. } => Some(*buffer),
+        Record::ImageLayout(layout) => Some(layout.image),
+        Record::LinearImageMemory(memory) => Some(memory.image),
+        Record::SparseImageMemory(memory) => Some(memory.image),
+        Record::SparseBufferMemory(memory) => Some(memory.buffer),
+        Record::AccelerationStructureBuilds { structure, .. } => Some(*structure),
+        Record::MicromapBuilds { micromap, .. } => Some(*micromap),
+        Record::ResourceStack { resource, .. } => Some(*resource),
+        _ => None,
+    };
+    match owner {
+        Some(owner) => keep.contains(&owner),
+        None => true,
+    }
+}
+
 fn record_object_key(record: &Record) -> Option<ObjectId> {
     match record {
         Record::ObjectCreated { id, .. }
@@ -2990,6 +3046,9 @@ pub fn register_allocated_object_shared(
             "vk object 0x{handle:x} was registered for a device the capture does not know, so its device ownership was not recorded"
         ));
     }
+    let mut references = Vec::new();
+    object.references(&mut references);
+    store_object_references(id, references);
     tables().pending_write().insert(
         id,
         PendingObject {
@@ -3014,11 +3073,31 @@ pub fn register_allocated_object_shared(
 }
 
 pub fn update_object_shared(id: ObjectId, update: impl FnOnce(&mut Object)) {
-    if let Some(entry) = tables().pending_write().get_mut(&id) {
+    let references = {
+        let mut pending = tables().pending_write();
+        let Some(entry) = pending.get_mut(&id) else {
+            return;
+        };
         update(&mut entry.object);
         entry.written = false;
-    }
+        let mut references = Vec::new();
+        entry.object.references(&mut references);
+        references
+    };
+    store_object_references(id, references);
     write_object_shared(id);
+}
+
+fn store_object_references(id: ObjectId, references: Vec<ObjectId>) {
+    let mut table = tables()
+        .object_references
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if references.is_empty() {
+        table.remove(&id);
+    } else {
+        table.insert(id, references);
+    }
 }
 
 fn exported_memory_handles() -> &'static Mutex<BTreeMap<(u8, u64), ObjectId>> {
@@ -4313,6 +4392,7 @@ pub struct Layer {
     pub frame_used_resources: BTreeSet<ObjectId>,
     pub frame_waited_semaphores: BTreeMap<usize, BTreeSet<ObjectId>>,
     pub content_stats: BTreeMap<u32, godray_model::ContentCaptureStats>,
+    pub baseline_objects: HashSet<ObjectId>,
 }
 
 #[derive(Clone, Copy)]
@@ -4411,6 +4491,7 @@ impl Layer {
             frame_used_resources: BTreeSet::new(),
             frame_waited_semaphores: BTreeMap::new(),
             content_stats: BTreeMap::new(),
+            baseline_objects: HashSet::new(),
         }
     }
 
@@ -6678,6 +6759,9 @@ impl Layer {
             ordered.sort_by_key(|(id, _)| *id);
             for (id, entry) in ordered {
                 let mut buffer = lock_recording(&entry);
+                if !buffer.referenced {
+                    continue;
+                }
                 buffer.seal();
                 buffer.flush_blocks();
                 let offset = spool.len();
@@ -6717,7 +6801,8 @@ pub fn detach_capture(
             return Err(error);
         }
     };
-    let objects = match tables().snapshot_object_spools() {
+    let keep = layer.object_keep_set();
+    let objects = match tables().snapshot_object_spools(&keep) {
         Ok(objects) => objects,
         Err(error) => {
             tables().abort_content();

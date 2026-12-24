@@ -2142,7 +2142,8 @@ fn export_obj_text(
                     plan.instance_count, plan.instance_count
                 )));
             }
-            let mapping = godray_frame::dxmesh::mapping(*span, *vertex_base, 0);
+            let mapping =
+                godray_frame::dxmesh::mapping(*span, *vertex_base, 0, plan.instance_count.max(1));
             let (topology, patch_points) = godray_frame::dxmesh::export_topology(plan.topology)
                 .map_err(|error| d3d_error(format!("mesh export topology: {error}")))?;
             let mut stream = Vec::new();

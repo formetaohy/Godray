@@ -26,6 +26,7 @@ pub struct LaunchArgs {
 pub struct CaptureArgs {
     pub target: Option<String>,
     pub out: Option<PathBuf>,
+    pub api: Option<Api>,
     pub skip: u32,
     pub frames: u32,
     pub timeout: u64,
@@ -324,6 +325,11 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
     let trigger = Trigger {
         id,
         path: out.clone(),
+        api: args.api.map(|api| match api {
+            Api::Vulkan => godray_control::TriggerApi::Vulkan,
+            Api::Direct3d => godray_control::TriggerApi::Direct3d,
+            Api::Metal => godray_control::TriggerApi::Metal,
+        }),
         skip: args.skip,
         frames: args.frames,
         max_bytes: args.max_bytes,

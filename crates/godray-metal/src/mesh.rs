@@ -509,6 +509,7 @@ pub fn plan_mesh_capture(
             span,
             vertex_base,
             instance_base: scan.base_instance,
+            instance_span: scan.instance_count.max(1),
         },
         &[],
         &options,

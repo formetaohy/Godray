@@ -690,7 +690,7 @@ impl Capturer {
         if !control.has_pending() {
             return;
         }
-        let Some(trigger) = control.try_claim() else {
+        let Some(trigger) = control.try_claim(godray_control::TriggerApi::Metal) else {
             return;
         };
         let first = self

@@ -116,6 +116,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         Command::Capture {
             target,
             out,
+            api,
             skip,
             frames,
             timeout,
@@ -124,6 +125,11 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         } => target::capture(target::CaptureArgs {
             target,
             out,
+            api: api.map(|api| match api {
+                CaptureApi::Vulkan => target::Api::Vulkan,
+                CaptureApi::Direct3d => target::Api::Direct3d,
+                CaptureApi::Metal => target::Api::Metal,
+            }),
             skip,
             frames,
             timeout,

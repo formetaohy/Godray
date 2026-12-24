@@ -13,7 +13,7 @@ mod protocol;
 pub use process::{alive as process_alive, terminate as terminate_process};
 pub use protocol::{
     Error, METADATA_FILE, REQUEST_FILE, STATUS_FILE, TargetRecord, TargetState, Trigger,
-    decode_result, encode_result,
+    TriggerApi, decode_result, encode_result,
 };
 
 pub const CONTROL_DIRECTORY_ENV: &str = "GODRAY_CONTROL_DIR";
@@ -255,15 +255,30 @@ impl Controller {
         self.pending.load(Ordering::Acquire)
     }
 
-    pub fn try_claim(&self) -> Option<Trigger> {
+    pub fn try_claim(&self, api: TriggerApi) -> Option<Trigger> {
         if !self.has_pending() {
             return None;
+        }
+        let request = request_path(&self.directory);
+        match std::fs::read(&request) {
+            Ok(bytes) => {
+                if let Ok(trigger) = Trigger::decode(&bytes)
+                    && trigger.api.is_some_and(|requested| requested != api)
+                {
+                    return None;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.pending.store(false, Ordering::Release);
+                return None;
+            }
+            Err(_) => return None,
         }
         let sequence = self.claim_sequence.fetch_add(1, Ordering::Relaxed);
         let claim = self
             .directory
             .join(format!("claim-{}-{sequence}.tmp", std::process::id()));
-        match std::fs::rename(request_path(&self.directory), &claim) {
+        match std::fs::rename(&request, &claim) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.pending.store(false, Ordering::Release);

@@ -1,10 +1,168 @@
 use std::collections::HashMap;
 
 use rspirv::dr::{Instruction, Operand};
-use rspirv::spirv::{Capability, Op, StorageClass};
+use rspirv::spirv::{Capability, Decoration, Op, StorageClass};
 
 use crate::cooperative;
-use crate::rewrite::load_analysis_module;
+use crate::rewrite::{ConstantIndex, DecorationIndex, TypeIndex, TypeNode, load_analysis_module};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PointerPattern {
+    Pointer {
+        target: u32,
+    },
+    Struct(Vec<(u32, PointerPattern)>),
+    Array {
+        stride: u32,
+        count: Option<u32>,
+        element: Box<PointerPattern>,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReferenceLayout {
+    layouts: HashMap<u32, PointerPattern>,
+    push: Vec<PointerPattern>,
+}
+
+impl ReferenceLayout {
+    pub fn parse(words: &[u32]) -> Option<Self> {
+        let analysis = load_analysis_module(words).ok()?;
+        if analysis.edits.altered_semantics {
+            return None;
+        }
+        let module = analysis.module;
+        if !physical(&module.capabilities) {
+            return Some(Self::default());
+        }
+        let decorations = DecorationIndex::collect(&module);
+        let constants = ConstantIndex::collect(&module, &decorations);
+        let types = TypeIndex::collect(&module);
+        let mut builder = PatternBuilder {
+            types: &types,
+            decorations: &decorations,
+            constants: &constants,
+            layouts: HashMap::new(),
+            active: Vec::new(),
+        };
+        let mut push = Vec::new();
+        for &(variable_type, storage) in types.variables.values() {
+            if storage != StorageClass::PushConstant {
+                continue;
+            }
+            let Some(TypeNode::Pointer {
+                storage: StorageClass::PushConstant,
+                pointee,
+            }) = types.nodes.get(&variable_type)
+            else {
+                continue;
+            };
+            if let Some(pattern) = builder.ensure(*pointee) {
+                push.push(pattern);
+            }
+        }
+        Some(Self {
+            layouts: builder.layouts,
+            push,
+        })
+    }
+
+    pub fn layout(&self, target: u32) -> Option<&PointerPattern> {
+        self.layouts.get(&target)
+    }
+
+    pub fn push(&self) -> &[PointerPattern] {
+        &self.push
+    }
+}
+
+struct PatternBuilder<'a> {
+    types: &'a TypeIndex,
+    decorations: &'a DecorationIndex,
+    constants: &'a ConstantIndex,
+    layouts: HashMap<u32, PointerPattern>,
+    active: Vec<u32>,
+}
+
+impl PatternBuilder<'_> {
+    fn ensure(&mut self, type_id: u32) -> Option<PointerPattern> {
+        if let Some(pattern) = self.layouts.get(&type_id) {
+            return Some(pattern.clone());
+        }
+        if self.active.contains(&type_id) {
+            return None;
+        }
+        self.active.push(type_id);
+        let pattern = self.build(type_id);
+        self.active.pop();
+        if let Some(pattern) = &pattern {
+            self.layouts.insert(type_id, pattern.clone());
+        }
+        pattern
+    }
+
+    fn build(&mut self, type_id: u32) -> Option<PointerPattern> {
+        match self.types.nodes.get(&type_id)? {
+            TypeNode::Pointer {
+                storage: StorageClass::PhysicalStorageBuffer,
+                pointee,
+            } => {
+                let target = *pointee;
+                self.ensure(target);
+                Some(PointerPattern::Pointer { target })
+            }
+            TypeNode::Struct { members } => {
+                let mut fields = Vec::new();
+                for (index, member) in members.iter().enumerate() {
+                    let Some(child) = self.ensure(*member) else {
+                        continue;
+                    };
+                    let offset = self
+                        .decorations
+                        .member_lit(type_id, index as u32, Decoration::Offset)
+                        .or_else(|| {
+                            self.decorations
+                                .member_id_lit(type_id, index as u32, Decoration::OffsetIdEXT)
+                                .and_then(|id| self.constants.u32(id))
+                        })
+                        .unwrap_or(0);
+                    fields.push((offset, child));
+                }
+                (!fields.is_empty()).then_some(PointerPattern::Struct(fields))
+            }
+            TypeNode::Array { element, length } => {
+                let stride = self.stride(type_id)?;
+                let count = self.constants.u32(*length)?;
+                let child = self.ensure(*element)?;
+                Some(PointerPattern::Array {
+                    stride,
+                    count: Some(count),
+                    element: Box::new(child),
+                })
+            }
+            TypeNode::RuntimeArray { element } => {
+                let stride = self.stride(type_id)?;
+                let child = self.ensure(*element)?;
+                Some(PointerPattern::Array {
+                    stride,
+                    count: None,
+                    element: Box::new(child),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn stride(&self, type_id: u32) -> Option<u32> {
+        self.decorations
+            .lit(type_id, Decoration::ArrayStride)
+            .or_else(|| {
+                self.decorations
+                    .id_lit(type_id, Decoration::ArrayStrideIdEXT)
+                    .and_then(|id| self.constants.u32(id))
+            })
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BdaUse {

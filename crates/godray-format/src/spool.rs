@@ -10,6 +10,7 @@ use xxhash_rust::xxh3::Xxh3;
 use crate::chunk::{ChunkId, MAX_CHUNK_BYTES};
 use crate::error::Error;
 use crate::policy::{self, Category};
+use crate::reader::{RawHeader, decode_payload, parse_raw_header, validate_chunk_sizes};
 use crate::stream::{
     CATEGORY_SHIFT, CHUNK_HEADER_LEN, FLAG_COMPRESSED, FLAG_FRAGMENT, MAX_FRAGMENT_BYTES,
     MAX_RECORD_BYTES, Record, StreamStats,
@@ -169,6 +170,106 @@ impl Part {
     }
 }
 
+enum Segment<'a> {
+    Bytes(&'a [u8]),
+    File(&'a Path, u64),
+}
+
+struct PartStream<'a> {
+    segments: Vec<Segment<'a>>,
+    index: usize,
+    offset: usize,
+    file: Option<File>,
+    consumed: u64,
+    total: u64,
+}
+
+impl<'a> PartStream<'a> {
+    fn new(parts: &'a [Part], open: &'a [u8]) -> Self {
+        let mut segments = Vec::with_capacity(parts.len() + 1);
+        let mut total = 0u64;
+        for part in parts {
+            match part {
+                Part::Bytes(bytes) => {
+                    segments.push(Segment::Bytes(bytes));
+                    total = total.saturating_add(bytes.len() as u64);
+                }
+                Part::File { path, len } => {
+                    segments.push(Segment::File(path, *len));
+                    total = total.saturating_add(*len);
+                }
+            }
+        }
+        if !open.is_empty() {
+            segments.push(Segment::Bytes(open));
+            total = total.saturating_add(open.len() as u64);
+        }
+        Self {
+            segments,
+            index: 0,
+            offset: 0,
+            file: None,
+            consumed: 0,
+            total,
+        }
+    }
+
+    fn remaining(&self) -> u64 {
+        self.total.saturating_sub(self.consumed)
+    }
+
+    fn read_exact(&mut self, mut out: &mut [u8]) -> Result<(), Error> {
+        while !out.is_empty() {
+            let Some(segment) = self.segments.get(self.index) else {
+                return Err(Error::MissingEnd);
+            };
+            match segment {
+                Segment::Bytes(bytes) => {
+                    if self.offset >= bytes.len() {
+                        self.index += 1;
+                        self.offset = 0;
+                        continue;
+                    }
+                    let available = &bytes[self.offset..];
+                    let count = available.len().min(out.len());
+                    out[..count].copy_from_slice(&available[..count]);
+                    self.offset += count;
+                    self.consumed = self.consumed.saturating_add(count as u64);
+                    out = &mut out[count..];
+                }
+                Segment::File(path, len) => {
+                    let len = *len;
+                    if self.file.is_none() {
+                        self.file = Some(File::open(path)?);
+                    }
+                    let remaining = len.saturating_sub(self.offset as u64);
+                    if remaining == 0 {
+                        self.index += 1;
+                        self.offset = 0;
+                        self.file = None;
+                        continue;
+                    }
+                    let count = remaining.min(out.len() as u64) as usize;
+                    self.file
+                        .as_mut()
+                        .expect("spool file is open")
+                        .read_exact(&mut out[..count])?;
+                    self.offset += count;
+                    self.consumed = self.consumed.saturating_add(count as u64);
+                    out = &mut out[count..];
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_header(&mut self) -> Result<RawHeader, Error> {
+        let mut raw = [0u8; CHUNK_HEADER_LEN];
+        self.read_exact(&mut raw)?;
+        parse_raw_header(&raw)
+    }
+}
+
 struct Piece<'a> {
     id: ChunkId,
     category: Category,
@@ -235,6 +336,66 @@ impl ChunkSpool {
 
     pub fn fork(&self) -> Self {
         Self::new(&self.target)
+    }
+
+    pub fn filter(&self, mut keep: impl FnMut(ChunkId, &[u8]) -> bool) -> Result<Self, Error> {
+        self.ensure_healthy()?;
+        let mut filtered = Self::new(&self.target);
+        let mut stream = PartStream::new(&self.parts, &self.open);
+        while stream.remaining() != 0 {
+            let header = stream.read_header()?;
+            validate_chunk_sizes(&header)?;
+            let mut stored = vec![0u8; header.stored_len as usize];
+            stream.read_exact(&mut stored)?;
+            let payload = decode_payload(&header, stored)?;
+            let (id, payload) = if header.flags & FLAG_FRAGMENT != 0 {
+                if header.part != 0 {
+                    return Err(Error::ChunkFlags { id: header.id });
+                }
+                let mut payload = payload;
+                if !header.last {
+                    let mut part = 1u16;
+                    loop {
+                        let next = stream.read_header()?;
+                        validate_chunk_sizes(&next)?;
+                        if next.id != header.id
+                            || next.flags & FLAG_FRAGMENT == 0
+                            || next.part != part
+                        {
+                            return Err(Error::ChunkFlags { id: next.id });
+                        }
+                        let mut stored = vec![0u8; next.stored_len as usize];
+                        stream.read_exact(&mut stored)?;
+                        let piece = decode_payload(&next, stored)?;
+                        let total = (payload.len() as u64).saturating_add(piece.len() as u64);
+                        if total > MAX_RECORD_BYTES {
+                            return Err(Error::RecordTooLarge {
+                                id: next.id,
+                                size: total,
+                                limit: MAX_RECORD_BYTES,
+                            });
+                        }
+                        payload.extend_from_slice(&piece);
+                        if next.last {
+                            break;
+                        }
+                        part = part.checked_add(1).ok_or(Error::FragmentOverflow {
+                            id: next.id,
+                            part: u16::MAX,
+                        })?;
+                    }
+                }
+                (header.id, payload)
+            } else {
+                (header.id, payload)
+            };
+            if keep(id, &payload) {
+                for encoded in Self::encode(id, header.category, &payload)? {
+                    filtered.append_encoded(encoded)?;
+                }
+            }
+        }
+        Ok(filtered)
     }
 
     pub fn duplicate(&self) -> Result<Self, Error> {

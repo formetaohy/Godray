@@ -2952,6 +2952,7 @@ fn export_obj_text(
         span: plan.span,
         vertex_base: plan.vertex_base,
         instance_base: plan.instance_base,
+        instance_span: plan.instance_count.max(1),
     };
     let export = godray_frame::vsgeom::decode_export_mesh(
         &plan.instrumented.output,

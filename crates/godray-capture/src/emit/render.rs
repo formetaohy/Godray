@@ -205,8 +205,10 @@ pub fn begin_rendering(entry: &crate::state::RecordingEntry, info: &vk::Renderin
             )
         }
     };
-    let depth = unsafe { info.p_depth_attachment.as_ref() };
-    let stencil = unsafe { info.p_stencil_attachment.as_ref() };
+    let depth = unsafe { info.p_depth_attachment.as_ref() }
+        .filter(|attachment| !attachment.image_view.is_null());
+    let stencil = unsafe { info.p_stencil_attachment.as_ref() }
+        .filter(|attachment| !attachment.image_view.is_null());
     emit_command(entry, |state, writer| {
         writer.u8(tag::BEGIN_RENDERING);
         writer.u32(flags);

@@ -113,7 +113,9 @@ fn capture_trigger_claims_request_writes_result_and_rearms_after_capture() {
         .spawn()
         .unwrap();
     wait_until(|| controller.has_pending());
-    let trigger = controller.try_claim().expect("trigger must claim");
+    let trigger = controller
+        .try_claim(godray_control::TriggerApi::Vulkan)
+        .expect("trigger must claim");
     assert_eq!(trigger.path, out);
     assert_eq!(trigger.skip, 2);
     assert_eq!(trigger.frames, 2);
@@ -204,7 +206,9 @@ fn capture_trigger_claims_request_writes_result_and_rearms_after_capture() {
         .spawn()
         .unwrap();
     wait_until(|| controller.has_pending());
-    let trigger = controller.try_claim().expect("second trigger must claim");
+    let trigger = controller
+        .try_claim(godray_control::TriggerApi::Vulkan)
+        .expect("second trigger must claim");
     assert_eq!(trigger.path, other);
     assert_eq!(godray_control::read_status(&target), TargetState::Capturing);
     write_capture(&trigger.path);
@@ -389,6 +393,7 @@ fn launch_requires_program_and_control_rejects_invalid_trigger() {
     let mut bytes = Trigger {
         id: 9,
         path: directory.path().join("x.dray"),
+        api: None,
         skip: 0,
         frames: 0,
         max_bytes: None,
@@ -397,7 +402,7 @@ fn launch_requires_program_and_control_rejects_invalid_trigger() {
     bytes.clear();
     std::fs::write(target.join(godray_control::REQUEST_FILE), bytes).unwrap();
     wait_until(|| controller.has_pending());
-    let trigger = controller.try_claim();
+    let trigger = controller.try_claim(godray_control::TriggerApi::Vulkan);
     assert!(trigger.is_none());
     assert!(matches!(
         godray_control::read_status(&target),

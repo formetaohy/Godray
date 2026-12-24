@@ -56,6 +56,7 @@ pub struct MeshExportConfig {
     pub span: u32,
     pub vertex_base: u32,
     pub instance_base: u32,
+    pub instance_span: u32,
     pub reserved_buffers: Vec<u32>,
 }
 
@@ -78,6 +79,7 @@ pub fn instrument_vertex_export(
             span: config.span,
             vertex_base: config.vertex_base,
             instance_base: config.instance_base,
+            instance_span: config.instance_span,
         },
         &config.reserved_buffers,
         options,

@@ -5,6 +5,7 @@ use godray_frame::{Capture, FrameOp};
 use godray_model::vulkan::{
     BuildGeometry, BuildRanges, Command, Content, ContentStage, HostWrite, Object, SbtRegion,
 };
+use godray_shader::bda::{PointerPattern, ReferenceLayout};
 
 use crate::error::Error;
 use crate::object::Scene;
@@ -135,6 +136,22 @@ impl AddressSpace {
         let index = ranges.partition_point(|range| range.base <= address);
         let range = ranges.get(index.checked_sub(1)?)?;
         (address < range.end).then_some((range.buffer, address - range.base))
+    }
+
+    fn locate_any(&self, address: u64) -> Option<(usize, ObjectId, u64)> {
+        for (&device, ranges) in &self.captured {
+            let index = ranges.partition_point(|range| range.base <= address);
+            let Some(range) = index
+                .checked_sub(1)
+                .and_then(|position| ranges.get(position))
+            else {
+                continue;
+            };
+            if address < range.end {
+                return Some((device, range.buffer, address - range.base));
+            }
+        }
+        None
     }
 
     fn restore(&self, address: u64, device: usize) -> Option<u64> {
@@ -329,6 +346,7 @@ impl Patcher {
                 )?;
             }
         }
+        discover_reference_positions(capture, frame, recordings, &addresses, &mut positions)?;
         propagate_copies(capture, recordings, &mut positions)?;
         let handle_sizes: BTreeMap<ObjectId, usize> = positions
             .keys()
@@ -2710,6 +2728,305 @@ fn memory_coverage(capture: &Capture, frame: u32, buffer: ObjectId) -> Vec<(u64,
             Some((start, end))
         })
         .collect()
+}
+
+fn discover_reference_positions(
+    capture: &Capture,
+    frame: u32,
+    recordings: &BTreeSet<u32>,
+    addresses: &AddressSpace,
+    positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
+) -> Result<(), Error> {
+    let mut layout_modules: HashMap<ObjectId, Vec<(u32, ObjectId)>> = HashMap::new();
+    for entry in capture.objects.iter() {
+        let (layout, stages) = match &entry.object {
+            Object::GraphicsPipeline(pipeline) => (
+                pipeline.layout,
+                pipeline
+                    .stages
+                    .iter()
+                    .map(|stage| (stage.stage, stage.module))
+                    .collect::<Vec<_>>(),
+            ),
+            Object::ComputePipeline(pipeline) => (
+                pipeline.layout,
+                vec![(pipeline.stage.stage, pipeline.stage.module)],
+            ),
+            Object::RayTracingPipeline(pipeline) => (
+                pipeline.layout,
+                pipeline
+                    .stages
+                    .iter()
+                    .map(|stage| (stage.stage, stage.module))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => continue,
+        };
+        if !stages.is_empty() {
+            layout_modules.entry(layout).or_default().extend(stages);
+        }
+    }
+    if layout_modules.is_empty() {
+        return Ok(());
+    }
+    let mut module_layouts: HashMap<ObjectId, Option<ReferenceLayout>> = HashMap::new();
+    let mut visited: BTreeSet<(ObjectId, u32, u64)> = BTreeSet::new();
+    for recording in recordings {
+        if !capture.recordings.contains_key(recording) {
+            continue;
+        }
+        let mut stream = capture.command_stream(*recording)?;
+        while let Some(command) = stream.next_command() {
+            let command = command?;
+            let Command::PushConstants {
+                layout,
+                stages,
+                offset,
+                data,
+                ..
+            } = &*command
+            else {
+                continue;
+            };
+            let Some(modules) = layout_modules.get(layout) else {
+                continue;
+            };
+            let begin = u64::from(*offset);
+            let end = begin.saturating_add(data.len() as u64);
+            for &(stage, module) in modules {
+                if stages & stage == 0 {
+                    continue;
+                }
+                let layout = module_layouts.entry(module).or_insert_with(|| {
+                    match capture.objects.get(module).map(|entry| &entry.object) {
+                        Some(Object::Shader(shader)) => ReferenceLayout::parse(&shader.code),
+                        _ => None,
+                    }
+                });
+                let Some(layout) = layout.as_ref() else {
+                    continue;
+                };
+                for pattern in layout.push() {
+                    let mut fields = Vec::new();
+                    collect_push_pointer_fields(pattern, 0, &mut fields);
+                    for (pc_offset, target) in fields {
+                        if pc_offset < begin || pc_offset.saturating_add(8) > end {
+                            continue;
+                        }
+                        let start = usize::try_from(pc_offset - begin).expect("push offset fits");
+                        let value = u64::from_le_bytes(
+                            data[start..start + 8].try_into().expect("eight bytes"),
+                        );
+                        if value == 0 {
+                            continue;
+                        }
+                        let Some((_, buffer, buffer_offset)) = addresses.locate_any(value) else {
+                            continue;
+                        };
+                        apply_reference_pattern(
+                            capture,
+                            frame,
+                            addresses,
+                            buffer,
+                            buffer_offset,
+                            layout,
+                            target,
+                            positions,
+                            &mut visited,
+                            0,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_push_pointer_fields(pattern: &PointerPattern, base: u64, fields: &mut Vec<(u64, u32)>) {
+    match pattern {
+        PointerPattern::Pointer { target } => fields.push((base, *target)),
+        PointerPattern::Struct(members) => {
+            for (offset, child) in members {
+                collect_push_pointer_fields(child, base.saturating_add(u64::from(*offset)), fields);
+            }
+        }
+        PointerPattern::Array {
+            stride,
+            count: Some(count),
+            element,
+        } => {
+            for index in 0..u64::from(*count) {
+                collect_push_pointer_fields(
+                    element,
+                    base.saturating_add(index.saturating_mul(u64::from(*stride))),
+                    fields,
+                );
+            }
+        }
+        PointerPattern::Array { count: None, .. } => {}
+    }
+}
+
+fn apply_reference_pattern(
+    capture: &Capture,
+    frame: u32,
+    addresses: &AddressSpace,
+    buffer: ObjectId,
+    base: u64,
+    layout: &ReferenceLayout,
+    target: u32,
+    positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
+    visited: &mut BTreeSet<(ObjectId, u32, u64)>,
+    depth: u32,
+) {
+    if depth >= 8 || !visited.insert((buffer, target, base)) {
+        return;
+    }
+    let Some(pattern) = layout.layout(target) else {
+        return;
+    };
+    let size = match capture.objects.get(buffer).map(|entry| &entry.object) {
+        Some(Object::Buffer(object)) => object.size,
+        _ => return,
+    };
+    walk_reference_pattern(
+        capture, frame, addresses, buffer, size, pattern, base, layout, positions, visited, depth,
+    );
+}
+
+fn walk_reference_pattern(
+    capture: &Capture,
+    frame: u32,
+    addresses: &AddressSpace,
+    buffer: ObjectId,
+    size: u64,
+    pattern: &PointerPattern,
+    base: u64,
+    layout: &ReferenceLayout,
+    positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
+    visited: &mut BTreeSet<(ObjectId, u32, u64)>,
+    depth: u32,
+) {
+    match pattern {
+        PointerPattern::Pointer { target } => {
+            if base.saturating_add(8) > size {
+                return;
+            }
+            let mut valid = false;
+            for value in captured_u64_values(capture, frame, buffer, base) {
+                if value == 0 {
+                    continue;
+                }
+                let Some((_, target_buffer, target_offset)) = addresses.locate_any(value) else {
+                    continue;
+                };
+                valid = true;
+                apply_reference_pattern(
+                    capture,
+                    frame,
+                    addresses,
+                    target_buffer,
+                    target_offset,
+                    layout,
+                    *target,
+                    positions,
+                    visited,
+                    depth + 1,
+                );
+            }
+            if valid {
+                positions.entry(buffer).or_default().push(PatchPosition {
+                    offset: base,
+                    kind: PatchKind::AddressOptional,
+                    node: 0,
+                });
+            }
+        }
+        PointerPattern::Struct(members) => {
+            for (offset, child) in members {
+                walk_reference_pattern(
+                    capture,
+                    frame,
+                    addresses,
+                    buffer,
+                    size,
+                    child,
+                    base.saturating_add(u64::from(*offset)),
+                    layout,
+                    positions,
+                    visited,
+                    depth,
+                );
+            }
+        }
+        PointerPattern::Array {
+            stride,
+            count,
+            element,
+        } => {
+            if *stride == 0 {
+                return;
+            }
+            let stride = u64::from(*stride);
+            match count {
+                Some(count) => {
+                    for index in 0..u64::from(*count) {
+                        let offset = base.saturating_add(index.saturating_mul(stride));
+                        if offset >= size {
+                            break;
+                        }
+                        walk_reference_pattern(
+                            capture, frame, addresses, buffer, size, element, offset, layout,
+                            positions, visited, depth,
+                        );
+                    }
+                }
+                None => {
+                    let mut offset = base;
+                    while offset < size {
+                        walk_reference_pattern(
+                            capture, frame, addresses, buffer, size, element, offset, layout,
+                            positions, visited, depth,
+                        );
+                        offset = offset.saturating_add(stride);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn captured_u64_values(capture: &Capture, frame: u32, buffer: ObjectId, offset: u64) -> Vec<u64> {
+    let mut values = Vec::new();
+    let Some(content) = capture.resource_content(frame, buffer) else {
+        return values;
+    };
+    let Ok(start) = usize::try_from(offset) else {
+        return values;
+    };
+    let Some(end) = start.checked_add(8) else {
+        return values;
+    };
+    for stage in [ContentStage::Start, ContentStage::End] {
+        let Some(snapshot) = content.at(stage) else {
+            continue;
+        };
+        if !snapshot.is_complete() {
+            continue;
+        }
+        let Content::Buffer { data, .. } = &snapshot.content else {
+            continue;
+        };
+        let Some(bytes) = data.get(start..end) else {
+            continue;
+        };
+        let value = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
+        if !values.contains(&value) {
+            values.push(value);
+        }
+    }
+    values
 }
 
 struct CopyEdge {

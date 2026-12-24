@@ -42,6 +42,7 @@ pub struct VertexMapping {
     pub span: u32,
     pub vertex_base: u32,
     pub instance_base: u32,
+    pub instance_span: u32,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -237,6 +238,7 @@ fn emit_epilogue(
         vec![Operand::IdRef(instance32), Operand::IdRef(instance_base32)],
     );
     let span32 = emitter.edit.constant_u32(mapping.span.max(1));
+    let instance_span32 = emitter.edit.constant_u32(mapping.instance_span.max(1));
     let scaled32 = emitter.append(
         &mut out,
         Op::IMul,
@@ -248,6 +250,43 @@ fn emit_epilogue(
         Op::IAdd,
         uint,
         vec![Operand::IdRef(scaled32), Operand::IdRef(rel_vertex32)],
+    );
+    let bool_type = emitter.edit.type_bool();
+    let vertex_valid = emitter.append(
+        &mut out,
+        Op::ULessThan,
+        bool_type,
+        vec![Operand::IdRef(rel_vertex32), Operand::IdRef(span32)],
+    );
+    let instance_valid = emitter.append(
+        &mut out,
+        Op::ULessThan,
+        bool_type,
+        vec![
+            Operand::IdRef(rel_instance32),
+            Operand::IdRef(instance_span32),
+        ],
+    );
+    let valid = emitter.append(
+        &mut out,
+        Op::LogicalAnd,
+        bool_type,
+        vec![Operand::IdRef(vertex_valid), Operand::IdRef(instance_valid)],
+    );
+    let total_slots =
+        u64::from(mapping.span.max(1)).saturating_mul(u64::from(mapping.instance_span.max(1)));
+    let dummy32 = emitter
+        .edit
+        .constant_u32(u32::try_from(total_slots).unwrap_or(u32::MAX));
+    let slot32 = emitter.append(
+        &mut out,
+        Op::Select,
+        uint,
+        vec![
+            Operand::IdRef(valid),
+            Operand::IdRef(slot32),
+            Operand::IdRef(dummy32),
+        ],
     );
     let slot_index = emitter.append(&mut out, Op::UConvert, ulong, vec![Operand::IdRef(slot32)]);
     let stride64 = emitter.c64(u64::from(stride));

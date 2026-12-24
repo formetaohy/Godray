@@ -6419,7 +6419,7 @@ fn poll_live_trigger(guard: &mut State) {
     if !control.has_pending() {
         return;
     }
-    let Some(trigger) = control.try_claim() else {
+    let Some(trigger) = control.try_claim(godray_control::TriggerApi::Direct3d) else {
         return;
     };
     let start = if guard.frame_touched {

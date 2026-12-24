@@ -156,6 +156,29 @@ impl LayoutType {
         }
     }
 
+    pub fn extent(&self) -> u32 {
+        match self {
+            Self::Struct { members, size, .. } => members
+                .iter()
+                .map(|member| member.offset.saturating_add(member.ty.extent()))
+                .max()
+                .unwrap_or(0)
+                .min(*size),
+            Self::Array {
+                element,
+                length,
+                stride,
+            } => match length {
+                Some(0) | None => 0,
+                Some(length) => (length - 1)
+                    .saturating_mul(*stride)
+                    .saturating_add(element.extent()),
+            },
+            Self::Padded { inner, .. } => inner.extent(),
+            _ => self.size(),
+        }
+    }
+
     pub fn align(&self) -> u32 {
         match self {
             Self::Scalar(scalar) => scalar.size().max(1),

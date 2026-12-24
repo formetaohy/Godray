@@ -171,7 +171,7 @@ pub fn replay(report: &godray_replay::Report, capture: &Capture, output: Option<
                     comparison.relocated_bytes
                 ));
                 out.push_str(&format!(
-                    "w {} byte(s) hold acceleration structure addresses or shader group handles, which replay relocates to its own objects, so those bytes are device specific and were not compared\n",
+                    "w {} byte(s) hold device addresses, acceleration structure addresses or shader group handles, which replay relocates to its own objects, so those bytes are device specific and were not compared\n",
                     comparison.relocated_bytes
                 ));
             }

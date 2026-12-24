@@ -239,6 +239,184 @@ impl Object {
         }
     }
 
+    pub fn references(&self, out: &mut Vec<ObjectId>) {
+        fn push(out: &mut Vec<ObjectId>, id: ObjectId) {
+            if !id.is_none() {
+                out.push(id);
+            }
+        }
+        fn push_opt(out: &mut Vec<ObjectId>, id: Option<ObjectId>) {
+            if let Some(id) = id {
+                push(out, id);
+            }
+        }
+        match self {
+            Self::Buffer(value) => push_opt(out, value.memory.memory),
+            Self::Image(value) => push_opt(out, value.memory.memory),
+            Self::Tensor(value) => push_opt(out, value.memory.memory),
+            Self::BufferView(value) => push(out, value.buffer),
+            Self::ImageView(value) => {
+                push(out, value.image);
+                push_opt(out, value.ycbcr_conversion);
+            }
+            Self::Sampler(value) => push_opt(out, value.ycbcr_conversion),
+            Self::GraphicsPipeline(pipeline) => {
+                push(out, pipeline.layout);
+                for stage in &pipeline.stages {
+                    push(out, stage.module);
+                }
+                for group in &pipeline.shader_groups {
+                    for stage in &group.stages {
+                        push(out, stage.module);
+                    }
+                }
+                for id in &pipeline.referenced_pipelines {
+                    push(out, *id);
+                }
+                push_opt(out, pipeline.render_pass);
+                for id in &pipeline.libraries {
+                    push(out, *id);
+                }
+                for id in &pipeline.binaries {
+                    push(out, *id);
+                }
+            }
+            Self::ComputePipeline(pipeline) => {
+                push(out, pipeline.layout);
+                push(out, pipeline.stage.module);
+                if let Some(indirect) = pipeline.indirect {
+                    push(out, indirect.buffer);
+                }
+                if let Some(subpass) = pipeline.subpass_shading {
+                    push(out, subpass.render_pass);
+                }
+                for id in &pipeline.binaries {
+                    push(out, *id);
+                }
+            }
+            Self::ExecutionGraphPipeline(pipeline) => {
+                push(out, pipeline.layout);
+                for stage in &pipeline.stages {
+                    push(out, stage.module);
+                }
+                for id in &pipeline.libraries {
+                    push(out, *id);
+                }
+                push_opt(out, pipeline.base_pipeline);
+            }
+            Self::RayTracingPipeline(pipeline) => {
+                push(out, pipeline.layout);
+                for stage in &pipeline.stages {
+                    push(out, stage.module);
+                }
+                for id in &pipeline.libraries {
+                    push(out, *id);
+                }
+                for id in &pipeline.binaries {
+                    push(out, *id);
+                }
+            }
+            Self::Framebuffer(framebuffer) => {
+                push(out, framebuffer.render_pass);
+                for id in &framebuffer.attachments {
+                    push(out, *id);
+                }
+            }
+            Self::DescriptorSetLayout(layout) => {
+                for binding in &layout.bindings {
+                    for sampler in &binding.immutable_samplers {
+                        push(out, *sampler);
+                    }
+                }
+            }
+            Self::PipelineLayout(layout) => {
+                for id in &layout.set_layouts {
+                    push(out, *id);
+                }
+            }
+            Self::DescriptorSet(set) => push(out, set.layout),
+            Self::ShaderObject(object) => {
+                for id in &object.set_layouts {
+                    push(out, *id);
+                }
+            }
+            Self::Memory(memory) => {
+                if let Some(dedicated) = memory.dedicated {
+                    push(out, dedicated.resource());
+                }
+                if let Some(external) = &memory.external {
+                    push_opt(out, external.origin);
+                }
+            }
+            Self::AccelerationStructure(structure) => {
+                push_opt(out, structure.backing);
+                if let Some(nv) = &structure.nv {
+                    push_opt(out, nv.memory.memory);
+                }
+            }
+            Self::Micromap(micromap) => push_opt(out, micromap.backing),
+            Self::IndirectCommandsLayoutExt(layout) => push(out, layout.pipeline_layout),
+            Self::IndirectCommandsLayoutNv(layout) => {
+                for token in &layout.tokens {
+                    if let Some(push_constant) = token.push_constant {
+                        push(out, push_constant.pipeline_layout);
+                    }
+                }
+            }
+            Self::IndirectExecutionSet(set) => {
+                for id in &set.pipelines {
+                    push(out, *id);
+                }
+                for id in &set.shaders {
+                    push(out, *id);
+                }
+                for layouts in &set.shader_layouts {
+                    for id in layouts {
+                        push(out, *id);
+                    }
+                }
+            }
+            Self::CudaFunction(function) => push(out, function.module),
+            Self::CuFunction(function) => push(out, function.module),
+            Self::TensorView(view) => push(out, view.tensor),
+            Self::DataGraphPipeline(pipeline) => {
+                push(out, pipeline.layout);
+                if let DataGraphPipelineSource::Shader(shader) = &pipeline.source {
+                    push(out, shader.module);
+                }
+            }
+            Self::DataGraphPipelineSession(session) => {
+                push(out, session.pipeline);
+                for binding in &session.bindings {
+                    push(out, binding.memory);
+                }
+            }
+            Self::VideoSessionParameters(parameters) => {
+                push(out, parameters.session);
+                push_opt(out, parameters.template);
+            }
+            Self::GpaSession(session) => push_opt(out, session.secondary_copy_source),
+            Self::Shader(_)
+            | Self::RenderPass(_)
+            | Self::Semaphore(_)
+            | Self::Swapchain(_)
+            | Self::CommandBuffer(_)
+            | Self::CommandPool(_)
+            | Self::QueryPool(_)
+            | Self::Event(_)
+            | Self::Fence(_)
+            | Self::SamplerYcbcrConversion(_)
+            | Self::OpticalFlowSession(_)
+            | Self::CudaModule(_)
+            | Self::CuModule(_)
+            | Self::VideoSession(_)
+            | Self::PipelineBinary(_)
+            | Self::ShaderInstrumentation(_)
+            | Self::ExternalComputeQueue(_)
+            | Self::DeferredOperation => {}
+        }
+    }
+
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         match self {
             Self::Buffer(value) => {
