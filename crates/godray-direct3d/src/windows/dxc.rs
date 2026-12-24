@@ -60,6 +60,12 @@ const IID_DXC_VALIDATOR: GUID = GUID::from_values(
     0x4826,
     [0x98, 0x11, 0x28, 0x57, 0xe7, 0x97, 0xf4, 0x9a],
 );
+const IID_DXC_VERSION_INFO: GUID = GUID::from_values(
+    0xb04f_5b50,
+    0x2059,
+    0x4f12,
+    [0xa8, 0xff, 0xa1, 0xe0, 0xcd, 0xe1, 0xcc, 0x7e],
+);
 
 #[repr(C)]
 struct DxcBuffer {
@@ -391,6 +397,7 @@ pub fn create_shader_reflection_interface(
 
 pub fn assemble_container(ir: &str) -> Result<Vec<u8>, String> {
     let utils = create_instance(CLSID_DXC_UTILS, IID_DXC_UTILS)?;
+    let ir = align_validator_version(ir)?;
     let blob = create_blob(&utils, ir.as_bytes(), 65001)?;
     let assembler = create_instance(CLSID_DXC_ASSEMBLER, IID_DXC_ASSEMBLER)?;
     let assemble = unsafe {
@@ -476,4 +483,94 @@ impl ComPtr {
         let text = result_text(&self)?;
         (!text.is_empty()).then_some(text)
     }
+}
+
+fn validator_version() -> Result<(u32, u32), String> {
+    static VERSION: OnceLock<Result<(u32, u32), String>> = OnceLock::new();
+    VERSION.get_or_init(query_validator_version).clone()
+}
+
+fn query_validator_version() -> Result<(u32, u32), String> {
+    let validator = create_instance(CLSID_DXC_VALIDATOR, IID_DXC_VALIDATOR)?;
+    let query = unsafe {
+        slot::<unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT>(
+            validator.raw(),
+            0,
+        )
+    };
+    let mut info: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe { query(validator.raw(), &IID_DXC_VERSION_INFO, &mut info) };
+    if hr.0 < 0 || info.is_null() {
+        return Err(format!(
+            "Direct3D 12 DXIL validator does not report its version: 0x{:08x}",
+            hr.0 as u32
+        ));
+    }
+    let info = ComPtr(info);
+    let get_version = unsafe {
+        slot::<unsafe extern "system" fn(*mut c_void, *mut u32, *mut u32) -> HRESULT>(info.raw(), 3)
+    };
+    let mut major = 0u32;
+    let mut minor = 0u32;
+    let hr = unsafe { get_version(info.raw(), &mut major, &mut minor) };
+    if hr.0 < 0 {
+        return Err(format!(
+            "Direct3D 12 DXIL validator version query failed: 0x{:08x}",
+            hr.0 as u32
+        ));
+    }
+    Ok((major, minor))
+}
+
+fn align_validator_version(ir: &str) -> Result<String, String> {
+    let Some(node) = ir.lines().find_map(|line| {
+        let (name, value) = line.split_once('=')?;
+        (name.trim() == "!dx.valver")
+            .then(|| metadata_node_id(value))
+            .flatten()
+    }) else {
+        return Ok(ir.to_owned());
+    };
+    let definition = ir.lines().enumerate().find_map(|(index, line)| {
+        let (name, value) = line.split_once('=')?;
+        let id = name.trim().strip_prefix('!')?.parse::<u32>().ok()?;
+        (id == node).then(|| metadata_int_pair(value).map(|pair| (pair, index)))?
+    });
+    let Some(((major, minor), position)) = definition else {
+        return Ok(ir.to_owned());
+    };
+    let (target_major, target_minor) = validator_version()?;
+    if (major, minor) <= (target_major, target_minor) {
+        return Ok(ir.to_owned());
+    }
+    let target = format!("!{node} = !{{i32 {target_major}, i32 {target_minor}}}");
+    let mut output = String::with_capacity(ir.len() + target.len());
+    for (index, line) in ir.lines().enumerate() {
+        if index == position {
+            output.push_str(&target);
+        } else {
+            output.push_str(line);
+        }
+        output.push('\n');
+    }
+    if !ir.ends_with('\n') {
+        output.pop();
+    }
+    Ok(output)
+}
+
+fn metadata_node_id(text: &str) -> Option<u32> {
+    let inner = text.trim().strip_prefix("!{")?.strip_suffix('}')?.trim();
+    inner.strip_prefix('!')?.parse().ok()
+}
+
+fn metadata_int_pair(text: &str) -> Option<(u32, u32)> {
+    let inner = text.trim().strip_prefix("!{")?.strip_suffix('}')?;
+    let mut parts = inner.split(',').map(str::trim);
+    let first = parts.next()?.strip_prefix("i32 ")?.trim().parse().ok()?;
+    let second = parts.next()?.strip_prefix("i32 ")?.trim().parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((first, second))
 }
