@@ -13,6 +13,7 @@ pub enum BindingKind {
     StorageImage {
         read_only: bool,
     },
+    InputAttachment,
     Sampler {
         comparison: bool,
     },
@@ -31,6 +32,7 @@ impl BindingKind {
             BindingKind::SampledImage { depth: true, .. } => "depth image",
             BindingKind::SampledImage { depth: false, .. } => "sampled image",
             BindingKind::StorageImage { .. } => "storage image",
+            BindingKind::InputAttachment => "input attachment",
             BindingKind::Sampler { comparison: true } => "comparison sampler",
             BindingKind::Sampler { comparison: false } => "sampler",
             BindingKind::AccelerationStructure => "acceleration structure",

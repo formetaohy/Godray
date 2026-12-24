@@ -237,10 +237,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                         })?;
                     Some(
                         entry
-                            .edges
-                            .iter()
+                            .all_edges()
                             .map(|edge| edge.resource)
-                            .chain(entry.syncs.iter().map(|point| point.resource))
+                            .chain(entry.all_syncs().map(|point| point.resource))
                             .collect::<BTreeSet<_>>(),
                     )
                 }

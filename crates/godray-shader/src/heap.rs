@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rspirv::dr::{Instruction, Module};
-use rspirv::spirv::{BuiltIn, Op, StorageClass};
+use rspirv::spirv::{BuiltIn, Dim, Op, StorageClass};
 
 use crate::access::{commutative_atomic, is_atomic_opcode};
 use crate::binding::{BindingKind, WriteMode};
@@ -55,6 +55,7 @@ enum KindKey {
         combined: bool,
     },
     StorageImage,
+    InputAttachment,
     Sampler,
     AccelerationStructure,
     Tensor,
@@ -222,6 +223,7 @@ impl Usage {
             KindKey::StorageImage => BindingKind::StorageImage {
                 read_only: matches!(self.writes, WriteState::None),
             },
+            KindKey::InputAttachment => BindingKind::InputAttachment,
             KindKey::Sampler => BindingKind::Sampler {
                 comparison: self.comparison,
             },
@@ -246,6 +248,7 @@ fn kind_rank(kind: BindingKind) -> u8 {
         BindingKind::AccelerationStructure => 8,
         BindingKind::Tensor { read_only: true } => 9,
         BindingKind::Tensor { read_only: false } => 10,
+        BindingKind::InputAttachment => 11,
     }
 }
 
@@ -1067,11 +1070,14 @@ impl<'a> Collector<'a> {
 fn kind_key_of_type(types: &TypeIndex, type_id: u32) -> Option<KindKey> {
     match types.node(peel_array(types, type_id)?)? {
         TypeNode::Image {
+            dim,
             sampled,
             depth,
             arrayed,
             multisampled,
-        } => Some(if *sampled == 2 {
+        } => Some(if *dim == Dim::DimSubpassData {
+            KindKey::InputAttachment
+        } else if *sampled == 2 {
             KindKey::StorageImage
         } else {
             KindKey::SampledImage {
@@ -1083,11 +1089,14 @@ fn kind_key_of_type(types: &TypeIndex, type_id: u32) -> Option<KindKey> {
         }),
         TypeNode::SampledImage { image } => match types.node(peel_array(types, *image)?)? {
             TypeNode::Image {
+                dim,
                 sampled,
                 depth,
                 arrayed,
                 multisampled,
-            } => Some(if *sampled == 2 {
+            } => Some(if *dim == Dim::DimSubpassData {
+                KindKey::InputAttachment
+            } else if *sampled == 2 {
                 KindKey::StorageImage
             } else {
                 KindKey::SampledImage {

@@ -99,10 +99,10 @@ impl Builder<'_> {
         if let Some(depth) = event.depth_target {
             self.referenced.insert(depth);
         }
-        for edge in &event.edges {
+        for edge in event.all_edges() {
             self.referenced.insert(edge.resource);
         }
-        for point in &event.syncs {
+        for point in event.all_syncs() {
             self.referenced.insert(point.resource);
         }
         for attachment in &event.attachments {
@@ -167,8 +167,14 @@ impl Builder<'_> {
         for (index, edge) in event.edges.iter().enumerate() {
             insert(&format!("edges[{index}]"), self.edge(edge));
         }
+        for (index, edge) in event.close_edges.iter().enumerate() {
+            insert(&format!("closeEdges[{index}]"), self.edge(edge));
+        }
         for (index, point) in event.syncs.iter().enumerate() {
             insert(&format!("syncs[{index}]"), self.sync(point));
+        }
+        for (index, point) in event.close_syncs.iter().enumerate() {
+            insert(&format!("closeSyncs[{index}]"), self.sync(point));
         }
         let descriptors = event.descriptors(self.capture);
         for binding in &descriptors {

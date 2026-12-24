@@ -1164,6 +1164,8 @@ pub struct Event {
     pub layer_count: u32,
     pub edges: Vec<ResourceEdge>,
     pub syncs: Vec<SyncPoint>,
+    pub close_edges: Vec<ResourceEdge>,
+    pub close_syncs: Vec<SyncPoint>,
     pub flows: Vec<DataFlow>,
     pub state: Option<std::sync::Arc<DrawState>>,
     pub query: Option<QueryAnnotation>,
@@ -1175,6 +1177,34 @@ pub struct Event {
     pub command_end: u32,
     pub close_command_end: u32,
     pub in_secondary: bool,
+}
+
+impl Event {
+    pub fn all_edges(&self) -> impl Iterator<Item = &ResourceEdge> {
+        self.edges.iter().chain(self.close_edges.iter())
+    }
+
+    pub fn all_syncs(&self) -> impl Iterator<Item = &SyncPoint> {
+        self.syncs.iter().chain(self.close_syncs.iter())
+    }
+}
+
+pub fn close_boundaries(events: &[Event]) -> BTreeMap<usize, Vec<usize>> {
+    let mut boundaries: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, event) in events.iter().enumerate() {
+        if event.close_edges.is_empty() && event.close_syncs.is_empty() {
+            continue;
+        }
+        let end = events[index + 1..]
+            .iter()
+            .position(|candidate| candidate.depth <= event.depth)
+            .map_or(events.len(), |offset| index + 1 + offset);
+        boundaries.entry(end).or_default().push(index);
+    }
+    for entries in boundaries.values_mut() {
+        entries.sort_by_key(|index| std::cmp::Reverse(events[*index].depth));
+    }
+    boundaries
 }
 
 #[derive(Clone, Debug)]
@@ -3099,6 +3129,8 @@ impl<'a> Walker<'a> {
             },
             edges: Vec::new(),
             syncs: Vec::new(),
+            close_edges: Vec::new(),
+            close_syncs: Vec::new(),
             flows: Vec::new(),
             state: None,
             query: None,
@@ -3444,8 +3476,8 @@ impl<'a> Walker<'a> {
                 self.open_subpass_with(subpass, Vec::new());
             }
             Command::NextSubpass { .. } => {
-                let stores = self.store_edges_for_subpass(self.current_subpass);
-                self.extend_open_subpass_edges(stores);
+                let closing = self.subpass_close_edges(self.current_subpass);
+                self.extend_open_subpass_close_edges(closing);
                 self.close_if_open(EventKind::Subpass);
                 self.current_subpass += 1;
                 self.custom_resolve = false;
@@ -3473,10 +3505,10 @@ impl<'a> Walker<'a> {
                 }
             }
             Command::EndRenderPass { .. } => {
-                let stores = self.store_edges_for_subpass(self.current_subpass);
-                self.extend_open_subpass_edges(stores);
+                let closing = self.subpass_close_edges(self.current_subpass);
+                self.extend_open_subpass_close_edges(closing);
                 let syncs = self.finish_pass_transitions();
-                self.extend_pass_syncs(syncs);
+                self.extend_pass_close_syncs(syncs);
                 self.close_if_open(EventKind::Subpass);
                 self.close(EventKind::Pass);
                 self.clear_pass();
@@ -7588,8 +7620,13 @@ impl<'a> Walker<'a> {
             (false, true) => ResourceAccess::Write,
             (false, false) => return,
         };
-        let detail = match attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL) {
-            true => crate::access::AccessDetail::of(
+        let mut detail = crate::access::AccessDetail::of(
+            crate::access::stage::NONE,
+            crate::access::bits::NONE,
+            crate::access::bits::NONE,
+        );
+        if attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL) {
+            detail = detail.combine(crate::access::AccessDetail::of(
                 crate::access::stage::EARLY_FRAGMENT_TESTS
                     | crate::access::stage::LATE_FRAGMENT_TESTS,
                 match reads {
@@ -7600,8 +7637,10 @@ impl<'a> Walker<'a> {
                     true => crate::access::bits::DEPTH_STENCIL_ATTACHMENT_WRITE,
                     false => crate::access::bits::NONE,
                 },
-            ),
-            false => crate::access::AccessDetail::of(
+            ));
+        }
+        if attachment.usage.contains(AttachmentUsage::COLOR) {
+            detail = detail.combine(crate::access::AccessDetail::of(
                 crate::access::stage::COLOR_ATTACHMENT_OUTPUT,
                 match reads {
                     true => crate::access::bits::COLOR_ATTACHMENT_READ,
@@ -7611,8 +7650,17 @@ impl<'a> Walker<'a> {
                     true => crate::access::bits::COLOR_ATTACHMENT_WRITE,
                     false => crate::access::bits::NONE,
                 },
-            ),
-        };
+            ));
+        }
+        if attachment.usage.contains(AttachmentUsage::INPUT) && reads {
+            detail = detail.combine(crate::access::INPUT_ATTACHMENT_READ_DETAIL);
+        }
+        if (attachment.usage.contains(AttachmentUsage::SHADING_RATE)
+            || attachment.usage.contains(AttachmentUsage::DENSITY_MAP))
+            && reads
+        {
+            detail = detail.combine(crate::access::SHADING_RATE_READ_DETAIL);
+        }
         edges.push(
             ResourceEdge::accessed_span(attachment.image, access, self.attachment_span(attachment))
                 .detailed(detail),
@@ -7801,9 +7849,20 @@ impl<'a> Walker<'a> {
                         .detailed(crate::access::DEPTH_STENCIL_READ_DETAIL),
                 );
             }
-            if let Some(resolve) = attachment.resolve
-                && !resolve.is_none()
-            {
+        }
+        merge_edges(edges)
+    }
+
+    fn subpass_close_edges(&self, subpass: u32) -> Vec<ResourceEdge> {
+        let mut edges = self.store_edges_for_subpass(subpass);
+        if !self.custom_resolve {
+            for attachment in &self.attachments {
+                if attachment.image.is_none() {
+                    continue;
+                }
+                let Some(resolve) = attachment.resolve.filter(|resolve| !resolve.is_none()) else {
+                    continue;
+                };
                 let depth = attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL);
                 let read_detail = match depth {
                     true => crate::access::DEPTH_STENCIL_READ_DETAIL,
@@ -7813,7 +7872,10 @@ impl<'a> Walker<'a> {
                     true => crate::access::DEPTH_STENCIL_WRITE_DETAIL,
                     false => crate::access::COLOR_ATTACHMENT_WRITE_DETAIL,
                 };
-                edges.push(ResourceEdge::read_span(attachment.image, span).detailed(read_detail));
+                edges.push(
+                    ResourceEdge::read_span(attachment.image, self.attachment_span(attachment))
+                        .detailed(read_detail),
+                );
                 edges.push(
                     ResourceEdge::write_span(resolve, self.resolve_span(attachment, resolve))
                         .detailed(write_detail),
@@ -7823,7 +7885,10 @@ impl<'a> Walker<'a> {
         merge_edges(edges)
     }
 
-    fn extend_open_subpass_edges(&mut self, extra: Vec<ResourceEdge>) {
+    fn extend_open_subpass_close_edges(&mut self, extra: Vec<ResourceEdge>) {
+        if extra.is_empty() {
+            return;
+        }
         let Some((index, _)) = self
             .stack
             .iter()
@@ -7833,9 +7898,9 @@ impl<'a> Walker<'a> {
         else {
             return;
         };
-        let mut edges = std::mem::take(&mut self.events[index].edges);
+        let mut edges = std::mem::take(&mut self.events[index].close_edges);
         merge_edges_into(&mut edges, extra);
-        self.events[index].edges = edges;
+        self.events[index].close_edges = edges;
     }
 
     fn extend_pass_attachments(&mut self) {
@@ -7874,7 +7939,7 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn extend_pass_syncs(&mut self, extra: Vec<SyncPoint>) {
+    fn extend_pass_close_syncs(&mut self, extra: Vec<SyncPoint>) {
         let Some((index, _)) = self
             .stack
             .iter()
@@ -7884,9 +7949,9 @@ impl<'a> Walker<'a> {
         else {
             return;
         };
-        let mut syncs = std::mem::take(&mut self.events[index].syncs);
+        let mut syncs = std::mem::take(&mut self.events[index].close_syncs);
         merge_syncs_into(&mut syncs, extra);
-        self.events[index].syncs = syncs;
+        self.events[index].close_syncs = syncs;
     }
 
     fn draw_edges(&self, indexed: bool) -> Result<Vec<ResourceEdge>, crate::Error> {
@@ -8089,6 +8154,10 @@ impl<'a> Walker<'a> {
             Some(crate::heap::BindingUse::Uniform) => (
                 ResourceAccess::Read,
                 crate::access::uniform_read_detail(stages),
+            ),
+            Some(crate::heap::BindingUse::InputAttachment) => (
+                ResourceAccess::Read,
+                crate::access::INPUT_ATTACHMENT_READ_DETAIL,
             ),
             Some(crate::heap::BindingUse::Sampled | crate::heap::BindingUse::Sampler) => (
                 ResourceAccess::Read,

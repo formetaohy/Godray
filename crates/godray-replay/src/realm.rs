@@ -197,7 +197,7 @@ impl Realm {
             }
         }
         let enabled_extensions = profile.extensions(&available)?;
-        let format_capabilities = profile.format_capabilities();
+        let format_capabilities = crate::device::supported_format_capabilities(instance, physical);
         let family_properties =
             unsafe { instance.get_physical_device_queue_family_properties(physical) };
         let queue_priorities: Vec<Vec<f32>> = profile

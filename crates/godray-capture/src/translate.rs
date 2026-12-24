@@ -1303,7 +1303,7 @@ pub fn render_pass(info: &vk::RenderPassCreateInfo<'_>) -> RenderPass {
             })
             .collect()
     };
-    RenderPass {
+    let mut render_pass = RenderPass {
         flags: info.flags.as_raw(),
         attachments,
         subpasses,
@@ -1311,7 +1311,9 @@ pub fn render_pass(info: &vk::RenderPassCreateInfo<'_>) -> RenderPass {
         correlation_masks,
         density_map: density_map_reference(info.p_next),
         tile_shading: tile_shading(info.p_next),
-    }
+    };
+    normalize_render_pass_aspects(&mut render_pass);
+    render_pass
 }
 
 pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
@@ -1415,7 +1417,7 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
             })
             .collect()
     };
-    RenderPass {
+    let mut render_pass = RenderPass {
         flags: info.flags.as_raw(),
         attachments,
         subpasses,
@@ -1426,6 +1428,47 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
         ),
         density_map: density_map_reference(info.p_next),
         tile_shading: tile_shading(info.p_next),
+    };
+    normalize_render_pass_aspects(&mut render_pass);
+    render_pass
+}
+
+fn normalize_render_pass_aspects(render_pass: &mut RenderPass) {
+    let aspects: Vec<u32> = render_pass
+        .attachments
+        .iter()
+        .map(|attachment| {
+            PixelFormat::from_vulkan_raw(attachment.format)
+                .map(godray_model::vulkan::layout::aspect_mask)
+                .unwrap_or(0)
+        })
+        .collect();
+    for subpass in &mut render_pass.subpasses {
+        let mut references: Vec<&mut AttachmentReference> = Vec::new();
+        references.extend(subpass.input.iter_mut());
+        references.extend(subpass.colors.iter_mut());
+        references.extend(subpass.resolves.iter_mut());
+        if let Some(depth) = subpass.depth_stencil.as_mut() {
+            references.push(depth);
+        }
+        if let Some(resolve) = subpass.depth_stencil_resolve.as_mut() {
+            references.push(&mut resolve.reference);
+        }
+        if let Some(rate) = subpass.shading_rate.as_mut() {
+            references.push(&mut rate.reference);
+        }
+        for reference in references {
+            if reference.attachment == u32::MAX || reference.aspect != 0 {
+                continue;
+            }
+            if let Some(aspect) = aspects
+                .get(reference.attachment as usize)
+                .copied()
+                .filter(|aspect| *aspect != 0)
+            {
+                reference.aspect = aspect;
+            }
+        }
     }
 }
 

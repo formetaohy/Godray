@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rspirv::binary::Disassemble;
 use rspirv::dr::{Instruction, Module, Operand};
-use rspirv::spirv::{Decoration, ExecutionMode, ExecutionModel, Op, StorageClass};
+use rspirv::spirv::{Decoration, Dim, ExecutionMode, ExecutionModel, Op, StorageClass};
 
 use crate::access::commutative_atomic;
 use crate::binding::{ArrayShape, Binding, BindingKind, WriteMode};
@@ -1559,32 +1559,42 @@ fn uniform_constant_kind(
     let pointee = peel_array(types, pointee?)?;
     match types.node(pointee)? {
         TypeNode::Image {
+            dim,
             sampled,
             depth,
             arrayed,
             multisampled,
-        } => Some(image_kind(
-            *sampled,
-            *depth,
-            *arrayed,
-            *multisampled,
-            false,
-            decorations.has(variable, Decoration::NonWritable),
-        )),
-        TypeNode::SampledImage { image } => match types.node(peel_array(types, *image)?)? {
-            TypeNode::Image {
-                sampled,
-                depth,
-                arrayed,
-                multisampled,
-            } => Some(image_kind(
+        } => Some(if *dim == Dim::DimSubpassData {
+            BindingKind::InputAttachment
+        } else {
+            image_kind(
                 *sampled,
                 *depth,
                 *arrayed,
                 *multisampled,
-                true,
+                false,
                 decorations.has(variable, Decoration::NonWritable),
-            )),
+            )
+        }),
+        TypeNode::SampledImage { image } => match types.node(peel_array(types, *image)?)? {
+            TypeNode::Image {
+                dim,
+                sampled,
+                depth,
+                arrayed,
+                multisampled,
+            } => Some(if *dim == Dim::DimSubpassData {
+                BindingKind::InputAttachment
+            } else {
+                image_kind(
+                    *sampled,
+                    *depth,
+                    *arrayed,
+                    *multisampled,
+                    true,
+                    decorations.has(variable, Decoration::NonWritable),
+                )
+            }),
             _ => None,
         },
         TypeNode::Sampler => Some(BindingKind::Sampler {

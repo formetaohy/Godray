@@ -3,9 +3,9 @@ use std::collections::BTreeSet;
 use crate::error::{Error, Result};
 
 use super::trace::{
-    Container, ResourceModel, SignatureInput, append_signature_inputs, dest_temp, emit,
-    emit_store_raw, immediate, input_register, is_declaration, parse_instructions,
-    src_temp_component, uav_declaration, uav_pointer_operand, uav_source_operand, used_uav_slots,
+    Container, SignatureInput, append_signature_inputs, dest_temp, emit, emit_store_raw, immediate,
+    input_register, is_declaration, parse_instructions, src_temp_component, uav_declaration,
+    uav_pointer_operand, uav_source_operand, used_uav_slots,
 };
 
 const OP_UMIN: u16 = 84;
@@ -191,11 +191,6 @@ fn instrument_log_source(
         ));
     }
     let model = super::trace::upgrade_to_shader_model_5(&mut tokens)?;
-    if matches!(tag, TagSource::Header) && model == ResourceModel::Legacy {
-        return Err(Error::DxbcUnsupported(
-            "dynamic overdraw tags require shader model 5.1".to_owned(),
-        ));
-    }
     container.chunks[chunk_index].0 = *b"SHEX";
     let instructions = parse_instructions(&tokens)?;
     let first_exec = instructions

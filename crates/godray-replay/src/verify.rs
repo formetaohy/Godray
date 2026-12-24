@@ -440,7 +440,7 @@ pub fn write_coverage(
             | godray_frame::EventKind::Video
             | godray_frame::EventKind::HostWrite
             | godray_frame::EventKind::HostImage => {
-                for edge in &event.edges {
+                for edge in event.all_edges() {
                     if !edge.access.writes() {
                         continue;
                     }
@@ -457,7 +457,7 @@ pub fn write_coverage(
                     .as_ref()
                     .is_some_and(Vec::is_empty) =>
             {
-                for edge in &event.edges {
+                for edge in event.all_edges() {
                     if !edge.access.writes() {
                         continue;
                     }

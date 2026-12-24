@@ -1339,7 +1339,7 @@ fn direct_geometry_snapshots<'a>(
     let mut first_write: BTreeMap<ObjectId, usize> = BTreeMap::new();
     let mut last_write: BTreeMap<ObjectId, usize> = BTreeMap::new();
     for (index, entry) in frame.events.iter().enumerate() {
-        for edge in &entry.edges {
+        for edge in entry.all_edges() {
             if edge.access.writes()
                 && matches!(
                     capture
@@ -1443,7 +1443,7 @@ pub fn geometry_issues(
     let mut first_write: BTreeMap<ObjectId, usize> = BTreeMap::new();
     let mut last_write: BTreeMap<ObjectId, usize> = BTreeMap::new();
     for (position, event) in frame.events.iter().enumerate() {
-        for edge in &event.edges {
+        for edge in event.all_edges() {
             if !edge.access.writes() {
                 continue;
             }

@@ -198,9 +198,22 @@ pub fn query_frame(capture: &Capture, frame: &Frame) -> QueryFrame {
                 push_access(&mut accesses, point.resource, Access::State);
             }
         }
+        let mut close_accesses = Vec::new();
+        for edge in &event.close_edges {
+            push_access(&mut close_accesses, edge.resource, access(edge.access));
+        }
+        for point in &event.close_syncs {
+            if !close_accesses
+                .iter()
+                .any(|candidate| candidate.resource == point.resource)
+            {
+                push_access(&mut close_accesses, point.resource, Access::State);
+            }
+        }
         let mut query_event =
             Event::new(event.id.raw(), event_kind(event.kind), event.label.clone())
                 .with_accesses(accesses)
+                .with_close_accesses(close_accesses)
                 .with_pipeline(event.pipeline)
                 .with_execution(event.depth, event.queue, event.submission);
         if let Some(draw) = event.draw.as_ref().and_then(draw_parameters) {

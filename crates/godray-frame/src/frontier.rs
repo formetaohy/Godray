@@ -84,19 +84,50 @@ impl FrontierState {
                 self.absorb_operation(operation);
             }
             let events = Frame::walk_events(capture, frame)?;
+            let boundaries = crate::frame::close_boundaries(&events);
             let mut frame_accesses: Vec<FrontierAccess> = Vec::new();
             for (position, event) in events.iter().enumerate() {
+                if let Some(closing) = boundaries.get(&position) {
+                    for &closing_index in closing {
+                        let mut halves: Vec<ReleaseHalf> = Vec::new();
+                        convert_close(
+                            capture,
+                            &events[closing_index],
+                            position * 2 - 1,
+                            &mut halves,
+                            &mut frame_accesses,
+                        );
+                        for half in halves {
+                            self.absorb_release(half);
+                        }
+                    }
+                }
                 let mut halves: Vec<ReleaseHalf> = Vec::new();
                 convert_event(
                     capture,
                     event,
-                    position,
+                    position * 2,
                     &mut self.latest_event,
                     &mut halves,
                     &mut frame_accesses,
                 );
                 for half in halves {
                     self.absorb_release(half);
+                }
+            }
+            if let Some(closing) = boundaries.get(&events.len()) {
+                for &closing_index in closing {
+                    let mut halves: Vec<ReleaseHalf> = Vec::new();
+                    convert_close(
+                        capture,
+                        &events[closing_index],
+                        events.len() * 2 - 1,
+                        &mut halves,
+                        &mut frame_accesses,
+                    );
+                    for half in halves {
+                        self.absorb_release(half);
+                    }
                 }
             }
             frame_accesses.sort_by_key(|entry| (entry.sequence, entry.index));
@@ -600,6 +631,59 @@ pub(crate) fn collect(capture: &Capture, frame: u32) -> Result<Frontier, crate::
     let (_, state) = cache.as_mut().expect("frontier cache was just populated");
     state.advance(capture, frame)?;
     Ok(state.snapshot(capture, frame))
+}
+
+fn convert_close(
+    capture: &Capture,
+    event: &Event,
+    position: usize,
+    halves: &mut Vec<ReleaseHalf>,
+    accesses: &mut Vec<FrontierAccess>,
+) {
+    for edge in &event.close_edges {
+        if edge.resource.is_none() {
+            continue;
+        }
+        let mut spans = space_of(capture, edge.resource).intervals(edge.span);
+        spans.sort_unstable();
+        spans.dedup();
+        if spans.is_empty() {
+            continue;
+        }
+        accesses.push(FrontierAccess {
+            resource: edge.resource,
+            queue: event.queue,
+            sequence: event.submission,
+            index: position as i64,
+            spans,
+            stage: access::expand_stage_mask(edge.detail.stage),
+            reads: access::expand_access_mask(edge.detail.reads),
+            writes: access::expand_access_mask(edge.detail.writes),
+            write: edge.access.writes(),
+        });
+    }
+    for point in &event.close_syncs {
+        let Some(transfer) = point.ownership else {
+            continue;
+        };
+        if point.resource.is_none() {
+            continue;
+        }
+        let mut spans = space_of(capture, point.resource).intervals(point.span);
+        spans.sort_unstable();
+        spans.dedup();
+        if spans.is_empty() {
+            continue;
+        }
+        halves.push(ReleaseHalf {
+            resource: point.resource,
+            queue: event.queue,
+            submission: event.submission,
+            spans,
+            source_family: transfer.source_family,
+            destination_family: transfer.destination_family,
+        });
+    }
 }
 
 fn convert_event(

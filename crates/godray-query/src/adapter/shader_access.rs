@@ -12,6 +12,7 @@ pub fn binding_class(kind: BindingKind) -> Option<BindingClass> {
         BindingKind::StorageBuffer { read_only: true }
         | BindingKind::StorageImage { read_only: true }
         | BindingKind::SampledImage { .. }
+        | BindingKind::InputAttachment
         | BindingKind::AccelerationStructure
         | BindingKind::Tensor { read_only: true }
         | BindingKind::Sampler { .. } => BindingClass::ShaderResource,

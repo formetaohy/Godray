@@ -1125,7 +1125,7 @@ fn frame_resources(model: &godray_frame::Frame) -> BTreeSet<ObjectId> {
         if event.kind == godray_frame::EventKind::Snapshot {
             continue;
         }
-        for edge in &event.edges {
+        for edge in event.all_edges() {
             if !edge.resource.is_none() {
                 resources.insert(edge.resource);
             }
@@ -2206,8 +2206,7 @@ fn edit_ordinal(
 
 fn event_writes_resource(event: &godray_frame::Event, resource: ObjectId) -> bool {
     event
-        .edges
-        .iter()
+        .all_edges()
         .any(|edge| edge.resource == resource && edge.access.writes())
         || event
             .attachments
@@ -2822,8 +2821,19 @@ impl Replayer {
                 PassState::RenderPass {
                     render_pass_id,
                     views,
+                    subpass,
                     ..
                 } => {
+                    if let Some(render_pass) = capture.render_pass(render_pass_id) {
+                        for next in (subpass + 1)..render_pass.subpasses.len() as u32 {
+                            unsafe {
+                                self.realm()
+                                    .device
+                                    .cmd_next_subpass(*buffer, vk::SubpassContents::INLINE)
+                            };
+                            self.enter_subpass_layouts(capture, render_pass_id, &views, next);
+                        }
+                    }
                     unsafe { self.realm().device.cmd_end_render_pass(*buffer) };
                     self.finish_render_pass_layouts(capture, render_pass_id, &views)?;
                 }

@@ -4227,9 +4227,12 @@ impl Scene {
         } else {
             image.tiling
         };
-        let mut usage = image.usage | u64::from(vk::ImageUsageFlags::TRANSFER_DST.as_raw());
-        if migrated.is_some() || emulated.is_some() {
-            usage |= u64::from(vk::ImageUsageFlags::TRANSFER_SRC.as_raw());
+        let transient = u64::from(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT.as_raw());
+        let mut usage = (image.usage & !transient)
+            | u64::from(vk::ImageUsageFlags::TRANSFER_DST.as_raw())
+            | u64::from(vk::ImageUsageFlags::TRANSFER_SRC.as_raw());
+        if image.samples > 1 {
+            usage |= u64::from(vk::ImageUsageFlags::SAMPLED.as_raw());
         }
         if !extended && (image.usage_flags2 && usage >> 32 != 0) {
             return Err(Error::UnsupportedCapture(format!(
@@ -5280,6 +5283,26 @@ impl Scene {
             shading_rate: Option<(vk::AttachmentReference2<'static>, [u32; 2])>,
             msaa: Option<godray_model::vulkan::MultisampledRenderToSingleSampled>,
         }
+        let default_aspects: Vec<u32> = render_pass
+            .attachments
+            .iter()
+            .map(|attachment| {
+                godray_image::PixelFormat::from_vulkan_raw(attachment.format)
+                    .map(godray_model::vulkan::layout::aspect_mask)
+                    .unwrap_or(0)
+            })
+            .collect();
+        let aspect = |reference: &godray_model::vulkan::AttachmentReference| {
+            let value = if reference.aspect != 0 {
+                reference.aspect
+            } else {
+                default_aspects
+                    .get(reference.attachment as usize)
+                    .copied()
+                    .unwrap_or(0)
+            };
+            vk::ImageAspectFlags::from_raw(value)
+        };
         let builds: Vec<Build> = render_pass
             .subpasses
             .iter()
@@ -5293,7 +5316,7 @@ impl Scene {
                         vk::AttachmentReference2::default()
                             .attachment(reference.attachment)
                             .layout(image_layout(reference.layout))
-                            .aspect_mask(vk::ImageAspectFlags::from_raw(reference.aspect))
+                            .aspect_mask(aspect(reference))
                     })
                     .collect(),
                 colors: subpass
@@ -5303,20 +5326,20 @@ impl Scene {
                         vk::AttachmentReference2::default()
                             .attachment(reference.attachment)
                             .layout(image_layout(reference.layout))
-                            .aspect_mask(vk::ImageAspectFlags::from_raw(reference.aspect))
+                            .aspect_mask(aspect(reference))
                     })
                     .collect(),
                 depth: subpass.depth_stencil.map(|reference| {
                     vk::AttachmentReference2::default()
                         .attachment(reference.attachment)
                         .layout(image_layout(reference.layout))
-                        .aspect_mask(vk::ImageAspectFlags::from_raw(reference.aspect))
+                        .aspect_mask(aspect(&reference))
                 }),
                 resolve_depth: subpass.depth_stencil_resolve.map(|resolve| {
                     vk::AttachmentReference2::default()
                         .attachment(resolve.reference.attachment)
                         .layout(image_layout(resolve.reference.layout))
-                        .aspect_mask(vk::ImageAspectFlags::from_raw(resolve.reference.aspect))
+                        .aspect_mask(aspect(&resolve.reference))
                 }),
                 resolve_modes: subpass
                     .depth_stencil_resolve
@@ -5328,7 +5351,7 @@ impl Scene {
                         vk::AttachmentReference2::default()
                             .attachment(reference.attachment)
                             .layout(image_layout(reference.layout))
-                            .aspect_mask(vk::ImageAspectFlags::from_raw(reference.aspect))
+                            .aspect_mask(aspect(reference))
                     })
                     .collect(),
                 preserve: subpass.preserve.clone(),
@@ -5337,7 +5360,7 @@ impl Scene {
                         vk::AttachmentReference2::default()
                             .attachment(rate.reference.attachment)
                             .layout(image_layout(rate.reference.layout))
-                            .aspect_mask(vk::ImageAspectFlags::from_raw(rate.reference.aspect)),
+                            .aspect_mask(aspect(&rate.reference)),
                         rate.texel_size,
                     )
                 }),

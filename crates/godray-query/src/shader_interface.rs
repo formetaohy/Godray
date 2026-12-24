@@ -162,8 +162,6 @@ fn compare_pair(
             && input.interpolation_known
             && (output.flat != input.flat
                 || output.no_perspective != input.no_perspective
-                || output.centroid != input.centroid
-                || output.sample != input.sample
                 || output.patch != input.patch
                 || output.per_primitive != input.per_primitive)
         {

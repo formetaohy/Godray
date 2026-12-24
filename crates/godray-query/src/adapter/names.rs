@@ -155,7 +155,7 @@ pub(crate) fn binding_kind(kind: godray_shader::BindingKind) -> (&'static str, u
         | BindingKind::StorageImage { read_only: true } => ("srv", 0),
         BindingKind::StorageBuffer { read_only: false }
         | BindingKind::StorageImage { read_only: false } => ("uav", 1),
-        BindingKind::SampledImage { .. } => ("srv", 0),
+        BindingKind::SampledImage { .. } | BindingKind::InputAttachment => ("srv", 0),
         BindingKind::Sampler { .. } => ("sampler", 3),
         BindingKind::AccelerationStructure => ("acceleration-structure", 4),
         BindingKind::Tensor { read_only: true } => ("tensor", 0),

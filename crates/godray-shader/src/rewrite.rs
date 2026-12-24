@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use rspirv::binary::{Assemble, Consumer, ParseAction};
 use rspirv::dr::{Instruction, Loader, Module, ModuleHeader, Operand};
-use rspirv::spirv::{AddressingModel, Capability, Decoration, Op, StorageClass, Word};
+use rspirv::spirv::{AddressingModel, Capability, Decoration, Dim, Op, StorageClass, Word};
 
 use crate::error::{Error, Result};
 use crate::interface::FloatEncoding;
@@ -90,6 +90,7 @@ pub enum TypeNode {
         pointee: u32,
     },
     Image {
+        dim: Dim,
         depth: u32,
         arrayed: bool,
         multisampled: bool,
@@ -350,7 +351,7 @@ impl TypeIndex {
                 Op::TypeImage => {
                     let [
                         Operand::IdRef(_sampled_type),
-                        Operand::Dim(_dim),
+                        Operand::Dim(dim),
                         Operand::LiteralBit32(depth),
                         Operand::LiteralBit32(arrayed),
                         Operand::LiteralBit32(multisampled),
@@ -361,6 +362,7 @@ impl TypeIndex {
                         continue;
                     };
                     TypeNode::Image {
+                        dim: *dim,
                         depth: *depth,
                         arrayed: *arrayed != 0,
                         multisampled: *multisampled != 0,

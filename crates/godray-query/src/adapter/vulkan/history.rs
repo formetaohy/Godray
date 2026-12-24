@@ -301,8 +301,7 @@ fn history_output(
             };
             let mapped = super::access::map_event_access(capture, frame_event, trace);
             let write_bits = frame_event
-                .edges
-                .iter()
+                .all_edges()
                 .filter(|edge| edge.resource == image && edge.access.writes())
                 .map(|edge| edge.detail.stage & super::access::SHADER_STAGE_MASK)
                 .fold(0u64, |left, right| left | right);

@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use rspirv::dr::{Instruction, Operand};
-use rspirv::spirv::{Decoration, Op, StorageClass};
+use rspirv::spirv::{Decoration, Dim, Op, StorageClass};
 
 use crate::cooperative;
 use crate::heap::HeapKind;
@@ -706,7 +706,9 @@ pub(crate) fn classify_variable(
         StorageClass::UniformConstant => {
             let ty = peel_array(types, pointee?)?;
             match types.node(ty)? {
-                TypeNode::Image { sampled, .. } => Some(if *sampled == 2 {
+                TypeNode::Image { dim, sampled, .. } => Some(if *dim == Dim::DimSubpassData {
+                    BindingClass::ShaderResource
+                } else if *sampled == 2 {
                     BindingClass::UnorderedAccess
                 } else {
                     BindingClass::ShaderResource

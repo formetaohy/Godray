@@ -231,6 +231,32 @@ fn heap_issues(
     }
 }
 
+fn descriptor_layout<'a>(
+    capture: &'a Capture,
+    event: &Event,
+    set: u32,
+) -> Option<&'a godray_model::vulkan::DescriptorSetLayout> {
+    let state = event.state.as_ref()?;
+    let slot = state
+        .slots_at(event.bind_point)
+        .iter()
+        .find(|slot| slot.slot == set)?;
+    let layout_id = match slot.source {
+        godray_frame::frame::DescriptorSource::Set(id) => {
+            match capture.objects.get(id).map(|entry| &entry.object) {
+                Some(Object::DescriptorSet(object)) => object.layout,
+                _ => return None,
+            }
+        }
+        godray_frame::frame::DescriptorSource::Buffer { layout, .. }
+        | godray_frame::frame::DescriptorSource::EmbeddedSamplers(layout) => layout,
+    };
+    match capture.objects.get(layout_id).map(|entry| &entry.object) {
+        Some(Object::DescriptorSetLayout(layout)) => Some(layout),
+        _ => None,
+    }
+}
+
 fn binding_issues(
     capture: &Capture,
     frame: &Frame,
@@ -310,6 +336,19 @@ fn binding_issues(
             if !elements.used() {
                 continue;
             }
+            let descriptor_binding =
+                descriptor_layout(capture, event, binding.group).and_then(|layout| {
+                    layout
+                        .bindings
+                        .iter()
+                        .find(|candidate| candidate.binding == binding.binding)
+                });
+            let immutable =
+                descriptor_binding.is_some_and(|entry| !entry.immutable_samplers.is_empty());
+            if immutable {
+                continue;
+            }
+            let partially_bound = descriptor_binding.is_some_and(|entry| entry.flags & 0x4 != 0);
             match binding.array {
                 ArrayShape::Scalar => {
                     if elements.access(0).used()
@@ -320,12 +359,15 @@ fn binding_issues(
                     }
                 }
                 ArrayShape::Fixed(length) => {
-                    for element in 0..length {
-                        if elements.access(element).used()
-                            && !bound(binding.group, binding.binding, element)
-                            && !mapped(binding, binding.group, binding.binding)
-                        {
-                            report(binding, Some(element), stage.stage.name(), &mut issues);
+                    let dynamic = elements.reads_all || elements.writes_all;
+                    if !(partially_bound && dynamic) {
+                        for element in 0..length {
+                            if elements.access(element).used()
+                                && !bound(binding.group, binding.binding, element)
+                                && !mapped(binding, binding.group, binding.binding)
+                            {
+                                report(binding, Some(element), stage.stage.name(), &mut issues);
+                            }
                         }
                     }
                 }

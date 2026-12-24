@@ -223,8 +223,7 @@ fn written_before(model: &Frame, event_id: u32, buffer: ObjectId) -> bool {
     model.events.iter().any(|candidate| {
         candidate.id.raw() < event_id
             && candidate
-                .edges
-                .iter()
+                .all_edges()
                 .any(|edge| edge.resource == buffer && edge.access.writes())
     })
 }
@@ -233,8 +232,7 @@ fn written_after(model: &Frame, event_id: u32, buffer: ObjectId) -> bool {
     model.events.iter().any(|candidate| {
         candidate.id.raw() > event_id
             && candidate
-                .edges
-                .iter()
+                .all_edges()
                 .any(|edge| edge.resource == buffer && edge.access.writes())
     })
 }

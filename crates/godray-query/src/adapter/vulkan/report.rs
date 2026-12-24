@@ -1027,7 +1027,7 @@ pub fn usage_dynamic(
         let mapped = traces
             .get(&event.id.raw())
             .map(|dynamic| super::access::map_event_access(capture, event, dynamic));
-        for edge in &event.edges {
+        for edge in event.all_edges() {
             if edge.resource != resource {
                 continue;
             }
@@ -1071,7 +1071,7 @@ pub fn usage_dynamic(
             out.push('\n');
             rows += 1;
         }
-        for point in &event.syncs {
+        for point in event.all_syncs() {
             if point.resource != resource {
                 continue;
             }
@@ -1113,7 +1113,7 @@ pub fn usage(capture: &Capture, frame: &Frame, resource: godray_core::ObjectId) 
     out.push_str("event kind access span layout label\n");
     let mut rows = 0usize;
     for event in &frame.events {
-        for edge in &event.edges {
+        for edge in event.all_edges() {
             if edge.resource != resource {
                 continue;
             }
@@ -1128,7 +1128,7 @@ pub fn usage(capture: &Capture, frame: &Frame, resource: godray_core::ObjectId) 
             ));
             rows += 1;
         }
-        for point in &event.syncs {
+        for point in event.all_syncs() {
             if point.resource != resource {
                 continue;
             }
@@ -2782,10 +2782,10 @@ pub fn draw_report_cached(
         })
         .collect();
     let mut resources = std::collections::BTreeSet::new();
-    for edge in &event.edges {
+    for edge in event.all_edges() {
         resources.insert(edge.resource);
     }
-    for point in &event.syncs {
+    for point in event.all_syncs() {
         resources.insert(point.resource);
     }
     for target in &event.targets {

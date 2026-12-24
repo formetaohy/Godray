@@ -150,7 +150,7 @@ pub fn schedule_start_contents(
         {
             continue;
         }
-        for edge in &event.edges {
+        for edge in event.all_edges() {
             record(edge.resource, event.submission);
         }
         for attachment in &event.attachments {

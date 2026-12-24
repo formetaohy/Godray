@@ -1,4 +1,4 @@
-﻿use std::collections::BTreeMap;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use godray_core::ObjectId;
@@ -115,6 +115,45 @@ fn insert_edge(
         .or_insert(access);
 }
 
+fn record_edges(
+    accesses: &[crate::ResourceAccess],
+    event_id: u32,
+    pass: Option<u32>,
+    writers: &mut BTreeMap<ObjectId, Writer>,
+    edges: &mut BTreeMap<(Option<u32>, Option<u32>, ObjectId), Access>,
+    outside_used: &mut bool,
+) {
+    for entry in accesses {
+        let access = entry.access;
+        if access == Access::State || entry.resource.is_none() {
+            continue;
+        }
+        if pass.is_none() {
+            *outside_used = true;
+        }
+        let resource = entry.resource;
+        let reading = matches!(access, Access::Read | Access::ReadWrite);
+        let writing = access.is_write();
+        if reading && let Some(previous) = writers.get_mut(&resource) {
+            previous.consumed = true;
+            if previous.pass != pass {
+                insert_edge(&mut *edges, previous.pass, pass, resource, access);
+            }
+        }
+        if writing {
+            writers.insert(
+                resource,
+                Writer {
+                    event: event_id,
+                    pass,
+                    access,
+                    consumed: false,
+                },
+            );
+        }
+    }
+}
+
 fn analyze(frame: &Frame, passes: &PassesView) -> PassGraph {
     let scopes: Vec<Scope> = passes
         .passes
@@ -131,7 +170,43 @@ fn analyze(frame: &Frame, passes: &PassesView) -> PassGraph {
     let mut writers: BTreeMap<ObjectId, Writer> = BTreeMap::new();
     let mut edges: BTreeMap<(Option<u32>, Option<u32>, ObjectId), Access> = BTreeMap::new();
     let mut outside_used = false;
-    for event in &frame.events {
+    let mut close_boundaries: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, event) in frame.events.iter().enumerate() {
+        if event.close_accesses.is_empty() {
+            continue;
+        }
+        let depth = event.depth.unwrap_or(0);
+        let end = frame.events[index + 1..]
+            .iter()
+            .position(|candidate| candidate.depth.unwrap_or(0) <= depth)
+            .map_or(frame.events.len(), |offset| index + 1 + offset);
+        close_boundaries.entry(end).or_default().push(index);
+    }
+    for entries in close_boundaries.values_mut() {
+        entries.sort_by_key(|index| std::cmp::Reverse(frame.events[*index].depth.unwrap_or(0)));
+    }
+    let flush_closing = |index: usize,
+                         writers: &mut BTreeMap<ObjectId, Writer>,
+                         edges: &mut BTreeMap<(Option<u32>, Option<u32>, ObjectId), Access>,
+                         outside_used: &mut bool| {
+        let Some(closing) = close_boundaries.get(&index) else {
+            return;
+        };
+        for &closing_index in closing {
+            let closing = &frame.events[closing_index];
+            let pass = scope_for(&scopes, closing.id);
+            record_edges(
+                &closing.close_accesses,
+                closing.id,
+                pass,
+                writers,
+                edges,
+                outside_used,
+            );
+        }
+    };
+    for (index, event) in frame.events.iter().enumerate() {
+        flush_closing(index, &mut writers, &mut edges, &mut outside_used);
         if ignored(event) {
             continue;
         }
@@ -146,40 +221,21 @@ fn analyze(frame: &Frame, passes: &PassesView) -> PassGraph {
             }
             continue;
         }
-        for access in &event.accesses {
-            if access.access == Access::State {
-                continue;
-            }
-            if pass.is_none() {
-                outside_used = true;
-            }
-            let reading = matches!(access.access, Access::Read | Access::ReadWrite);
-            let writing = access.access.is_write();
-            if reading && let Some(previous) = writers.get_mut(&access.resource) {
-                previous.consumed = true;
-                if previous.pass != pass {
-                    insert_edge(
-                        &mut edges,
-                        previous.pass,
-                        pass,
-                        access.resource,
-                        access.access,
-                    );
-                }
-            }
-            if writing {
-                writers.insert(
-                    access.resource,
-                    Writer {
-                        event: event.id,
-                        pass,
-                        access: access.access,
-                        consumed: false,
-                    },
-                );
-            }
-        }
+        record_edges(
+            &event.accesses,
+            event.id,
+            pass,
+            &mut writers,
+            &mut edges,
+            &mut outside_used,
+        );
     }
+    flush_closing(
+        frame.events.len(),
+        &mut writers,
+        &mut edges,
+        &mut outside_used,
+    );
     let mut nodes = Vec::with_capacity(passes.passes.len() + 1);
     for (index, pass) in passes.passes.iter().enumerate() {
         nodes.push(PassGraphNode {

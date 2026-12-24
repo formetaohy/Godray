@@ -187,6 +187,7 @@ struct Stage<'a> {
 pub(crate) enum BindingUse {
     Sampler,
     Sampled,
+    InputAttachment,
     AccelerationStructure,
     Uniform,
     StorageRead,
@@ -200,6 +201,7 @@ impl BindingUse {
         match kind {
             BindingKind::Sampler { .. } => Self::Sampler,
             BindingKind::SampledImage { .. } => Self::Sampled,
+            BindingKind::InputAttachment => Self::InputAttachment,
             BindingKind::AccelerationStructure => Self::AccelerationStructure,
             BindingKind::UniformBuffer => Self::Uniform,
             BindingKind::StorageBuffer { read_only: true }
@@ -216,8 +218,8 @@ impl BindingUse {
 
     fn merge(self, other: Self) -> Self {
         use BindingUse::{
-            AccelerationStructure, Sampled, Sampler, StorageAtomicWrite, StorageRead, StorageWrite,
-            StorageWriteOnly, Uniform,
+            AccelerationStructure, InputAttachment, Sampled, Sampler, StorageAtomicWrite,
+            StorageRead, StorageWrite, StorageWriteOnly, Uniform,
         };
         match (self, other) {
             (StorageWrite, _) | (_, StorageWrite) => StorageWrite,
@@ -232,6 +234,7 @@ impl BindingUse {
             (StorageRead, _) | (_, StorageRead) => StorageRead,
             (Uniform, _) | (_, Uniform) => Uniform,
             (AccelerationStructure, _) | (_, AccelerationStructure) => AccelerationStructure,
+            (InputAttachment, _) | (_, InputAttachment) => InputAttachment,
             (Sampled, _) | (_, Sampled) => Sampled,
             (Sampler, _) => Sampler,
         }
@@ -247,6 +250,7 @@ fn binding_class(kind: BindingKind) -> Option<BindingClass> {
         BindingKind::StorageBuffer { read_only: true }
         | BindingKind::StorageImage { read_only: true }
         | BindingKind::SampledImage { .. }
+        | BindingKind::InputAttachment
         | BindingKind::AccelerationStructure
         | BindingKind::Tensor { read_only: true } => BindingClass::ShaderResource,
         BindingKind::Sampler { .. } => return None,
@@ -1621,6 +1625,7 @@ fn mask_matches(mask: u32, kind: BindingKind) -> bool {
         BindingKind::SampledImage {
             combined: false, ..
         } => RESOURCE_TYPE_SAMPLED_IMAGE,
+        BindingKind::InputAttachment => RESOURCE_TYPE_SAMPLED_IMAGE,
         BindingKind::StorageImage { read_only: true } => RESOURCE_TYPE_READ_ONLY_IMAGE,
         BindingKind::StorageImage { read_only: false } => RESOURCE_TYPE_READ_WRITE_IMAGE,
         BindingKind::UniformBuffer => RESOURCE_TYPE_UNIFORM_BUFFER,
@@ -1686,6 +1691,9 @@ fn kind_detail(
 ) -> (ResourceAccess, AccessDetail) {
     match kind {
         BindingKind::UniformBuffer => (ResourceAccess::Read, access::uniform_read_detail(stages)),
+        BindingKind::InputAttachment => {
+            (ResourceAccess::Read, access::INPUT_ATTACHMENT_READ_DETAIL)
+        }
         BindingKind::StorageBuffer { read_only: true } => {
             (ResourceAccess::Read, access::storage_read_detail(stages))
         }
@@ -1753,6 +1761,7 @@ fn same_heap_kind(left: BindingKind, right: BindingKind) -> bool {
                 BindingKind::StorageImage { .. },
                 BindingKind::StorageImage { .. }
             )
+            | (BindingKind::InputAttachment, BindingKind::InputAttachment)
             | (BindingKind::Sampler { .. }, BindingKind::Sampler { .. })
             | (
                 BindingKind::SampledImage { .. },
@@ -1831,6 +1840,9 @@ fn descriptor_detail(resource: &ResourceDescriptor, stages: u64) -> (ResourceAcc
             ResourceAccess::ReadWrite,
             access::storage_readwrite_detail(stages),
         ),
+        Some(DescriptorKind::InputAttachment) => {
+            (ResourceAccess::Read, access::INPUT_ATTACHMENT_READ_DETAIL)
+        }
         Some(
             DescriptorKind::AccelerationStructure
             | DescriptorKind::AccelerationStructureNv
@@ -1882,6 +1894,7 @@ fn descriptor_matches(kind: BindingKind, resource: &ResourceDescriptor) -> bool 
             DescriptorKind::SampledImage | DescriptorKind::CombinedImageSampler
         ),
         BindingKind::StorageImage { .. } => matches!(descriptor, DescriptorKind::StorageImage),
+        BindingKind::InputAttachment => matches!(descriptor, DescriptorKind::InputAttachment),
         BindingKind::Sampler { .. } => matches!(
             descriptor,
             DescriptorKind::Sampler | DescriptorKind::CombinedImageSampler

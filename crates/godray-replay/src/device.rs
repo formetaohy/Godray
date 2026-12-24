@@ -670,6 +670,18 @@ pub struct FormatCapabilities {
     pub astc_ldr: bool,
 }
 
+pub fn supported_format_capabilities(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+) -> FormatCapabilities {
+    let features = unsafe { instance.get_physical_device_features(physical) };
+    FormatCapabilities {
+        bc: features.texture_compression_bc != 0,
+        etc2: features.texture_compression_etc2 != 0,
+        astc_ldr: features.texture_compression_astc_ldr != 0,
+    }
+}
+
 impl Profile {
     pub fn of(capture: &Capture, device_index: usize) -> Result<Self, Error> {
         let device = capture.devices.get(device_index).ok_or(Error::NoDevice)?;
@@ -1898,19 +1910,6 @@ impl Profile {
                 block.structure_type == PERFORMANCE_QUERY_FEATURES
                     && block.values.first().copied().unwrap_or(0) != 0
             })
-    }
-
-    pub fn format_capabilities(&self) -> FormatCapabilities {
-        let etc2 = std::mem::offset_of!(vk::PhysicalDeviceFeatures, texture_compression_etc2) / 4;
-        let astc =
-            std::mem::offset_of!(vk::PhysicalDeviceFeatures, texture_compression_astc_ldr) / 4;
-        let bc = std::mem::offset_of!(vk::PhysicalDeviceFeatures, texture_compression_bc) / 4;
-        let enabled = |field: usize| self.core.get(field).copied().unwrap_or(0) != 0;
-        FormatCapabilities {
-            bc: enabled(bc),
-            etc2: enabled(etc2),
-            astc_ldr: enabled(astc),
-        }
     }
 
     fn adopt_buffer_device_address(&mut self) {

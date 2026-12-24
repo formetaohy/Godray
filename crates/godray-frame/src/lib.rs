@@ -30,7 +30,7 @@ pub use frame::{
     AttachmentUsage, CommandBudget, DescriptorSlotState, DrawCall, DrawState, Event,
     EventAttachment, EventKind, Frame, FrameStats, HOST_QUEUE, IndexBindingState, LayoutTransition,
     PushConstantRange, QueueDependency, QueueTree, ResolvedBinding, ResourceAccess, ResourceEdge,
-    ShadingRateImageState, StateSource, SyncPoint, VertexBindingState,
+    ShadingRateImageState, StateSource, SyncPoint, VertexBindingState, close_boundaries,
 };
 pub use godray_model::vulkan::{QueryClock, QueryKind, QueryOrigin, QueryResult};
 pub use order::UnorderedSpan;

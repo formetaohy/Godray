@@ -200,7 +200,7 @@ impl FrameScan {
             ) {
                 continue;
             }
-            for edge in &event.edges {
+            for edge in event.all_edges() {
                 if edge.access.writes() && !edge.resource.is_none() {
                     scan.unpositioned_writers.insert(edge.resource);
                 }

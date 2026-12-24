@@ -175,7 +175,7 @@ impl CapturePlan {
             order = order.saturating_add(1);
             let reads = unit.reads.get_or_insert_with(BTreeSet::new);
             let writes = unit.writes.get_or_insert_with(BTreeSet::new);
-            for edge in &event.edges {
+            for edge in event.all_edges() {
                 if edge.access.writes() {
                     insert_resource(writes, edge.resource);
                 }
@@ -312,10 +312,10 @@ impl crate::backend::Plan for CapturePlan {
 }
 
 fn absorb(structural: &mut BTreeSet<ObjectId>, event: &godray_frame::Event) {
-    for edge in &event.edges {
+    for edge in event.all_edges() {
         insert_resource(structural, edge.resource);
     }
-    for sync in &event.syncs {
+    for sync in event.all_syncs() {
         insert_resource(structural, sync.resource);
     }
     for target in &event.targets {

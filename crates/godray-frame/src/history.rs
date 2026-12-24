@@ -1456,8 +1456,7 @@ fn multiview_covers(event: &Event, attachment: &EventAttachment, request: Reques
 
 fn writes_image(event: &Event, image: ObjectId) -> bool {
     event
-        .edges
-        .iter()
+        .all_edges()
         .any(|edge| edge.resource == image && edge.access.writes())
 }
 

@@ -283,6 +283,92 @@ fn push_event_diagnostic(
     );
 }
 
+fn track_sync_layouts(
+    capture: &Capture,
+    event_id: u32,
+    syncs: &[SyncPoint],
+    tracked_layouts: &mut BTreeMap<ObjectId, u32>,
+    report: &mut SyncReport,
+) {
+    for point in state_points(syncs) {
+        let resource = point.resource;
+        if let Some(transition) = point.transition {
+            if point.ownership.is_some() || !covers_whole_image(capture, resource, point.span) {
+                tracked_layouts.remove(&resource);
+            } else {
+                if let Some(&tracked) = tracked_layouts.get(&resource)
+                    && transition.previous != UNDEFINED_LAYOUT
+                    && tracked != transition.previous
+                {
+                    let expected = layout_name(tracked);
+                    let declared = layout_name(transition.previous);
+                    let (kind, name) = resource_metadata(capture, resource);
+                    report.diagnostics.push(
+                        SyncDiagnostic::new(
+                            event_id,
+                            "layout-mismatch",
+                            Some(resource),
+                            Some(expected.clone()),
+                            Some(declared.clone()),
+                            format!(
+                                "transition declares before {declared} but tracked layout is {expected}"
+                            ),
+                        )
+                        .with_resource(kind, name),
+                    );
+                }
+                tracked_layouts.insert(resource, transition.next);
+            }
+        } else if point.ownership.is_some() {
+            tracked_layouts.remove(&resource);
+        }
+    }
+}
+
+fn push_sync_operations(
+    capture: &Capture,
+    event_id: u32,
+    event_kind: EventKind,
+    event_label: &str,
+    syncs: &[SyncPoint],
+    report: &mut SyncReport,
+) {
+    for point in syncs {
+        let mut row = SyncOperation::new(
+            event_id,
+            operation_kind(event_kind, point),
+            event_label.to_owned(),
+        );
+        if !point.resource.is_none() {
+            row.resource = Some(point.resource);
+            if let Some(entry) = capture.objects.get(point.resource) {
+                row.resource_kind = Some(entry.object.kind().name().replace(' ', "-"));
+            }
+            if let Some(name) = capture.objects.name_of(point.resource) {
+                row.resource_name = Some(name.to_owned());
+            }
+        }
+        row.range = Some(point.span.describe());
+        if let Some(transition) = point.transition {
+            row.before = Some(layout_name(transition.previous));
+            row.after = Some(layout_name(transition.next));
+        }
+        if let Some(ownership) = point.ownership {
+            row.source_family = Some(ownership.source_family);
+            row.destination_family = Some(ownership.destination_family);
+        }
+        let masks = point.masks;
+        row.source_stage = flags_name(masks.source_stage, STAGES);
+        row.source_access = flags_name(masks.source_access, ACCESSES);
+        row.source_access_3 = flags_name(masks.source_access_3, &[]);
+        row.destination_stage = flags_name(masks.destination_stage, STAGES);
+        row.destination_access = flags_name(masks.destination_access, ACCESSES);
+        row.destination_access_3 = flags_name(masks.destination_access_3, &[]);
+        row.flags = flags_name(u64::from(point.dependency_flags), DEPENDENCY_FLAGS);
+        report.operations.push(row);
+    }
+}
+
 pub fn sync_report(capture: &Capture, frame: &Frame) -> SyncReport {
     let mut report = SyncReport::new(frame.frame);
     let mut tracked_layouts: BTreeMap<ObjectId, u32> = BTreeMap::new();
@@ -302,40 +388,35 @@ pub fn sync_report(capture: &Capture, frame: &Frame) -> SyncReport {
             }
         }
     }
-    for event in &frame.events {
-        for point in state_points(&event.syncs) {
-            let resource = point.resource;
-            if let Some(transition) = point.transition {
-                if point.ownership.is_some() || !covers_whole_image(capture, resource, point.span) {
-                    tracked_layouts.remove(&resource);
-                } else {
-                    if let Some(&tracked) = tracked_layouts.get(&resource)
-                        && transition.previous != UNDEFINED_LAYOUT
-                        && tracked != transition.previous
-                    {
-                        let expected = layout_name(tracked);
-                        let declared = layout_name(transition.previous);
-                        let (kind, name) = resource_metadata(capture, resource);
-                        report.diagnostics.push(
-                            SyncDiagnostic::new(
-                                event.id.raw(),
-                                "layout-mismatch",
-                                Some(resource),
-                                Some(expected.clone()),
-                                Some(declared.clone()),
-                                format!(
-                                    "transition declares before {declared} but tracked layout is {expected}"
-                                ),
-                            )
-                            .with_resource(kind, name),
-                        );
-                    }
-                    tracked_layouts.insert(resource, transition.next);
-                }
-            } else if point.ownership.is_some() {
-                tracked_layouts.remove(&resource);
+    let boundaries = godray_frame::close_boundaries(&frame.events);
+    for (index, event) in frame.events.iter().enumerate() {
+        if let Some(closing) = boundaries.get(&index) {
+            for &closing_index in closing {
+                let closing = &frame.events[closing_index];
+                track_sync_layouts(
+                    capture,
+                    closing.id.raw(),
+                    &closing.close_syncs,
+                    &mut tracked_layouts,
+                    &mut report,
+                );
+                push_sync_operations(
+                    capture,
+                    closing.id.raw(),
+                    closing.kind,
+                    &closing.label,
+                    &closing.close_syncs,
+                    &mut report,
+                );
             }
         }
+        track_sync_layouts(
+            capture,
+            event.id.raw(),
+            &event.syncs,
+            &mut tracked_layouts,
+            &mut report,
+        );
         if let Some(device_event) = &event.device_event {
             match device_event {
                 DeviceEvent::Set {
@@ -468,39 +549,33 @@ pub fn sync_report(capture: &Capture, frame: &Frame) -> SyncReport {
                 }
             }
         }
-        for point in &event.syncs {
-            let mut row = SyncOperation::new(
-                event.id.raw(),
-                operation_kind(event.kind, point),
-                event.label.clone(),
+        push_sync_operations(
+            capture,
+            event.id.raw(),
+            event.kind,
+            &event.label,
+            &event.syncs,
+            &mut report,
+        );
+    }
+    if let Some(closing) = boundaries.get(&frame.events.len()) {
+        for &closing_index in closing {
+            let closing = &frame.events[closing_index];
+            track_sync_layouts(
+                capture,
+                closing.id.raw(),
+                &closing.close_syncs,
+                &mut tracked_layouts,
+                &mut report,
             );
-            if !point.resource.is_none() {
-                row.resource = Some(point.resource);
-                if let Some(entry) = capture.objects.get(point.resource) {
-                    row.resource_kind = Some(entry.object.kind().name().replace(' ', "-"));
-                }
-                if let Some(name) = capture.objects.name_of(point.resource) {
-                    row.resource_name = Some(name.to_owned());
-                }
-            }
-            row.range = Some(point.span.describe());
-            if let Some(transition) = point.transition {
-                row.before = Some(layout_name(transition.previous));
-                row.after = Some(layout_name(transition.next));
-            }
-            if let Some(ownership) = point.ownership {
-                row.source_family = Some(ownership.source_family);
-                row.destination_family = Some(ownership.destination_family);
-            }
-            let masks = point.masks;
-            row.source_stage = flags_name(masks.source_stage, STAGES);
-            row.source_access = flags_name(masks.source_access, ACCESSES);
-            row.source_access_3 = flags_name(masks.source_access_3, &[]);
-            row.destination_stage = flags_name(masks.destination_stage, STAGES);
-            row.destination_access = flags_name(masks.destination_access, ACCESSES);
-            row.destination_access_3 = flags_name(masks.destination_access_3, &[]);
-            row.flags = flags_name(u64::from(point.dependency_flags), DEPENDENCY_FLAGS);
-            report.operations.push(row);
+            push_sync_operations(
+                capture,
+                closing.id.raw(),
+                closing.kind,
+                &closing.label,
+                &closing.close_syncs,
+                &mut report,
+            );
         }
     }
     let mut unclosed: Vec<(u32, ObjectId, u32)> = event_status

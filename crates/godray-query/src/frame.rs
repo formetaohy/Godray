@@ -282,6 +282,7 @@ pub struct Event {
     pub label: String,
     pub contains_draw: bool,
     pub accesses: Vec<ResourceAccess>,
+    pub close_accesses: Vec<ResourceAccess>,
     pub dynamic: Vec<ResourceDynamicAccess>,
     pub draw: Option<DrawParameters>,
     pub pipeline: Option<ObjectId>,
@@ -298,6 +299,7 @@ impl Event {
             label,
             contains_draw: false,
             accesses: Vec::new(),
+            close_accesses: Vec::new(),
             dynamic: Vec::new(),
             draw: None,
             pipeline: None,
@@ -317,6 +319,11 @@ impl Event {
 
     pub fn with_accesses(mut self, accesses: Vec<ResourceAccess>) -> Self {
         self.accesses = accesses;
+        self
+    }
+
+    pub fn with_close_accesses(mut self, close_accesses: Vec<ResourceAccess>) -> Self {
+        self.close_accesses = close_accesses;
         self
     }
 
