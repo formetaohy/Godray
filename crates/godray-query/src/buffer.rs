@@ -609,6 +609,7 @@ fn value_json(value: &LayoutValue) -> Value {
         LayoutValue::Float(value) => Number::from_f64(*value)
             .map(Value::Number)
             .unwrap_or_else(|| Value::String(LayoutValue::Float(*value).render())),
+        LayoutValue::FloatBits { .. } => Value::String(value.render()),
         LayoutValue::Vector(values) => Value::Array(values.iter().map(value_json).collect()),
         LayoutValue::Matrix(values) => Value::Array(values.iter().map(value_json).collect()),
         LayoutValue::Array { values, .. } => Value::Array(values.iter().map(value_json).collect()),

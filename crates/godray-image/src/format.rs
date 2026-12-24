@@ -895,6 +895,30 @@ impl PixelFormat {
         }
     }
 
+    pub fn storage_components(self) -> Option<(u32, u8, NumericClass)> {
+        let FormatKind::Color(format) = *self.kind() else {
+            return None;
+        };
+        let mut count = 0u32;
+        let mut bits = None;
+        let mut class = None;
+        for channel in format.channels {
+            if channel.role.is_padding() {
+                continue;
+            }
+            let channel_class = channel.kind.class();
+            if bits.is_some_and(|bits| bits != channel.bits)
+                || class.is_some_and(|class| class != channel_class)
+            {
+                return None;
+            }
+            bits = Some(channel.bits);
+            class = Some(channel_class);
+            count += 1;
+        }
+        Some((count, bits?, class?))
+    }
+
     pub fn plane_layout(self, aspect: ImageAspect) -> Option<PlaneLayout> {
         let FormatKind::Planar(format) = *self.kind() else {
             return None;

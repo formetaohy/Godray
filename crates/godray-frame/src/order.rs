@@ -1376,11 +1376,10 @@ enum PassSide {
 }
 
 fn pass_side(access: Access, pass: usize, end: usize) -> PassSide {
-    if let Some((owner, subpass)) = access.pass {
-        return match owner == pass {
-            true => PassSide::Inside(subpass),
-            false => PassSide::Foreign,
-        };
+    if let Some((owner, subpass)) = access.pass
+        && owner == pass
+    {
+        return PassSide::Inside(subpass);
     }
     if access.pos.index < pass as i64 {
         return PassSide::Before;

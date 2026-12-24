@@ -257,6 +257,92 @@ fn descriptor_layout<'a>(
     }
 }
 
+fn image_format_name(raw: u32) -> &'static str {
+    match raw {
+        1 => "Rgba32f",
+        2 => "Rgba16f",
+        3 => "R32f",
+        4 => "Rgba8",
+        5 => "Rgba8Snorm",
+        6 => "Rg32f",
+        7 => "Rg16f",
+        8 => "R11fG11fB10f",
+        9 => "R16f",
+        10 => "Rgba16",
+        11 => "Rgb10A2",
+        12 => "Rg16",
+        13 => "Rg8",
+        14 => "R16",
+        15 => "R8",
+        16 => "Rgba16Snorm",
+        17 => "Rg16Snorm",
+        18 => "Rg8Snorm",
+        19 => "R16Snorm",
+        20 => "R8Snorm",
+        21 => "Rgba32i",
+        22 => "Rgba16i",
+        23 => "Rgba8i",
+        24 => "R32i",
+        25 => "Rg32i",
+        26 => "Rg16i",
+        27 => "Rg8i",
+        28 => "R16i",
+        29 => "R8i",
+        30 => "Rgba32ui",
+        31 => "Rgba16ui",
+        32 => "Rgba8ui",
+        33 => "R32ui",
+        34 => "Rgb10a2ui",
+        35 => "Rg32ui",
+        36 => "Rg16ui",
+        37 => "Rg8ui",
+        38 => "R16ui",
+        39 => "R8ui",
+        40 => "R64ui",
+        41 => "R64i",
+        _ => "Unknown",
+    }
+}
+
+fn expected_image_format(raw: u32) -> Option<(u32, u8, godray_image::NumericClass)> {
+    use godray_image::NumericClass::{Float, Sint, Uint};
+    Some(match raw {
+        1 => (4, 32, Float),
+        2 => (4, 16, Float),
+        3 => (1, 32, Float),
+        4 | 5 => (4, 8, Float),
+        6 => (2, 32, Float),
+        7 => (2, 16, Float),
+        9 => (1, 16, Float),
+        10 | 16 => (4, 16, Float),
+        12 | 17 => (2, 16, Float),
+        13 | 18 => (2, 8, Float),
+        14 | 19 => (1, 16, Float),
+        15 | 20 => (1, 8, Float),
+        21 => (4, 32, Sint),
+        22 => (4, 16, Sint),
+        23 => (4, 8, Sint),
+        24 => (1, 32, Sint),
+        25 => (2, 32, Sint),
+        26 => (2, 16, Sint),
+        27 => (2, 8, Sint),
+        28 => (1, 16, Sint),
+        29 => (1, 8, Sint),
+        30 => (4, 32, Uint),
+        31 => (4, 16, Uint),
+        32 => (4, 8, Uint),
+        33 => (1, 32, Uint),
+        35 => (2, 32, Uint),
+        36 => (2, 16, Uint),
+        37 => (2, 8, Uint),
+        38 => (1, 16, Uint),
+        39 => (1, 8, Uint),
+        40 => (1, 64, Uint),
+        41 => (1, 64, Sint),
+        _ => return None,
+    })
+}
+
 fn binding_issues(
     capture: &Capture,
     frame: &Frame,
@@ -298,6 +384,70 @@ fn binding_issues(
                 binding.binding
             ),
         ));
+    };
+    let check_format = |binding: &godray_shader::Binding,
+                        element: u32,
+                        stage: &str,
+                        issues: &mut Vec<PipelineIssue>| {
+        let Some(raw) = binding
+            .image_format
+            .filter(|_| matches!(binding.kind, BindingKind::StorageImage { .. }))
+        else {
+            return;
+        };
+        let Some(expected) = expected_image_format(raw) else {
+            return;
+        };
+        let Some(descriptor) = descriptors.iter().find(|descriptor| {
+            descriptor.slot == binding.group
+                && descriptor.binding == binding.binding
+                && descriptor.array_index == element
+                && descriptor.bound
+        }) else {
+            return;
+        };
+        let Some(format) = descriptor
+            .view
+            .and_then(|id| capture.objects.get(id))
+            .and_then(|entry| match &entry.object {
+                Object::ImageView(view) => Some(view.format),
+                _ => None,
+            })
+            .or_else(|| {
+                descriptor
+                    .resource
+                    .and_then(|id| capture.objects.get(id))
+                    .and_then(|entry| match &entry.object {
+                        Object::Image(image) => Some(image.effective_format()),
+                        _ => None,
+                    })
+            })
+        else {
+            return;
+        };
+        let Some(pixel) = godray_image::PixelFormat::from_vulkan_raw(format) else {
+            return;
+        };
+        let Some(actual) = pixel.storage_components() else {
+            return;
+        };
+        if actual != expected {
+            let index = match binding.array {
+                ArrayShape::Scalar => String::new(),
+                _ => format!("[{element}]"),
+            };
+            issues.push(PipelineIssue::new(
+                event_id,
+                "storage-image-format",
+                format!(
+                    "{stage} stage storage image at set {} binding {}{index} uses shader format {} but the bound view format is {}",
+                    binding.group,
+                    binding.binding,
+                    image_format_name(raw),
+                    pixel.bare_name()
+                ),
+            ));
+        }
     };
     for stage in super::constants::active_stages(capture, event) {
         let Some(reflection) = cache.reflection(capture, stage.module) else {
@@ -351,22 +501,26 @@ fn binding_issues(
             let partially_bound = descriptor_binding.is_some_and(|entry| entry.flags & 0x4 != 0);
             match binding.array {
                 ArrayShape::Scalar => {
-                    if elements.access(0).used()
-                        && !bound(binding.group, binding.binding, 0)
-                        && !mapped(binding, binding.group, binding.binding)
-                    {
-                        report(binding, None, stage.stage.name(), &mut issues);
+                    if elements.access(0).used() {
+                        check_format(binding, 0, stage.stage.name(), &mut issues);
+                        if !bound(binding.group, binding.binding, 0)
+                            && !mapped(binding, binding.group, binding.binding)
+                        {
+                            report(binding, None, stage.stage.name(), &mut issues);
+                        }
                     }
                 }
                 ArrayShape::Fixed(length) => {
                     let dynamic = elements.reads_all || elements.writes_all;
                     if !(partially_bound && dynamic) {
                         for element in 0..length {
-                            if elements.access(element).used()
-                                && !bound(binding.group, binding.binding, element)
-                                && !mapped(binding, binding.group, binding.binding)
-                            {
-                                report(binding, Some(element), stage.stage.name(), &mut issues);
+                            if elements.access(element).used() {
+                                check_format(binding, element, stage.stage.name(), &mut issues);
+                                if !bound(binding.group, binding.binding, element)
+                                    && !mapped(binding, binding.group, binding.binding)
+                                {
+                                    report(binding, Some(element), stage.stage.name(), &mut issues);
+                                }
                             }
                         }
                     }
@@ -386,11 +540,13 @@ fn binding_issues(
                             .copied()
                             .collect();
                         for element in indices {
-                            if elements.access(element).used()
-                                && !bound(binding.group, binding.binding, element)
-                                && !mapped(binding, binding.group, binding.binding)
-                            {
-                                report(binding, Some(element), stage.stage.name(), &mut issues);
+                            if elements.access(element).used() {
+                                check_format(binding, element, stage.stage.name(), &mut issues);
+                                if !bound(binding.group, binding.binding, element)
+                                    && !mapped(binding, binding.group, binding.binding)
+                                {
+                                    report(binding, Some(element), stage.stage.name(), &mut issues);
+                                }
                             }
                         }
                     }

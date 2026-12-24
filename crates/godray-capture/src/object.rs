@@ -4848,10 +4848,6 @@ pub unsafe extern "system" fn get_query_pool_results(
     let availability = flags.contains(vk::QueryResultFlags::WITH_AVAILABILITY)
         || flags.contains(vk::QueryResultFlags::WITH_STATUS_KHR);
     if result == vk::Result::NOT_READY && !availability {
-        state::warning_now(format!(
-            "vkGetQueryPoolResults of query pool 0x{:x} returned VK_NOT_READY without VK_QUERY_RESULT_WITH_AVAILABILITY_BIT or VK_QUERY_RESULT_WITH_STATUS_BIT_KHR, so which of the {count} results starting at query {first} are available is unknown and none were recorded",
-            query_pool.as_raw()
-        ));
         return result;
     }
     let id = state::object_id_of(ObjectKind::QueryPool, handle_of(query_pool));

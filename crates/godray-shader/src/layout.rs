@@ -289,12 +289,17 @@ impl LayoutType {
 
     pub fn decode(&self, bytes: &[u8]) -> LayoutValue {
         let end = (bytes.len() as u64).saturating_mul(8);
-        self.decode_rec(bytes, 0, 0, end)
+        self.decode_rec(bytes, 0, 0, end, false)
     }
 
     pub fn decode_at(&self, bytes: &[u8], offset: u32) -> LayoutValue {
         let end = (bytes.len() as u64).saturating_mul(8);
-        self.decode_rec(bytes, u64::from(offset).saturating_mul(8), 0, end)
+        self.decode_rec(bytes, u64::from(offset).saturating_mul(8), 0, end, false)
+    }
+
+    pub fn decode_inferred_at(&self, bytes: &[u8], offset: u32) -> LayoutValue {
+        let end = (bytes.len() as u64).saturating_mul(8);
+        self.decode_rec(bytes, u64::from(offset).saturating_mul(8), 0, end, true)
     }
 
     pub fn members(&self) -> &[LayoutMember] {
@@ -304,12 +309,19 @@ impl LayoutType {
         }
     }
 
-    fn decode_rec(&self, bytes: &[u8], offset: u64, depth: u32, end: u64) -> LayoutValue {
+    fn decode_rec(
+        &self,
+        bytes: &[u8],
+        offset: u64,
+        depth: u32,
+        end: u64,
+        raw_nonfinite: bool,
+    ) -> LayoutValue {
         if depth > MAX_LAYOUT_DEPTH {
             return LayoutValue::Unavailable;
         }
         match self {
-            Self::Scalar(scalar) => decode_scalar(*scalar, bytes, offset),
+            Self::Scalar(scalar) => decode_scalar(*scalar, bytes, offset, raw_nonfinite),
             Self::Vector { scalar, count } => {
                 let component_bits = u64::from(scalar.bits());
                 LayoutValue::Vector(
@@ -319,6 +331,7 @@ impl LayoutType {
                                 *scalar,
                                 bytes,
                                 offset.saturating_add(index as u64 * component_bits),
+                                raw_nonfinite,
                             )
                         })
                         .collect(),
@@ -335,7 +348,7 @@ impl LayoutType {
                         let value_offset = offset
                             .saturating_add(8)
                             .saturating_add(u64::from(index) * element_bits);
-                        match decode_scalar(*scalar, bytes, value_offset) {
+                        match decode_scalar(*scalar, bytes, value_offset, raw_nonfinite) {
                             LayoutValue::Float(value) => LayoutValue::Float(value * scale),
                             _ => LayoutValue::Unavailable,
                         }
@@ -365,7 +378,12 @@ impl LayoutType {
                                 .saturating_add(u64::from(column).saturating_mul(stride_bits))
                                 .saturating_add(u64::from(row).saturating_mul(component_bits))
                         };
-                        columns_values.push(decode_scalar(*scalar, bytes, element_offset));
+                        columns_values.push(decode_scalar(
+                            *scalar,
+                            bytes,
+                            element_offset,
+                            raw_nonfinite,
+                        ));
                     }
                     values.push(LayoutValue::Vector(columns_values));
                 }
@@ -391,13 +409,16 @@ impl LayoutType {
                             offset.saturating_add(u64::from(index) * stride_bits),
                             depth + 1,
                             end,
+                            raw_nonfinite,
                         )
                     })
                     .collect();
                 LayoutValue::Array { values, total }
             }
             Self::Opaque { .. } => LayoutValue::Unavailable,
-            Self::Padded { inner, .. } => inner.decode_rec(bytes, offset, depth + 1, end),
+            Self::Padded { inner, .. } => {
+                inner.decode_rec(bytes, offset, depth + 1, end, raw_nonfinite)
+            }
             Self::Struct {
                 name: _,
                 members,
@@ -413,6 +434,7 @@ impl LayoutType {
                                 offset.saturating_add(u64::from(member.offset) * 8),
                                 depth + 1,
                                 end,
+                                raw_nonfinite,
                             ),
                         )
                     })
@@ -459,6 +481,10 @@ pub enum LayoutValue {
     Signed(i64),
     Unsigned(u64),
     Float(f64),
+    FloatBits {
+        bits: u64,
+        width: u32,
+    },
     Vector(Vec<LayoutValue>),
     Matrix(Vec<LayoutValue>),
     Array {
@@ -489,7 +515,12 @@ fn read_bits(bytes: &[u8], bit_offset: u64, width: u32) -> Option<u64> {
     Some(((raw >> shift) & mask) as u64)
 }
 
-fn decode_scalar(scalar: ScalarType, bytes: &[u8], bit_offset: u64) -> LayoutValue {
+fn decode_scalar(
+    scalar: ScalarType,
+    bytes: &[u8],
+    bit_offset: u64,
+    raw_nonfinite: bool,
+) -> LayoutValue {
     match scalar.kind {
         ScalarKind::Bool => match scalar.width {
             8 | 16 | 32 | 64 => match read_bits(bytes, bit_offset, scalar.width) {
@@ -522,17 +553,25 @@ fn decode_scalar(scalar: ScalarType, bytes: &[u8], bit_offset: u64) -> LayoutVal
         }
         ScalarKind::Float => match scalar.width {
             16 => match read_bits(bytes, bit_offset, 16) {
-                Some(bits) => {
-                    LayoutValue::Float(f64::from(crate::printf::half_to_float(bits as u16)))
-                }
+                Some(bits) => float_value(
+                    f64::from(crate::printf::half_to_float(bits as u16)),
+                    bits,
+                    16,
+                    raw_nonfinite,
+                ),
                 None => LayoutValue::Unavailable,
             },
             32 => match read_bits(bytes, bit_offset, 32) {
-                Some(bits) => LayoutValue::Float(f64::from(f32::from_bits(bits as u32))),
+                Some(bits) => float_value(
+                    f64::from(f32::from_bits(bits as u32)),
+                    bits,
+                    32,
+                    raw_nonfinite,
+                ),
                 None => LayoutValue::Unavailable,
             },
             64 => match read_bits(bytes, bit_offset, 64) {
-                Some(bits) => LayoutValue::Float(f64::from_bits(bits)),
+                Some(bits) => float_value(f64::from_bits(bits), bits, 64, raw_nonfinite),
                 None => LayoutValue::Unavailable,
             },
             _ => LayoutValue::Unavailable,
@@ -540,7 +579,12 @@ fn decode_scalar(scalar: ScalarType, bytes: &[u8], bit_offset: u64) -> LayoutVal
         ScalarKind::BFloat16 => match read_bits(bytes, bit_offset, 16) {
             Some(bits) => {
                 let bits = (bits as u32) << 16;
-                LayoutValue::Float(f64::from(f32::from_bits(bits)))
+                float_value(
+                    f64::from(f32::from_bits(bits)),
+                    u64::from(bits),
+                    32,
+                    raw_nonfinite,
+                )
             }
             None => LayoutValue::Unavailable,
         },
@@ -554,6 +598,14 @@ fn decode_scalar(scalar: ScalarType, bytes: &[u8], bit_offset: u64) -> LayoutVal
             Some(bits) => LayoutValue::Float(decode_encoded_float_bits(scalar.kind, bits as u32)),
             None => LayoutValue::Unavailable,
         },
+    }
+}
+
+fn float_value(value: f64, bits: u64, width: u32, raw_nonfinite: bool) -> LayoutValue {
+    if raw_nonfinite && !value.is_finite() {
+        LayoutValue::FloatBits { bits, width }
+    } else {
+        LayoutValue::Float(value)
     }
 }
 
@@ -654,6 +706,10 @@ impl LayoutValue {
             Self::Signed(value) => value.to_string(),
             Self::Unsigned(value) => value.to_string(),
             Self::Float(value) => format_float(*value),
+            Self::FloatBits { bits, width } => {
+                let digits = width.div_ceil(4) as usize;
+                format!("0x{bits:0digits$x}")
+            }
             Self::Vector(values) => {
                 let parts: Vec<String> = values.iter().map(Self::render).collect();
                 format!("({})", parts.join(","))

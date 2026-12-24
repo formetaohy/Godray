@@ -1075,6 +1075,7 @@ fn kind_key_of_type(types: &TypeIndex, type_id: u32) -> Option<KindKey> {
             depth,
             arrayed,
             multisampled,
+            ..
         } => Some(if *dim == Dim::DimSubpassData {
             KindKey::InputAttachment
         } else if *sampled == 2 {
@@ -1094,6 +1095,7 @@ fn kind_key_of_type(types: &TypeIndex, type_id: u32) -> Option<KindKey> {
                 depth,
                 arrayed,
                 multisampled,
+                ..
             } => Some(if *dim == Dim::DimSubpassData {
                 KindKey::InputAttachment
             } else if *sampled == 2 {

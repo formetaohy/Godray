@@ -104,7 +104,10 @@ fn value_views(binding: &ConstantBinding) -> Vec<ConstantValueView> {
                 path: member.name.clone(),
                 offset: member.offset,
                 type_name: member.ty.type_name(),
-                value: member.ty.decode_at(bytes, member.offset).render(),
+                value: match member.origin.is_inferred() {
+                    true => member.ty.decode_inferred_at(bytes, member.offset).render(),
+                    false => member.ty.decode_at(bytes, member.offset).render(),
+                },
                 inferred: member.origin.is_inferred(),
                 node: binding.node.clone(),
             })
@@ -203,7 +206,10 @@ pub fn constants_text(constants: &Constants) -> String {
         };
         if let LayoutType::Struct { members, .. } = layout {
             for member in members {
-                let value = member.ty.decode_at(bytes, member.offset).render();
+                let value = match member.origin.is_inferred() {
+                    true => member.ty.decode_inferred_at(bytes, member.offset).render(),
+                    false => member.ty.decode_at(bytes, member.offset).render(),
+                };
                 let _ = write!(
                     out,
                     "value stage={} kind={} path={} offset={} type={} value={}",

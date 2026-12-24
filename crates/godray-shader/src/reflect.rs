@@ -1495,19 +1495,25 @@ fn variable_binding(
     };
     let layout_type = layout_type_of(types, pointer);
     let array = array_shape(types, pointer, constants);
-    let kind = match storage {
+    let (kind, image_format) = match storage {
         StorageClass::Uniform => {
             if layout_type.is_some_and(|ty| decorations.has(ty, Decoration::BufferBlock)) {
-                BindingKind::StorageBuffer {
-                    read_only: is_read_only(decorations, types, variable, layout_type),
-                }
+                (
+                    BindingKind::StorageBuffer {
+                        read_only: is_read_only(decorations, types, variable, layout_type),
+                    },
+                    None,
+                )
             } else {
-                BindingKind::UniformBuffer
+                (BindingKind::UniformBuffer, None)
             }
         }
-        StorageClass::StorageBuffer => BindingKind::StorageBuffer {
-            read_only: is_read_only(decorations, types, variable, layout_type),
-        },
+        StorageClass::StorageBuffer => (
+            BindingKind::StorageBuffer {
+                read_only: is_read_only(decorations, types, variable, layout_type),
+            },
+            None,
+        ),
         StorageClass::UniformConstant => {
             match uniform_constant_kind(types, pointer, variable, comparison_samplers, decorations)
             {
@@ -1531,6 +1537,7 @@ fn variable_binding(
         buffer_size,
         layout: None,
         write_mode: WriteMode::General,
+        image_format,
     }))
 }
 
@@ -1555,7 +1562,7 @@ fn uniform_constant_kind(
     variable: u32,
     comparison_samplers: &HashSet<u32>,
     decorations: &DecorationIndex,
-) -> Option<BindingKind> {
+) -> Option<(BindingKind, Option<u32>)> {
     let pointee = peel_array(types, pointee?)?;
     match types.node(pointee)? {
         TypeNode::Image {
@@ -1564,17 +1571,22 @@ fn uniform_constant_kind(
             depth,
             arrayed,
             multisampled,
+            format,
         } => Some(if *dim == Dim::DimSubpassData {
-            BindingKind::InputAttachment
+            (BindingKind::InputAttachment, None)
         } else {
-            image_kind(
+            let kind = image_kind(
                 *sampled,
                 *depth,
                 *arrayed,
                 *multisampled,
                 false,
                 decorations.has(variable, Decoration::NonWritable),
-            )
+            );
+            let image_format = matches!(kind, BindingKind::StorageImage { .. })
+                .then_some(*format)
+                .filter(|format| *format != 0);
+            (kind, image_format)
         }),
         TypeNode::SampledImage { image } => match types.node(peel_array(types, *image)?)? {
             TypeNode::Image {
@@ -1583,27 +1595,37 @@ fn uniform_constant_kind(
                 depth,
                 arrayed,
                 multisampled,
+                ..
             } => Some(if *dim == Dim::DimSubpassData {
-                BindingKind::InputAttachment
+                (BindingKind::InputAttachment, None)
             } else {
-                image_kind(
-                    *sampled,
-                    *depth,
-                    *arrayed,
-                    *multisampled,
-                    true,
-                    decorations.has(variable, Decoration::NonWritable),
+                (
+                    image_kind(
+                        *sampled,
+                        *depth,
+                        *arrayed,
+                        *multisampled,
+                        true,
+                        decorations.has(variable, Decoration::NonWritable),
+                    ),
+                    None,
                 )
             }),
             _ => None,
         },
-        TypeNode::Sampler => Some(BindingKind::Sampler {
-            comparison: comparison_samplers.contains(&variable),
-        }),
-        TypeNode::AccelerationStructure => Some(BindingKind::AccelerationStructure),
-        TypeNode::TensorArm { .. } => Some(BindingKind::Tensor {
-            read_only: decorations.has(variable, Decoration::NonWritable),
-        }),
+        TypeNode::Sampler => Some((
+            BindingKind::Sampler {
+                comparison: comparison_samplers.contains(&variable),
+            },
+            None,
+        )),
+        TypeNode::AccelerationStructure => Some((BindingKind::AccelerationStructure, None)),
+        TypeNode::TensorArm { .. } => Some((
+            BindingKind::Tensor {
+                read_only: decorations.has(variable, Decoration::NonWritable),
+            },
+            None,
+        )),
         _ => None,
     }
 }

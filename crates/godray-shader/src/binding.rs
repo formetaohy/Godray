@@ -76,4 +76,5 @@ pub struct Binding {
     pub buffer_size: Option<BufferSize>,
     pub layout: Option<crate::layout::LayoutType>,
     pub write_mode: WriteMode,
+    pub image_format: Option<u32>,
 }

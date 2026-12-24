@@ -29,6 +29,53 @@ fn raw_builtin_name(builtin: BuiltIn) -> String {
     format!("{builtin:?}")
 }
 
+fn location_slots(
+    context: &Context<'_>,
+    solver: &mut ShapeSolver<'_>,
+    type_id: u32,
+) -> Result<u64> {
+    let Some(node) = context.types.node(type_id).cloned() else {
+        return Err(Error::UnmirrorableType { type_id });
+    };
+    let vector_slots = |width: u32, components: u32| -> u64 {
+        let units = width.max(32).div_ceil(32);
+        (u64::from(components.max(1)) * u64::from(units))
+            .div_ceil(4)
+            .max(1)
+    };
+    match node {
+        TypeNode::Array { element, length } => {
+            let length = solver
+                .constants
+                .u32(length)
+                .ok_or(Error::UnknownArrayLength { length })?;
+            Ok(u64::from(length.max(1)) * location_slots(context, solver, element)?)
+        }
+        TypeNode::Struct { members } => {
+            let mut total = 0u64;
+            for member in members {
+                total = total.saturating_add(location_slots(context, solver, member)?);
+            }
+            Ok(total)
+        }
+        _ => {
+            let shape = solver.shape(type_id)?;
+            let slots = match shape {
+                TypeShape::Scalar(_) => 1,
+                TypeShape::Vector { scalar, count } => vector_slots(scalar.width, count),
+                TypeShape::Matrix {
+                    scalar,
+                    column_count,
+                    row_count,
+                    ..
+                } => u64::from(column_count.max(1)) * vector_slots(scalar.width, row_count),
+                TypeShape::Array { .. } | TypeShape::Struct { .. } => 1,
+            };
+            Ok(slots.max(1))
+        }
+    }
+}
+
 fn emit_columns(
     columns: &mut Vec<StageColumn>,
     solver: &mut ShapeSolver<'_>,
@@ -65,6 +112,7 @@ fn emit_columns(
             )
         }
         TypeNode::Struct { members } => {
+            let mut next_location = location;
             for (index, member_type) in members.iter().copied().enumerate() {
                 let member_index = index as u32;
                 let member_builtin = context
@@ -89,7 +137,7 @@ fn emit_columns(
                 let member_location = context
                     .decorations
                     .member_lit(type_id, member_index, Decoration::Location)
-                    .or(location);
+                    .or(next_location);
                 let member_component = context
                     .decorations
                     .member_lit(type_id, member_index, Decoration::Component)
@@ -140,6 +188,13 @@ fn emit_columns(
                     member_flags,
                     array,
                 )?;
+                next_location = match member_location {
+                    Some(base) => {
+                        let slots = location_slots(context, solver, member_type)?;
+                        Some(base.saturating_add(u32::try_from(slots).unwrap_or(u32::MAX)))
+                    }
+                    None => None,
+                };
             }
             Ok(())
         }

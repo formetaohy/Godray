@@ -97,6 +97,7 @@ pub enum TypeNode {
         arrayed: bool,
         multisampled: bool,
         sampled: u32,
+        format: u32,
     },
     Sampler,
     SampledImage {
@@ -358,6 +359,7 @@ impl TypeIndex {
                         Operand::LiteralBit32(arrayed),
                         Operand::LiteralBit32(multisampled),
                         Operand::LiteralBit32(sampled),
+                        Operand::ImageFormat(format),
                         ..,
                     ] = instruction.operands.as_slice()
                     else {
@@ -369,6 +371,7 @@ impl TypeIndex {
                         arrayed: *arrayed != 0,
                         multisampled: *multisampled != 0,
                         sampled: *sampled,
+                        format: *format as u32,
                     }
                 }
                 Op::TypeSampler => TypeNode::Sampler,
