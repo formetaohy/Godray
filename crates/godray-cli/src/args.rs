@@ -417,7 +417,7 @@ pub(crate) struct CaptureOptions {
 pub(crate) struct FrameArg {
     #[arg(
         long,
-        help = "Frame index to inspect; defaults to the last captured frame"
+        help = "Frame number from the frames listing to inspect; defaults to the last captured frame"
     )]
     pub(crate) frame: Option<u32>,
 }
@@ -1687,7 +1687,7 @@ pub(crate) enum Command {
         capture: PathBuf,
         #[arg(
             long,
-            help = "Frame for a frame or event annotation; defaults to the last captured frame for events"
+            help = "Frame number to annotate; defaults to the last captured frame for events"
         )]
         frame: Option<u32>,
         #[arg(long, conflicts_with = "resource", help = "Event id to annotate")]
@@ -1755,13 +1755,13 @@ pub(crate) enum Command {
         #[arg(
             long,
             conflicts_with = "frame",
-            help = "Frame to compare from the left capture; defaults to --frame"
+            help = "Frame number from the left capture to compare; defaults to --frame"
         )]
         left_frame: Option<u32>,
         #[arg(
             long,
             conflicts_with = "frame",
-            help = "Frame to compare from the right capture; defaults to --frame"
+            help = "Frame number from the right capture to compare; defaults to --frame"
         )]
         right_frame: Option<u32>,
     },

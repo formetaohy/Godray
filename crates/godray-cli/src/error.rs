@@ -126,8 +126,12 @@ pub enum Error {
     ShaderSource { target: String, message: String },
     #[error("{path} has no event {event}")]
     MissingEvent { path: PathBuf, event: u32 },
-    #[error("{path} has no frame {frame}")]
-    MissingFrame { path: PathBuf, frame: u32 },
+    #[error("{path} has no frame {frame}; available frames: {frames}")]
+    MissingFrame {
+        path: PathBuf,
+        frame: u32,
+        frames: String,
+    },
     #[error("{path} carries no frame")]
     NoFrames { path: PathBuf },
     #[error("event {event} has no target; pass --image")]

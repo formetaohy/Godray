@@ -786,13 +786,16 @@ impl Capture {
 
     pub fn select_frame(&self, requested: Option<u32>) -> Result<u32, Error> {
         match requested {
-            Some(frame) => {
-                if self.frames.contains_key(&frame) {
-                    Ok(frame)
-                } else {
-                    Err(Error::MissingFrame { frame })
-                }
-            }
+            Some(frame) if self.frames.contains_key(&frame) => Ok(frame),
+            Some(frame) => Err(Error::UnknownFrame {
+                frame,
+                available: self
+                    .frames
+                    .keys()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            }),
             None => self
                 .frames
                 .keys()

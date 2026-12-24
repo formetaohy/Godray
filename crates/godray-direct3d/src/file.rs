@@ -35,6 +35,8 @@ pub enum Error {
     MissingObject { kind: &'static str, id: u32 },
     #[error("direct3d capture frame {frame} is missing")]
     MissingFrame { frame: u32 },
+    #[error("capture has no frame {frame}; available frames: {available}")]
+    UnknownFrame { frame: u32, available: String },
     #[error("direct3d capture resource {resource} is missing")]
     MissingResource { resource: u32 },
     #[error("direct3d capture root signature {root_signature} is missing")]
@@ -3362,13 +3364,16 @@ impl Capture {
 
     pub fn select_frame(&self, requested: Option<u32>) -> Result<u32, Error> {
         match requested {
-            Some(frame) => {
-                if self.frames.contains_key(&frame) {
-                    Ok(frame)
-                } else {
-                    Err(Error::MissingFrame { frame })
-                }
-            }
+            Some(frame) if self.frames.contains_key(&frame) => Ok(frame),
+            Some(frame) => Err(Error::UnknownFrame {
+                frame,
+                available: self
+                    .frames
+                    .keys()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            }),
             None => self
                 .frames
                 .keys()

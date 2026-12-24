@@ -485,10 +485,27 @@ pub fn command_description(command: &md::Command) -> String {
             "clear-state pipeline {}",
             pipeline.map_or_else(|| "none".to_owned(), reference)
         ),
-        md::Command::EnhancedBarriers { barriers } => {
-            let items: Vec<String> = barriers.iter().map(describe_enhanced_barrier).collect();
-            format!("barriers {} {}", items.len(), items.join(";"))
-        }
+        md::Command::EnhancedBarriers { barriers } => match barriers.as_slice() {
+            [barrier] => format!("barriers 1 {}", describe_enhanced_barrier(barrier)),
+            _ => {
+                let mut globals = 0usize;
+                let mut buffers = 0usize;
+                let mut textures = 0usize;
+                let mut heaps = 0usize;
+                for barrier in barriers {
+                    match barrier {
+                        md::EnhancedBarrier::Global { .. } => globals += 1,
+                        md::EnhancedBarrier::Buffer { .. } => buffers += 1,
+                        md::EnhancedBarrier::Texture { .. } => textures += 1,
+                        md::EnhancedBarrier::DescriptorHeap { .. } => heaps += 1,
+                    }
+                }
+                format!(
+                    "barriers {} global={globals} buffer={buffers} texture={textures} descriptor_heap={heaps}",
+                    barriers.len()
+                )
+            }
+        },
         md::Command::OMSetDepthBounds {
             min_depth,
             max_depth,
@@ -1073,5 +1090,37 @@ pub fn command_description(command: &md::Command) -> String {
             "video-set-protected-session {}",
             session.map_or_else(|| "none".to_owned(), reference)
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiple_enhanced_barriers_keep_event_labels_concise() {
+        let command = md::Command::EnhancedBarriers {
+            barriers: vec![
+                md::EnhancedBarrier::Global {
+                    sync_before: 0,
+                    sync_after: 0,
+                    access_before: 0,
+                    access_after: 0,
+                },
+                md::EnhancedBarrier::Buffer {
+                    resource: ObjectId::from_raw(7),
+                    offset: 0,
+                    size: 64,
+                    sync_before: 0,
+                    sync_after: 0,
+                    access_before: 0,
+                    access_after: 0,
+                },
+            ],
+        };
+        assert_eq!(
+            command_description(&command),
+            "barriers 2 global=1 buffer=1 texture=0 descriptor_heap=0"
+        );
     }
 }

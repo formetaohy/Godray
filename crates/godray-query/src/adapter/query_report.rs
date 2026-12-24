@@ -963,7 +963,7 @@ pub(crate) fn history_text(history: &History) -> String {
                 flag(entry.change.complete)
             ));
         }
-        if !entry.after.samples.is_empty() {
+        if history.samples > 1 && !entry.after.samples.is_empty() {
             out.push_str(&format!(
                 " samples={}",
                 history_samples(&entry.after, aspect)

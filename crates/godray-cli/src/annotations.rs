@@ -11,12 +11,29 @@ fn capture_api(path: &Path) -> Result<GraphicsApi, Error> {
     Ok(godray_format::RawFile::open(path)?.api)
 }
 
-fn last_frame(api: GraphicsApi, path: &Path, session: &mut Session) -> Result<Option<u32>, Error> {
+fn frame_indices(api: GraphicsApi, path: &Path, session: &mut Session) -> Result<Vec<u32>, Error> {
     Ok(match api {
-        GraphicsApi::Vulkan => session.load(path)?.borrow().frame_index(),
-        GraphicsApi::Direct3D12 => session.direct3d(path)?.frames.keys().next_back().copied(),
-        GraphicsApi::Direct3D11 => session.direct3d11(path)?.frames.keys().next_back().copied(),
-        GraphicsApi::Metal => session.metal(path)?.frames.keys().next_back().copied(),
+        GraphicsApi::Vulkan => session.load(path)?.borrow().frames.clone(),
+        GraphicsApi::Direct3D12 => session.direct3d(path)?.frames.keys().copied().collect(),
+        GraphicsApi::Direct3D11 => session.direct3d11(path)?.frames.keys().copied().collect(),
+        GraphicsApi::Metal => session.metal(path)?.frames.keys().copied().collect(),
+    })
+}
+
+fn last_frame(api: GraphicsApi, path: &Path, session: &mut Session) -> Result<Option<u32>, Error> {
+    Ok(frame_indices(api, path, session)?.into_iter().max())
+}
+
+fn missing_frame(
+    api: GraphicsApi,
+    path: &Path,
+    frame: u32,
+    session: &mut Session,
+) -> Result<Error, Error> {
+    Ok(Error::MissingFrame {
+        path: path.to_path_buf(),
+        frame,
+        frames: crate::frame_list(frame_indices(api, path, session)?),
     })
 }
 
@@ -149,10 +166,7 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
                 };
                 if !event_exists(api, capture, frame, event, session)? {
                     if !frame_exists(api, capture, frame, session)? {
-                        return Err(Error::MissingFrame {
-                            path: capture.clone(),
-                            frame,
-                        });
+                        return Err(missing_frame(api, capture, frame, session)?);
                     }
                     return Err(Error::MissingEvent {
                         path: capture.clone(),
@@ -171,10 +185,7 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
                 AnnotationTarget::Object(object)
             } else if let Some(frame) = *frame {
                 if !frame_exists(api, capture, frame, session)? {
-                    return Err(Error::MissingFrame {
-                        path: capture.clone(),
-                        frame,
-                    });
+                    return Err(missing_frame(api, capture, frame, session)?);
                 }
                 AnnotationTarget::Frame(frame)
             } else {

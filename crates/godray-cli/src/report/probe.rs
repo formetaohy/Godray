@@ -246,10 +246,10 @@ fn trace_value(value: &godray_shader::trace::ScalarValue) -> String {
         ScalarValue::Uint16(value) => value.to_string(),
         ScalarValue::Int32(value) => value.to_string(),
         ScalarValue::Uint32(value) => value.to_string(),
-        ScalarValue::Float16(value) => value.to_string(),
-        ScalarValue::Float32(value) => value.to_string(),
+        ScalarValue::Float16(value) => godray_query::adapter::format::short(f64::from(*value)),
+        ScalarValue::Float32(value) => godray_query::adapter::format::short(f64::from(*value)),
         ScalarValue::Int64(value) => value.to_string(),
         ScalarValue::Uint64(value) => value.to_string(),
-        ScalarValue::Float64(value) => value.to_string(),
+        ScalarValue::Float64(value) => godray_query::adapter::format::short(*value),
     }
 }

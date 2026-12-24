@@ -144,17 +144,33 @@ impl UnknownKind {
     }
 }
 
+const HELD_LIMIT: usize = 24;
+
 impl std::fmt::Display for UnknownKind {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let held = if self.held.is_empty() {
-            "none".to_owned()
-        } else {
-            self.held.join(" ")
-        };
+        if self.held.is_empty() {
+            return write!(
+                formatter,
+                "unknown {} {:?}; this capture holds none",
+                self.subject, self.kind
+            );
+        }
+        if self.held.len() > HELD_LIMIT {
+            let shown = self.held[..HELD_LIMIT].join(" ");
+            return write!(
+                formatter,
+                "unknown {} {:?}; this capture holds {} values: {shown} ...",
+                self.subject,
+                self.kind,
+                self.held.len()
+            );
+        }
         write!(
             formatter,
-            "unknown {} {:?}; this capture holds {held}",
-            self.subject, self.kind
+            "unknown {} {:?}; this capture holds {}",
+            self.subject,
+            self.kind,
+            self.held.join(" ")
         )
     }
 }
@@ -286,5 +302,18 @@ mod tests {
             vocabulary(["b".to_owned(), "a".to_owned(), "b".to_owned()]),
             "a b"
         );
+    }
+
+    #[test]
+    fn long_vocabularies_are_truncated_in_unknown_filter_errors() {
+        let held: Vec<String> = (0..40).map(|index| format!("v{index:02}")).collect();
+        let error = resolve_vocabulary("shader", &["bogus".to_owned()], held).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.starts_with("unknown shader \"bogus\"; this capture holds 40 values: v00 v01 "),
+            "{text}"
+        );
+        assert!(text.contains(" v23 ..."), "{text}");
+        assert!(!text.contains("v24"), "{text}");
     }
 }

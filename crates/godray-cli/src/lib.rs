@@ -84,6 +84,15 @@ pub(crate) fn is_api(path: &std::path::Path, api: godray_core::GraphicsApi) -> R
     Ok(capture_api(path)? == api)
 }
 
+pub(crate) fn frame_list(frames: impl IntoIterator<Item = u32>) -> String {
+    let frames: Vec<String> = frames.into_iter().map(|frame| frame.to_string()).collect();
+    if frames.is_empty() {
+        "none".to_owned()
+    } else {
+        frames.join(" ")
+    }
+}
+
 pub(crate) fn select_frame(
     data: &Capture,
     path: &std::path::Path,
@@ -93,6 +102,7 @@ pub(crate) fn select_frame(
         Some(frame) => Error::MissingFrame {
             path: path.to_path_buf(),
             frame,
+            frames: frame_list(data.frames.iter().copied()),
         },
         None => Error::NoFrames {
             path: path.to_path_buf(),

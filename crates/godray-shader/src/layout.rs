@@ -623,7 +623,7 @@ fn decode_float_bits(
     sign_factor * value
 }
 
-fn format_float(value: f64) -> String {
+pub fn format_float(value: f64) -> String {
     if value.is_nan() {
         return "nan".to_owned();
     }

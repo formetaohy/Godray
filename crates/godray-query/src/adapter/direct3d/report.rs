@@ -298,9 +298,10 @@ pub(crate) fn event_kind(command: &md::Command) -> EventKind {
             EventKind::CopyAccelerationStructure
         }
         md::Command::SetProgram { .. } | md::Command::SetStateObject { .. } => EventKind::State,
-        md::Command::FenceWaitBarrier { .. } | md::Command::FenceSignalBarrier { .. } => {
-            EventKind::Barrier
-        }
+        md::Command::FenceWaitBarrier { .. }
+        | md::Command::FenceSignalBarrier { .. }
+        | md::Command::Barrier(_)
+        | md::Command::EnhancedBarriers { .. } => EventKind::Barrier,
         md::Command::LinearAlgebraMatrixConversion { .. } => EventKind::Convert,
         md::Command::CopyDescriptors { .. } => EventKind::CopyDescriptors,
         md::Command::ExecuteIndirectRtasOperations { .. } => {
@@ -309,6 +310,32 @@ pub(crate) fn event_kind(command: &md::Command) -> EventKind {
         md::Command::VideoSetProtectedSession { .. } => EventKind::State,
         md::Command::Marker(_) => EventKind::Marker,
         _ => EventKind::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct3d12_barriers_are_classified_as_barrier_events() {
+        let legacy = md::Command::Barrier(md::ResourceBarrier::Transition {
+            resource: ObjectId::from_raw(1),
+            subresource: u32::MAX,
+            before: 0,
+            after: 4,
+            flags: 0,
+        });
+        let enhanced = md::Command::EnhancedBarriers {
+            barriers: vec![md::EnhancedBarrier::Global {
+                sync_before: 0,
+                sync_after: 0,
+                access_before: 0,
+                access_after: 0,
+            }],
+        };
+        assert_eq!(event_kind(&legacy), EventKind::Barrier);
+        assert_eq!(event_kind(&enhanced), EventKind::Barrier);
     }
 }
 

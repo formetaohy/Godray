@@ -626,6 +626,7 @@ pub(crate) fn dispatch(
                 let entry = data.frames.get(&index).ok_or_else(|| Error::MissingFrame {
                     path: capture.clone(),
                     frame: index,
+                    frames: crate::frame_list(data.frames.keys().copied()),
                 })?;
                 let count = entry.commands().count() as u32;
                 if *event_id == 0 || *event_id > count {

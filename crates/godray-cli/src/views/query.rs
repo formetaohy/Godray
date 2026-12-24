@@ -514,6 +514,7 @@ pub(crate) fn select_frame_from_list(
         Some(frame) => Err(Error::MissingFrame {
             path: capture.to_path_buf(),
             frame,
+            frames: crate::frame_list(frames.iter().copied()),
         }),
         None => frames.last().copied().ok_or_else(|| Error::NoFrames {
             path: capture.to_path_buf(),

@@ -54,7 +54,7 @@ pub fn short(value: f64) -> String {
     if value.fract() == 0.0 && value.abs() < 1e15 {
         format!("{value:.0}")
     } else {
-        decimal(value, 2)
+        godray_shader::layout::format_float(value)
     }
 }
 
@@ -124,4 +124,19 @@ pub fn access(value: godray_frame::ResourceAccess) -> &'static str {
 
 pub fn span(value: godray_frame::ResourceSpan) -> String {
     value.describe()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_keeps_precision_without_expanding_tiny_values() {
+        assert_eq!(short(0.0), "0");
+        assert_eq!(short(2.0), "2");
+        assert_eq!(short(0.5), "0.5");
+        assert_eq!(short(f64::from(1.0f32 / 255.0)), "0.003921569");
+        assert_eq!(short(f64::from(1e-43f32)), "1e-43");
+        assert_eq!(short(f64::NAN), "nan");
+    }
 }

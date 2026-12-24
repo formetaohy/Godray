@@ -298,7 +298,7 @@ fn values_text(values: &[ScalarValueView]) -> String {
             ScalarValueView::Bool(value) => value.to_string(),
             ScalarValueView::Int(value) => value.to_string(),
             ScalarValueView::Uint(value) => value.to_string(),
-            ScalarValueView::Float(value) => value.to_string(),
+            ScalarValueView::Float(value) => crate::adapter::format::short(*value),
         })
         .collect::<Vec<_>>()
         .join(",")

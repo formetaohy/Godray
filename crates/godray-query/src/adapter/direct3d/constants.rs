@@ -41,7 +41,7 @@ fn is_draw_or_dispatch(command: &md::Command) -> bool {
 pub(super) fn stage_for_subobject(
     subobject: &md::PipelineSubobject,
 ) -> Option<(ShaderStage, &'static str, u32, &[u8])> {
-    Some(match subobject {
+    let stage = match subobject {
         md::PipelineSubobject::VertexShader(code) => {
             (ShaderStage::Vertex, "vs", 1, code.as_slice())
         }
@@ -68,7 +68,8 @@ pub(super) fn stage_for_subobject(
         }
         md::PipelineSubobject::MeshShader(code) => (ShaderStage::Mesh, "ms", 7, code.as_slice()),
         _ => return None,
-    })
+    };
+    (!stage.3.is_empty()).then_some(stage)
 }
 
 pub(super) fn stage_for_pipeline(
@@ -1648,4 +1649,20 @@ fn state_object_constants_report(
         bindings,
         elements: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_pipeline_shader_subobjects_have_no_stage() {
+        assert!(stage_for_subobject(&md::PipelineSubobject::HullShader(Vec::new())).is_none());
+        let subobject = md::PipelineSubobject::PixelShader(vec![1, 2, 3]);
+        let stage = stage_for_subobject(&subobject).expect("pixel shader subobject has a stage");
+        assert_eq!(stage.0, ShaderStage::Fragment);
+        assert_eq!(stage.1, "ps");
+        assert_eq!(stage.2, 5);
+        assert_eq!(stage.3, &[1, 2, 3]);
+    }
 }
