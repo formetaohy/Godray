@@ -6,7 +6,9 @@ use godray_format::{
     Category, ChunkId, ChunkSpool, OwnedSection, RawFile, SectionKind, SpoolTarget, ids,
     write_owned_limited,
 };
-use godray_model::{ContentPartReuse, ContentReuse, ContentSource, ContentStage};
+use godray_model::{
+    AnnotationRecord, AnnotationTarget, ContentPartReuse, ContentReuse, ContentSource, ContentStage,
+};
 
 use crate::oracle::Error;
 use crate::transform::Rewrite;
@@ -90,6 +92,41 @@ pub(super) fn remap_event_stacks(
         remapped[usize::try_from(event - first).ok()?] = stack;
     }
     Some((first, remapped))
+}
+
+pub(super) fn remap_annotation(
+    payload: Vec<u8>,
+    frame: u32,
+    event_map: &BTreeMap<u32, u32>,
+) -> Result<Option<(ChunkId, Category, Vec<u8>)>, Error> {
+    let mut record = AnnotationRecord::decode(&payload)?;
+    match &mut record {
+        AnnotationRecord::Bookmark { target, .. } | AnnotationRecord::Note { target, .. } => {
+            match target {
+                AnnotationTarget::Capture | AnnotationTarget::Object(_) => {}
+                AnnotationTarget::Frame(target_frame) => {
+                    if *target_frame != frame {
+                        return Ok(None);
+                    }
+                }
+                AnnotationTarget::Event {
+                    frame: target_frame,
+                    event,
+                } => {
+                    if *target_frame != frame {
+                        return Ok(None);
+                    }
+                    let Some(mapped) = event_map.get(event) else {
+                        return Ok(None);
+                    };
+                    *event = *mapped;
+                }
+            }
+        }
+        AnnotationRecord::Rename { .. } => {}
+    }
+    let payload = record.encode()?;
+    Ok(Some((ids::ANNOTATION, Category::Metadata, payload)))
 }
 
 pub(super) fn transform_section<F>(
@@ -266,4 +303,60 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payload(record: &AnnotationRecord) -> Vec<u8> {
+        record.encode().unwrap()
+    }
+
+    fn remap(record: &AnnotationRecord, frame: u32) -> Option<AnnotationRecord> {
+        let events = BTreeMap::from([(10, 4)]);
+        let result = remap_annotation(payload(record), frame, &events).expect("annotation remaps");
+        result.map(|(_, _, bytes)| AnnotationRecord::decode(&bytes).unwrap())
+    }
+
+    #[test]
+    fn annotations_remap_kept_events_and_drop_other_frames_and_events() {
+        let event = AnnotationRecord::Note {
+            target: AnnotationTarget::Event {
+                frame: 7,
+                event: 10,
+            },
+            note: "draw".to_owned(),
+        };
+        assert_eq!(
+            remap(&event, 7),
+            Some(AnnotationRecord::Note {
+                target: AnnotationTarget::Event { frame: 7, event: 4 },
+                note: "draw".to_owned(),
+            })
+        );
+        let dropped_event = AnnotationRecord::Bookmark {
+            target: AnnotationTarget::Event {
+                frame: 7,
+                event: 11,
+            },
+            bookmarked: true,
+        };
+        assert_eq!(remap(&dropped_event, 7), None);
+        let other_frame = AnnotationRecord::Bookmark {
+            target: AnnotationTarget::Frame(6),
+            bookmarked: true,
+        };
+        assert_eq!(remap(&other_frame, 7), None);
+        let capture = AnnotationRecord::Note {
+            target: AnnotationTarget::Capture,
+            note: "capture".to_owned(),
+        };
+        assert_eq!(remap(&capture, 7), Some(capture));
+        let rename = AnnotationRecord::Rename {
+            object: ObjectId::from_raw(3),
+            name: "renamed".to_owned(),
+        };
+        assert_eq!(remap(&rename, 7), Some(rename));
+    }
 }

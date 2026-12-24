@@ -19,7 +19,9 @@ mod dispatch;
 #[cfg(unix)]
 pub mod embed;
 mod error;
+mod filter;
 pub mod format;
+mod image_content;
 mod init;
 mod launcher;
 mod metal;

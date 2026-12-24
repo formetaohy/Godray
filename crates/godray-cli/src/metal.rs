@@ -90,6 +90,20 @@ pub(crate) fn dispatch(
                 godray_query::view::calls_text(&calls_view(&data, index).limited(*limit))
             } else {
                 let filter = filter.build()?;
+                crate::filter::validate_event_filter(
+                    capture,
+                    &filter,
+                    |resource| {
+                        data.resources
+                            .contains_key(&godray_core::ObjectId::from_raw(resource))
+                    },
+                    |pipeline| {
+                        let id = godray_core::ObjectId::from_raw(pipeline);
+                        data.render_pipelines.contains_key(&id)
+                            || data.compute_pipelines.contains_key(&id)
+                            || data.machine_learning_pipelines.contains_key(&id)
+                    },
+                )?;
                 let query = godray_query::adapter::metal::query_frame(&data, index);
                 godray_query::view::events_text(
                     &query,
@@ -602,6 +616,7 @@ pub(crate) fn dispatch(
         Command::Reflection {
             capture,
             shader,
+            limit,
             debug: _,
         } => {
             if !crate::is_api(capture, GraphicsApi::Metal)? {
@@ -609,7 +624,7 @@ pub(crate) fn dispatch(
             }
             let data = session.metal(capture)?;
             Ok(Some(
-                godray_query::adapter::metal::reflection_text(&data, shader.as_deref())
+                godray_query::adapter::metal::reflection_text(&data, shader.as_deref(), *limit)
                     .map_err(|error| Error::ResourceKind(error.to_string()))?,
             ))
         }
@@ -1851,24 +1866,27 @@ fn resources_text(
     used_by: Option<u32>,
     limit: Option<usize>,
 ) -> Result<String, Error> {
-    let selected_resources: Option<std::collections::BTreeSet<ObjectId>> =
-        used_by.and_then(|event| {
-            if event == 0 {
-                return None;
-            }
+    let selected_resources: Option<std::collections::BTreeSet<ObjectId>> = match used_by {
+        Some(event) => {
             let query = godray_query::adapter::metal::query_frame(capture, frame);
-            query
+            let source = query
                 .events
                 .iter()
                 .find(|candidate| candidate.id == event)
-                .map(|event| {
-                    event
-                        .accesses
-                        .iter()
-                        .map(|access| access.resource)
-                        .collect()
-                })
-        });
+                .ok_or_else(|| Error::MissingEvent {
+                    path: capture.path.clone(),
+                    event,
+                })?;
+            Some(
+                source
+                    .accesses
+                    .iter()
+                    .map(|access| access.resource)
+                    .collect(),
+            )
+        }
+        None => None,
+    };
     let mut resources = godray_query::Resources::new();
     for resource in capture.resources.values() {
         if selected_resources

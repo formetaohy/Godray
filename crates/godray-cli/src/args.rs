@@ -1521,6 +1521,11 @@ pub(crate) enum Command {
         capture: PathBuf,
         #[arg(long, help = "Only show the shader with this id or label")]
         shader: Option<String>,
+        #[arg(
+            long,
+            help = "Keep at most this many shaders; the summary still reports the full count"
+        )]
+        limit: Option<usize>,
         #[command(flatten)]
         debug: ShaderDebugArgs,
     },

@@ -15,6 +15,7 @@ pub mod query_report;
 pub mod selection;
 pub mod shader_access;
 pub mod shader_text;
+pub mod texture;
 pub mod vulkan;
 
 pub use error::Error;

@@ -179,21 +179,70 @@ pub(crate) fn sync(
             let index = select_frame(&entry.borrow(), capture, frame)?;
             let model = session.frame(capture, index)?;
             let data = entry.borrow();
+            crate::filter::validate_sync_filter(
+                capture,
+                filter,
+                |resource| {
+                    data.objects
+                        .get(godray_core::ObjectId::from_raw(resource))
+                        .is_some()
+                },
+                |event| model.events.iter().any(|entry| entry.id.raw() == event),
+            )?;
             godray_query::adapter::vulkan::sync_report(&data, &model)
         }
         GraphicsApi::Direct3D12 => {
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
+            crate::filter::validate_sync_filter(
+                capture,
+                filter,
+                |resource| {
+                    data.resources
+                        .contains_key(&godray_core::ObjectId::from_raw(resource))
+                },
+                |event| {
+                    data.frames.get(&index).is_some_and(|entry| {
+                        event > 0 && event as usize <= entry.commands().count()
+                    })
+                },
+            )?;
             godray_query::adapter::direct3d::sync_report(&data, index)
         }
         GraphicsApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
+            crate::filter::validate_sync_filter(
+                capture,
+                filter,
+                |resource| {
+                    data.resources
+                        .contains_key(&godray_core::ObjectId::from_raw(resource))
+                },
+                |event| {
+                    data.frames
+                        .get(&index)
+                        .is_some_and(|entry| event > 0 && event as usize <= entry.commands.len())
+                },
+            )?;
             godray_query::adapter::direct3d11::sync_report(&data, index)
         }
         GraphicsApi::Metal => {
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
+            crate::filter::validate_sync_filter(
+                capture,
+                filter,
+                |resource| {
+                    data.resources
+                        .contains_key(&godray_core::ObjectId::from_raw(resource))
+                },
+                |event| {
+                    data.frames
+                        .get(&index)
+                        .is_some_and(|entry| event > 0 && event as usize <= entry.commands.len())
+                },
+            )?;
             godray_query::adapter::metal::sync_report(&data, index)
         }
     };

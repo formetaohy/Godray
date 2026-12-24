@@ -188,6 +188,20 @@ pub fn query_frame_cached(
         )
         .with_accesses(accesses)
         .with_execution(depth, 0, 1);
+        let pipeline = if is_dispatch_command(command)
+            || matches!(
+                command,
+                md::Command::SetShader {
+                    stage: md::ShaderStage::Compute,
+                    ..
+                }
+            ) {
+            state.shaders[stage_index(md::ShaderStage::Compute)]
+        } else {
+            state.shaders[stage_index(md::ShaderStage::Vertex)]
+                .or(state.shaders[stage_index(md::ShaderStage::Compute)])
+        };
+        event.pipeline = pipeline.filter(|pipeline| !pipeline.is_none());
         event.dynamic = dynamic;
         if matches!(command, md::Command::ExecuteCommandList { .. })
             && super::command_contains_draw(capture, command)

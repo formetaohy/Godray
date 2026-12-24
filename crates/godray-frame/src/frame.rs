@@ -2204,7 +2204,7 @@ impl Frame {
             stats.events += 1;
             match event.kind {
                 EventKind::Marker => stats.markers += 1,
-                EventKind::Pass => stats.passes += 1,
+                EventKind::Pass | EventKind::Subpass => stats.passes += 1,
                 EventKind::Draw => stats.draws += 1,
                 EventKind::Dispatch => stats.dispatches += 1,
                 EventKind::Copy => stats.copies += 1,
@@ -2216,7 +2216,6 @@ impl Frame {
                 | EventKind::Condition
                 | EventKind::Execute
                 | EventKind::Label
-                | EventKind::Subpass
                 | EventKind::Acquire
                 | EventKind::Present
                 | EventKind::SparseBind

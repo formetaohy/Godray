@@ -3,7 +3,7 @@ use std::path::Path;
 
 use godray_core::{GraphicsApi, ObjectId};
 use godray_direct3d::file::Capture;
-use godray_format::{RawFile, SectionKind, Verification};
+use godray_format::{RawFile, SectionKind, Verification, ids};
 use godray_model::direct3d as md;
 
 use crate::backend::{self, Plan};
@@ -218,6 +218,9 @@ impl Plan for Direct3DPlan {
             SectionKind::Objects,
             &mut spools.objects,
             |id, payload| {
+                if id == ids::ANNOTATION {
+                    return crate::records::remap_annotation(payload, self.frame, &event_map);
+                }
                 let mut record = md::Record::decode(id, &payload)?;
                 if let md::Record::QueryResult { frame, result } = &mut record {
                     if *frame != self.frame {

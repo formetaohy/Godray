@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use godray_core::{GraphicsApi, ObjectId};
-use godray_format::{RawFile, SectionKind, Verification};
+use godray_format::{RawFile, SectionKind, Verification, ids};
 use godray_metal::file::Capture;
 use godray_model::metal as md;
 
@@ -144,6 +144,9 @@ impl Plan for MetalPlan {
             SectionKind::Objects,
             &mut spools.objects,
             |id, payload| {
+                if id == ids::ANNOTATION {
+                    return crate::records::remap_annotation(payload, self.frame, &event_map);
+                }
                 let mut record = md::Record::decode(id, &payload)?;
                 if let md::Record::EventStacks {
                     frame,

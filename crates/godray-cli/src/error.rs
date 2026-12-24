@@ -140,6 +140,8 @@ pub enum Error {
     FlowNoWriter { resource: u32 },
     #[error("{path} has no resource {resource}")]
     MissingResource { path: PathBuf, resource: u32 },
+    #[error("{path} has no pipeline or state object {pipeline}")]
+    MissingPipeline { path: PathBuf, pipeline: u32 },
     #[error("replay raised {count} Vulkan validation error(s)")]
     ReplayValidation { count: usize },
     #[error("texel query: {0}")]

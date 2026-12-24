@@ -569,7 +569,8 @@ pub fn reflection_text(
     capture: &Capture,
     filter: Option<&str>,
     pdb_dirs: &[std::path::PathBuf],
+    limit: Option<usize>,
 ) -> Result<String, crate::listing::UnknownKind> {
     let shaders = crate::reflection::filtered(reflection(capture, pdb_dirs), filter)?;
-    Ok(crate::reflection::reflection_text(&shaders))
+    Ok(crate::reflection::reflection_text(&shaders, limit))
 }

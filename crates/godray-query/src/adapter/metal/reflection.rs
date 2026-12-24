@@ -180,7 +180,8 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
 pub fn reflection_text(
     capture: &Capture,
     filter: Option<&str>,
+    limit: Option<usize>,
 ) -> Result<String, crate::listing::UnknownKind> {
     let shaders = crate::reflection::filtered(reflection(capture), filter)?;
-    Ok(crate::reflection::reflection_text(&shaders))
+    Ok(crate::reflection::reflection_text(&shaders, limit))
 }

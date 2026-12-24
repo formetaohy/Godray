@@ -8,10 +8,18 @@ use godray_model::direct3d11 as md;
 use crate::adapter::Error;
 use crate::adapter::io::d3d_error;
 use crate::adapter::selection::{AspectChoice, Selection};
+use crate::adapter::texture::TextureSlice;
 use crate::texel::{TexelData, TexelRegion, TexelSample};
 
 pub(crate) fn resource_format(kind: &md::ResourceKind) -> Option<PixelFormat> {
     kind.pixel_format()
+}
+
+pub fn texture_slices<'a>(
+    desc: &md::ResourceDesc,
+    data: &'a [u8],
+) -> Result<Vec<TextureSlice<'a>>, Error> {
+    crate::adapter::texture::direct3d11(desc, data)
 }
 
 pub fn sample_pixel(

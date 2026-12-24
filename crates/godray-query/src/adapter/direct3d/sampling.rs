@@ -1,78 +1,29 @@
 use crate::HistoryReading;
 use godray_core::ObjectId;
 use godray_direct3d::file::Capture;
-use godray_image::{ImageAspect, ImageView, PixelFormat, SliceData};
+use godray_image::{ImageAspect, PixelFormat};
 use godray_model::ContentStage;
 use godray_model::direct3d as md;
 
 use crate::adapter::Error;
 use crate::adapter::io::d3d_error;
-use crate::adapter::selection::{AspectChoice, Selection};
+use crate::adapter::selection::Selection;
+use crate::adapter::texture::TextureSlice;
 use crate::texel::{TexelData, TexelRegion, TexelSample};
-
-pub struct TextureSlice<'a> {
-    pub mip: u32,
-    pub layer: u32,
-    pub sample: u32,
-    pub plane: u32,
-    pub format: PixelFormat,
-    pub aspect: ImageAspect,
-    pub extent: [u32; 3],
-    pub row_pitch: u32,
-    pub data: &'a [u8],
-}
-
-impl<'a> TextureSlice<'a> {
-    pub fn view(&self) -> Result<ImageView<'a>, Error> {
-        ImageView::new(
-            self.format,
-            self.aspect,
-            self.extent,
-            self.row_pitch,
-            self.data,
-        )
-        .map_err(|error| d3d_error(format!("Direct3D 12 texture view failed: {error}")))
-    }
-}
 
 pub fn texture_slices<'a>(
     desc: &md::ResourceDesc,
     data: &'a [u8],
 ) -> Result<Vec<TextureSlice<'a>>, Error> {
-    let slices = godray_direct3d::slices::direct3d12(desc, data).map_err(d3d_error)?;
-    let mut output = Vec::with_capacity(slices.len());
-    for slice in slices {
-        let bytes = match slice.data {
-            SliceData::Borrowed(bytes) => bytes,
-            SliceData::Owned(_) => {
-                return Err(d3d_error(
-                    "Direct3D 12 texture content slicing produced an owned slice",
-                ));
-            }
-        };
-        output.push(TextureSlice {
-            mip: slice.mip_level,
-            layer: slice.array_layer,
-            sample: slice.sample,
-            plane: plane_index(slice.format, slice.aspect),
-            format: slice.format,
-            aspect: slice.aspect,
-            extent: slice.extent,
-            row_pitch: slice.row_pitch,
-            data: bytes,
-        });
-    }
-    Ok(output)
+    crate::adapter::texture::direct3d12(desc, data)
 }
 
-fn plane_index(format: PixelFormat, aspect: ImageAspect) -> u32 {
-    match aspect {
-        ImageAspect::Plane0 => 0,
-        ImageAspect::Plane1 => 1,
-        ImageAspect::Plane2 => 2,
-        ImageAspect::Stencil if format.combines_depth_stencil() => 1,
-        _ => 0,
-    }
+pub fn select_slice<'a, 'b>(
+    slices: &'b [TextureSlice<'a>],
+    id: u32,
+    selection: Selection,
+) -> Result<&'b TextureSlice<'a>, Error> {
+    crate::adapter::texture::select_slice(slices, id, selection, "Direct3D 12")
 }
 
 pub fn sample_pixel(
@@ -142,7 +93,7 @@ pub fn pixel_readings(
             selected.aspect,
             selected.extent,
             selected.row_pitch,
-            selected.data,
+            selected.data.as_ref(),
             x,
             y,
         )?);
@@ -261,7 +212,7 @@ pub fn texel_data(
                 .ok_or_else(|| d3d_error("Direct3D 12 depth slice is truncated"))?;
             (bytes, [selected.extent[0], selected.extent[1], 1])
         }
-        None => (selected.data, selected.extent),
+        None => (selected.data.as_ref(), selected.extent),
     };
     let coordinates = region
         .coordinates(extent)
@@ -286,57 +237,5 @@ pub fn texel_data(
         extent,
         region: region.view(),
         samples,
-    })
-}
-
-pub fn select_slice<'a, 'b>(
-    slices: &'b [TextureSlice<'a>],
-    id: u32,
-    selection: Selection,
-) -> Result<&'b TextureSlice<'a>, Error> {
-    let matching: Vec<&TextureSlice<'a>> = slices
-        .iter()
-        .filter(|slice| {
-            slice.mip == selection.mip_level
-                && slice.layer == selection.array_layer
-                && slice.sample == selection.sample
-                && match selection.aspect {
-                    Some(AspectChoice::Aspect(aspect)) => slice.aspect == aspect,
-                    Some(AspectChoice::Recombined) => false,
-                    None => true,
-                }
-        })
-        .collect();
-    if let Some(slice) = matching.first() {
-        return Ok(slice);
-    }
-    if selection.sample != 0 {
-        return Err(d3d_error(format!(
-            "Direct3D 12 resource {id} has no captured sample {}",
-            selection.sample
-        )));
-    }
-    if let Some(AspectChoice::Recombined) = selection.aspect {
-        return Err(d3d_error(
-            "Direct3D 12 recombined plane export is not supported yet",
-        ));
-    }
-    let any_subresource = slices
-        .iter()
-        .any(|slice| slice.mip == selection.mip_level && slice.layer == selection.array_layer);
-    if let Some(AspectChoice::Aspect(aspect)) = selection.aspect
-        && any_subresource
-    {
-        return Err(Error::MissingSubresourceAspect {
-            id,
-            mip: selection.mip_level,
-            layer: selection.array_layer,
-            aspect: aspect.name(),
-        });
-    }
-    Err(Error::MissingSubresource {
-        id,
-        mip: selection.mip_level,
-        layer: selection.array_layer,
     })
 }

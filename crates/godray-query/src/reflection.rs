@@ -196,9 +196,10 @@ pub fn filtered(
         .collect())
 }
 
-pub fn reflection_text(shaders: &[ShaderReflection]) -> String {
+pub fn reflection_text(shaders: &[ShaderReflection], limit: Option<usize>) -> String {
+    let shown = limit.map_or(shaders.len(), |limit| limit.min(shaders.len()));
     let mut out = format!("shaders {}\n", shaders.len());
-    for shader in shaders {
+    for shader in &shaders[..shown] {
         let _ = write!(out, "shader {}", shader.label);
         if let Some(stage) = &shader.stage {
             let _ = write!(out, " stage={}", quote(stage));
@@ -426,6 +427,9 @@ pub fn reflection_text(shaders: &[ShaderReflection]) -> String {
             }
             out.push('\n');
         }
+    }
+    if shown < shaders.len() {
+        let _ = writeln!(out, "more {}", shaders.len() - shown);
     }
     out
 }

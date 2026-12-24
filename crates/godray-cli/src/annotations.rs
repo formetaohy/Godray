@@ -277,7 +277,10 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
         Command::Annotations { capture } => {
             let api = capture_api(capture)?;
             let annotations = annotations_of(api, capture, session)?;
-            let mut out = String::from("target bookmark note\n");
+            let mut out = String::new();
+            if !annotations.entries().is_empty() {
+                out.push_str("target bookmark note\n");
+            }
             for (target, entry) in annotations.entries() {
                 let note = if entry.note.is_empty() {
                     "-".to_owned()

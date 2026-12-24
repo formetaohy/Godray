@@ -188,6 +188,20 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 let filter = filter.build()?;
                 let frame = session.frame(&capture, index)?;
                 let data = entry.borrow();
+                crate::filter::validate_event_filter(
+                    &capture,
+                    &filter,
+                    |resource| {
+                        data.objects
+                            .get(godray_core::ObjectId::from_raw(resource))
+                            .is_some()
+                    },
+                    |pipeline| {
+                        data.objects
+                            .get(godray_core::ObjectId::from_raw(pipeline))
+                            .is_some()
+                    },
+                )?;
                 report::issues(&frame);
                 let query = godray_query::adapter::vulkan::query_frame(&data, &frame);
                 godray_query::view::events_text(
@@ -744,11 +758,12 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         Command::Reflection {
             capture,
             shader,
+            limit,
             debug: _,
         } => {
             let entry = session.load(&capture)?;
             let data = entry.borrow();
-            godray_query::adapter::vulkan::vulkan_reflection_text(&data, shader.as_deref())
+            godray_query::adapter::vulkan::vulkan_reflection_text(&data, shader.as_deref(), limit)
                 .map_err(|error| Error::ResourceKind(error.to_string()))?
         }
         Command::Validate { capture, .. } => {

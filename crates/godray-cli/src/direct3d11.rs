@@ -4,7 +4,6 @@ use godray_core::{GraphicsApi, ObjectId};
 use godray_direct3d::d3d11;
 use godray_direct3d::file::Error as FileError;
 use godray_format::Verification;
-use godray_image::{ImageAspect, ImageView, PixelFormat, Ycbcr, recombine};
 use godray_model::ContentStage;
 use godray_model::direct3d11 as md;
 
@@ -68,6 +67,18 @@ pub(crate) fn dispatch(
                 godray_query::view::calls_text(&calls_view(&data, index).limited(*limit))
             } else {
                 let filter = filter.build()?;
+                crate::filter::validate_event_filter(
+                    capture,
+                    &filter,
+                    |resource| {
+                        data.resources
+                            .contains_key(&godray_core::ObjectId::from_raw(resource))
+                    },
+                    |pipeline| {
+                        data.shaders
+                            .contains_key(&godray_core::ObjectId::from_raw(pipeline))
+                    },
+                )?;
                 let query = godray_query::adapter::direct3d11::query_frame(&data, index);
                 godray_query::view::events_text(
                     &query,
@@ -725,6 +736,7 @@ pub(crate) fn dispatch(
         Command::Reflection {
             capture,
             shader,
+            limit,
             debug,
         } => {
             if !crate::is_api(capture, GraphicsApi::Direct3D11)? {
@@ -736,6 +748,7 @@ pub(crate) fn dispatch(
                     &data,
                     shader.as_deref(),
                     &debug.pdb_dir,
+                    *limit,
                 )
                 .map_err(|error| Error::ResourceKind(error.to_string()))?,
             ))
@@ -1257,24 +1270,27 @@ fn resources_text(
     used_by: Option<u32>,
     limit: Option<usize>,
 ) -> Result<String, Error> {
-    let selected_resources: Option<std::collections::BTreeSet<ObjectId>> =
-        used_by.and_then(|event| {
-            if event == 0 {
-                return None;
-            }
+    let selected_resources: Option<std::collections::BTreeSet<ObjectId>> = match used_by {
+        Some(event) => {
             let query = godray_query::adapter::direct3d11::query_frame(capture, frame);
-            query
+            let source = query
                 .events
                 .iter()
                 .find(|candidate| candidate.id == event)
-                .map(|event| {
-                    event
-                        .accesses
-                        .iter()
-                        .map(|access| access.resource)
-                        .collect()
-                })
-        });
+                .ok_or_else(|| Error::MissingEvent {
+                    path: capture.path.clone(),
+                    event,
+                })?;
+            Some(
+                source
+                    .accesses
+                    .iter()
+                    .map(|access| access.resource)
+                    .collect(),
+            )
+        }
+        None => None,
+    };
     let mut resources = godray_query::Resources::new();
     for resource in capture.resources.values() {
         if selected_resources
@@ -1341,225 +1357,6 @@ fn resources_text(
     resources.text(kind, limit).map_err(Error::ResourceKind)
 }
 
-type SelectedTexture<'a> = (&'a [u8], PixelFormat, ImageAspect, [u32; 3], u32);
-
-fn resource_format(kind: &md::ResourceKind) -> Result<PixelFormat, Error> {
-    kind.pixel_format().ok_or_else(|| {
-        let code = match kind {
-            md::ResourceKind::Buffer(_) => 0,
-            md::ResourceKind::Texture1D(texture) => texture.format,
-            md::ResourceKind::Texture2D(texture) => texture.format,
-            md::ResourceKind::Texture3D(texture) => texture.format,
-        };
-        d3d_error(format!(
-            "Direct3D 11 texture format 0x{code:x} has no pixel decoder"
-        ))
-    })
-}
-
-fn texture_view<'a>(
-    entry: &d3d11::Resource,
-    data: &'a [u8],
-    selection: Selection,
-    resource: u32,
-) -> Result<SelectedTexture<'a>, Error> {
-    if matches!(entry.resource.kind, md::ResourceKind::Buffer(_)) {
-        return Err(d3d_error("resource is a buffer"));
-    }
-    if let md::ResourceKind::Texture2D(texture) = &entry.resource.kind
-        && texture.sample_count > 1
-    {
-        let layout = godray_direct3d::layout::msaa_layout11(texture).map_err(d3d_error)?;
-        if data.len() as u64 != layout.total_bytes {
-            return Err(d3d_error(format!(
-                "Direct3D 11 multisampled texture content has {} bytes, expected {}",
-                data.len(),
-                layout.total_bytes
-            )));
-        }
-        if selection.mip_level != 0
-            || selection.array_layer >= layout.layers
-            || selection.sample >= layout.sample_count
-        {
-            return Err(Error::MissingSubresource {
-                id: resource,
-                mip: selection.mip_level,
-                layer: selection.array_layer,
-            });
-        }
-        if selection.depth_slice.is_some() {
-            return Err(Error::NotVolumetric { depth: 1 });
-        }
-        let format = resource_format(&entry.resource.kind)?;
-        let aspect = match selection.aspect {
-            Some(AspectChoice::Aspect(aspect)) => aspect,
-            Some(AspectChoice::Recombined) => {
-                return Err(Error::MissingAspect {
-                    id: resource,
-                    aspect: "plane",
-                });
-            }
-            None => format.default_aspect(),
-        };
-        let slice = layout
-            .slices
-            .iter()
-            .find(|slice| {
-                slice.aspect == aspect
-                    && slice.layer == selection.array_layer
-                    && slice.sample == selection.sample
-            })
-            .ok_or_else(|| {
-                d3d_error(format!(
-                    "Direct3D 11 multisampled texture has no {} plane for sample {}",
-                    aspect.name(),
-                    selection.sample
-                ))
-            })?;
-        let start = usize::try_from(slice.offset)
-            .map_err(|_| d3d_error("Direct3D 11 multisample slice offset overflow"))?;
-        let len = usize::try_from(slice.len)
-            .map_err(|_| d3d_error("Direct3D 11 multisample slice size overflow"))?;
-        let bytes = data
-            .get(start..start + len)
-            .ok_or_else(|| d3d_error("Direct3D 11 multisampled texture content is truncated"))?;
-        return Ok((
-            bytes,
-            format,
-            aspect,
-            [layout.width, layout.height, 1],
-            slice.row_bytes,
-        ));
-    }
-    if let Some(layout) = d3d11::planar_layout(&entry.resource.kind).map_err(d3d_error)? {
-        if selection.mip_level != 0
-            || selection.array_layer >= layout.layers
-            || selection.sample != 0
-        {
-            return Err(Error::MissingSubresource {
-                id: resource,
-                mip: selection.mip_level,
-                layer: selection.array_layer,
-            });
-        }
-        if selection.depth_slice.is_some() {
-            return Err(Error::NotVolumetric { depth: 1 });
-        }
-        let format = resource_format(&entry.resource.kind)?;
-        let aspect = match selection.aspect {
-            Some(AspectChoice::Aspect(aspect)) => aspect,
-            Some(AspectChoice::Recombined) => {
-                return Err(d3d_error(
-                    "Direct3D 11 recombined planes cannot be viewed as a single plane",
-                ));
-            }
-            None => format.default_aspect(),
-        };
-        let slice = layout
-            .slices
-            .iter()
-            .find(|slice| slice.layer == selection.array_layer && slice.aspect == aspect)
-            .ok_or(Error::MissingSubresourceAspect {
-                id: resource,
-                mip: selection.mip_level,
-                layer: selection.array_layer,
-                aspect: aspect.name(),
-            })?;
-        let start = usize::try_from(slice.offset)
-            .map_err(|_| d3d_error("Direct3D 11 planar slice offset overflow"))?;
-        let len = usize::try_from(slice.len)
-            .map_err(|_| d3d_error("Direct3D 11 planar slice size overflow"))?;
-        let bytes = data
-            .get(start..start + len)
-            .ok_or_else(|| d3d_error("Direct3D 11 planar texture content is truncated"))?;
-        return Ok((bytes, format, aspect, slice.extent, slice.row_bytes));
-    }
-    if selection.sample != 0 {
-        return Err(Error::MissingSubresource {
-            id: resource,
-            mip: selection.mip_level,
-            layer: selection.array_layer,
-        });
-    }
-    let slices = d3d11::resource_slices(&entry.resource.kind, data).map_err(d3d_error)?;
-    let (slice, bytes) = slices
-        .iter()
-        .find(|(slice, _)| slice.mip == selection.mip_level && slice.layer == selection.array_layer)
-        .ok_or(Error::MissingSubresource {
-            id: resource,
-            mip: selection.mip_level,
-            layer: selection.array_layer,
-        })?;
-    let format = resource_format(&entry.resource.kind)?;
-    let aspect = match selection.aspect {
-        Some(AspectChoice::Aspect(aspect)) => aspect,
-        Some(AspectChoice::Recombined) => {
-            return Err(Error::MissingAspect {
-                id: resource,
-                aspect: "plane",
-            });
-        }
-        None => format.default_aspect(),
-    };
-    let layout = format.aspect_layout(aspect).ok_or_else(|| {
-        d3d_error(format!(
-            "Direct3D 11 format {format} has no {} aspect",
-            aspect.name()
-        ))
-    })?;
-    if layout.element_bytes != format.block().bytes {
-        return Err(d3d_error(format!(
-            "Direct3D 11 format {format} cannot export {} independently from its packed storage",
-            aspect.name()
-        )));
-    }
-    if let Some(depth_slice) = selection.depth_slice {
-        if slice.depth <= 1 {
-            return Err(Error::NotVolumetric { depth: 1 });
-        }
-        if depth_slice >= slice.depth {
-            return Err(d3d_error(format!(
-                "Direct3D 11 depth slice {depth_slice} is outside 0..{}",
-                slice.depth
-            )));
-        }
-        let slice_len = slice.rows as usize * slice.row_bytes as usize;
-        let start = depth_slice as usize * slice_len;
-        let end = start + slice_len;
-        let sub = bytes.get(start..end).ok_or_else(|| {
-            d3d_error("Direct3D 11 texture content is truncated for the requested depth slice")
-        })?;
-        return Ok((
-            sub,
-            format,
-            aspect,
-            [slice.width, slice.height, 1],
-            slice.row_bytes,
-        ));
-    }
-    Ok((
-        bytes,
-        format,
-        aspect,
-        [slice.width, slice.height, slice.depth],
-        slice.row_bytes,
-    ))
-}
-
-fn write_view(
-    format: PixelFormat,
-    aspect: ImageAspect,
-    extent: [u32; 3],
-    row_pitch: u32,
-    data: &[u8],
-    out: &Path,
-    force: bool,
-) -> Result<Exported, Error> {
-    let extension = crate::content::ExportExtension::parse(out)?;
-    let view = ImageView::new(format, aspect, extent, row_pitch, data)?;
-    crate::content::write_view(&view, extension, out, force)
-}
-
 fn describe_data(
     entry: &d3d11::Resource,
     resource: u32,
@@ -1571,13 +1368,14 @@ fn describe_data(
     {
         return Ok(None);
     }
-    let (_, format, aspect, extent, _) = texture_view(entry, data, selection, resource)?;
-    Ok(Some(crate::content::ImageSummary {
-        width: extent[0],
-        height: extent[1],
-        format,
-        aspect,
-    }))
+    let slices =
+        godray_query::adapter::direct3d11::sampling::texture_slices(&entry.resource, data)?;
+    Ok(Some(crate::image_content::describe_image(
+        "Direct3D 11",
+        resource,
+        &slices,
+        selection,
+    )?))
 }
 
 fn export_data(
@@ -1588,7 +1386,8 @@ fn export_data(
     out: &Path,
     force: bool,
 ) -> Result<Exported, Error> {
-    if let md::ResourceKind::Buffer(_) = &entry.resource.kind {
+    let extension = crate::content::ExportExtension::parse(out)?;
+    if matches!(entry.resource.kind, md::ResourceKind::Buffer(_)) {
         if selection.mip_level != 0
             || selection.array_layer != 0
             || selection.sample != 0
@@ -1599,7 +1398,6 @@ fn export_data(
                 "Direct3D 11 resource {resource} is a buffer and has no subresources"
             )));
         }
-        let extension = crate::content::ExportExtension::parse(out)?;
         if !matches!(extension, crate::content::ExportExtension::Raw) {
             return Err(Error::UnsupportedExtension {
                 path: out.to_path_buf(),
@@ -1616,12 +1414,32 @@ fn export_data(
             format: "buffer",
         });
     }
+    let slices =
+        godray_query::adapter::direct3d11::sampling::texture_slices(&entry.resource, data)?;
     if selection.aspect == Some(AspectChoice::Recombined) {
-        return export_recombined(entry, data, selection, out, force, resource);
+        let format = entry.resource.kind.pixel_format().ok_or_else(|| {
+            d3d_error("Direct3D 11 texture format has no pixel decoder for this resource")
+        })?;
+        return crate::image_content::export_recombined(
+            "Direct3D 11",
+            ObjectId::from_raw(resource),
+            format,
+            &slices,
+            selection,
+            extension,
+            out,
+            force,
+        );
     }
-    let (slice, format, aspect, extent, row_pitch) =
-        texture_view(entry, data, selection, resource)?;
-    write_view(format, aspect, extent, row_pitch, slice, out, force)
+    crate::image_content::export_slice(
+        "Direct3D 11",
+        resource,
+        &slices,
+        selection,
+        extension,
+        out,
+        force,
+    )
 }
 
 fn statistics(
@@ -1678,17 +1496,17 @@ fn statistics_data(
                 "Direct3D 11 recombined plane content has no numeric statistics",
             ));
         }
-        let (slice, format, aspect, extent, row_pitch) =
-            texture_view(entry, data, selection, resource.raw())?;
-        let view = ImageView::new(format, aspect, extent, row_pitch, slice)
-            .map_err(|error| d3d_error(format!("Direct3D 11 texture view failed: {error}")))?;
-        if overlay {
-            let (statistics, image) = view.statistics_with_overlay()?;
-            overlay_image = Some(image);
-            StatisticsData::Image(Box::new(statistics))
-        } else {
-            StatisticsData::Image(Box::new(view.statistics()?))
-        }
+        let slices =
+            godray_query::adapter::direct3d11::sampling::texture_slices(&entry.resource, data)?;
+        let (statistics, image) = crate::image_content::statistics_slices(
+            "Direct3D 11",
+            resource.raw(),
+            &slices,
+            selection,
+            overlay,
+        )?;
+        overlay_image = image;
+        statistics
     };
     Ok(Statistics {
         resource,
@@ -1725,90 +1543,6 @@ fn export(
     export_data(entry, resource.raw(), data, selection, out, force)
 }
 
-fn recombined(
-    entry: &d3d11::Resource,
-    data: &[u8],
-    selection: Selection,
-    resource: u32,
-) -> Result<godray_image::FloatImage, Error> {
-    let format = resource_format(&entry.resource.kind)?;
-    if format.plane_count().is_none() {
-        return Err(Error::MissingAspect {
-            id: resource,
-            aspect: "plane",
-        });
-    }
-    let layout = d3d11::planar_layout(&entry.resource.kind)
-        .map_err(d3d_error)?
-        .ok_or(Error::MissingAspect {
-            id: resource,
-            aspect: "plane",
-        })?;
-    if selection.depth_slice.is_some() {
-        return Err(Error::NotImage);
-    }
-    if selection.mip_level != 0 || selection.array_layer >= layout.layers || selection.sample != 0 {
-        return Err(Error::MissingSubresource {
-            id: resource,
-            mip: selection.mip_level,
-            layer: selection.array_layer,
-        });
-    }
-    if data.len() as u64 != layout.total_bytes {
-        return Err(d3d_error(format!(
-            "Direct3D 11 planar texture content has {} bytes, expected {}",
-            data.len(),
-            layout.total_bytes
-        )));
-    }
-    let plane = |aspect: ImageAspect, name: &'static str| -> Result<ImageView<'_>, Error> {
-        let slice = layout
-            .slices
-            .iter()
-            .find(|slice| slice.layer == selection.array_layer && slice.aspect == aspect)
-            .ok_or(Error::MissingSubresourceAspect {
-                id: resource,
-                mip: selection.mip_level,
-                layer: selection.array_layer,
-                aspect: name,
-            })?;
-        let start = usize::try_from(slice.offset)
-            .map_err(|_| d3d_error("Direct3D 11 planar slice offset overflow"))?;
-        let len = usize::try_from(slice.len)
-            .map_err(|_| d3d_error("Direct3D 11 planar slice size overflow"))?;
-        let bytes = data
-            .get(start..start + len)
-            .ok_or_else(|| d3d_error("Direct3D 11 planar texture content is truncated"))?;
-        ImageView::new(format, aspect, slice.extent, slice.row_bytes, bytes)
-            .map_err(|error| d3d_error(format!("Direct3D 11 texture view failed: {error}")))
-    };
-    let luma = plane(ImageAspect::Plane0, "plane 0")?;
-    let blue = plane(ImageAspect::Plane1, "plane 1")?;
-    let red = if layout
-        .planes
-        .iter()
-        .any(|plane| plane.aspect == ImageAspect::Plane2)
-    {
-        plane(ImageAspect::Plane2, "plane 2")?
-    } else {
-        blue
-    };
-    recombine(&luma, &blue, &red, Ycbcr::default())
-        .map_err(|error| d3d_error(format!("Direct3D 11 YCbCr recombine failed: {error}")))
-}
-
-fn export_recombined(
-    entry: &d3d11::Resource,
-    data: &[u8],
-    selection: Selection,
-    out: &Path,
-    force: bool,
-    resource: u32,
-) -> Result<Exported, Error> {
-    let converted = recombined(entry, data, selection, resource)?;
-    let extension = crate::content::ExportExtension::parse(out)?;
-    crate::content::write_recombined_image(&converted, extension, out, force)
-}
 fn export_all(
     capture: &d3d11::Capture,
     resource: ObjectId,
@@ -1841,7 +1575,7 @@ fn export_all_data(
 ) -> Result<ExportedSet, Error> {
     let entry = capture.resource(resource)?;
     std::fs::create_dir_all(directory)?;
-    if let md::ResourceKind::Buffer(_) = &entry.resource.kind {
+    if matches!(entry.resource.kind, md::ResourceKind::Buffer(_)) {
         let path = directory.join(format!("{}-buffer.raw", resource.raw()));
         crate::content::write_file(&path, data, force)?;
         return Ok(ExportedSet {
@@ -1849,16 +1583,23 @@ fn export_all_data(
             bytes: data.len() as u64,
         });
     }
+    let slices =
+        godray_query::adapter::direct3d11::sampling::texture_slices(&entry.resource, data)?;
     if matches!(aspect, Some(AspectChoice::Recombined)) {
-        let Some(layout) = d3d11::planar_layout(&entry.resource.kind).map_err(d3d_error)? else {
+        let format = entry.resource.kind.pixel_format().ok_or_else(|| {
+            d3d_error("Direct3D 11 texture format has no pixel decoder for this resource")
+        })?;
+        if format.plane_count().is_none() {
             return Err(Error::MissingAspect {
                 id: resource.raw(),
                 aspect: "plane",
             });
-        };
+        }
+        let layers: std::collections::BTreeSet<u32> =
+            slices.iter().map(|slice| slice.layer).collect();
         let mut files = Vec::new();
         let mut bytes = 0u64;
-        for layer in 0..layout.layers {
+        for layer in layers {
             let selection = Selection {
                 mip_level: 0,
                 array_layer: layer,
@@ -1866,13 +1607,16 @@ fn export_all_data(
                 aspect: Some(AspectChoice::Recombined),
                 depth_slice: None,
             };
-            let converted = recombined(entry, data, selection, resource.raw())?;
             let path = directory.join(format!(
                 "{}-mip0-layer{layer}-planes.rgba.raw",
                 resource.raw()
             ));
-            let exported = crate::content::write_recombined_image(
-                &converted,
+            let exported = crate::image_content::export_recombined(
+                "Direct3D 11",
+                resource,
+                format,
+                &slices,
+                selection,
                 crate::content::ExportExtension::Raw,
                 &path,
                 force,
@@ -1882,119 +1626,25 @@ fn export_all_data(
         }
         return Ok(ExportedSet { files, bytes });
     }
-    if let md::ResourceKind::Texture2D(texture) = &entry.resource.kind
-        && texture.sample_count > 1
+    let multisampled = matches!(
+        &entry.resource.kind,
+        md::ResourceKind::Texture2D(texture) if texture.sample_count > 1
+    );
+    let exported = crate::image_content::export_all_slices(
+        resource.raw(),
+        &slices,
+        multisampled,
+        aspect,
+        directory,
+        force,
+    )?;
+    if exported.files.is_empty()
+        && let Some(AspectChoice::Aspect(chosen)) = aspect
     {
-        let layout = godray_direct3d::layout::msaa_layout11(texture).map_err(d3d_error)?;
-        if data.len() as u64 != layout.total_bytes {
-            return Err(d3d_error(format!(
-                "Direct3D 11 multisampled texture content has {} bytes, expected {}",
-                data.len(),
-                layout.total_bytes
-            )));
-        }
-        let chosen_aspect = match aspect {
-            Some(AspectChoice::Aspect(value)) => Some(value),
-            Some(AspectChoice::Recombined) | None => None,
-        };
-        let mut files = Vec::new();
-        let mut bytes = 0u64;
-        for slice in &layout.slices {
-            if chosen_aspect.is_some_and(|value| value != slice.aspect) {
-                continue;
-            }
-            let start = usize::try_from(slice.offset)
-                .map_err(|_| d3d_error("Direct3D 11 multisample slice offset overflow"))?;
-            let len = usize::try_from(slice.len)
-                .map_err(|_| d3d_error("Direct3D 11 multisample slice size overflow"))?;
-            let slice_data = data.get(start..start + len).ok_or_else(|| {
-                d3d_error("Direct3D 11 multisampled texture content is truncated")
-            })?;
-            let path = directory.join(format!(
-                "{}-mip0-layer{}-sample{}-plane{}-{}.raw",
-                resource.raw(),
-                slice.layer,
-                slice.sample,
-                slice.plane,
-                slice.aspect.name()
-            ));
-            crate::content::write_file(&path, slice_data, force)?;
-            bytes += slice_data.len() as u64;
-            files.push(path);
-        }
-        return Ok(ExportedSet { files, bytes });
+        return Err(Error::MissingAspect {
+            id: resource.raw(),
+            aspect: chosen.name(),
+        });
     }
-    if let Some(layout) = d3d11::planar_layout(&entry.resource.kind).map_err(d3d_error)? {
-        let chosen_aspect = match aspect {
-            Some(AspectChoice::Aspect(value)) => Some(value),
-            Some(AspectChoice::Recombined) | None => None,
-        };
-        let mut files = Vec::new();
-        let mut bytes = 0u64;
-        for slice in &layout.slices {
-            if chosen_aspect.is_some_and(|value| value != slice.aspect) {
-                continue;
-            }
-            let start = usize::try_from(slice.offset)
-                .map_err(|_| d3d_error("Direct3D 11 planar slice offset overflow"))?;
-            let len = usize::try_from(slice.len)
-                .map_err(|_| d3d_error("Direct3D 11 planar slice size overflow"))?;
-            let slice_data = data
-                .get(start..start + len)
-                .ok_or_else(|| d3d_error("Direct3D 11 planar texture content is truncated"))?;
-            let path = directory.join(format!(
-                "{}-mip0-layer{}-plane{}-{}.raw",
-                resource.raw(),
-                slice.layer,
-                slice.plane,
-                slice.aspect.name()
-            ));
-            crate::content::write_file(&path, slice_data, force)?;
-            bytes += slice_data.len() as u64;
-            files.push(path);
-        }
-        return Ok(ExportedSet { files, bytes });
-    }
-    let slices = d3d11::resource_slices(&entry.resource.kind, data).map_err(d3d_error)?;
-    let format = resource_format(&entry.resource.kind)?;
-    let chosen_aspect = match aspect {
-        Some(AspectChoice::Aspect(value)) => Some(value),
-        Some(AspectChoice::Recombined) | None => None,
-    };
-    let aspect_value = chosen_aspect.unwrap_or_else(|| format.default_aspect());
-    let layout = format.aspect_layout(aspect_value).ok_or_else(|| {
-        d3d_error(format!(
-            "Direct3D 11 format {format} has no {} aspect",
-            aspect_value.name()
-        ))
-    })?;
-    if layout.element_bytes != format.block().bytes {
-        return Err(d3d_error(format!(
-            "Direct3D 11 format {format} cannot export {} independently from its packed storage",
-            aspect_value.name()
-        )));
-    }
-    let mut files = Vec::new();
-    let mut bytes = 0u64;
-    for (slice, data) in &slices {
-        let path = directory.join(format!(
-            "{}-mip{}-layer{}.raw",
-            resource.raw(),
-            slice.mip,
-            slice.layer
-        ));
-        let view = ImageView::new(
-            format,
-            aspect_value,
-            [slice.width, slice.height, slice.depth],
-            slice.row_bytes,
-            data,
-        )
-        .map_err(|error| d3d_error(format!("Direct3D 11 texture view failed: {error}")))?;
-        let tight = view.data().to_vec();
-        crate::content::write_file(&path, &tight, force)?;
-        bytes += tight.len() as u64;
-        files.push(path);
-    }
-    Ok(ExportedSet { files, bytes })
+    Ok(exported)
 }
