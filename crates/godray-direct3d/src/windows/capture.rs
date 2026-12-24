@@ -1692,6 +1692,14 @@ unsafe extern "system" fn get_interface_hook(
         unsafe { *output = wrapped };
         return result;
     }
+    if clsid_value == agility::CLSID_DEVICE_FACTORY && riid_value == agility::IID_DEVICE_FACTORY {
+        let mut table = (0..10).map(forwarder).collect::<Vec<_>>();
+        set_common(&mut table);
+        table[9] = device_factory_create_device as *const () as usize;
+        let wrapped = unsafe { wrap_object(raw, Kind::DeviceFactory, 0, table) };
+        unsafe { *output = wrapped };
+        return result;
+    }
     if clsid_value == agility::CLSID_STATE_OBJECT_FACTORY
         && (riid_value == agility::IID_STATE_OBJECT_DATABASE_FACTORY
             || riid_value == agility::IID_STATE_OBJECT_DATABASE_FACTORY1)

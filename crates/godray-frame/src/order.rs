@@ -9,6 +9,7 @@ use crate::frame::{DeviceEvent, Event, HOST_QUEUE, ResourceEdge, SyncMasks};
 use crate::span::ResourceSpan;
 
 const ASPECT_SLOT: [u32; 6] = [1, 2, 4, 16, 32, 64];
+const UNDEFINED_LAYOUT: u32 = 0;
 const WARNING_LIMIT: usize = 3;
 const EXTERNAL: u32 = u32::MAX;
 
@@ -418,22 +419,92 @@ struct TransferPair {
     acquire: TransferOp,
 }
 
-fn record_read(readers: &mut BTreeMap<u32, Vec<Access>>, access: Access) {
-    readers.entry(access.pos.queue).or_default().push(access);
+fn record_read(group: &mut ReadGroup, access: Access) {
+    group
+        .positions
+        .insert((access.pos.queue, access.pos.sequence));
+    group.accesses.push(access);
+}
+
+fn execution_ordered(previous: (u32, u64), current: (u32, u64), order: &SubmissionOrder) -> bool {
+    let (previous_queue, previous_sequence) = previous;
+    let (current_queue, current_sequence) = current;
+    if previous_queue == HOST_QUEUE && current_queue == HOST_QUEUE {
+        return true;
+    }
+    if previous_queue != HOST_QUEUE
+        && current_queue != HOST_QUEUE
+        && (order.ordered_after_wait(previous_sequence, current_sequence)
+            || order.ordered_after_wait(current_sequence, previous_sequence))
+    {
+        return true;
+    }
+    if previous_queue == HOST_QUEUE {
+        return previous_sequence < current_sequence;
+    }
+    if current_queue == HOST_QUEUE {
+        return order.ordered_after_wait(previous_sequence, current_sequence);
+    }
+    order.memory_ordered(previous_sequence, current_sequence)
+        || order.memory_ordered(current_sequence, previous_sequence)
+}
+
+fn note_conflict(
+    resource: ObjectId,
+    previous: &Access,
+    later: Access,
+    start: u64,
+    end: u64,
+    conflicts: &mut Vec<Conflict>,
+    seen: &mut std::collections::BTreeSet<(u32, u32, u32)>,
+    conflict_counts: &mut BTreeMap<ObjectId, usize>,
+) {
+    let count = conflict_counts.entry(resource).or_insert(0);
+    if *count >= WARNING_LIMIT {
+        return;
+    }
+    if !seen.insert((resource.raw(), previous.event, later.event)) {
+        return;
+    }
+    *count += 1;
+    conflicts.push(Conflict {
+        resource,
+        earlier: *previous,
+        later,
+        start,
+        end,
+        kind: match previous.pos.queue == HOST_QUEUE || later.pos.queue == HOST_QUEUE {
+            true => ConflictKind::Host,
+            false => match previous.pos.queue == later.pos.queue {
+                true => ConflictKind::SameQueue,
+                false => ConflictKind::CrossQueue,
+            },
+        },
+    });
 }
 
 #[derive(Clone, Debug)]
 struct Cell {
     end: u64,
     writers: Vec<Access>,
-    readers: BTreeMap<u32, Vec<Access>>,
     ambiguous: bool,
     polluted: bool,
+}
+
+#[derive(Clone)]
+struct ReadGroup {
+    accesses: Vec<Access>,
+    positions: std::collections::BTreeSet<(u32, u64)>,
 }
 
 struct Track {
     space: Space,
     cells: BTreeMap<u64, Cell>,
+    reads: BTreeMap<(u64, u64), ReadGroup>,
+    open_writers: std::collections::BTreeSet<(u32, u64)>,
+    writer_max: Option<QueuePos>,
+    writer_stage: u64,
+    writer_writes: u64,
     transfers: Vec<TransferOp>,
     pairs: Vec<TransferPair>,
 }
@@ -783,7 +854,9 @@ fn reset_key(reset: &EventReset) -> (u64, i64) {
 }
 
 struct Barriers {
-    links: BTreeMap<u32, Vec<Link>>,
+    all: BTreeMap<u32, Vec<Link>>,
+    global: BTreeMap<u32, Vec<Link>>,
+    resources: BTreeMap<(u32, ObjectId), Vec<Link>>,
 }
 
 impl Barriers {
@@ -792,7 +865,9 @@ impl Barriers {
         events: &[Event],
         pairings: &BTreeMap<usize, Vec<EventSignal>>,
     ) -> Self {
-        let mut links: BTreeMap<u32, Vec<Link>> = BTreeMap::new();
+        let mut all: BTreeMap<u32, Vec<Link>> = BTreeMap::new();
+        let mut global: BTreeMap<u32, Vec<Link>> = BTreeMap::new();
+        let mut resources: BTreeMap<(u32, ObjectId), Vec<Link>> = BTreeMap::new();
         for (index, event) in events.iter().enumerate() {
             if event.syncs.is_empty() {
                 continue;
@@ -813,7 +888,7 @@ impl Barriers {
             for point in &event.syncs {
                 if point.resource.is_none() {
                     for signal in &signals {
-                        links.entry(event.queue).or_default().push(Link {
+                        let link = Link {
                             pos,
                             masks: point.masks,
                             resource: ObjectId::NONE,
@@ -821,14 +896,16 @@ impl Barriers {
                             spans_end: u64::MAX,
                             pass,
                             event: *signal,
-                        });
+                        };
+                        all.entry(event.queue).or_default().push(link);
+                        global.entry(event.queue).or_default().push(link);
                     }
                     continue;
                 }
                 let space = space_of(capture, point.resource);
                 for (start, end) in space.intervals(point.span) {
                     for signal in &signals {
-                        links.entry(event.queue).or_default().push(Link {
+                        let link = Link {
                             pos,
                             masks: point.masks,
                             resource: point.resource,
@@ -836,12 +913,30 @@ impl Barriers {
                             spans_end: end,
                             pass,
                             event: *signal,
-                        });
+                        };
+                        all.entry(event.queue).or_default().push(link);
+                        resources
+                            .entry((event.queue, point.resource))
+                            .or_default()
+                            .push(link);
                     }
                 }
             }
         }
-        Self { links }
+        for links in all.values_mut() {
+            links.sort_by_key(|link| link.pos.key());
+        }
+        for links in global.values_mut() {
+            links.sort_by_key(|link| link.pos.key());
+        }
+        for links in resources.values_mut() {
+            links.sort_by_key(|link| link.pos.key());
+        }
+        Self {
+            all,
+            global,
+            resources,
+        }
     }
 
     fn proves(
@@ -855,25 +950,63 @@ impl Barriers {
         if previous.stage == access::stage::NONE || current.stage == access::stage::NONE {
             return false;
         }
-        let Some(links) = self.links.get(&previous.pos.queue) else {
-            return false;
-        };
         let needs_visibility = previous.writes != 0 && current.writes == 0;
-        let relevant: Vec<Link> = links
-            .iter()
-            .filter(|link| previous.pos.precedes(link.pos) && link.pos.precedes(current.pos))
-            .filter(|link| link.covers(resource, start, end))
-            .filter(|link| link.scoped(previous, current))
-            .copied()
-            .collect();
-        if chain_proves(&relevant, previous, current, needs_visibility) {
-            return true;
+        let access_bits = current.reads | current.writes;
+        let resource_links = self
+            .resources
+            .get(&(previous.pos.queue, resource))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let global_links = self
+            .global
+            .get(&previous.pos.queue)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut resource_cursor = 0usize;
+        let mut global_cursor = 0usize;
+        let mut reachable_second = 0u64;
+        loop {
+            let take_resource = match (
+                resource_links.get(resource_cursor),
+                global_links.get(global_cursor),
+            ) {
+                (Some(resource_link), Some(global_link)) => {
+                    resource_link.pos.key() <= global_link.pos.key()
+                }
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            let link = match take_resource {
+                true => {
+                    resource_cursor += 1;
+                    resource_links[resource_cursor - 1]
+                }
+                false => {
+                    global_cursor += 1;
+                    global_links[global_cursor - 1]
+                }
+            };
+            if !(previous.pos.precedes(link.pos) && link.pos.precedes(current.pos))
+                || !link.covers(resource, start, end)
+                || !link.scoped(previous, current)
+            {
+                continue;
+            }
+            let hop = Hop::barrier(link.masks);
+            if hop.covers_producer(previous.stage, previous.writes)
+                || reachable_second & hop.first_scope != 0
+            {
+                reachable_second |= hop.second_scope;
+                if hop.covers_consumer(current.stage, access_bits, needs_visibility) {
+                    return true;
+                }
+            }
         }
-        for link in links
-            .iter()
-            .filter(|link| link.covers(resource, start, end))
-            .filter(|link| link.scoped(previous, current))
-        {
+        for link in resource_links.iter().chain(global_links.iter()) {
+            if !link.covers(resource, start, end) || !link.scoped(previous, current) {
+                continue;
+            }
             if let Some(signal) = link.event
                 && event_proves(*link, signal, previous, current, needs_visibility)
             {
@@ -884,16 +1017,61 @@ impl Barriers {
     }
 
     fn execution_proves(&self, earlier: Access, later: Access) -> bool {
-        let Some(links) = self.links.get(&earlier.pos.queue) else {
+        let Some(links) = self.all.get(&earlier.pos.queue) else {
             return false;
         };
-        let relevant: Vec<Link> = links
-            .iter()
-            .filter(|link| earlier.pos.precedes(link.pos) && link.pos.precedes(later.pos))
-            .filter(|link| link.scoped(earlier, later))
-            .copied()
-            .collect();
-        chain_proves(&relevant, earlier, later, false)
+        chain_proves_links(
+            links.iter().filter(|link| {
+                earlier.pos.precedes(link.pos)
+                    && link.pos.precedes(later.pos)
+                    && link.scoped(earlier, later)
+            }),
+            earlier,
+            later,
+            false,
+        )
+    }
+
+    fn whole_barrier_proves(
+        &self,
+        resource: ObjectId,
+        start: u64,
+        end: u64,
+        after: QueuePos,
+        current: Access,
+        producer_stage: u64,
+        producer_writes: u64,
+    ) -> bool {
+        if after.queue != current.pos.queue {
+            return false;
+        }
+        let resource_links = self
+            .resources
+            .get(&(after.queue, resource))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let global_links = self
+            .global
+            .get(&after.queue)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let needs_visibility = producer_writes != 0 && current.writes == 0;
+        let access_bits = current.reads | current.writes;
+        for link in resource_links.iter().chain(global_links.iter()) {
+            if link.pass.is_some()
+                || !link.covers(resource, start, end)
+                || !(after.precedes(link.pos) && link.pos.precedes(current.pos))
+            {
+                continue;
+            }
+            let hop = Hop::barrier(link.masks);
+            if hop.covers_producer(producer_stage, producer_writes)
+                && hop.covers_consumer(current.stage, access_bits, needs_visibility)
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -946,19 +1124,23 @@ impl Hop {
     }
 }
 
-fn chain_proves(links: &[Link], previous: Access, current: Access, needs_visibility: bool) -> bool {
-    let hops: Vec<Hop> = links.iter().map(|link| Hop::barrier(link.masks)).collect();
-    let accesses = current.reads | current.writes;
-    let mut chains = vec![false; hops.len()];
-    for (position, hop) in hops.iter().copied().enumerate() {
-        let fresh = hop.covers_producer(previous.stage, previous.writes);
-        let joins = (0..position).any(|earlier| chains[earlier] && hops[earlier].connects(hop));
-        if !fresh && !joins {
-            continue;
-        }
-        chains[position] = true;
-        if hop.covers_consumer(current.stage, accesses, needs_visibility) {
-            return true;
+fn chain_proves_links<'a>(
+    links: impl Iterator<Item = &'a Link>,
+    previous: Access,
+    current: Access,
+    needs_visibility: bool,
+) -> bool {
+    let access_bits = current.reads | current.writes;
+    let mut reachable_second = 0u64;
+    for link in links {
+        let hop = Hop::barrier(link.masks);
+        if hop.covers_producer(previous.stage, previous.writes)
+            || reachable_second & hop.first_scope != 0
+        {
+            reachable_second |= hop.second_scope;
+            if hop.covers_consumer(current.stage, access_bits, needs_visibility) {
+                return true;
+            }
         }
     }
     false
@@ -1444,7 +1626,6 @@ impl Track {
             Cell {
                 end: space.len(),
                 writers: Vec::new(),
-                readers: BTreeMap::new(),
                 ambiguous: false,
                 polluted: false,
             },
@@ -1452,6 +1633,11 @@ impl Track {
         Self {
             space,
             cells,
+            reads: BTreeMap::new(),
+            open_writers: std::collections::BTreeSet::new(),
+            writer_max: None,
+            writer_stage: 0,
+            writer_writes: 0,
             transfers: Vec::new(),
             pairs: Vec::new(),
         }
@@ -1532,6 +1718,7 @@ impl Track {
         instances: &BTreeMap<usize, PassInstance>,
         conflicts: &mut Vec<Conflict>,
         seen: &mut std::collections::BTreeSet<(u32, u32, u32)>,
+        conflict_counts: &mut BTreeMap<ObjectId, usize>,
         resource: ObjectId,
         events: &[Event],
         inflow: bool,
@@ -1552,106 +1739,276 @@ impl Track {
             && event.queue != HOST_QUEUE
             && !edge.access.writes();
         let writes = edge.access.writes();
+        let writers_ordered = self.open_writers.iter().all(|&position| {
+            execution_ordered(position, (access.pos.queue, access.pos.sequence), order)
+        });
+        let single_writer_queue = self
+            .open_writers
+            .iter()
+            .map(|&(queue, _)| queue)
+            .collect::<std::collections::BTreeSet<_>>();
+        let single_writer_queue = match single_writer_queue.len() {
+            1 => single_writer_queue.into_iter().next(),
+            _ => None,
+        };
         for (start, end) in self.space.intervals(edge.span) {
+            if writes {
+                self.resolve_reads_for_write(
+                    access,
+                    start,
+                    end,
+                    order,
+                    barriers,
+                    families,
+                    instances,
+                    conflicts,
+                    seen,
+                    conflict_counts,
+                    resource,
+                );
+                if writers_ordered {
+                    self.align(start, end);
+                    self.replace_writers(start, end, access, inflow);
+                    continue;
+                }
+            } else if drained_read
+                || writers_ordered
+                || (single_writer_queue == Some(access.pos.queue)
+                    && self.writer_max.is_some_and(|after| {
+                        barriers.whole_barrier_proves(
+                            resource,
+                            start,
+                            end,
+                            after,
+                            access,
+                            self.writer_stage,
+                            self.writer_writes,
+                        )
+                    }))
+            {
+                let group = self.reads.entry((start, end)).or_insert_with(|| ReadGroup {
+                    accesses: Vec::new(),
+                    positions: std::collections::BTreeSet::new(),
+                });
+                record_read(group, access);
+                continue;
+            }
             self.align(start, end);
             let covered: Vec<u64> = self.cells.range(start..end).map(|(key, _)| *key).collect();
+            let mut any_conflict = false;
             for key in covered {
-                let Some(cell) = self.cells.get(&key) else {
-                    continue;
+                let stop = match self.cells.get(&key) {
+                    Some(cell) => cell.end,
+                    None => continue,
                 };
-                let stop = cell.end;
-                let previous_writers = cell.writers.clone();
-                let mut previous_readers: Vec<Access> = Vec::new();
-                for readers in cell.readers.values() {
-                    previous_readers.extend(readers.iter().copied());
-                }
                 let mut cell_unresolved = false;
                 let mut racing_writers: Vec<Access> = Vec::new();
-                let mut racing_readers: Vec<Access> = Vec::new();
-                for previous in &previous_writers {
-                    if drained_read {
+                {
+                    let Some(cell) = self.cells.get(&key) else {
                         continue;
-                    }
-                    if previous.writes == access::bits::SHADER_ATOMIC_WRITE
-                        && access.writes == access::bits::SHADER_ATOMIC_WRITE
-                    {
-                        continue;
-                    }
-                    if self.unordered(
-                        *previous, access, key, stop, order, barriers, families, instances,
-                        resource,
-                    ) {
-                        cell_unresolved = true;
-                        racing_writers.push(*previous);
-                        if !seen.insert((resource.raw(), previous.event, access.event)) {
-                            continue;
-                        }
-                        conflicts.push(Conflict {
-                            resource,
-                            earlier: *previous,
-                            later: access,
-                            start: key,
-                            end: stop,
-                            kind: match previous.pos.queue == HOST_QUEUE
-                                || access.pos.queue == HOST_QUEUE
+                    };
+                    if !drained_read {
+                        for previous in &cell.writers {
+                            if previous.writes == access::bits::SHADER_ATOMIC_WRITE
+                                && access.writes == access::bits::SHADER_ATOMIC_WRITE
                             {
-                                true => ConflictKind::Host,
-                                false => match previous.pos.queue == access.pos.queue {
-                                    true => ConflictKind::SameQueue,
-                                    false => ConflictKind::CrossQueue,
-                                },
-                            },
-                        });
-                    }
-                }
-                if writes {
-                    for previous in &previous_readers {
-                        if self.unordered(
-                            *previous, access, key, stop, order, barriers, families, instances,
-                            resource,
-                        ) {
-                            cell_unresolved = true;
-                            racing_readers.push(*previous);
-                            if !seen.insert((resource.raw(), previous.event, access.event)) {
                                 continue;
                             }
-                            conflicts.push(Conflict {
+                            if self.unordered(
+                                *previous, access, key, stop, order, barriers, families, instances,
                                 resource,
-                                earlier: *previous,
-                                later: access,
-                                start: key,
-                                end: stop,
-                                kind: match previous.pos.queue == HOST_QUEUE
-                                    || access.pos.queue == HOST_QUEUE
-                                {
-                                    true => ConflictKind::Host,
-                                    false => match previous.pos.queue == access.pos.queue {
-                                        true => ConflictKind::SameQueue,
-                                        false => ConflictKind::CrossQueue,
-                                    },
-                                },
-                            });
+                            ) {
+                                cell_unresolved = true;
+                                if writes {
+                                    racing_writers.push(*previous);
+                                }
+                                note_conflict(
+                                    resource,
+                                    previous,
+                                    access,
+                                    key,
+                                    stop,
+                                    conflicts,
+                                    seen,
+                                    conflict_counts,
+                                );
+                            }
                         }
                     }
+                }
+                if cell_unresolved {
+                    any_conflict = true;
                 }
                 if let Some(cell) = self.cells.get_mut(&key) {
                     if writes {
-                        cell.writers = racing_writers;
+                        cell.writers.clear();
+                        cell.writers.extend(racing_writers);
                         cell.writers.push(access);
-                        let mut survivors = BTreeMap::new();
-                        for reader in racing_readers {
-                            record_read(&mut survivors, reader);
-                        }
-                        cell.readers = survivors;
                         cell.ambiguous = cell_unresolved;
                         cell.polluted = match cell_unresolved {
                             true => true,
                             false => inflow,
                         };
                     } else {
-                        record_read(&mut cell.readers, access);
                         cell.ambiguous |= cell_unresolved;
                     }
+                }
+            }
+            if writes && !any_conflict {
+                self.replace_writers(start, end, access, inflow);
+            } else if !writes {
+                let group = self.reads.entry((start, end)).or_insert_with(|| ReadGroup {
+                    accesses: Vec::new(),
+                    positions: std::collections::BTreeSet::new(),
+                });
+                record_read(group, access);
+            }
+        }
+        if writes {
+            self.open_writers
+                .insert((access.pos.queue, access.pos.sequence));
+            self.writer_stage |= access.stage;
+            self.writer_writes |= access.writes;
+            self.writer_max = match self.writer_max {
+                None => Some(access.pos),
+                Some(current) if current.queue == access.pos.queue => {
+                    Some(if current.key() < access.pos.key() {
+                        access.pos
+                    } else {
+                        current
+                    })
+                }
+                Some(_) => None,
+            };
+        }
+    }
+
+    fn replace_writers(&mut self, start: u64, end: u64, access: Access, inflow: bool) {
+        let covered: Vec<u64> = self.cells.range(start..end).map(|(key, _)| *key).collect();
+        for key in covered {
+            self.cells.remove(&key);
+        }
+        self.cells.insert(
+            start,
+            Cell {
+                end,
+                writers: vec![access],
+                ambiguous: false,
+                polluted: inflow,
+            },
+        );
+    }
+
+    fn resolve_reads_for_write(
+        &mut self,
+        access: Access,
+        start: u64,
+        end: u64,
+        order: &SubmissionOrder,
+        barriers: &Barriers,
+        families: &BTreeMap<u32, u32>,
+        instances: &BTreeMap<usize, PassInstance>,
+        conflicts: &mut Vec<Conflict>,
+        seen: &mut std::collections::BTreeSet<(u32, u32, u32)>,
+        conflict_counts: &mut BTreeMap<ObjectId, usize>,
+        resource: ObjectId,
+    ) {
+        let keys: Vec<(u64, u64)> = self
+            .reads
+            .keys()
+            .filter(|&&(read_start, read_end)| read_start < end && start < read_end)
+            .copied()
+            .collect();
+        let current = (access.pos.queue, access.pos.sequence);
+        for key in keys {
+            let Some(group) = self.reads.remove(&key) else {
+                continue;
+            };
+            let overlap_start = key.0.max(start);
+            let overlap_end = key.1.min(end);
+            if key.0 < overlap_start {
+                self.insert_read_group((key.0, overlap_start), &group);
+            }
+            if overlap_end < key.1 {
+                self.insert_read_group((overlap_end, key.1), &group);
+            }
+            if group
+                .positions
+                .iter()
+                .all(|&position| execution_ordered(position, current, order))
+            {
+                continue;
+            }
+            let mut racing = ReadGroup {
+                accesses: Vec::new(),
+                positions: std::collections::BTreeSet::new(),
+            };
+            for reader in group.accesses {
+                if self.unordered(
+                    reader,
+                    access,
+                    overlap_start,
+                    overlap_end,
+                    order,
+                    barriers,
+                    families,
+                    instances,
+                    resource,
+                ) {
+                    record_read(&mut racing, reader);
+                    note_conflict(
+                        resource,
+                        &reader,
+                        access,
+                        overlap_start,
+                        overlap_end,
+                        conflicts,
+                        seen,
+                        conflict_counts,
+                    );
+                }
+            }
+            if !racing.accesses.is_empty() {
+                self.insert_read_group((overlap_start, overlap_end), &racing);
+            }
+        }
+    }
+
+    fn insert_read_group(&mut self, span: (u64, u64), group: &ReadGroup) {
+        let entry = self.reads.entry(span).or_insert_with(|| ReadGroup {
+            accesses: Vec::new(),
+            positions: std::collections::BTreeSet::new(),
+        });
+        entry.positions.extend(group.positions.iter().copied());
+        entry.accesses.extend(group.accesses.iter().copied());
+    }
+
+    fn discard(&mut self, span: ResourceSpan) {
+        for (start, end) in self.space.intervals(span) {
+            self.align(start, end);
+            let covered: Vec<u64> = self.cells.range(start..end).map(|(key, _)| *key).collect();
+            for key in covered {
+                if let Some(cell) = self.cells.get_mut(&key) {
+                    cell.writers.clear();
+                    cell.ambiguous = false;
+                    cell.polluted = false;
+                }
+            }
+            let read_keys: Vec<(u64, u64)> = self
+                .reads
+                .keys()
+                .filter(|&&(read_start, read_end)| read_start < end && start < read_end)
+                .copied()
+                .collect();
+            for key in read_keys {
+                let Some(group) = self.reads.remove(&key) else {
+                    continue;
+                };
+                if key.0 < start {
+                    self.insert_read_group((key.0, start), &group);
+                }
+                if end < key.1 {
+                    self.insert_read_group((end, key.1), &group);
                 }
             }
         }
@@ -1687,7 +2044,6 @@ impl Track {
                 Cell {
                     end: cell.end,
                     writers: cell.writers,
-                    readers: cell.readers,
                     ambiguous: cell.ambiguous,
                     polluted: cell.polluted,
                 },
@@ -1915,12 +2271,19 @@ pub fn analyze(
                 if let Some(cell) = track.cells.get_mut(&key) {
                     if access.write {
                         cell.writers = vec![previous];
-                        cell.readers = BTreeMap::new();
-                    } else {
-                        record_read(&mut cell.readers, previous);
                     }
                     cell.ambiguous = false;
                     cell.polluted = false;
+                }
+                if !access.write {
+                    let group = track
+                        .reads
+                        .entry((start, end))
+                        .or_insert_with(|| ReadGroup {
+                            accesses: Vec::new(),
+                            positions: std::collections::BTreeSet::new(),
+                        });
+                    record_read(group, previous);
                 }
             }
         }
@@ -1969,12 +2332,28 @@ pub fn analyze(
     }
     let mut conflicts: Vec<Conflict> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
+    let mut conflict_counts: BTreeMap<ObjectId, usize> = BTreeMap::new();
     for (index, event) in events.iter().enumerate() {
         if matches!(
             event.kind,
             crate::frame::EventKind::Acquire | crate::frame::EventKind::Present
         ) {
             continue;
+        }
+        for point in &event.syncs {
+            if point.resource.is_none() {
+                continue;
+            }
+            let Some(transition) = point.transition else {
+                continue;
+            };
+            if transition.previous != UNDEFINED_LAYOUT {
+                continue;
+            }
+            tracks
+                .entry(point.resource)
+                .or_insert_with(|| Track::new(space_of(capture, point.resource)))
+                .discard(point.span);
         }
         for edge in event.edges.iter().filter(|edge| !edge.access.writes()) {
             if edge.resource.is_none() {
@@ -1993,6 +2372,7 @@ pub fn analyze(
                     &instances,
                     &mut conflicts,
                     &mut seen,
+                    &mut conflict_counts,
                     edge.resource,
                     events,
                     false,
@@ -2021,6 +2401,7 @@ pub fn analyze(
                     &instances,
                     &mut conflicts,
                     &mut seen,
+                    &mut conflict_counts,
                     edge.resource,
                     events,
                     inflow,
@@ -2029,6 +2410,10 @@ pub fn analyze(
     }
     let mut spans = Vec::new();
     let mut report: BTreeMap<ObjectId, Vec<String>> = BTreeMap::new();
+    let mut grouped: BTreeMap<ObjectId, Vec<&Conflict>> = BTreeMap::new();
+    for conflict in &conflicts {
+        grouped.entry(conflict.resource).or_default().push(conflict);
+    }
     for (resource, track) in &tracks {
         let intervals = track.unproven();
         if intervals.is_empty() {
@@ -2045,9 +2430,10 @@ pub fn analyze(
             });
         }
         let lines = report.entry(*resource).or_default();
-        for conflict in conflicts
-            .iter()
-            .filter(|conflict| conflict.resource == *resource)
+        for conflict in grouped
+            .get(resource)
+            .into_iter()
+            .flatten()
             .take(WARNING_LIMIT)
         {
             let mut span = Vec::new();

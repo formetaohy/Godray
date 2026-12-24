@@ -7266,18 +7266,18 @@ impl<'a> Walker<'a> {
         let sequence = self.capture.descriptor_sequence(self.submission);
         let entries = slot.entries(self.capture, sequence);
         for binding in &entries {
-            let usage = reflected
+            let reflected_binding = reflected
                 .bindings
                 .get(&(slot.slot, binding.binding))
                 .copied();
-            if usage.is_none()
+            if reflected_binding.is_none()
                 && reflected.complete
                 && is_reflected_descriptor(binding.descriptor_type)
             {
                 continue;
             }
             let dynamic = self.state.dynamic_offset(slot, self.capture, binding)?;
-            self.binding_edge(binding, dynamic, bind_point, usage, edges)?;
+            self.binding_edge(binding, dynamic, bind_point, reflected_binding, edges)?;
         }
         Ok(())
     }
@@ -8130,11 +8130,14 @@ impl<'a> Walker<'a> {
         binding: &DescriptorBindingContent,
         dynamic: Option<u32>,
         bind_point: u32,
-        reflected: Option<crate::heap::BindingUse>,
+        reflected: Option<crate::heap::ReflectedBinding>,
         edges: &mut Vec<ResourceEdge>,
     ) -> Result<(), crate::Error> {
-        let stages = self.pipeline_shader_stages(bind_point);
-        let (access, detail) = match reflected {
+        let stages = match reflected {
+            Some(reflected) => reflected.stages,
+            None => self.pipeline_shader_stages(bind_point),
+        };
+        let (access, detail) = match reflected.map(|reflected| reflected.usage) {
             Some(crate::heap::BindingUse::StorageWrite) => (
                 ResourceAccess::ReadWrite,
                 crate::access::storage_readwrite_detail(stages),

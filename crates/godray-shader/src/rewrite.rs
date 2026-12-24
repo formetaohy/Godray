@@ -23,7 +23,9 @@ pub(crate) fn peel_array(types: &TypeIndex, type_id: u32) -> Option<u32> {
     let mut current = type_id;
     for _ in 0..16 {
         match types.node(current)? {
-            TypeNode::Array { element, .. } => current = *element,
+            TypeNode::Array { element, .. } | TypeNode::RuntimeArray { element } => {
+                current = *element;
+            }
             _ => return Some(current),
         }
     }

@@ -9207,6 +9207,7 @@ impl Replayer {
                 if let godray_model::vulkan::DescriptorContent::Image { view, layout, .. } =
                     &binding.content
                     && let Some((image, range)) = self.view_layout(*view)
+                    && !self.active_pass_attachment(image)
                 {
                     layouts.push((image, range, *layout));
                 }
@@ -9244,6 +9245,7 @@ impl Replayer {
             if let godray_model::vulkan::DescriptorContent::Image { view, layout, .. } =
                 &binding.content
                 && let Some((image, range)) = self.view_layout(*view)
+                && !self.active_pass_attachment(image)
             {
                 layouts.push((image, range, *layout));
             }

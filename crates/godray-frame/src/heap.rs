@@ -296,9 +296,15 @@ fn binding_use(
     Some(BindingUse::of(kind, mode))
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReflectedBinding {
+    pub(crate) usage: BindingUse,
+    pub(crate) stages: u64,
+}
+
 pub(crate) struct ReflectedBindings {
     pub(crate) complete: bool,
-    pub(crate) bindings: BTreeMap<(u32, u32), BindingUse>,
+    pub(crate) bindings: BTreeMap<(u32, u32), ReflectedBinding>,
 }
 
 type BufferContentCache = BTreeMap<(u32, u64, ObjectId), Option<Rc<Vec<u8>>>>;
@@ -632,8 +638,9 @@ impl HeapModel {
             };
         }
         let mut complete = true;
-        let mut bindings: BTreeMap<(u32, u32), BindingUse> = BTreeMap::new();
+        let mut bindings: BTreeMap<(u32, u32), ReflectedBinding> = BTreeMap::new();
         for stage in stages {
+            let stage_bits = access::shader_stage_bits(stage.stage_flags);
             let Some(reflection) = self.reflection(capture, stage.module, stage.object) else {
                 complete = false;
                 continue;
@@ -659,8 +666,14 @@ impl HeapModel {
                 };
                 bindings
                     .entry((binding.group, binding.binding))
-                    .and_modify(|existing| *existing = existing.merge(usage))
-                    .or_insert(usage);
+                    .and_modify(|existing| {
+                        existing.usage = existing.usage.merge(usage);
+                        existing.stages |= stage_bits;
+                    })
+                    .or_insert(ReflectedBinding {
+                        usage,
+                        stages: stage_bits,
+                    });
             }
         }
         ReflectedBindings { complete, bindings }

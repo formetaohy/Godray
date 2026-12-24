@@ -1,15 +1,17 @@
 use std::path::Path;
 use std::process::{Child, Command};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, WAIT_OBJECT_0};
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
-    TH32CS_SNAPMODULE32, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
+};
+use windows::Win32::System::ProcessStatus::{
+    EnumProcessModulesEx, GetModuleBaseNameW, LIST_MODULES_ALL,
 };
 use windows::Win32::System::Threading::{
     CREATE_SUSPENDED, CreateRemoteThread, GetExitCodeThread, OpenThread, ResumeThread,
@@ -62,7 +64,7 @@ fn inject_and_resume(child: &Child, library: &Path) -> Result<(), Error> {
         let load_library = load_library_address()?;
         let loader = run_remote(process_handle, load_library, remote_library as usize)?;
         let _ = unsafe { CloseHandle(loader) };
-        let module = find_module(process, library)?;
+        let module = find_module(process_handle, library)?;
         let rva = export_rva(library, ATTACH_EXPORT)?;
         let attach = run_remote(process_handle, module.wrapping_add(rva), 0)?;
         let mut attach_code = 0u32;
@@ -184,8 +186,8 @@ fn wide(value: &std::ffi::OsStr) -> Vec<u16> {
     value.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-fn find_module(process: u32, library: &Path) -> Result<usize, Error> {
-    let expected = library
+fn find_module(process: HANDLE, library: &Path) -> Result<usize, Error> {
+    let expected: Vec<u16> = library
         .file_name()
         .map(|name| {
             wide(name)
@@ -194,32 +196,38 @@ fn find_module(process: u32, library: &Path) -> Result<usize, Error> {
                 .collect::<Vec<u16>>()
         })
         .ok_or_else(|| Error::Windows("capture library path has no file name".to_owned()))?;
-    let snapshot =
-        unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, process) }
-            .map_err(|error| Error::Windows(format!("module snapshot failed: {error}")))?;
-    let mut entry = unsafe { std::mem::zeroed::<MODULEENTRY32W>() };
-    entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
-    let mut found = None;
-    let mut okay = unsafe { Module32FirstW(snapshot, &mut entry) }.is_ok();
-    while okay {
-        let name: Vec<u16> = entry
-            .szModule
-            .iter()
-            .copied()
-            .take_while(|character| *character != 0)
-            .collect();
-        if ascii_lowercase(&name) == ascii_lowercase(&expected) {
-            found = Some(entry.modBaseAddr as usize);
+    let mut modules = vec![HMODULE::default(); 256];
+    loop {
+        let mut needed = 0u32;
+        let result = unsafe {
+            EnumProcessModulesEx(
+                process,
+                modules.as_mut_ptr(),
+                (modules.len() * size_of::<HMODULE>()) as u32,
+                &mut needed,
+                LIST_MODULES_ALL,
+            )
+        };
+        result.map_err(|error| Error::Windows(format!("module enumeration failed: {error}")))?;
+        let required = (needed as usize).div_ceil(size_of::<HMODULE>());
+        if required <= modules.len() {
+            modules.truncate(required);
             break;
         }
-        okay = unsafe { Module32NextW(snapshot, &mut entry) }.is_ok();
+        modules.resize(required, HMODULE::default());
     }
-    let _ = unsafe { CloseHandle(snapshot) };
-    found.ok_or_else(|| {
-        Error::Windows(format!(
-            "the injected Direct3D 12 library is missing from process {process}"
-        ))
-    })
+    for module in modules {
+        let mut name = vec![0u16; expected.len() + 2];
+        let length = unsafe { GetModuleBaseNameW(process, Some(module), &mut name) } as usize;
+        if length == expected.len()
+            && ascii_lowercase(&name[..length]) == ascii_lowercase(&expected)
+        {
+            return Ok(module.0 as usize);
+        }
+    }
+    Err(Error::Windows(
+        "the injected Direct3D 12 library is missing from the process".to_owned(),
+    ))
 }
 
 fn ascii_lowercase(name: &[u16]) -> Vec<u16> {
