@@ -593,6 +593,13 @@ impl Default for StencilRef {
     }
 }
 
+#[derive(Clone)]
+struct RenderPassRecord {
+    render_targets: Vec<md::RenderPassRenderTarget>,
+    depth_stencil: Option<md::RenderPassDepthStencil>,
+    flags: u32,
+}
+
 #[derive(Clone, Default)]
 struct GraphicsState {
     pipeline: Option<ObjectId>,
@@ -608,6 +615,8 @@ struct GraphicsState {
     depth_stencil: Option<md::DescriptorRef>,
     stencil_ref: StencilRef,
     in_render_pass: bool,
+    active_render_pass: Option<RenderPassRecord>,
+    suspended_render_pass: Option<RenderPassRecord>,
 }
 
 #[derive(Clone, Default)]
@@ -5432,6 +5441,62 @@ fn call_queue_marker(queue: &ID3D12CommandQueue, marker: &md::Marker) {
     }
 }
 
+fn emit_suspended_pass_end(
+    state: &ReplayState,
+    list: &ID3D12GraphicsCommandList4,
+    pass: &RenderPassRecord,
+) -> Result<(), Error> {
+    let mut targets = Vec::with_capacity(pass.render_targets.len());
+    let mut storage = Vec::new();
+    for target in &pass.render_targets {
+        targets.push(D3D12_RENDER_PASS_RENDER_TARGET_DESC {
+            cpuDescriptor: state.cpu_handle(target.view)?,
+            BeginningAccess: replay_beginning_access(&md::RenderPassBeginningAccess::Preserve),
+            EndingAccess: replay_ending_access(
+                state,
+                &md::RenderPassEndingAccess::Preserve,
+                &mut storage,
+            )?,
+        });
+    }
+    let depth = match &pass.depth_stencil {
+        Some(depth) => Some(D3D12_RENDER_PASS_DEPTH_STENCIL_DESC {
+            cpuDescriptor: state.cpu_handle(depth.view)?,
+            DepthBeginningAccess: replay_beginning_access(&md::RenderPassBeginningAccess::Preserve),
+            StencilBeginningAccess: replay_beginning_access(
+                &md::RenderPassBeginningAccess::Preserve,
+            ),
+            DepthEndingAccess: replay_ending_access(
+                state,
+                &md::RenderPassEndingAccess::Preserve,
+                &mut storage,
+            )?,
+            StencilEndingAccess: replay_ending_access(
+                state,
+                &md::RenderPassEndingAccess::Preserve,
+                &mut storage,
+            )?,
+        }),
+        None => None,
+    };
+    let targets_slice = if targets.is_empty() {
+        None
+    } else {
+        Some(targets.as_slice())
+    };
+    let depth_pointer = depth.as_ref().map(std::ptr::from_ref);
+    let flags = (pass.flags & !2) | 4;
+    unsafe {
+        list.BeginRenderPass(
+            targets_slice,
+            depth_pointer,
+            D3D12_RENDER_PASS_FLAGS(flags as i32),
+        );
+        list.EndRenderPass();
+    }
+    Ok(())
+}
+
 fn replay_beginning_access(
     access: &md::RenderPassBeginningAccess,
 ) -> D3D12_RENDER_PASS_BEGINNING_ACCESS {
@@ -9969,6 +10034,12 @@ fn record_command(
                     D3D12_RENDER_PASS_FLAGS(*flags as i32),
                 )
             };
+            state.graphics.active_render_pass = Some(RenderPassRecord {
+                render_targets: render_targets.clone(),
+                depth_stencil: depth_stencil.clone(),
+                flags: *flags,
+            });
+            state.graphics.suspended_render_pass = None;
             state.graphics.in_render_pass = true;
         }
         md::Command::EndRenderPass => {
@@ -9976,6 +10047,8 @@ fn record_command(
                 Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
             })?;
             unsafe { list4.EndRenderPass() };
+            let record = state.graphics.active_render_pass.take();
+            state.graphics.suspended_render_pass = record.filter(|record| record.flags & 2 != 0);
             state.graphics.in_render_pass = false;
         }
         md::Command::AtomicCopyBuffer {
@@ -11856,6 +11929,8 @@ fn run_commands_until(
                 .map_err(windows_error("CreateCommandList"))?;
                 apply_initial_state_override(state, &list)?;
                 state.graphics.in_render_pass = false;
+                state.graphics.active_render_pass = None;
+                state.graphics.suspended_render_pass = None;
                 let partial = allowed < commands.len();
                 let mut profile_first: Option<u32> = None;
                 let mut profile_end = 0u32;
@@ -12041,12 +12116,25 @@ fn run_commands_until(
                         };
                     }
                 }
-                if partial && state.graphics.in_render_pass {
-                    let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
-                        Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
-                    })?;
-                    unsafe { list4.EndRenderPass() };
-                    state.graphics.in_render_pass = false;
+                if partial {
+                    let active = state.graphics.active_render_pass.take();
+                    let suspended = state.graphics.suspended_render_pass.take();
+                    if active.is_some() || suspended.is_some() {
+                        let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+                            Error::Windows(format!(
+                                "ID3D12GraphicsCommandList4 unavailable: {error}"
+                            ))
+                        })?;
+                        if let Some(pass) = active {
+                            unsafe { list4.EndRenderPass() };
+                            state.graphics.in_render_pass = false;
+                            if pass.flags & 2 != 0 {
+                                emit_suspended_pass_end(state, &list4, &pass)?;
+                            }
+                        } else if let Some(pass) = suspended {
+                            emit_suspended_pass_end(state, &list4, &pass)?;
+                        }
+                    }
                 }
                 unsafe { list.Close() }.map_err(|error| {
                     Error::Windows(format!(
@@ -13829,6 +13917,7 @@ fn plan_profile(
     struct PendingPass {
         start: u32,
         frequency: u64,
+        suspends: bool,
     }
     let mut writes = BTreeMap::new();
     let mut slots = Vec::new();
@@ -13889,12 +13978,30 @@ fn plan_profile(
                     }
                 }
                 ProfileCommand::PassBegin => {
-                    if let md::Command::BeginRenderPass { flags, .. } = command
-                        && flags & 6 != 0
-                    {
+                    let flags = if let md::Command::BeginRenderPass { flags, .. } = command {
+                        *flags
+                    } else {
+                        0
+                    };
+                    if flags & 4 != 0 {
+                        let begin = *passes.last().ok_or_else(|| {
+                            Error::Windows(
+                                "Direct3D 12 profile saw a resuming render pass without a suspended pass"
+                                    .to_owned(),
+                            )
+                        })?;
+                        let pending = pending_passes.get_mut(&begin).ok_or_else(|| {
+                            Error::Windows(
+                                "Direct3D 12 profile is missing suspended render pass state"
+                                    .to_owned(),
+                            )
+                        })?;
+                        pending.suspends = flags & 2 != 0;
+                        continue;
+                    }
+                    if !passes.is_empty() {
                         return Err(Error::Windows(
-                            "Direct3D 12 profile cannot measure suspended or resumed render passes"
-                                .to_owned(),
+                            "Direct3D 12 profile saw a nested render pass".to_owned(),
                         ));
                     }
                     let start = next;
@@ -13913,17 +14020,30 @@ fn plan_profile(
                         PendingPass {
                             start,
                             frequency: queue_info.timestamp_frequency,
+                            suspends: flags & 2 != 0,
                         },
                     );
                     passes.push(event);
                 }
                 ProfileCommand::PassEnd => {
-                    let begin = passes.pop().ok_or_else(|| {
+                    let begin = *passes.last().ok_or_else(|| {
                         Error::Windows(
                             "Direct3D 12 profile saw EndRenderPass without BeginRenderPass"
                                 .to_owned(),
                         )
                     })?;
+                    let suspends = pending_passes
+                        .get(&begin)
+                        .ok_or_else(|| {
+                            Error::Windows(
+                                "Direct3D 12 profile is missing render pass begin state".to_owned(),
+                            )
+                        })?
+                        .suspends;
+                    if suspends {
+                        continue;
+                    }
+                    passes.pop();
                     let pass = pending_passes.remove(&begin).ok_or_else(|| {
                         Error::Windows(
                             "Direct3D 12 profile is missing render pass begin state".to_owned(),

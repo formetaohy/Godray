@@ -1538,7 +1538,10 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> Option<*m
     {
         let guard = state();
         if guard.device_inner != 0 {
-            if guard.swapchains.is_empty()
+            let previous_alive =
+                guard.device_wrapper != 0 && wrapper_registry().contains_key(&guard.device_wrapper);
+            if !previous_alive
+                && guard.swapchains.is_empty()
                 && guard.active.is_none()
                 && guard.frames == 0
                 && !guard.finished

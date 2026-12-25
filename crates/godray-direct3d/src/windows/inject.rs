@@ -230,7 +230,7 @@ fn find_module(process: HANDLE, library: &Path) -> Result<usize, Error> {
     ))
 }
 
-fn ascii_lowercase(name: &[u16]) -> Vec<u16> {
+pub(super) fn ascii_lowercase(name: &[u16]) -> Vec<u16> {
     name.iter()
         .map(|character| {
             if (u16::from(b'A')..=u16::from(b'Z')).contains(character) {

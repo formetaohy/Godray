@@ -23,15 +23,20 @@ use godray_model::direct3d as md;
 
 use crate::standard_swizzle::StandardSwizzle;
 use crate::video_journal::VideoPrestateJournal;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW,
+};
 use windows::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::{GUID, HRESULT, Interface};
+use windows::Win32::System::ProcessStatus::{
+    EnumProcessModulesEx, GetModuleBaseNameW, LIST_MODULES_ALL,
+};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, WaitForSingleObject};
+use windows::core::{GUID, HRESULT, Interface, w};
 
 use crate::windows::agility::{self, ClearData};
 use crate::windows::barrier as barrier_state;
@@ -1216,25 +1221,90 @@ unsafe fn install_export_hooks() -> Result<(), String> {
 }
 
 unsafe fn install_iat_hook() -> Result<bool, String> {
-    let base = unsafe { GetModuleHandleW(None) }
-        .map_err(|error| format!("GetModuleHandleW(main) failed: {error}"))?
-        .0 as *const u8;
+    let process = unsafe { GetCurrentProcess() };
+    let mut modules = vec![HMODULE::default(); 256];
+    loop {
+        let mut needed = 0u32;
+        unsafe {
+            EnumProcessModulesEx(
+                process,
+                modules.as_mut_ptr(),
+                (modules.len() * size_of::<HMODULE>()) as u32,
+                &mut needed,
+                LIST_MODULES_ALL,
+            )
+        }
+        .map_err(|error| format!("EnumProcessModulesEx failed: {error}"))?;
+        let required = (needed as usize).div_ceil(size_of::<HMODULE>());
+        if required <= modules.len() {
+            modules.truncate(required);
+            break;
+        }
+        modules.resize(required, HMODULE::default());
+    }
+    let own = unsafe { GetModuleHandleW(w!("godray_direct3d.dll")) }
+        .map(|module| module.0 as usize)
+        .unwrap_or(0);
+    let own_name: Vec<u16> = "godray_direct3d.dll"
+        .encode_utf16()
+        .map(lowercase_unit)
+        .collect();
+    let runtime_name: Vec<u16> = "d3d12core.dll".encode_utf16().map(lowercase_unit).collect();
+    let mut executable = [0u16; 1024];
+    let executable_length = unsafe { GetModuleFileNameW(None, &mut executable) } as usize;
+    let executable = crate::windows::inject::ascii_lowercase(&executable[..executable_length]);
+    let directory_end = executable
+        .iter()
+        .rposition(|character| *character == u16::from(b'\\'))
+        .map_or(executable.len(), |index| index + 1);
+    let directory = &executable[..directory_end];
+    let mut patched = false;
+    for module in modules {
+        let base = module.0 as usize;
+        if base == 0 || base == own {
+            continue;
+        }
+        let mut name = [0u16; 260];
+        let length = unsafe { GetModuleBaseNameW(process, Some(module), &mut name) } as usize;
+        let lowered_name = crate::windows::inject::ascii_lowercase(&name[..length]);
+        if lowered_name == own_name || lowered_name == runtime_name {
+            continue;
+        }
+        let mut path = [0u16; 1024];
+        let path_length = unsafe { GetModuleFileNameW(Some(module), &mut path) } as usize;
+        let lowered_path = crate::windows::inject::ascii_lowercase(&path[..path_length]);
+        if !lowered_path.starts_with(directory) {
+            continue;
+        }
+        unsafe { patch_module_imports(base as *const u8, &mut patched)? };
+    }
+    Ok(patched)
+}
+
+fn lowercase_unit(character: u16) -> u16 {
+    if (u16::from(b'A')..=u16::from(b'Z')).contains(&character) {
+        character + 32
+    } else {
+        character
+    }
+}
+
+unsafe fn patch_module_imports(base: *const u8, patched: &mut bool) -> Result<(), String> {
     let pe_offset = unsafe { read_u32(base.add(0x3c)) } as usize;
     if unsafe { read_bytes(base.add(pe_offset), 4) } != b"PE\0\0" {
-        return Err("main module has no PE header".to_owned());
+        return Err("module has no PE header".to_owned());
     }
     let optional = unsafe { base.add(pe_offset + 24) };
     let magic = unsafe { read_u16(optional) };
     let directory_offset = match magic {
         0x20b => 112,
         0x10b => 96,
-        _ => return Err("main module has no supported PE optional header".to_owned()),
+        _ => return Err("module has no supported PE optional header".to_owned()),
     };
     let import_rva = unsafe { read_u32(optional.add(directory_offset + 8)) } as usize;
     if import_rva == 0 {
-        return Ok(false);
+        return Ok(());
     }
-    let mut patched = false;
     let mut descriptor = unsafe { base.add(import_rva) };
     loop {
         let original_thunk = unsafe { read_u32(descriptor) } as usize;
@@ -1288,13 +1358,7 @@ unsafe fn install_iat_hook() -> Result<bool, String> {
                         } else {
                             unsafe { resolve_named_export(&module_name, &name)? }
                         };
-                        patch_import_entry(
-                            entry,
-                            candidate,
-                            original_slot,
-                            original,
-                            &mut patched,
-                        )?;
+                        patch_import_entry(entry, candidate, original_slot, original, patched)?;
                     }
                 } else {
                     let ordinal = (thunk & 0xffff) as u16;
@@ -1302,13 +1366,7 @@ unsafe fn install_iat_hook() -> Result<bool, String> {
                         unsafe { ordinal_hook_target(&module_name, ordinal)? }
                     {
                         let entry = unsafe { base.add(first_thunk).add(index * 8) } as *mut usize;
-                        patch_import_entry(
-                            entry,
-                            candidate,
-                            original_slot,
-                            original,
-                            &mut patched,
-                        )?;
+                        patch_import_entry(entry, candidate, original_slot, original, patched)?;
                     }
                 }
                 index += 1;
@@ -1316,7 +1374,7 @@ unsafe fn install_iat_hook() -> Result<bool, String> {
         }
         descriptor = unsafe { descriptor.add(20) };
     }
-    Ok(patched)
+    Ok(())
 }
 
 unsafe fn load_import_module(

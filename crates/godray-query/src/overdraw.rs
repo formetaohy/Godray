@@ -191,11 +191,7 @@ impl OverdrawReport {
                 "overdrawPass pass={} label={} events={}",
                 pass.pass,
                 quote(&pass.label),
-                pass.events
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",")
+                compress_events(&pass.events)
             );
             match (
                 pass.width,
@@ -239,20 +235,74 @@ impl OverdrawReport {
                 crate::adapter::format::decimal(event.average_overdraw, 3)
             );
         }
+        struct DiagnosticGroup<'a> {
+            code: &'a str,
+            message: &'a str,
+            events: Vec<u32>,
+            global: bool,
+        }
+        let mut groups: Vec<DiagnosticGroup> = Vec::new();
         for diagnostic in &self.diagnostics {
-            let event = diagnostic
-                .event
-                .map_or_else(|| "-".to_owned(), |event| event.to_string());
+            let position = groups
+                .iter()
+                .position(|group| {
+                    group.code == diagnostic.code && group.message == diagnostic.message
+                })
+                .unwrap_or_else(|| {
+                    groups.push(DiagnosticGroup {
+                        code: &diagnostic.code,
+                        message: &diagnostic.message,
+                        events: Vec::new(),
+                        global: false,
+                    });
+                    groups.len() - 1
+                });
+            match diagnostic.event {
+                Some(event) => groups[position].events.push(event),
+                None => groups[position].global = true,
+            }
+        }
+        for group in groups {
+            let events = if group.events.is_empty() {
+                "event=-".to_owned()
+            } else if group.events.len() == 1 && !group.global {
+                format!("event={}", group.events[0])
+            } else {
+                format!("events={}", compress_events(&group.events))
+            };
             let _ = writeln!(
                 out,
-                "overdrawDiagnostic event={} code={} message={}",
-                event,
-                quote(&diagnostic.code),
-                quote(&diagnostic.message)
+                "overdrawDiagnostic {} code={} message={}",
+                events,
+                quote(group.code),
+                quote(group.message)
             );
         }
         out
     }
+}
+
+fn compress_events(events: &[u32]) -> String {
+    let mut parts = Vec::new();
+    let mut index = 0;
+    while index < events.len() {
+        let start = events[index];
+        let mut end = start;
+        let mut next = index + 1;
+        while next < events.len() && events[next] == end.saturating_add(1) {
+            end = events[next];
+            next += 1;
+        }
+        if end == start {
+            parts.push(start.to_string());
+        } else if end == start + 1 {
+            parts.push(format!("{start},{end}"));
+        } else {
+            parts.push(format!("{start}-{end}"));
+        }
+        index = next;
+    }
+    parts.join(",")
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -445,6 +495,8 @@ mod tests {
         assert!(text.contains("overdrawPass pass=0 label=scene events=10,11"));
         assert!(text.contains("fragments=7 covered=4 max=3 average=1.75"));
         assert!(text.contains("overdrawDiagnostic event=12 code=no-color-target"));
+        assert_eq!(compress_events(&[10, 11]), "10,11");
+        assert_eq!(compress_events(&[4, 5, 6, 9, 10]), "4-6,9,10");
 
         let coverage = OverdrawCoverage::new(2, 2, vec![1, 2, 3, 1]);
         let screenshot = RgbaImage {
