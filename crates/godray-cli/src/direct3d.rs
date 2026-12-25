@@ -1466,13 +1466,16 @@ fn resources_text(
                 resource.resource.initial_state
             ),
             md::ResourceKind::Texture(texture) => {
+                let format = resource.resource.pixel_format().map_or_else(
+                    || format!("0x{:x}", texture.format),
+                    |format| format.bare_name().to_owned(),
+                );
                 let mut detail = format!(
-                    "extent={}x{}x{} mips={} format=0x{:x} heap={} state={:#x}",
+                    "extent={}x{}x{} mips={} format={format} heap={} state={:#x}",
                     texture.width,
                     texture.height,
                     texture.depth_or_array_size,
                     texture.mip_levels,
-                    texture.format,
                     resource.resource.heap.name(),
                     resource.resource.initial_state
                 );

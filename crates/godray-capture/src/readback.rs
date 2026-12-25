@@ -849,6 +849,29 @@ fn compose_pieces(
     set
 }
 
+fn pieces_cover(set: &PieceSet, start: u64, len: u64) -> bool {
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    let mut cursor = start;
+    for piece in &set.pieces {
+        if cursor >= end {
+            return true;
+        }
+        let Some(piece_end) = piece.start.checked_add(piece.len) else {
+            return false;
+        };
+        if piece_end <= cursor {
+            continue;
+        }
+        if piece.start > cursor {
+            return false;
+        }
+        cursor = piece_end.min(end);
+    }
+    cursor >= end
+}
+
 fn compose_sparse_pieces(
     total: u64,
     segments: &[(u64, u64)],
@@ -887,7 +910,14 @@ impl Item {
                 .iter()
                 .all(|layer| layer.as_ref().is_some_and(PieceSet::complete)),
             Content::Alias { .. } => true,
-            Content::Sparse { .. } => true,
+            Content::Sparse { ranges, .. } => {
+                let Some(set) = self.buffer_pieces.as_ref() else {
+                    return false;
+                };
+                ranges
+                    .iter()
+                    .all(|range| pieces_cover(set, range.offset, u64::from(range.len)))
+            }
         }
     }
 
@@ -948,6 +978,7 @@ impl Item {
         for layer in self.layers.iter_mut().flatten() {
             strip(layer);
         }
+        self.captured.completeness = self.completeness();
     }
 }
 
@@ -1068,16 +1099,22 @@ impl<'a> RunReader<'a> {
 
     fn parts(&self, start: u64, len: usize) -> Option<Vec<&'a [u8]>> {
         let set = self.pieces?;
-        let end = start + len as u64;
+        let end = start.checked_add(len as u64)?;
         let mut parts = Vec::new();
         let mut cursor = start;
-        for piece in set
-            .pieces
-            .iter()
-            .filter(|piece| piece.start < end && piece.start + piece.len > start)
-        {
+        for piece in &set.pieces {
+            if piece.start >= end {
+                break;
+            }
+            let piece_end = piece.start.checked_add(piece.len)?;
+            if piece_end <= cursor {
+                continue;
+            }
+            if piece.start > cursor {
+                return None;
+            }
             let overlap_start = cursor.max(piece.start);
-            let overlap_end = end.min(piece.start + piece.len);
+            let overlap_end = end.min(piece_end);
             if overlap_start >= overlap_end {
                 continue;
             }
@@ -1086,7 +1123,7 @@ impl<'a> RunReader<'a> {
             match &piece.source {
                 PieceSource::Bytes { bytes, offset } => {
                     let at = (*offset + within) as usize;
-                    parts.push(&bytes[at..at + take]);
+                    parts.push(bytes.get(at..at + take)?);
                 }
                 PieceSource::Device { block, offset } => {
                     let prepared = self
@@ -1097,12 +1134,11 @@ impl<'a> RunReader<'a> {
                 PieceSource::Key { .. } => return None,
             }
             cursor = overlap_end;
+            if cursor == end {
+                break;
+            }
         }
-        assert!(
-            cursor == end,
-            "godray dedup run parts must cover the full window its pieces claim"
-        );
-        Some(parts)
+        (cursor == end).then_some(parts)
     }
 }
 

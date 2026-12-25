@@ -120,6 +120,7 @@ impl EventKindFilter {
     pub fn matches_event(self, event: &Event) -> bool {
         match self {
             Self::Group(EventKindGroup::Draw) if event.contains_draw => true,
+            Self::Group(EventKindGroup::Pass) if event.derived_pass => true,
             _ => self.matches(event.kind),
         }
     }

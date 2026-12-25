@@ -538,14 +538,7 @@ impl ModuleText {
             ));
         }
         let sig_id = elements.len() as u32;
-        let shared = if let Some(first) = elements.first() {
-            match first.fields.get(4).and_then(|token| reference_id(token)) {
-                Some(id) => id,
-                None => self.add_node("!{i32 0}".to_owned()),
-            }
-        } else {
-            self.add_node("!{i32 0}".to_owned())
-        };
+        let shared = self.add_node("!{i32 0}".to_owned());
         let usage = self.add_node(format!("!{{i32 3, i32 {required_mask}}}"));
         let fields = template
             .iter()

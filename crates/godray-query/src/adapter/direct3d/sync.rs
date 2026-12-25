@@ -265,6 +265,23 @@ fn pending_description(pending: &PendingSplit) -> String {
     }
 }
 
+fn is_buffer(capture: &Capture, resource: ObjectId) -> bool {
+    matches!(
+        capture
+            .resources
+            .get(&resource)
+            .map(|entry| &entry.resource.kind),
+        Some(md::ResourceKind::Buffer { .. })
+    )
+}
+
+fn tracked_differs(buffer: bool, tracked: u32, declared_before: u32) -> bool {
+    if tracked == declared_before {
+        return false;
+    }
+    !(buffer && (tracked == 0 || declared_before == 0))
+}
+
 fn push_split_diagnostic(
     capture: &Capture,
     report: &mut SyncReport,
@@ -307,14 +324,18 @@ impl<'a> StateTracker<'a> {
         if !self.legacy.contains_key(&resource) {
             let entry = self.capture.resources.get(&resource)?;
             let count = entry.resource.subresource_count() as usize;
-            let initial = entry.resource.initial_state;
-            let states = match self
-                .frame_states
-                .and_then(|states| states.get(&resource))
-                .filter(|states| states.len() == count)
-            {
-                Some(states) => states.iter().copied().map(Some).collect(),
-                None => vec![Some(initial); count],
+            let states = if matches!(entry.resource.kind, md::ResourceKind::Buffer { .. }) {
+                vec![Some(0); count]
+            } else {
+                let initial = entry.resource.initial_state;
+                match self
+                    .frame_states
+                    .and_then(|states| states.get(&resource))
+                    .filter(|states| states.len() == count)
+                {
+                    Some(states) => states.iter().copied().map(Some).collect(),
+                    None => vec![Some(initial); count],
+                }
             };
             self.legacy.insert(resource, states);
         }
@@ -405,12 +426,13 @@ impl<'a> StateTracker<'a> {
             return;
         }
         if mode == 1 {
+            let buffer = is_buffer(self.capture, resource);
             let mut expected = Vec::new();
             if let Some(states) = self.legacy.get(&resource) {
                 for index in &indices {
                     if let Some(Some(tracked)) = states.get(*index) {
                         let name = legacy_state_name(*tracked);
-                        if *tracked != before && !expected.contains(&name) {
+                        if tracked_differs(buffer, *tracked, before) && !expected.contains(&name) {
                             expected.push(name);
                         }
                     }
@@ -565,6 +587,7 @@ impl<'a> StateTracker<'a> {
             );
         }
         let mut expected = Vec::new();
+        let buffer = is_buffer(self.capture, resource);
         let Some(states) = self.legacy_states(resource) else {
             return;
         };
@@ -574,7 +597,7 @@ impl<'a> StateTracker<'a> {
             };
             if let Some(tracked) = *slot {
                 let name = legacy_state_name(tracked);
-                if tracked != before && !expected.contains(&name) {
+                if tracked_differs(buffer, tracked, before) && !expected.contains(&name) {
                     expected.push(name);
                 }
             }

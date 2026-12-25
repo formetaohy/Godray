@@ -93,6 +93,8 @@ pub struct EventView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub depth: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub queue: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub submission: Option<u64>,
@@ -110,6 +112,7 @@ impl EventView {
             label: event.label.clone(),
             pipeline: event.pipeline.map(|id| id.raw()),
             depth: event.depth,
+            pass: event.derived_pass.then_some("derived"),
             queue: event.queue,
             submission: event.submission,
             draw: event.draw.as_ref().map(DrawView::new),
@@ -137,6 +140,9 @@ impl EventView {
         }
         if let Some(depend) = depend {
             row.push_str(&format!(" dep={depend}"));
+        }
+        if let Some(pass) = self.pass {
+            row.push_str(&format!(" pass={pass}"));
         }
         row.push_str(&format!(
             " label={}",

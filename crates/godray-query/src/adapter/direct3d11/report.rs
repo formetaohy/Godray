@@ -216,6 +216,15 @@ pub fn query_frame_cached(
         }
         result.events.push(event);
     }
+    let derived: Vec<u32> = passes_view(capture, frame)
+        .passes
+        .into_iter()
+        .filter(|pass| pass.kind == "derived")
+        .map(|pass| pass.event)
+        .collect();
+    for event in &mut result.events {
+        event.derived_pass = derived.contains(&event.id);
+    }
     result
 }
 

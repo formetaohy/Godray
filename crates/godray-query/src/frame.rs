@@ -281,6 +281,7 @@ pub struct Event {
     pub kind: EventKind,
     pub label: String,
     pub contains_draw: bool,
+    pub derived_pass: bool,
     pub accesses: Vec<ResourceAccess>,
     pub close_accesses: Vec<ResourceAccess>,
     pub dynamic: Vec<ResourceDynamicAccess>,
@@ -298,6 +299,7 @@ impl Event {
             kind,
             label,
             contains_draw: false,
+            derived_pass: false,
             accesses: Vec::new(),
             close_accesses: Vec::new(),
             dynamic: Vec::new(),
@@ -729,6 +731,8 @@ pub struct DrawReport {
     pub scissor_rects: Vec<ScissorStateReport>,
     pub root_parameters: Vec<RootParameterReport>,
     pub bindings: Vec<BindingReport>,
+    #[serde(skip)]
+    pub internal_bindings: Vec<BindingReport>,
     pub extra: Vec<String>,
     #[serde(serialize_with = "serialize_object_ids")]
     pub resources: Vec<ObjectId>,

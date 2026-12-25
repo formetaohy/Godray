@@ -1308,33 +1308,42 @@ fn resources_text(
                 buffer.misc_flags
             ),
             md::ResourceKind::Texture1D(texture) => format!(
-                "extent={} array={} mips={} format=0x{:x} usage={} bind={:#x} misc={:#x}",
+                "extent={} array={} mips={} format={} usage={} bind={:#x} misc={:#x}",
                 texture.width,
                 texture.array_size,
                 texture.mip_levels,
-                texture.format,
+                resource.resource.kind.pixel_format().map_or_else(
+                    || format!("0x{:x}", texture.format),
+                    |format| { format.bare_name().to_owned() }
+                ),
                 texture.usage,
                 texture.bind_flags,
                 texture.misc_flags
             ),
             md::ResourceKind::Texture2D(texture) => format!(
-                "extent={}x{} array={} mips={} format=0x{:x} usage={} bind={:#x} misc={:#x}",
+                "extent={}x{} array={} mips={} format={} usage={} bind={:#x} misc={:#x}",
                 texture.width,
                 texture.height,
                 texture.array_size,
                 texture.mip_levels,
-                texture.format,
+                resource.resource.kind.pixel_format().map_or_else(
+                    || format!("0x{:x}", texture.format),
+                    |format| { format.bare_name().to_owned() }
+                ),
                 texture.usage,
                 texture.bind_flags,
                 texture.misc_flags
             ),
             md::ResourceKind::Texture3D(texture) => format!(
-                "extent={}x{}x{} mips={} format=0x{:x} usage={} bind={:#x} misc={:#x}",
+                "extent={}x{}x{} mips={} format={} usage={} bind={:#x} misc={:#x}",
                 texture.width,
                 texture.height,
                 texture.depth,
                 texture.mip_levels,
-                texture.format,
+                resource.resource.kind.pixel_format().map_or_else(
+                    || format!("0x{:x}", texture.format),
+                    |format| { format.bare_name().to_owned() }
+                ),
                 texture.usage,
                 texture.bind_flags,
                 texture.misc_flags

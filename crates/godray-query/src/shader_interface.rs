@@ -160,10 +160,7 @@ fn compare_pair(
         }
         if output.interpolation_known
             && input.interpolation_known
-            && (output.flat != input.flat
-                || output.no_perspective != input.no_perspective
-                || output.patch != input.patch
-                || output.per_primitive != input.per_primitive)
+            && (output.patch != input.patch || output.per_primitive != input.per_primitive)
         {
             findings.push(InterfaceFinding {
                 event,
@@ -331,7 +328,7 @@ mod tests {
             Vec::new(),
         );
         let findings = interface_findings(12, &[fragment.clone(), vertex]);
-        assert_eq!(findings.len(), 4, "{findings:?}");
+        assert_eq!(findings.len(), 3, "{findings:?}");
         assert!(
             findings
                 .iter()
@@ -345,8 +342,8 @@ mod tests {
         assert!(
             findings
                 .iter()
-                .any(|finding| finding.code == "interpolation-mismatch"
-                    && finding.key == "location=0:component=0")
+                .all(|finding| finding.code != "interpolation-mismatch"),
+            "fragment input interpolation qualifiers override earlier stages: {findings:?}"
         );
         assert!(
             findings
