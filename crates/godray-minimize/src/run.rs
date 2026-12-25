@@ -143,6 +143,31 @@ impl Oracle for ProcessOracle {
         }
     }
 
+    fn test_batch(&mut self, candidates: &[PathBuf]) -> Vec<Verdict> {
+        let limits = self.limits();
+        match &mut self.oracle {
+            OracleImpl::Replay(oracle) => oracle.test_batch(candidates, limits),
+            OracleImpl::Shell { program, arguments } => {
+                let mut verdicts = Vec::with_capacity(candidates.len());
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = candidates
+                        .iter()
+                        .map(|candidate| {
+                            let program = program.as_str();
+                            let arguments = arguments.as_slice();
+                            scope
+                                .spawn(move || shell_verdict(program, arguments, candidate, limits))
+                        })
+                        .collect();
+                    for handle in handles {
+                        verdicts.push(handle.join().expect("shell oracle probe panics"));
+                    }
+                });
+                verdicts
+            }
+        }
+    }
+
     fn calibrate(&mut self, input: &Path) -> Verdict {
         let limits = self.limits();
         match &mut self.oracle {
@@ -251,8 +276,7 @@ struct Outcome {
 }
 
 impl ReplayOracle {
-    fn test(&mut self, candidate: &Path, limits: Limits) -> Verdict {
-        let outcome = self.execute(candidate, limits);
+    fn verdict(&self, outcome: &Outcome) -> Verdict {
         let Some(baseline) = &self.baseline else {
             return Verdict::Unknown;
         };
@@ -269,7 +293,42 @@ impl ReplayOracle {
         {
             return Verdict::Fails;
         }
-        evaluate(self.property, &outcome)
+        evaluate(self.property, outcome)
+    }
+
+    fn test(&mut self, candidate: &Path, limits: Limits) -> Verdict {
+        let outcome = self.execute(candidate, limits);
+        self.verdict(&outcome)
+    }
+
+    fn test_batch(&mut self, candidates: &[PathBuf], limits: Limits) -> Vec<Verdict> {
+        let ReplayRunner::Process(godray) = &self.runner else {
+            return candidates
+                .iter()
+                .map(|candidate| self.test(candidate, limits))
+                .collect();
+        };
+        if candidates.len() <= 1 {
+            return candidates
+                .iter()
+                .map(|candidate| self.test(candidate, limits))
+                .collect();
+        }
+        let frame = self.frame;
+        let validate = self.validate;
+        let mut outcomes = run_replay_batch(godray, frame, validate, candidates, limits);
+        if validate && outcomes.iter().any(|outcome| outcome.validation_missing) {
+            self.validate = false;
+            self.notes.push(
+                "the validation layer is missing, so the replay oracle disabled it for the remaining probes"
+                    .to_owned(),
+            );
+            outcomes = run_replay_batch(godray, frame, false, candidates, limits);
+        }
+        outcomes
+            .iter()
+            .map(|outcome| self.verdict(outcome))
+            .collect()
     }
 
     fn calibrate(&mut self, input: &Path, limits: Limits) -> Verdict {
@@ -326,6 +385,49 @@ impl ReplayOracle {
         }
         parsed
     }
+}
+
+fn run_replay_process(
+    godray: &Path,
+    frame: Option<u32>,
+    validate: bool,
+    candidate: &Path,
+    limits: Limits,
+) -> Outcome {
+    let mut command = Command::new(godray);
+    command.arg("replay");
+    if validate {
+        command.arg("--validate");
+    }
+    if let Some(frame) = frame {
+        command.arg("--frame").arg(frame.to_string());
+    }
+    command.arg(candidate);
+    let Some(output) = run_capped(command, limits) else {
+        return Outcome::unknown();
+    };
+    parse_replay_output(output.status.code(), &output.stdout, &output.stderr)
+}
+
+fn run_replay_batch(
+    godray: &Path,
+    frame: Option<u32>,
+    validate: bool,
+    candidates: &[PathBuf],
+    limits: Limits,
+) -> Vec<Outcome> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = candidates
+            .iter()
+            .map(|candidate| {
+                scope.spawn(move || run_replay_process(godray, frame, validate, candidate, limits))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("replay oracle probe panics"))
+            .collect()
+    })
 }
 
 const CRASH_CODES: [i32; 6] = [

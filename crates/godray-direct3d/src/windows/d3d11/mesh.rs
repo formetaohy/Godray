@@ -824,7 +824,7 @@ fn capture_hull_cage(
             .map_err(|_| windows_error("Direct3D 11 control cage buffer size does not fit host"))?;
     let mut combined = Vec::with_capacity(combined_len);
     for instance in 0..draw.instances {
-        let mut scene = Scene::new(capture, validate)?;
+        let mut scene = Scene::new_instrumented(capture, validate)?;
         scene.apply_initial_tile_mappings(capture, frame)?;
         scene.upload_start(capture, frame)?;
         let linkage = match shader.class_linkage {
@@ -1166,7 +1166,7 @@ fn capture_draw_mesh(
         },
         _ => input_primitive(capture_topology)?,
     };
-    let mut scene = Scene::new(capture, validate)?;
+    let mut scene = Scene::new_instrumented(capture, validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
     execute_frame(&mut scene, capture, prefix)?;

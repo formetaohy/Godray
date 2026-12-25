@@ -8,7 +8,7 @@ use crate::oracle::Error;
 use crate::scan::{Selection, Unit};
 use crate::transform::Rewrite;
 
-pub trait Plan {
+pub trait Plan: Sync {
     fn frame(&self) -> u32;
 
     fn roots(&self) -> &[u32];

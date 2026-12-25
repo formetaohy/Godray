@@ -772,6 +772,18 @@ pub(super) struct Scene {
 
 impl Scene {
     pub(super) fn new(capture: &Capture, validate: bool) -> Result<Self, Error> {
+        Self::build(capture, validate, None)
+    }
+
+    pub(super) fn new_instrumented(capture: &Capture, validate: bool) -> Result<Self, Error> {
+        Self::build(capture, validate, Some(0xb000))
+    }
+
+    fn build(
+        capture: &Capture,
+        validate: bool,
+        minimum_feature_level: Option<u32>,
+    ) -> Result<Self, Error> {
         let feature_level = capture
             .device
             .as_ref()
@@ -783,7 +795,13 @@ impl Scene {
         } else {
             D3D11_CREATE_DEVICE_FLAG(0)
         };
-        let (device, context) = create_device(capture, feature_level, flags)?;
+        let preferred =
+            minimum_feature_level.map_or(feature_level, |minimum| feature_level.max(minimum));
+        let (device, context) = match create_device(capture, preferred, flags) {
+            Ok(pair) => pair,
+            Err(error) if preferred == feature_level => return Err(error),
+            Err(_) => create_device(capture, feature_level, flags)?,
+        };
         let info_queue = if validate {
             let queue = device.cast::<ID3D11InfoQueue>().map_err(|error| {
                 windows_error(format!("Direct3D 11 info queue is unavailable: {error}"))
@@ -6824,7 +6842,7 @@ pub fn history_probe(
             }
         }
     }
-    let mut scene = Scene::new(capture, validate)?;
+    let mut scene = Scene::new_instrumented(capture, validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
     let context = scene.context.clone();

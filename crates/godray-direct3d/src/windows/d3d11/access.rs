@@ -103,7 +103,7 @@ fn probe_stage(
         return Ok(Some((access, 0)));
     }
     let frame_entry = capture.check_replayable(frame)?;
-    let mut scene = Scene::new(capture, validate)?;
+    let mut scene = Scene::new_instrumented(capture, validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
     let linkage = match shader.class_linkage {
@@ -245,7 +245,7 @@ fn run_access_batch(
 ) -> Result<BTreeMap<u32, DynamicAccess>, Error> {
     let total_size = usize::try_from(total_bytes)
         .map_err(|_| windows_error("Direct3D 11 access trace batch buffer exceeds this host"))?;
-    let mut scene = Scene::new(capture, validate)?;
+    let mut scene = Scene::new_instrumented(capture, validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
     let initial = vec![0u8; total_size];

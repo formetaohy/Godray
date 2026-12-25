@@ -1,9 +1,11 @@
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::backend::Plan;
 use crate::oracle::{Error, Oracle, Verdict};
 use crate::scan::Selection;
+
+const PROBE_BATCH: usize = 8;
 
 pub struct Progress {
     pub iterations: usize,
@@ -55,6 +57,57 @@ pub fn minimize_limited(
     result
 }
 
+struct Prober<'a> {
+    plan: &'a dyn Plan,
+    oracle: &'a mut dyn Oracle,
+    pruned: &'a Path,
+    scratch: &'a Path,
+    next: usize,
+    probes: usize,
+}
+
+impl Prober<'_> {
+    fn test_selection(&mut self, selection: &Selection) -> Result<Verdict, Error> {
+        let verdicts = self.test_selections(std::slice::from_ref(selection))?;
+        Ok(verdicts[0])
+    }
+
+    fn test_selections(&mut self, selections: &[Selection]) -> Result<Vec<Verdict>, Error> {
+        let mut paths = Vec::with_capacity(selections.len());
+        let mut slots = Vec::with_capacity(selections.len());
+        for selection in selections {
+            let path = self.scratch.join(format!("candidate-{}.dray", self.next));
+            self.next = self.next.saturating_add(1);
+            paths.push(path);
+            slots.push(selection);
+        }
+        let plan = self.plan;
+        let pruned = self.pruned;
+        let outcomes: Vec<Result<crate::transform::Rewrite, Error>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = paths
+                .iter()
+                .zip(slots.iter())
+                .map(|(path, selection)| {
+                    scope.spawn(move || plan.rewrite(pruned, path, selection, true, None))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("candidate rewrite panics"))
+                .collect()
+        });
+        for outcome in outcomes {
+            outcome?;
+        }
+        let verdicts = self.oracle.test_batch(&paths);
+        for path in &paths {
+            let _ = std::fs::remove_file(path);
+        }
+        self.probes = self.probes.saturating_add(selections.len());
+        Ok(verdicts)
+    }
+}
+
 fn run(
     plan: &dyn Plan,
     input: &std::path::Path,
@@ -65,84 +118,88 @@ fn run(
 ) -> Result<Outcome, Error> {
     let original_bytes = std::fs::metadata(input).map(|meta| meta.len()).unwrap_or(0);
     let mut log = vec!["oracle holds on the full capture".to_owned()];
-    let mut iterations = 0usize;
 
     let full_selection = plan.full();
     let pruned_input = scratch.join("frame-pruned.dray");
     plan.rewrite(input, &pruned_input, &full_selection, false, None)?;
-    iterations += 1;
     if oracle.test(&pruned_input) != Verdict::Holds {
         return Err(Error::PruneUnsound);
     }
     log.push("frame level pruning preserves the oracle".to_owned());
 
-    let mut probe = |selection: &Selection, probe_index: usize| -> Result<Verdict, Error> {
-        let path = scratch.join(format!("candidate-{probe_index}.dray"));
-        plan.rewrite(&pruned_input, &path, selection, true, None)?;
-        let verdict = oracle.test(&path);
-        let _ = std::fs::remove_file(&path);
-        Ok(verdict)
-    };
-
     let root_order: Vec<u32> = plan.roots().to_vec();
-    let mut kept_roots: BTreeSet<u32> = root_order.iter().copied().collect();
-    if root_order.len() >= 2 {
-        let mut stage_probe = |kept: &BTreeSet<u32>| -> Result<Verdict, Error> {
-            iterations += 1;
-            probe(&plan.selection_from_roots(kept), iterations)
+    let (kept_roots, kept_actions, iterations) = {
+        let mut prober = Prober {
+            plan,
+            oracle,
+            pruned: &pruned_input,
+            scratch,
+            next: 0,
+            probes: 1,
         };
-        kept_roots = ddmin(&root_order, &mut stage_probe, &mut log, "recording(s)")?;
-    }
-
-    let surviving: BTreeSet<u32> = plan.kept_recordings(&kept_roots);
-    let unit_order: Vec<(u32, u32)> = plan
-        .units()
-        .iter()
-        .filter(|unit| surviving.contains(&unit.key.0))
-        .map(|unit| unit.key)
-        .collect();
-    let mut kept_actions: BTreeSet<(u32, u32)> = unit_order.iter().copied().collect();
-    if unit_order.len() >= 2 {
-        let roots = kept_roots.clone();
-        let mut stage_probe = |kept: &BTreeSet<(u32, u32)>| -> Result<Verdict, Error> {
-            iterations += 1;
-            probe(
-                &Selection {
-                    roots: roots.clone(),
-                    actions: kept.clone(),
-                },
-                iterations,
-            )
-        };
-        kept_actions = ddmin(&unit_order, &mut stage_probe, &mut log, "command(s)")?;
-    }
-
-    let mut swept = 0usize;
-    for root in root_order {
-        if !kept_roots.contains(&root) {
-            continue;
+        let mut kept_roots: BTreeSet<u32> = root_order.iter().copied().collect();
+        if root_order.len() >= 2 {
+            let mut stage_probe = |sets: &[BTreeSet<u32>]| -> Result<Vec<Verdict>, Error> {
+                let selections: Vec<Selection> = sets
+                    .iter()
+                    .map(|kept| prober.plan.selection_from_roots(kept))
+                    .collect();
+                prober.test_selections(&selections)
+            };
+            kept_roots = minimize_set(&root_order, &mut stage_probe, &mut log, "recording(s)")?;
         }
-        let mut closure = BTreeSet::from([root]);
-        closure.extend(plan.recording_closure(root));
-        if kept_actions
+
+        let surviving: BTreeSet<u32> = plan.kept_recordings(&kept_roots);
+        let unit_order: Vec<(u32, u32)> = plan
+            .units()
             .iter()
-            .any(|(recording, _)| closure.contains(recording))
-        {
-            continue;
+            .filter(|unit| surviving.contains(&unit.key.0))
+            .map(|unit| unit.key)
+            .collect();
+        let mut kept_actions: BTreeSet<(u32, u32)> = unit_order.iter().copied().collect();
+        if unit_order.len() >= 2 {
+            let roots = kept_roots.clone();
+            let mut stage_probe = |sets: &[BTreeSet<(u32, u32)>]| -> Result<Vec<Verdict>, Error> {
+                let selections: Vec<Selection> = sets
+                    .iter()
+                    .map(|actions| Selection {
+                        roots: roots.clone(),
+                        actions: actions.clone(),
+                    })
+                    .collect();
+                prober.test_selections(&selections)
+            };
+            kept_actions = minimize_set(&unit_order, &mut stage_probe, &mut log, "command(s)")?;
         }
-        let mut candidate = kept_roots.clone();
-        candidate.remove(&root);
-        iterations += 1;
-        if probe(&plan.selection_from_roots(&candidate), iterations)? == Verdict::Holds {
-            kept_roots = candidate;
-            swept += 1;
+
+        let mut swept = 0usize;
+        for root in &root_order {
+            if !kept_roots.contains(root) {
+                continue;
+            }
+            let mut closure = BTreeSet::from([*root]);
+            closure.extend(plan.recording_closure(*root));
+            if kept_actions
+                .iter()
+                .any(|(recording, _)| closure.contains(recording))
+            {
+                continue;
+            }
+            let mut candidate = kept_roots.clone();
+            candidate.remove(root);
+            if prober.test_selection(&plan.selection_from_roots(&candidate))? == Verdict::Holds {
+                kept_roots = candidate;
+                swept += 1;
+            }
         }
-    }
-    if swept > 0 {
-        log.push(format!(
-            "swept {swept} root recording(s) left empty by command level minimization"
-        ));
-    }
+        if swept > 0 {
+            log.push(format!(
+                "swept {swept} root recording(s) left empty by command level minimization"
+            ));
+        }
+        let iterations = prober.probes.saturating_add(1);
+        (kept_roots, kept_actions, iterations)
+    };
 
     let final_selection = Selection {
         roots: kept_roots.clone(),
@@ -156,7 +213,6 @@ fn run(
         true,
         max_bytes,
     )?;
-    iterations += 1;
     if oracle.test(&final_path) != Verdict::Holds {
         return Err(Error::FinalOracle);
     }
@@ -189,65 +245,116 @@ fn run(
     })
 }
 
-fn ddmin<K: Copy + Ord>(
+type ProbeBatch<'a, K> = dyn FnMut(&[BTreeSet<K>]) -> Result<Vec<Verdict>, Error> + 'a;
+
+fn minimize_set<K: Copy + Ord>(
     universe: &[K],
-    probe: &mut dyn FnMut(&BTreeSet<K>) -> Result<Verdict, Error>,
+    probe: &mut ProbeBatch<'_, K>,
     log: &mut Vec<String>,
     noun: &str,
 ) -> Result<BTreeSet<K>, Error> {
     let mut current: BTreeSet<K> = universe.iter().copied().collect();
-    let mut n = 2usize;
     while current.len() >= 2 {
-        let elements: Vec<K> = current.iter().copied().collect();
-        let len = elements.len();
-        let chunk = len.div_ceil(n).max(1);
-        let subsets: Vec<BTreeSet<K>> = elements
-            .chunks(chunk)
-            .map(|part| part.iter().copied().collect())
-            .collect();
         let mut reduced = false;
-        for subset in &subsets {
-            let complement: BTreeSet<K> = current.difference(subset).copied().collect();
-            if complement.is_empty() || complement.len() == current.len() {
-                continue;
+        let mut divisor = 2usize;
+        while divisor <= 16 && current.len() >= 2 {
+            let elements: Vec<K> = current.iter().copied().collect();
+            let chunk = elements.len().div_ceil(divisor).max(1);
+            let mut subsets = Vec::new();
+            for part in elements.chunks(chunk) {
+                subsets.push(part.iter().copied().collect::<BTreeSet<K>>());
             }
-            if probe(&complement)? == Verdict::Holds {
+            if subsets.len() <= 1 {
+                break;
+            }
+            let candidates: Vec<BTreeSet<K>> = subsets
+                .iter()
+                .map(|subset| current.difference(subset).copied().collect::<BTreeSet<K>>())
+                .filter(|candidate| !candidate.is_empty() && candidate.len() < current.len())
+                .collect();
+            let mut found = None;
+            for batch in candidates.chunks(PROBE_BATCH) {
+                let verdicts = probe(batch)?;
+                for (candidate, verdict) in batch.iter().zip(verdicts) {
+                    if verdict == Verdict::Holds {
+                        found = Some(candidate.clone());
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            if let Some(next) = found {
                 log.push(format!(
                     "dropping {} {noun} preserves the oracle, {} remain",
-                    subset.len(),
-                    complement.len()
+                    current.len() - next.len(),
+                    next.len()
                 ));
-                current = complement;
-                n = n.saturating_sub(1).max(2);
+                current = next;
                 reduced = true;
                 break;
             }
+            divisor *= 2;
         }
         if reduced {
             continue;
         }
-        for subset in &subsets {
-            if subset.is_empty() || subset.len() == current.len() {
-                continue;
-            }
-            if probe(subset)? == Verdict::Holds {
-                log.push(format!(
-                    "reducing to {} {noun} preserves the oracle",
-                    subset.len()
-                ));
-                current = subset.clone();
-                n = n.saturating_sub(1).max(2);
-                reduced = true;
-                break;
+        let elements: Vec<K> = current.iter().copied().collect();
+        let mut removable: Vec<K> = Vec::new();
+        for batch in elements.chunks(PROBE_BATCH) {
+            let candidates: Vec<BTreeSet<K>> = batch
+                .iter()
+                .map(|element| {
+                    let mut candidate = current.clone();
+                    candidate.remove(element);
+                    candidate
+                })
+                .collect();
+            let verdicts = probe(&candidates)?;
+            for (element, verdict) in batch.iter().zip(verdicts) {
+                if verdict == Verdict::Holds {
+                    removable.push(*element);
+                }
             }
         }
-        if reduced {
-            continue;
-        }
-        if n >= len {
+        if removable.is_empty() {
             break;
         }
-        n = (n * 2).min(len);
+        let mut combined = current.clone();
+        for element in &removable {
+            combined.remove(element);
+        }
+        let verdicts = probe(std::slice::from_ref(&combined))?;
+        if verdicts[0] == Verdict::Holds {
+            log.push(format!(
+                "dropping {} {noun} preserves the oracle, {} remain",
+                removable.len(),
+                combined.len()
+            ));
+            current = combined;
+            continue;
+        }
+        let mut committed = 0usize;
+        for element in &removable {
+            if !current.contains(element) {
+                continue;
+            }
+            let mut candidate = current.clone();
+            candidate.remove(element);
+            let verdicts = probe(std::slice::from_ref(&candidate))?;
+            if verdicts[0] == Verdict::Holds {
+                current = candidate;
+                committed += 1;
+            }
+        }
+        if committed == 0 {
+            break;
+        }
+        log.push(format!(
+            "dropping {committed} {noun} preserves the oracle, {} remain",
+            current.len()
+        ));
     }
     Ok(current)
 }

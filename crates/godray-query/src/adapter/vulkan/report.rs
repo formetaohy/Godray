@@ -1113,8 +1113,12 @@ pub fn usage(capture: &Capture, frame: &Frame, resource: godray_core::ObjectId) 
     out.push_str("event kind access span layout label\n");
     let mut rows = 0usize;
     for event in &frame.events {
+        let mut seen = std::collections::BTreeSet::new();
         for edge in event.all_edges() {
             if edge.resource != resource {
+                continue;
+            }
+            if !seen.insert((access(edge.access), span(edge.span))) {
                 continue;
             }
             out.push_str(&format!(

@@ -8,6 +8,7 @@ pub fn submit(payload: CapturePayload) -> Result<PathBuf, String> {
 
 pub fn shutdown() {
     crate::readback::shutdown();
+    godray_format::SpoolTarget::cleanup_temporary_process(std::process::id());
 }
 
 pub fn register_exit() {

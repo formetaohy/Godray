@@ -639,6 +639,13 @@ pub struct PendingObject {
     pub written: bool,
 }
 
+#[derive(Default)]
+pub struct ObjectGraph {
+    pub references: HashMap<ObjectId, Vec<ObjectId>>,
+    pub referrers: HashMap<ObjectId, usize>,
+    pub retired: HashMap<ObjectId, PendingObject>,
+}
+
 #[derive(Clone)]
 pub enum RecordingUpdate {
     Layout {
@@ -981,6 +988,7 @@ impl RecordingState {
             self.bound_pipelines.remove(&bind_point);
         } else {
             self.bound_pipelines.insert(bind_point, pipeline);
+            self.resources.push(pipeline);
         }
     }
 
@@ -996,6 +1004,7 @@ impl RecordingState {
             } else {
                 self.bound_descriptor_sets
                     .insert((bind_point, slot), BoundDescriptorSet::Classic(*set));
+                self.resources.push(*set);
             }
         }
     }
@@ -1018,6 +1027,7 @@ impl RecordingState {
                 layout: set.layout,
             },
         );
+        self.resources.push(set.layout);
     }
 
     pub fn bind_embedded_samplers(&mut self, bind_point: u32, set: u32) {
@@ -1049,6 +1059,7 @@ impl RecordingState {
                 self.bound_shader_objects.remove(stage);
             } else {
                 self.bound_shader_objects.insert(*stage, *shader);
+                self.resources.push(*shader);
             }
         }
     }
@@ -2013,6 +2024,7 @@ pub type DataGraphIdentifierOrigin = (
 pub struct Tables {
     pub spool: SpoolTarget,
     request: std::sync::Mutex<Option<CaptureRequest>>,
+    request_active: std::sync::atomic::AtomicBool,
     pub capture_phase: std::sync::atomic::AtomicU8,
     pub device_lost_recorded: std::sync::atomic::AtomicBool,
     pub recording_sequence: std::sync::atomic::AtomicU32,
@@ -2035,7 +2047,7 @@ pub struct Tables {
     pub handles: HandleTable,
     pub referenced: ReferencedSet,
     pub pending: RwLock<BTreeMap<ObjectId, PendingObject>>,
-    pub object_references: RwLock<HashMap<ObjectId, Vec<ObjectId>>>,
+    pub object_graph: RwLock<ObjectGraph>,
     pub resources: RwLock<HashMap<ObjectId, ResourceEntry>>,
     pub descriptor_sets: RwLock<BTreeMap<ObjectId, DescriptorSetState>>,
     pub descriptor_writes: RwLock<DescriptorWriteTable>,
@@ -2119,6 +2131,7 @@ impl Tables {
     }
 
     fn new_with_active(spool: SpoolTarget, request: Option<CaptureRequest>, active: bool) -> Self {
+        let requested = request.is_some();
         let content = request.as_ref().map(|request| {
             Arc::new(LiveWriter::new(
                 &request.path,
@@ -2136,6 +2149,7 @@ impl Tables {
             spool,
             content: Mutex::new(content),
             request: std::sync::Mutex::new(request),
+            request_active: std::sync::atomic::AtomicBool::new(requested),
             capture_phase: std::sync::atomic::AtomicU8::new(if active {
                 CAPTURE_ACTIVE
             } else {
@@ -2162,7 +2176,7 @@ impl Tables {
             handles: HandleTable::new(),
             referenced: ReferencedSet::new(),
             pending: RwLock::new(BTreeMap::new()),
-            object_references: RwLock::new(HashMap::new()),
+            object_graph: RwLock::new(ObjectGraph::default()),
             resources: RwLock::new(HashMap::new()),
             descriptor_sets: RwLock::new(BTreeMap::new()),
             descriptor_writes: RwLock::new(DescriptorWriteTable {
@@ -2211,7 +2225,7 @@ impl Tables {
     }
 
     pub fn capture_stack(&self) -> u32 {
-        if !self.capturing() {
+        if !self.capturing() || !self.request_active() {
             return 0;
         }
         let addresses = godray_core::capture_addresses(0);
@@ -2261,10 +2275,17 @@ impl Tables {
     }
 
     pub fn set_request(&self, request: Option<CaptureRequest>) {
+        self.request_active
+            .store(request.is_some(), std::sync::atomic::Ordering::Release);
         *self
             .request
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = request;
+    }
+
+    pub fn request_active(&self) -> bool {
+        self.request_active
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn take_content(&self) -> Option<Arc<LiveWriter>> {
@@ -2973,6 +2994,9 @@ fn record_object_key(record: &Record) -> Option<ObjectId> {
 }
 
 pub fn write_object_shared(id: ObjectId) {
+    if !tables().capturing() || !tables().request_active() {
+        return;
+    }
     let snapshot = {
         let mut pending = tables().pending_write();
         let Some(entry) = pending.get_mut(&id) else {
@@ -3060,7 +3084,11 @@ pub fn register_allocated_object_shared(
     );
     tables().resources_write().insert(id, entry);
     write_object_shared(id);
-    let stack = tables().capture_stack();
+    let stack = if tables().request_active() {
+        tables().capture_stack()
+    } else {
+        0
+    };
     if stack != 0 {
         tables().push_object_record_for(
             id,
@@ -3088,16 +3116,83 @@ pub fn update_object_shared(id: ObjectId, update: impl FnOnce(&mut Object)) {
     write_object_shared(id);
 }
 
+fn add_referrer(graph: &mut ObjectGraph, child: ObjectId) {
+    if child.is_none() {
+        return;
+    }
+    *graph.referrers.entry(child).or_default() += 1;
+}
+
+fn release_referrer(graph: &mut ObjectGraph, child: ObjectId) {
+    if child.is_none() {
+        return;
+    }
+    let remove = match graph.referrers.get_mut(&child) {
+        Some(count) => {
+            *count -= 1;
+            *count == 0
+        }
+        None => return,
+    };
+    if !remove {
+        return;
+    }
+    graph.referrers.remove(&child);
+    graph.retired.remove(&child);
+    if let Some(children) = graph.references.remove(&child) {
+        for grandchild in children {
+            release_referrer(graph, grandchild);
+        }
+    }
+}
+
 fn store_object_references(id: ObjectId, references: Vec<ObjectId>) {
-    let mut table = tables()
-        .object_references
+    let mut graph = tables()
+        .object_graph
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if references.is_empty() {
-        table.remove(&id);
+    let old = if references.is_empty() {
+        graph.references.remove(&id).unwrap_or_default()
     } else {
-        table.insert(id, references);
+        graph
+            .references
+            .insert(id, references.clone())
+            .unwrap_or_default()
+    };
+    for child in &old {
+        if !references.contains(child) {
+            release_referrer(&mut graph, *child);
+        }
     }
+    for child in &references {
+        if !old.contains(child) {
+            add_referrer(&mut graph, *child);
+        }
+    }
+}
+
+pub fn object_closure(keep: &mut HashSet<ObjectId>) {
+    let graph = tables()
+        .object_graph
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut pending: Vec<ObjectId> = keep.iter().copied().collect();
+    while let Some(id) = pending.pop() {
+        if let Some(children) = graph.references.get(&id) {
+            for &child in children {
+                if keep.insert(child) {
+                    pending.push(child);
+                }
+            }
+        }
+    }
+}
+
+pub fn clear_object_graph() {
+    *tables()
+        .object_graph
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = ObjectGraph::default();
 }
 
 fn exported_memory_handles() -> &'static Mutex<BTreeMap<(u8, u64), ObjectId>> {
@@ -3159,7 +3254,10 @@ pub fn destroy_object_shared(kind: ObjectKind, handle: usize) {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&id);
     }
-    write_object_shared(id);
+    let recording = tables().capturing() && tables().request_active();
+    if recording {
+        write_object_shared(id);
+    }
     tables().resources_write().remove(&id);
     tables()
         .descriptor_sets
@@ -3179,7 +3277,26 @@ pub fn destroy_object_shared(kind: ObjectKind, handle: usize) {
             owners.retain(|_, list| !list.is_empty());
         }
     }
-    tables().pending_write().remove(&id);
+    let removed = tables().pending_write().remove(&id);
+    {
+        let mut graph = tables()
+            .object_graph
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let referenced = graph.referrers.get(&id).copied().unwrap_or(0) > 0;
+        if referenced {
+            if !recording
+                && let Some(entry) = removed
+                && !entry.written
+            {
+                graph.retired.insert(id, entry);
+            }
+        } else if let Some(children) = graph.references.remove(&id) {
+            for child in children {
+                release_referrer(&mut graph, child);
+            }
+        }
+    }
     tables().referenced.remove(id);
     if kind == ObjectKind::Semaphore {
         forget_binary_semaphore(id);
@@ -3191,7 +3308,7 @@ pub fn destroy_object_shared(kind: ObjectKind, handle: usize) {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|(candidate, _), _| *candidate != id);
     }
-    if tables().capturing() {
+    if recording {
         tables().push_object_record_for(id, Record::ObjectDestroyed(id));
     }
 }
@@ -3374,7 +3491,7 @@ pub fn name_object_shared(kind: ObjectKind, handle: usize, name: String) {
         if let Some(entry) = tables().pending_write().get_mut(&id) {
             entry.name = name.clone();
         }
-        if tables().capturing() {
+        if tables().capturing() && tables().request_active() {
             tables().push_object_record_for(id, Record::ObjectNamed { id, name });
         }
     }
@@ -3406,7 +3523,7 @@ pub fn bind_memory_shared(id: ObjectId, memory: ObjectId, offset: u64, size: u64
     update_object_shared(id, |object| object.set_memory(binding));
     write_object_shared(id);
     register_memory_owner(id, memory, offset);
-    if tables().capturing() {
+    if tables().capturing() && tables().request_active() {
         tables().push_object_record_for(id, Record::ObjectMemory { id, binding });
     }
 }
@@ -5119,9 +5236,38 @@ impl Layer {
     }
 
     pub fn flush_objects(&mut self) {
+        if !tables().capturing() || !tables().request_active() {
+            return;
+        }
         let ids: Vec<ObjectId> = tables().pending_read().keys().copied().collect();
         for id in ids {
             self.write_object(id);
+        }
+        let retired: Vec<(ObjectId, Option<u32>, String, Object)> = {
+            let mut graph = tables()
+                .object_graph
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut items = Vec::new();
+            for (&id, entry) in graph.retired.iter_mut() {
+                if entry.written {
+                    continue;
+                }
+                entry.written = true;
+                items.push((id, entry.device, entry.name.clone(), entry.object.clone()));
+            }
+            items
+        };
+        for (id, device, name, object) in retired {
+            tables().push_object_record_for(
+                id,
+                Record::ObjectCreated {
+                    id,
+                    device,
+                    name,
+                    object: Box::new(object),
+                },
+            );
         }
     }
 

@@ -763,6 +763,30 @@ fn command_accesses(
         _ => {}
     }
     if is_graphics_draw_command(command) {
+        let layout_slots: Option<std::collections::BTreeSet<u32>> = state
+            .input_layout
+            .and_then(|layout| capture.input_layouts.get(&layout))
+            .map(|layout| {
+                layout
+                    .elements
+                    .iter()
+                    .map(|element| element.input_slot)
+                    .collect()
+            });
+        for (slot, binding) in &state.vertex_buffers {
+            let used = layout_slots
+                .as_ref()
+                .is_none_or(|slots| slots.contains(slot));
+            if used && !binding.resource.is_none() {
+                push_access(&mut out, binding.resource, Access::Read);
+            }
+        }
+        if is_indexed_draw_command(command)
+            && let Some(Some(resource)) = state.index_buffer
+            && !resource.is_none()
+        {
+            push_access(&mut out, resource, Access::Read);
+        }
         if state.sample_mask != 0 {
             let blend = d3d11_blend_desc(capture, state);
             for (slot, view) in state.render_targets.iter().enumerate() {
@@ -868,6 +892,15 @@ fn is_graphics_draw_command(command: &md::Command) -> bool {
             | md::Command::DrawIndexedInstanced { .. }
             | md::Command::DrawAuto
             | md::Command::DrawInstancedIndirect { .. }
+            | md::Command::DrawIndexedInstancedIndirect { .. }
+    )
+}
+
+fn is_indexed_draw_command(command: &md::Command) -> bool {
+    matches!(
+        command,
+        md::Command::DrawIndexed { .. }
+            | md::Command::DrawIndexedInstanced { .. }
             | md::Command::DrawIndexedInstancedIndirect { .. }
     )
 }

@@ -67,7 +67,7 @@ pub fn instrumentation(
     validate: bool,
 ) -> Result<InstrumentationReport, Error> {
     let frame_entry = capture.check_replayable(frame)?;
-    let mut scene = Scene::new(capture, validate)?;
+    let mut scene = Scene::new_instrumented(capture, validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
     scene.statistics = create_scene_statistics(&scene.device, &frame_entry.commands)?;
@@ -338,7 +338,7 @@ fn run_overdraw_batch(
     let capacity = godray_shader::overdraw::log_capacity();
     let buffer_bytes = godray_shader::overdraw::log_buffer_bytes(capacity)
         .map_err(|error| windows_error(format!("Direct3D 11 overdraw log buffer: {error}")))?;
-    let mut scene = Scene::new(capture, validate)?;
+    let mut scene = Scene::new_instrumented(capture, validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
     let buffer = create_log_probe_buffer(&scene.device, &scene.context, buffer_bytes)?;
@@ -434,7 +434,7 @@ pub fn shader_instrumentation(
     .map_err(|error| windows_error(format!("Direct3D 11 shader instrumentation: {error}")))?;
     let buffer_bytes = usize::try_from(instrumented.plan.buffer_bytes())
         .map_err(|_| windows_error("Direct3D 11 instrumentation buffer size exceeds this host"))?;
-    let mut scene = Scene::new(capture, validate)?;
+    let mut scene = Scene::new_instrumented(capture, validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
     let linkage = match shader.class_linkage {

@@ -109,7 +109,7 @@ pub fn messages(
                 .map_err(|_| {
                     windows_error("Direct3D 11 shader message buffer size exceeds 4 GiB")
                 })?;
-        let mut scene = Scene::new(capture, validate)?;
+        let mut scene = Scene::new_instrumented(capture, validate)?;
         scene.apply_initial_tile_mappings(capture, frame)?;
         scene.upload_start(capture, frame)?;
         let linkage = match shader.class_linkage {

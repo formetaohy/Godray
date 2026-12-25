@@ -141,6 +141,7 @@ fn uninherit_standard_handles() {
 fn uninherit_standard_handles() {}
 
 pub fn launch(args: LaunchArgs) -> Result<String, Error> {
+    cleanup_stale_spools();
     let program = args.program.split_first().ok_or(Error::MissingProgram)?;
     let executable = PathBuf::from(program.0);
     let registry = godray_control::registry_directory();
@@ -433,6 +434,7 @@ pub fn arm(args: ArmArgs) -> Result<String, Error> {
 }
 
 pub fn targets() -> Result<String, Error> {
+    cleanup_stale_spools();
     let registry = godray_control::registry_directory();
     let live = prune_dead(&registry)?;
     let mut out = String::new();
@@ -454,6 +456,10 @@ pub fn targets() -> Result<String, Error> {
     }
     out.push_str(&format!("targets {}\n", live.len()));
     Ok(out)
+}
+
+fn cleanup_stale_spools() {
+    godray_format::SpoolTarget::cleanup_stale_temporary(godray_control::process_alive);
 }
 
 fn cleanup_control_files(directory: &Path) {
@@ -537,5 +543,7 @@ pub fn stop(args: StopArgs) -> Result<String, Error> {
         }
     }
     cleanup_control_files(&directory);
+    godray_format::SpoolTarget::cleanup_temporary_process(record.pid);
+    cleanup_stale_spools();
     Ok(format!("stop {} pid {}\n", record.name, record.pid))
 }

@@ -67,6 +67,48 @@ pub struct SpoolTarget {
 }
 
 impl SpoolTarget {
+    pub fn cleanup_temporary_process(pid: u32) {
+        let prefix = format!("godray-{pid}.");
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&prefix) && name.ends_with(".part") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    pub fn cleanup_stale_temporary(alive: impl Fn(u32) -> bool) {
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Some(rest) = name.strip_prefix("godray-") else {
+                continue;
+            };
+            if !name.ends_with(".part") {
+                continue;
+            }
+            let Some((pid, suffix)) = rest.split_once('.') else {
+                continue;
+            };
+            if suffix.is_empty() || !suffix.ends_with(".part") {
+                continue;
+            }
+            let Ok(pid) = pid.parse::<u32>() else {
+                continue;
+            };
+            if !alive(pid) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
     pub fn beside(destination: &Path) -> Self {
         Self::beside_limited(destination, None)
     }

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error as ThisError;
 
@@ -61,6 +61,13 @@ pub enum Verdict {
 
 pub trait Oracle {
     fn test(&mut self, candidate: &Path) -> Verdict;
+
+    fn test_batch(&mut self, candidates: &[PathBuf]) -> Vec<Verdict> {
+        candidates
+            .iter()
+            .map(|candidate| self.test(candidate))
+            .collect()
+    }
 
     fn calibrate(&mut self, input: &Path) -> Verdict {
         self.test(input)

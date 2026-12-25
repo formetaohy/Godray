@@ -79,14 +79,13 @@ pub(crate) fn device_owner(pointer: *mut c_void) -> DeviceOwner {
     if pointer.is_null() {
         return DeviceOwner::None;
     }
+    if foreign_devices().contains(&(pointer as usize)) {
+        return DeviceOwner::Foreign;
+    }
     if unwrap_pointer(pointer).is_some() {
         return DeviceOwner::Captured;
     }
-    if foreign_devices().contains(&(pointer as usize)) {
-        DeviceOwner::Foreign
-    } else {
-        DeviceOwner::None
-    }
+    DeviceOwner::None
 }
 
 pub(crate) unsafe fn register_foreign_device(pointer: *mut c_void) {
@@ -225,6 +224,7 @@ struct Wrapper {
     refs: AtomicU32,
     object_id: u32,
     owner: usize,
+    device: usize,
     interfaces: Vec<GUID>,
     _storage: Box<[usize]>,
 }
@@ -301,6 +301,7 @@ struct RemovedWatcher {
 struct State {
     settings: Settings,
     device_inner: usize,
+    device_wrapper: usize,
     context_inner: usize,
     next_id: u32,
     frames: u32,
@@ -693,6 +694,7 @@ pub(crate) fn attach() -> Result<(), String> {
     let initial = State {
         settings,
         device_inner: 0,
+        device_wrapper: 0,
         context_inner: 0,
         next_id: 1,
         frames: 0,
@@ -816,7 +818,7 @@ pub(crate) unsafe extern "system" fn create_device_hook(
     if !immediate_context.is_null() {
         let raw_context = unsafe { *immediate_context };
         if !raw_context.is_null() {
-            let wrapped_context = unsafe { wrap_context(raw_context) };
+            let wrapped_context = unsafe { wrap_context(raw_context, raw_device as usize) };
             unsafe { *immediate_context = wrapped_context };
         }
     }
@@ -920,7 +922,7 @@ pub(crate) unsafe extern "system" fn create_device_and_swap_chain_hook(
     if !immediate_context.is_null() {
         let raw_context = unsafe { *immediate_context };
         if !raw_context.is_null() {
-            let wrapped_context = unsafe { wrap_context(raw_context) };
+            let wrapped_context = unsafe { wrap_context(raw_context, raw_device as usize) };
             unsafe { *immediate_context = wrapped_context };
         }
     }
@@ -1532,12 +1534,43 @@ unsafe fn adapter_information(inner: *mut c_void) -> (String, u64) {
 }
 
 unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> Option<*mut c_void> {
-    let mut guard = state();
-    if guard.device_inner != 0 {
-        drop(guard);
-        unsafe { register_foreign_device(inner) };
-        return None;
+    let mut replaced = None;
+    {
+        let guard = state();
+        if guard.device_inner != 0 {
+            if guard.swapchains.is_empty()
+                && guard.active.is_none()
+                && guard.frames == 0
+                && !guard.finished
+            {
+                replaced = Some((guard.device_inner, guard.device_wrapper));
+            } else {
+                drop(guard);
+                unsafe { register_foreign_device(inner) };
+                return None;
+            }
+        }
     }
+    if let Some((previous_inner, previous_wrapper)) = replaced {
+        stop_removed_watchers();
+        unsafe {
+            register_foreign_device(previous_inner as *mut c_void);
+            if previous_wrapper != 0 {
+                register_foreign_device(previous_wrapper as *mut c_void);
+            }
+        }
+        let mut guard = state();
+        clear_capture_state(&mut guard);
+        guard.records.clear();
+        guard.stacks.clear();
+        guard.fault_keys.clear();
+        guard.info_queue_next = 0;
+        guard.info_queue_available = None;
+        guard.context_inner = 0;
+        guard.device_wrapper = 0;
+        guard.device_inner = 0;
+    }
+    let mut guard = state();
     guard.device_inner = inner as usize;
     let feature_level = if level.0 != 0 {
         level.0 as u32
@@ -1569,20 +1602,28 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> Option<*m
     drop(guard);
     let mut table = device_table();
     set_common(&mut table);
-    Some(unsafe { wrap_object(inner, Kind::Device, 0, table) })
+    let wrapped = unsafe { wrap_object(inner, Kind::Device, 0, table) };
+    state().device_wrapper = wrapped as usize;
+    Some(wrapped)
 }
 
-unsafe fn wrap_context(inner: *mut c_void) -> *mut c_void {
+unsafe fn wrap_context(inner: *mut c_void, device: usize) -> *mut c_void {
+    if device == 0 || device != state().device_inner {
+        return inner;
+    }
     {
         let mut guard = state();
         guard.context_inner = inner as usize;
     }
     let mut table = context_table();
     set_common(&mut table);
-    unsafe { wrap_object(inner, Kind::Context, 0, table) }
+    unsafe { wrap_object_with_owner_and_device(inner, Kind::Context, 0, table, 0, device) }
 }
 
-unsafe fn wrap_deferred_context(inner: *mut c_void) -> *mut c_void {
+unsafe fn wrap_deferred_context(inner: *mut c_void, device: usize) -> *mut c_void {
+    if device == 0 || device != state().device_inner {
+        return inner;
+    }
     let id = {
         let mut guard = state();
         if guard.finished {
@@ -1602,7 +1643,7 @@ unsafe fn wrap_deferred_context(inner: *mut c_void) -> *mut c_void {
     };
     let mut table = context_table();
     set_common(&mut table);
-    unsafe { wrap_object(inner, Kind::Context, id, table) }
+    unsafe { wrap_object_with_owner_and_device(inner, Kind::Context, id, table, 0, device) }
 }
 
 unsafe fn wrap_swapchain(inner: *mut c_void, desc: md::SwapchainDesc) -> *mut c_void {
@@ -1839,7 +1880,7 @@ unsafe fn wrap_object(
     object_id: u32,
     table: Vec<usize>,
 ) -> *mut c_void {
-    unsafe { wrap_object_with_owner(inner, kind, object_id, table, 0) }
+    unsafe { wrap_object_with_owner_and_device(inner, kind, object_id, table, 0, 0) }
 }
 
 unsafe fn wrap_object_with_owner(
@@ -1848,6 +1889,17 @@ unsafe fn wrap_object_with_owner(
     object_id: u32,
     table: Vec<usize>,
     owner: usize,
+) -> *mut c_void {
+    unsafe { wrap_object_with_owner_and_device(inner, kind, object_id, table, owner, 0) }
+}
+
+unsafe fn wrap_object_with_owner_and_device(
+    inner: *mut c_void,
+    kind: Kind,
+    object_id: u32,
+    table: Vec<usize>,
+    owner: usize,
+    device: usize,
 ) -> *mut c_void {
     let mut table = table;
     if !matches!(
@@ -1870,6 +1922,7 @@ unsafe fn wrap_object_with_owner(
         refs: AtomicU32::new(1),
         object_id,
         owner,
+        device,
         interfaces,
         _storage: storage,
     });
@@ -6899,6 +6952,9 @@ fn prepare_frame() {
 }
 
 fn prepare_context(wrapper: &Wrapper) {
+    if wrapper.device != 0 && wrapper.device != state().device_inner {
+        return;
+    }
     if wrapper.object_id == 0 {
         prepare_frame();
     }
@@ -6907,6 +6963,9 @@ fn prepare_context(wrapper: &Wrapper) {
 fn append_context_command(wrapper: &Wrapper, command: md::Command) {
     let mut guard = state();
     if guard.finished {
+        return;
+    }
+    if wrapper.device != 0 && wrapper.device != guard.device_inner {
         return;
     }
     let mut recorded = None;
@@ -9049,7 +9108,7 @@ unsafe extern "system" fn device_create_deferred_context(
     if raw.is_null() || state().finished {
         return result;
     }
-    let wrapped = unsafe { wrap_deferred_context(raw) };
+    let wrapped = unsafe { wrap_deferred_context(raw, wrapper.inner as usize) };
     unsafe { *output = wrapped };
     result
 }
@@ -9068,7 +9127,7 @@ unsafe extern "system" fn device_get_immediate_context(
     if raw.is_null() || state().finished {
         return;
     }
-    let wrapped = unsafe { wrap_context(raw) };
+    let wrapped = unsafe { wrap_context(raw, wrapper.inner as usize) };
     unsafe { *output = wrapped };
 }
 

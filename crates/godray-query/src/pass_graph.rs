@@ -252,6 +252,18 @@ fn analyze(frame: &Frame, passes: &PassesView) -> PassGraph {
             continue;
         }
         let info = frame.resources.get(&resource);
+        if let Some(info) = info {
+            let target =
+                info.kind == "image" || info.kind == "buffer" || info.kind.starts_with("texture");
+            if !target
+                || info
+                    .pixel
+                    .as_ref()
+                    .is_some_and(|pixel| pixel.format.is_depth())
+            {
+                continue;
+            }
+        }
         unused.push(UnusedTarget {
             resource,
             kind: info.map_or_else(|| "resource".to_owned(), |info| info.kind.clone()),

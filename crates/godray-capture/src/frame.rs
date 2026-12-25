@@ -344,6 +344,7 @@ impl Layer {
         self.baseline_objects = baseline;
         self.warning_mark = tables().warning_count();
         self.blocker_mark = tables().blocker_count();
+        self.flush_objects();
     }
 
     pub fn record_host_event(&mut self, event: ObjectId, set: bool) {
@@ -2363,20 +2364,7 @@ impl Layer {
         crate::state::acceleration_inputs(&mut extra);
         crate::state::micromap_inputs(&mut extra);
         keep.extend(extra);
-        let references = tables()
-            .object_references
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut pending: Vec<ObjectId> = keep.iter().copied().collect();
-        while let Some(id) = pending.pop() {
-            if let Some(children) = references.get(&id) {
-                for &child in children {
-                    if keep.insert(child) {
-                        pending.push(child);
-                    }
-                }
-            }
-        }
+        crate::state::object_closure(&mut keep);
         keep
     }
 
@@ -2462,11 +2450,7 @@ impl Layer {
         self.frame.clear();
         self.frame_queries.clear();
         tables().pending_write().clear();
-        tables()
-            .object_references
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        crate::state::clear_object_graph();
         tables().resources_write().clear();
         tables().handles().clear();
         *tables().addresses_write() = crate::state::AddressTable::default();

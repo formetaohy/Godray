@@ -612,6 +612,11 @@ pub fn begin_render_pass(
         state
             .passes
             .push((framebuffer, render_pass, attachments.clone()));
+        state.use_resource(framebuffer);
+        state.use_resource(render_pass);
+        for view in &attachments {
+            state.use_resource(*view);
+        }
         state.colors = ColorState::RenderPass {
             render_pass,
             subpass: 0,

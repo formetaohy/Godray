@@ -324,9 +324,7 @@ pub fn audit_report(frame: u32, input: AuditInput<'_>) -> AuditReport {
     }
     for issue in input.pipeline {
         let severity = match issue.code {
-            "unbound-shader-binding" | "unbound-vertex-buffer" | "vertex-stride-too-small" => {
-                AuditSeverity::Error
-            }
+            "unbound-vertex-buffer" | "vertex-stride-too-small" => AuditSeverity::Error,
             _ => AuditSeverity::Warning,
         };
         findings.push(AuditFinding::new(

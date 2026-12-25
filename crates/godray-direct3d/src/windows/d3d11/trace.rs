@@ -58,7 +58,7 @@ pub fn shader_trace_scope(
     let frame_entry = capture.check_replayable(frame)?;
     let total_bytes = u32::try_from(instrumented.buffer_bytes)
         .map_err(|_| windows_error("Direct3D 11 trace buffer size exceeds 4 GiB"))?;
-    let mut scene = Scene::new(capture, validate)?;
+    let mut scene = Scene::new_instrumented(capture, validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
     let linkage = match shader.class_linkage {
