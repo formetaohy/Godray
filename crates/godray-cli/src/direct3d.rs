@@ -540,7 +540,7 @@ pub(crate) fn dispatch(
                 .or(cached.as_deref())
                 .expect("godray session holds the Direct3D 12 capture or its fresh load");
             let compare = boundary.is_none() && !*no_compare && override_lines.is_empty();
-            let outcome = godray_direct3d::windows::replay(
+            let mut outcome = godray_direct3d::windows::replay(
                 data,
                 index,
                 &godray_direct3d::windows::ReplayOptions {
@@ -553,6 +553,53 @@ pub(crate) fn dispatch(
                     image_compare: image_compare_options,
                 },
             )?;
+            if compare && outcome.comparison.differing > 0 {
+                let candidates: std::collections::BTreeSet<ObjectId> = outcome
+                    .comparison
+                    .differing_resources
+                    .iter()
+                    .map(|id| ObjectId::from_raw(*id))
+                    .collect();
+                let unordered = godray_query::adapter::direct3d::atomic_written_resources(
+                    data,
+                    index,
+                    &candidates,
+                );
+                if !unordered.is_empty() {
+                    let mut excluded = 0u64;
+                    let mut resources = Vec::new();
+                    outcome.comparison.differences.retain(|difference| {
+                        if unordered.contains(&ObjectId::from_raw(difference.resource)) {
+                            excluded += difference.differing;
+                            resources.push(difference.resource);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    outcome
+                        .comparison
+                        .differing_resources
+                        .retain(|id| !unordered.contains(&ObjectId::from_raw(*id)));
+                    outcome.comparison.differing =
+                        outcome.comparison.differing.saturating_sub(excluded);
+                    if outcome.comparison.differing == 0 && outcome.comparison.proven {
+                        outcome.comparison.identical = true;
+                    }
+                    if excluded > 0 {
+                        resources.sort_unstable();
+                        outcome.comparison.warnings.push(format!(
+                            "excluded {} byte(s) in resource(s) {} from content comparison because their writing shader performs unordered atomic operations that can change memory ordering between capture and replay",
+                            excluded,
+                            resources
+                                .iter()
+                                .map(|id| format!("#{id}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                }
+            }
             let comparison = &outcome.comparison;
             if let Some(directory) = image_compare.diff_out.as_deref() {
                 let written =

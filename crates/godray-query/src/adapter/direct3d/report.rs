@@ -227,6 +227,82 @@ fn event_accesses(
     (accesses, dynamic)
 }
 
+pub fn atomic_written_resources(
+    capture: &Capture,
+    frame: u32,
+    candidates: &std::collections::BTreeSet<ObjectId>,
+) -> std::collections::BTreeSet<ObjectId> {
+    let mut result = std::collections::BTreeSet::new();
+    if candidates.is_empty() {
+        return result;
+    }
+    let query = query_frame(capture, frame);
+    let mut cache = super::cache::Cache::new(capture);
+    let mut pipeline_atomics = std::collections::BTreeMap::new();
+    for event in &query.events {
+        let Some(pipeline) = event.pipeline else {
+            continue;
+        };
+        if !event
+            .accesses
+            .iter()
+            .any(|access| access.access.is_write() && candidates.contains(&access.resource))
+        {
+            continue;
+        }
+        let atomics = *pipeline_atomics
+            .entry(pipeline)
+            .or_insert_with(|| pipeline_uses_atomics(capture, &mut cache, pipeline));
+        if !atomics {
+            continue;
+        }
+        for access in &event.accesses {
+            if access.access.is_write() {
+                result.insert(access.resource);
+            }
+        }
+    }
+    result
+}
+
+fn pipeline_uses_atomics(
+    capture: &Capture,
+    cache: &mut super::cache::Cache,
+    pipeline: ObjectId,
+) -> bool {
+    let Some(desc) = capture.pipelines.get(&pipeline) else {
+        return false;
+    };
+    let shader = |cache: &mut super::cache::Cache, bytecode: &[u8]| {
+        !bytecode.is_empty() && cache.access(bytecode).is_some_and(|access| access.atomics)
+    };
+    match desc {
+        md::PipelineDesc::Compute(compute) => shader(cache, &compute.cs),
+        md::PipelineDesc::Graphics(graphics) => [
+            &graphics.vs[..],
+            &graphics.ps[..],
+            &graphics.ds[..],
+            &graphics.hs[..],
+            &graphics.gs[..],
+        ]
+        .into_iter()
+        .any(|bytecode| shader(cache, bytecode)),
+        md::PipelineDesc::Stream(stream) => {
+            stream.subobjects.iter().any(|subobject| match subobject {
+                md::PipelineSubobject::VertexShader(code)
+                | md::PipelineSubobject::PixelShader(code)
+                | md::PipelineSubobject::DomainShader(code)
+                | md::PipelineSubobject::HullShader(code)
+                | md::PipelineSubobject::GeometryShader(code)
+                | md::PipelineSubobject::ComputeShader(code)
+                | md::PipelineSubobject::AmplificationShader(code)
+                | md::PipelineSubobject::MeshShader(code) => shader(cache, code),
+                _ => false,
+            })
+        }
+    }
+}
+
 fn direct_draw_parameters(command: &md::Command) -> Option<DrawParameters> {
     match command {
         md::Command::DrawInstanced {

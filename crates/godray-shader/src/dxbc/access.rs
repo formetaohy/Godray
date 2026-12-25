@@ -277,6 +277,7 @@ pub(crate) fn analyze(code: &[u8]) -> Option<Analysis> {
     let mut writes = std::collections::BTreeSet::new();
     let mut sites = Vec::new();
     let mut complete = true;
+    let mut atomics = false;
     for instruction in &instructions {
         if is_declaration(instruction.opcode) || instruction.opcode == OP_CUSTOMDATA {
             continue;
@@ -313,6 +314,11 @@ pub(crate) fn analyze(code: &[u8]) -> Option<Analysis> {
                         BindingAccess::from_bools(true, false)
                     };
                     let binding = Binding::new(class, space, register);
+                    if class == BindingClass::UnorderedAccess
+                        && (name.starts_with("atomic_") || name.starts_with("imm_atomic_"))
+                    {
+                        atomics = true;
+                    }
                     if class == BindingClass::UnorderedAccess && write {
                         writes.insert(binding);
                     } else {
@@ -337,6 +343,7 @@ pub(crate) fn analyze(code: &[u8]) -> Option<Analysis> {
             heap_writes: std::collections::BTreeSet::new(),
             elements: std::collections::BTreeMap::new(),
             complete,
+            atomics,
         },
         sites,
     })

@@ -112,6 +112,7 @@ pub struct AccessSet {
     pub heap_writes: BTreeSet<HeapIndex>,
     pub elements: std::collections::BTreeMap<Binding, ElementAccess>,
     pub complete: bool,
+    pub atomics: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -141,6 +142,7 @@ impl AccessSet {
             heap_writes: BTreeSet::new(),
             elements: std::collections::BTreeMap::new(),
             complete: true,
+            atomics: false,
         }
     }
 
@@ -683,6 +685,7 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
         heap_writes: BTreeSet::new(),
         elements,
         complete: !incomplete,
+        atomics: false,
     })
 }
 

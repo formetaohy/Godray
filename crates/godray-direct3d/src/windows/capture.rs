@@ -481,6 +481,7 @@ struct ActiveFrame {
     frame: u32,
     record_start: usize,
     live: Vec<LiveSnapshot>,
+    created: BTreeSet<u32>,
     start: BTreeMap<u32, Vec<u8>>,
     start_reused: BTreeMap<u32, ContentBaseline>,
     start_pending: BTreeSet<u32>,
@@ -8437,6 +8438,9 @@ unsafe fn register_resource(
         resource: model_desc.clone(),
         created,
     });
+    if let Some(active) = guard.active.as_mut() {
+        active.created.insert(id);
+    }
     let stack = guard.capture_stack();
     if stack != 0 {
         guard.records.push(md::Record::ResourceStack {
@@ -8660,6 +8664,41 @@ fn record_mapped_changes(
     let Some(frame) = state.active.as_ref().map(|active| active.frame) else {
         return;
     };
+    let created_unsynced = state.active.as_ref().is_some_and(|active| {
+        active.created.contains(&resource_id) && !active.mapped_synced.contains(&resource_id)
+    });
+    if created_unsynced {
+        let Some((pointer, size)) = state
+            .resources
+            .get(&resource_id)
+            .and_then(|resource| resource.mapped.get(&subresource))
+            .and_then(|mapped| {
+                let size = mapped.shadow.as_ref().map(Vec::len)?;
+                (mapped.pointer != 0).then_some((mapped.pointer, size))
+            })
+        else {
+            return;
+        };
+        let current = unsafe { std::slice::from_raw_parts(pointer as *const u8, size) }.to_vec();
+        if let Some(active) = state.active.as_mut() {
+            active.mapped_synced.insert(resource_id);
+        }
+        if let Some(resource) = state.resources.get_mut(&resource_id)
+            && let Some(mapped) = resource.mapped.get_mut(&subresource)
+        {
+            mapped.shadow = Some(current.clone());
+        }
+        mark_active_write(state, resource_id);
+        state.records.push(md::Record::Submission {
+            frame,
+            submission: md::Submission::HostWrite {
+                resource: ObjectId::from_raw(resource_id),
+                offset: 0,
+                data: current,
+            },
+        });
+        return;
+    }
     let changes = sync_mapped_changes(state, resource_id, subresource, begin, end);
     let resource = ObjectId::from_raw(resource_id);
     if !changes.is_empty() {
@@ -8747,6 +8786,30 @@ fn flush_mapped_buffers(state: &mut State, referenced: Option<&BTreeSet<ObjectId
                 .as_ref()
                 .is_some_and(|active| active.mapped_synced.contains(&id));
             if !synced {
+                let created = state
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.created.contains(&id));
+                if created {
+                    if let Some(active) = state.active.as_mut() {
+                        active.mapped_synced.insert(id);
+                    }
+                    if let Some(resource) = state.resources.get_mut(&id)
+                        && let Some(mapped) = resource.mapped.get_mut(&0)
+                    {
+                        mapped.shadow = Some(current.clone());
+                    }
+                    mark_active_write(state, id);
+                    state.records.push(md::Record::Submission {
+                        frame,
+                        submission: md::Submission::HostWrite {
+                            resource: ObjectId::from_raw(id),
+                            offset: 0,
+                            data: current,
+                        },
+                    });
+                    continue;
+                }
                 let has_start = state
                     .active
                     .as_ref()
@@ -15933,6 +15996,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         frame,
         record_start,
         live,
+        created: BTreeSet::new(),
         start: BTreeMap::new(),
         start_reused: BTreeMap::new(),
         start_pending: BTreeSet::new(),
@@ -16257,6 +16321,38 @@ fn ensure_start_resources_deferred(
     Ok(capture_list)
 }
 
+fn aliased_resource_ids(resources: &BTreeMap<u32, LiveResource>) -> BTreeSet<u32> {
+    let mut by_heap: BTreeMap<ObjectId, Vec<(u64, u64, u32)>> = BTreeMap::new();
+    for resource in resources.values() {
+        let md::ResourcePlacement::Placed { heap, offset } = resource.desc.placement else {
+            continue;
+        };
+        let size = estimated_resource_size(&resource.desc);
+        if size == 0 {
+            continue;
+        }
+        by_heap.entry(heap).or_default().push((
+            offset,
+            offset.saturating_add(size),
+            resource.id.raw(),
+        ));
+    }
+    let mut aliased = BTreeSet::new();
+    for mut ranges in by_heap.into_values() {
+        ranges.sort_unstable();
+        for index in 0..ranges.len() {
+            for later in (index + 1)..ranges.len() {
+                if ranges[later].0 >= ranges[index].1 {
+                    break;
+                }
+                aliased.insert(ranges[index].2);
+                aliased.insert(ranges[later].2);
+            }
+        }
+    }
+    aliased
+}
+
 fn finish_frame(
     guard: &mut State,
     present: Option<md::Present>,
@@ -16282,6 +16378,7 @@ fn finish_frame(
     if !synced.is_empty() {
         flush_mapped_buffers(guard, Some(&synced));
     }
+    let aliased = aliased_resource_ids(&guard.resources);
     let Some(active) = guard.active.take() else {
         return Ok(None);
     };
@@ -16496,7 +16593,7 @@ fn finish_frame(
                     },
                 );
             }
-        } else if had_start && !writes.contains(&raw) {
+        } else if had_start && !writes.contains(&raw) && !aliased.contains(&raw) {
             push_content_reuse(
                 &mut guard.records,
                 frame,

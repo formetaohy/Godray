@@ -531,6 +531,7 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
     let mut heap_reads = BTreeSet::new();
     let mut heap_writes = BTreeSet::new();
     let mut complete = true;
+    let mut atomics = false;
     for line in &lines {
         if !line.contains("call ") || !line.contains("dx.op.") {
             continue;
@@ -547,6 +548,18 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
         let handles = handle_variables(line);
         if handles.is_empty() {
             continue;
+        }
+        if matches!(
+            name,
+            "atomicBinOp"
+                | "atomicCompareExchange"
+                | "atomicCompareExchangeWeak"
+                | "bufferUpdateCounter"
+                | "linAlgMatrixAccumulateToDescriptor"
+                | "linAlgMatrixAccumulateToMemory"
+                | "linAlgVectorAccumulateToDescriptor"
+        ) {
+            atomics = true;
         }
         let (read, write) = intrinsic_access(name);
         for handle in handles {
@@ -596,5 +609,6 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
         heap_writes,
         elements: std::collections::BTreeMap::new(),
         complete,
+        atomics,
     })
 }

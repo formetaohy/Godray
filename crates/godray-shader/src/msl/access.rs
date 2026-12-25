@@ -243,5 +243,6 @@ pub(crate) fn binding_access(
         heap_writes: BTreeSet::new(),
         elements: std::collections::BTreeMap::new(),
         complete,
+        atomics: false,
     })
 }

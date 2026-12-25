@@ -359,7 +359,22 @@ impl Drop for Event {
     }
 }
 
+fn device_removed_reason(device: &ID3D12Device) -> Option<String> {
+    let error = unsafe { device.GetDeviceRemovedReason() }.err()?;
+    let code = error.code().0 as u32;
+    let name = match code {
+        0x887A0005 => "DXGI_ERROR_DEVICE_REMOVED",
+        0x887A0006 => "DXGI_ERROR_DEVICE_HUNG",
+        0x887A0007 => "DXGI_ERROR_DEVICE_RESET",
+        0x887A0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+        0x8007000E => "E_OUTOFMEMORY",
+        _ => "unknown",
+    };
+    Some(format!("{name} (0x{code:08x})"))
+}
+
 struct Internal {
+    device: ID3D12Device,
     queue: ID3D12CommandQueue,
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
@@ -395,6 +410,7 @@ impl Internal {
         let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
             .map_err(windows_error("CreateFence"))?;
         Ok(Self {
+            device: device.clone(),
             queue,
             allocator,
             list,
@@ -436,6 +452,11 @@ impl Internal {
             return Err(Error::Windows(
                 "Direct3D 12 replay fence wait failed".to_owned(),
             ));
+        }
+        if let Some(reason) = device_removed_reason(&self.device) {
+            return Err(Error::Windows(format!(
+                "Direct3D 12 replay device removed during upload: {reason}"
+            )));
         }
         Ok(())
     }
@@ -918,6 +939,7 @@ struct ReplayState {
     state_object_databases: BTreeMap<ObjectId, database::ReplayDatabase>,
     applied_psdb: Option<md::PsdbBinding>,
     in_flight: Vec<(ID3D12CommandAllocator, ReplayCommandList)>,
+    pending_resources: BTreeSet<ObjectId>,
     keep_alive: Vec<Box<dyn Any>>,
     info_queue: Option<ID3D12InfoQueue>,
     multisampler: Option<Multisampler>,
@@ -1993,6 +2015,7 @@ impl ReplayState {
             state_object_databases: BTreeMap::new(),
             applied_psdb: None,
             in_flight: Vec::new(),
+            pending_resources: BTreeSet::new(),
             keep_alive: Vec::new(),
             info_queue,
             multisampler: None,
@@ -2093,7 +2116,10 @@ impl ReplayState {
         for (&id, heap_desc) in &capture.heaps {
             let mut desc = resource::heap_desc_to_windows(heap_desc);
             desc.Flags = D3D12_HEAP_FLAGS(
-                desc.Flags.0 & !(D3D12_HEAP_FLAG_SHARED.0 | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER.0),
+                desc.Flags.0
+                    & !(D3D12_HEAP_FLAG_SHARED.0
+                        | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER.0
+                        | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT.0),
             );
             let unit = if desc.Alignment == 0 {
                 65536
@@ -2157,6 +2183,26 @@ impl ReplayState {
                 &mut capabilities,
             )?;
             state.resources.insert(id, replay);
+        }
+        let not_resident_flag = D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT.0 as u32;
+        let not_resident = capture
+            .heaps
+            .values()
+            .any(|heap| heap.flags & not_resident_flag != 0)
+            || capture.resources.values().any(|resource| {
+                resource.created <= frame && resource.resource.heap_flags & not_resident_flag != 0
+            });
+        if not_resident {
+            let message = "Direct3D 12 non-resident heaps and resources were recreated as resident because replay does not replay MakeResident or Evict residency calls";
+            if push_warning(&mut warnings, message) {
+                capabilities.push(CapabilityDiagnostic::degraded(
+                    GraphicsApi::Direct3D12,
+                    "residency",
+                    "non-resident heaps",
+                    CapabilityAction::ClearFeature,
+                    message,
+                ));
+            }
         }
         capabilities.sort();
         capabilities.dedup();
@@ -2642,6 +2688,7 @@ impl ReplayState {
             }
         }
         self.in_flight.clear();
+        self.pending_resources.clear();
         Ok(())
     }
 }
@@ -3590,6 +3637,7 @@ fn create_resource(
     capabilities: &mut Vec<CapabilityDiagnostic>,
 ) -> Result<ReplayResource, Error> {
     let mut effective = desc.clone();
+    effective.heap_flags &= !(D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT.0 as u32);
     let cross_adapter_placed = matches!(
         &desc.placement,
         md::ResourcePlacement::Placed { heap, .. } if heap_is_cross_adapter(state, *heap)
@@ -4958,6 +5006,29 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
 }
 
 fn upload_contents(state: &mut ReplayState, contents: &[(ObjectId, &[u8])]) -> Result<(), Error> {
+    const BATCH_BYTES: usize = 256 * 1024 * 1024;
+    let mut start = 0;
+    while start < contents.len() {
+        let mut end = start;
+        let mut bytes = 0usize;
+        while end < contents.len() {
+            let len = contents[end].1.len();
+            if end > start && bytes.saturating_add(len) > BATCH_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(len);
+            end += 1;
+            if bytes >= BATCH_BYTES {
+                break;
+            }
+        }
+        upload_batch(state, &contents[start..end])?;
+        start = end;
+    }
+    Ok(())
+}
+
+fn upload_batch(state: &mut ReplayState, contents: &[(ObjectId, &[u8])]) -> Result<(), Error> {
     enum Job {
         Buffer {
             id: ObjectId,
@@ -11839,7 +11910,12 @@ fn run_commands_until(
                 resource,
                 offset,
                 data,
-            } => apply_host_write(state, *resource, *offset, data, Some(submission_index))?,
+            } => {
+                if state.pending_resources.contains(resource) {
+                    state.wait_queues_idle()?;
+                }
+                apply_host_write(state, *resource, *offset, data, Some(submission_index))?;
+            }
             md::Submission::HostTextureWrite {
                 resource,
                 subresource,
@@ -11847,15 +11923,20 @@ fn run_commands_until(
                 row_pitch,
                 depth_pitch,
                 data,
-            } => apply_host_texture_write(
-                state,
-                *resource,
-                *subresource,
-                destination_box.as_ref(),
-                *row_pitch,
-                *depth_pitch,
-                data,
-            )?,
+            } => {
+                if state.pending_resources.contains(resource) {
+                    state.wait_queues_idle()?;
+                }
+                apply_host_texture_write(
+                    state,
+                    *resource,
+                    *subresource,
+                    destination_box.as_ref(),
+                    *row_pitch,
+                    *depth_pitch,
+                    data,
+                )?;
+            }
             md::Submission::Execute { queue, commands } => {
                 if commands.is_empty() {
                     continue;
@@ -11869,6 +11950,15 @@ fn run_commands_until(
                 if allowed == 0 {
                     break;
                 }
+                let mut references = md::CommandReferences::default();
+                for command in commands.iter().take(allowed) {
+                    md::collect_command_references(command, &mut references);
+                }
+                for (reference, _) in references.into_accesses() {
+                    if let md::CommandReference::Resource(resource) = reference {
+                        state.pending_resources.insert(resource);
+                    }
+                }
                 let (queue_object, list_type) = {
                     let entry = state
                         .queues
@@ -11877,8 +11967,14 @@ fn run_commands_until(
                     (entry.queue.clone(), entry.list_type)
                 };
                 let allocator: ID3D12CommandAllocator =
-                    unsafe { state.device.CreateCommandAllocator(list_type) }
-                        .map_err(windows_error("CreateCommandAllocator"))?;
+                    unsafe { state.device.CreateCommandAllocator(list_type) }.map_err(|error| {
+                        Error::Windows(match device_removed_reason(&state.device) {
+                            Some(reason) => format!(
+                                "CreateCommandAllocator failed: {error}; device removed: {reason}"
+                            ),
+                            None => format!("CreateCommandAllocator failed: {error}"),
+                        })
+                    })?;
                 if video::list_kind(list_type).is_some() {
                     let list = video::VideoList::create(
                         &state.device,
@@ -11970,7 +12066,8 @@ fn run_commands_until(
                     }
                     apply_event_edits(state, capture, frame, event, &list)?;
                     let mut instrument = None;
-                    if let Some(kind) = instrumentation_kind(command)
+                    if list_type == D3D12_COMMAND_LIST_TYPE_DIRECT
+                        && let Some(kind) = instrumentation_kind(command)
                         && let Some(instrumentation) = state.instrumentation.as_mut()
                     {
                         if instrumentation.next >= instrumentation.capacity {
@@ -12585,6 +12682,42 @@ fn read_contents(
     Ok(actual)
 }
 
+fn aliased_resource_ids(capture: &Capture, device: &ID3D12Device) -> BTreeSet<ObjectId> {
+    let mut by_heap: BTreeMap<ObjectId, Vec<(u64, u64, ObjectId)>> = BTreeMap::new();
+    for (&id, entry) in &capture.resources {
+        let md::ResourcePlacement::Placed { heap, offset } = entry.resource.placement else {
+            continue;
+        };
+        let size = match entry.resource.buffer_size() {
+            Some(size) => size,
+            None => texture_layouts(device, &entry.resource)
+                .map(|(_, total)| total)
+                .unwrap_or(0),
+        };
+        if size == 0 {
+            continue;
+        }
+        by_heap
+            .entry(heap)
+            .or_default()
+            .push((offset, offset.saturating_add(size), id));
+    }
+    let mut aliased = BTreeSet::new();
+    for mut ranges in by_heap.into_values() {
+        ranges.sort_unstable();
+        for index in 0..ranges.len() {
+            for later in (index + 1)..ranges.len() {
+                if ranges[later].0 >= ranges[index].1 {
+                    break;
+                }
+                aliased.insert(ranges[index].2);
+                aliased.insert(ranges[later].2);
+            }
+        }
+    }
+    aliased
+}
+
 pub fn replay(
     capture: &Capture,
     frame: u32,
@@ -12612,6 +12745,11 @@ pub fn replay(
         ReplayState::create_with_state(capture, frame, options.validate, &options.state)?;
     initialize_frame_state(&mut state, capture, frame)?;
     upload_start(&mut state, capture, frame)?;
+    let aliased = if options.compare {
+        aliased_resource_ids(capture, &state.device)
+    } else {
+        BTreeSet::new()
+    };
     let requested: BTreeSet<ObjectId> = options.readback.iter().copied().collect();
     let requested_ids: Vec<ObjectId> = requested.iter().copied().collect();
     let (mut comparison, readback) = if let Some(boundary) = options.boundary {
@@ -12655,7 +12793,7 @@ pub fn replay(
             ids.extend(
                 crate::file::content_end_resources(capture, frame)
                     .into_iter()
-                    .filter(|id| !driver_scratch.contains(id)),
+                    .filter(|id| !driver_scratch.contains(id) && !aliased.contains(id)),
             );
         }
         let ids: Vec<ObjectId> = ids.into_iter().collect();
@@ -12668,6 +12806,8 @@ pub fn replay(
             let timestamp_ranges = timestamp_query_ranges(frame_ref);
             let mut excluded_bytes = 0u64;
             let mut excluded_spans = 0usize;
+            let mut aliased_skipped = 0usize;
+            let mut aliased_bytes = 0u64;
             for id in ids {
                 if driver_scratch.contains(&id) {
                     continue;
@@ -12678,6 +12818,11 @@ pub fn replay(
                 let Some(actual_data) = actual.get(&id) else {
                     continue;
                 };
+                if aliased.contains(&id) {
+                    aliased_skipped += 1;
+                    aliased_bytes += actual_data.len() as u64;
+                    continue;
+                }
                 comparison.resources += 1;
                 comparison.bytes += actual_data.len() as u64;
                 let mut expected = captured.to_vec();
@@ -12759,6 +12904,11 @@ pub fn replay(
             if excluded_spans > 0 {
                 state.warnings.push(format!(
                     "ignored {excluded_spans} timestamp query result span(s) covering {excluded_bytes} byte(s) during content comparison"
+                ));
+            }
+            if aliased_skipped > 0 {
+                state.warnings.push(format!(
+                    "excluded {aliased_skipped} resource(s) holding {aliased_bytes} byte(s) from content comparison because they are placed in aliased heaps whose shared memory cannot be preserved independently across lifetimes"
                 ));
             }
         }
