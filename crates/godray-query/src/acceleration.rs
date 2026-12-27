@@ -283,6 +283,7 @@ pub struct StructureInput {
     pub geometries: Vec<GeometryInput>,
     pub instances: Option<InstancesInput>,
     pub source: Option<StructureKey>,
+    pub restored: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -511,6 +512,7 @@ pub struct Structure {
     pub geometries: Vec<Geometry>,
     pub instances: Vec<Instance>,
     pub source: Option<StructureKey>,
+    pub restored: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -836,6 +838,18 @@ impl<C: Contents> Decoder<'_, C> {
     }
 
     fn structure(&self, input: &StructureInput) -> Result<Structure, Error> {
+        if input.restored {
+            return Ok(Structure {
+                event: input.event,
+                key: input.key,
+                kind: input.kind,
+                flags: input.flags,
+                geometries: Vec::new(),
+                instances: Vec::new(),
+                source: input.source,
+                restored: true,
+            });
+        }
         let mut geometries = Vec::new();
         let mut instances = Vec::new();
         match input.kind {
@@ -867,6 +881,7 @@ impl<C: Contents> Decoder<'_, C> {
             geometries,
             instances,
             source: input.source,
+            restored: false,
         })
     }
 

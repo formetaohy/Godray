@@ -2633,6 +2633,7 @@ pub fn graphics_pipeline(
         );
     }
     let patch_control_points = tessellation_patch_control_points(info);
+    let tessellation_domain_origin = tessellation_domain_origin(info);
     let viewports = viewport_state(info);
     let scissors = scissor_state(info);
     let rasterization = rasterization_state(info);
@@ -3049,6 +3050,7 @@ pub fn graphics_pipeline(
         topology,
         primitive_restart,
         patch_control_points,
+        tessellation_domain_origin,
         viewports,
         scissors,
         polygon_mode: rasterization.polygon_mode,
@@ -3305,6 +3307,20 @@ fn tessellation_patch_control_points(info: &vk::GraphicsPipelineCreateInfo<'_>) 
         return 0;
     };
     state.patch_control_points
+}
+
+fn tessellation_domain_origin(info: &vk::GraphicsPipelineCreateInfo<'_>) -> u32 {
+    let Some(state) = (unsafe { info.p_tessellation_state.as_ref() }) else {
+        return 0;
+    };
+    unsafe {
+        crate::ffi::chain_find::<vk::PipelineTessellationDomainOriginStateCreateInfo<'_>>(
+            state.p_next,
+            vk::StructureType::PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { (*pointer).domain_origin.as_raw() as u32 })
+    .unwrap_or(0)
 }
 
 fn viewport_state(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Vec<Viewport> {

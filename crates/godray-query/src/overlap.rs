@@ -256,6 +256,9 @@ fn structure_bounds(
         return Err("reference-depth");
     }
     let structure = scene.structure(key).ok_or("missing-structure")?;
+    if structure.restored {
+        return Err("restored-content");
+    }
     match structure.kind {
         StructureKind::TopLevel | StructureKind::OpacityMicromap => Err("invalid-reference-kind"),
         StructureKind::BottomLevel
@@ -479,6 +482,7 @@ mod tests {
             })],
             instances: Vec::new(),
             source: None,
+            restored: false,
         }
     }
 
@@ -519,6 +523,7 @@ mod tests {
                     geometries: Vec::new(),
                     instances: vec![instance(10, 0.0), instance(11, 1.0), instance(11, 10.0)],
                     source: None,
+                    restored: false,
                 },
             ],
         }
@@ -552,6 +557,7 @@ mod tests {
             geometries: Vec::new(),
             instances: vec![instance(10, 1.0)],
             source: None,
+            restored: false,
         });
         scene.structures.push(Structure {
             event: 2,
@@ -564,6 +570,7 @@ mod tests {
             geometries: Vec::new(),
             instances: vec![instance(12, 0.0), instance(12, 1.0)],
             source: None,
+            restored: false,
         });
         let report = analyze(&scene, Some(2), Some(21), 8);
         assert_eq!(report.structures, 1);

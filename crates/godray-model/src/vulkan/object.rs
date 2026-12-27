@@ -2035,6 +2035,7 @@ pub struct GraphicsPipeline {
     pub topology: u32,
     pub primitive_restart: bool,
     pub patch_control_points: u32,
+    pub tessellation_domain_origin: u32,
     pub viewports: Vec<Viewport>,
     pub scissors: Vec<Rect>,
     pub polygon_mode: u32,
@@ -2169,6 +2170,7 @@ impl GraphicsPipeline {
         writer.u32(self.topology);
         writer.bool(self.primitive_restart);
         writer.u32(self.patch_control_points);
+        writer.u32(self.tessellation_domain_origin);
         put_vec(writer, &self.viewports, |writer, viewport| {
             for value in [
                 viewport.x,
@@ -2439,6 +2441,7 @@ impl GraphicsPipeline {
         let topology = reader.u32()?;
         let primitive_restart = reader.bool()?;
         let patch_control_points = reader.u32()?;
+        let tessellation_domain_origin = reader.u32()?;
         let viewports = get_vec(reader, |reader| {
             Ok(Viewport {
                 x: reader.f32()?,
@@ -2695,6 +2698,7 @@ impl GraphicsPipeline {
             topology,
             primitive_restart,
             patch_control_points,
+            tessellation_domain_origin,
             viewports,
             scissors,
             polygon_mode,

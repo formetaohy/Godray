@@ -3015,6 +3015,9 @@ impl SubmissionOrder {
                 if is_timeline && *signal_value < value {
                     continue;
                 }
+                if !is_timeline && *producer >= consumer {
+                    continue;
+                }
                 if memory.has_edge(*producer, consumer) || trivial.contains(producer) {
                     continue;
                 }
@@ -3068,7 +3071,17 @@ impl SubmissionOrder {
                 if is_timeline && *signal_value < demand.value {
                     continue;
                 }
+                if !is_timeline && *producer >= consumer {
+                    continue;
+                }
                 if memory.has_edge(*producer, consumer) {
+                    continue;
+                }
+                if !is_timeline
+                    && consumed
+                        .get(&demand.semaphore)
+                        .is_some_and(|used| used.contains(producer))
+                {
                     continue;
                 }
                 if *producer == consumer {
@@ -3086,6 +3099,12 @@ impl SubmissionOrder {
                 if memory.ordered(*producer, consumer) {
                     lattice.insert(*producer, consumer);
                     memory.insert(*producer, consumer);
+                    if !is_timeline {
+                        consumed
+                            .entry(demand.semaphore)
+                            .or_default()
+                            .insert(*producer);
+                    }
                     demand.satisfied = true;
                 }
             }
@@ -3122,11 +3141,6 @@ impl SubmissionOrder {
             if demand.satisfied || demand.cross_fallback.is_empty() {
                 continue;
             }
-            if demand.cross_fallback.len() == 1 {
-                lattice.insert(demand.cross_fallback[0].0, demand.consumer);
-                memory.insert(demand.cross_fallback[0].0, demand.consumer);
-                continue;
-            }
             let remaining: Vec<u64> = demand
                 .cross_fallback
                 .iter()
@@ -3140,6 +3154,10 @@ impl SubmissionOrder {
             if remaining.len() == 1 {
                 lattice.insert(remaining[0], demand.consumer);
                 memory.insert(remaining[0], demand.consumer);
+                consumed
+                    .entry(demand.semaphore)
+                    .or_default()
+                    .insert(remaining[0]);
             }
         }
         let mut host_coverage: BTreeMap<u64, u64> = BTreeMap::new();

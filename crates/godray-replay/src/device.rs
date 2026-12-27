@@ -450,6 +450,7 @@ fn replay_ignored_device_extension(name: &str) -> bool {
     matches!(
         name,
         "VK_KHR_swapchain"
+            | "VK_KHR_swapchain_mutable_format"
             | "VK_KHR_swapchain_maintenance1"
             | "VK_EXT_swapchain_maintenance1"
             | "VK_KHR_shared_presentable_image"

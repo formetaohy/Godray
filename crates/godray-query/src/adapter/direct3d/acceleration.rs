@@ -232,6 +232,8 @@ fn structure_input(
                     indirect: false,
                 }),
                 source,
+
+                restored: false,
             })
         }
         md::AccelerationStructureInputs::BottomLevel {
@@ -249,6 +251,8 @@ fn structure_input(
                 geometries: converted,
                 instances: None,
                 source,
+
+                restored: false,
             })
         }
         md::AccelerationStructureInputs::OpacityMicromapArray { flags, .. } => Ok(StructureInput {
@@ -259,6 +263,8 @@ fn structure_input(
             geometries: Vec::new(),
             instances: None,
             source,
+
+            restored: false,
         }),
     }
 }
@@ -643,6 +649,8 @@ fn batched_structures(
                     geometries,
                     instances: None,
                     source: Some(source),
+
+                    restored: false,
                 }
             }
             1 => {
@@ -663,6 +671,8 @@ fn batched_structures(
                     geometries,
                     instances: None,
                     source: None,
+
+                    restored: false,
                 }
             }
             2 => {
@@ -693,6 +703,8 @@ fn batched_structures(
                     geometries: vec![geometry],
                     instances: None,
                     source: None,
+
+                    restored: false,
                 }
             }
             3 => {
@@ -728,6 +740,8 @@ fn batched_structures(
                     geometries: vec![geometry],
                     instances: None,
                     source: None,
+
+                    restored: false,
                 }
             }
             4 => {
@@ -786,6 +800,8 @@ fn batched_structures(
                     geometries: vec![geometry],
                     instances: None,
                     source: template_key,
+
+                    restored: false,
                 }
             }
             _ => continue,
@@ -960,6 +976,8 @@ fn partitioned_tlas_structure_input(
             id: address.resource,
             offset: address.offset,
         }),
+
+        restored: false,
     }))
 }
 

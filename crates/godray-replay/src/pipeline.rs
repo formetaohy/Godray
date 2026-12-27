@@ -1656,9 +1656,18 @@ pub(crate) fn compile_graphics(
     let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(vk::PrimitiveTopology::from_raw(pipeline.topology as i32))
         .primitive_restart_enable(pipeline.primitive_restart);
+    let mut domain_origin = (pipeline.tessellation_domain_origin != 0).then(|| {
+        vk::PipelineTessellationDomainOriginStateCreateInfo::default().domain_origin(
+            vk::TessellationDomainOrigin::from_raw(pipeline.tessellation_domain_origin as i32),
+        )
+    });
     let tessellation = tessellated(pipeline).then(|| {
-        vk::PipelineTessellationStateCreateInfo::default()
-            .patch_control_points(pipeline.patch_control_points.max(1))
+        let mut state = vk::PipelineTessellationStateCreateInfo::default()
+            .patch_control_points(pipeline.patch_control_points.max(1));
+        if let Some(node) = domain_origin.as_mut() {
+            state = state.push_next(node);
+        }
+        state
     });
     if group_count > 0 {
         if group_inputs[0].is_none() && pipeline.has_state(pipeline_state::VERTEX_INPUT) {

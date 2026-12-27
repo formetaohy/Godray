@@ -53,6 +53,13 @@ pub fn report(scene: &Scene, selection: Selection) -> String {
             structure.instances.len(),
             triangle_count(structure),
         );
+        if structure.restored {
+            let _ = writeln!(
+                out,
+                "structure {} restored from captured backing content",
+                structure.key.id.raw()
+            );
+        }
         if let Some(source) = structure.source {
             let _ = writeln!(out, "source {}@{}", source.id.raw(), source.offset);
         }

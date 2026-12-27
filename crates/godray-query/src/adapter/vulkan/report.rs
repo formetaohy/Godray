@@ -2679,7 +2679,7 @@ pub fn draw_report_cached(
                 .unwrap_or("?")
                 .to_owned(),
             cull: names::cull_mode(pipeline.cull_mode),
-            front_ccw: pipeline.front_face == 1,
+            front_ccw: pipeline.front_face == 0,
             depth_bias: if pipeline.depth_bias_enable {
                 f64::from(pipeline.depth_bias[0])
             } else {

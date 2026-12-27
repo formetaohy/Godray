@@ -2414,6 +2414,12 @@ pub fn run(
         }
         let content = capture.resource_content(frame, id);
         let Some(content) = content else {
+            if capture.objects.get(id).is_some_and(|entry| entry.destroyed) {
+                crate::replay::trace(&format!(
+                    "resource #{id} was destroyed before the frame ended, so it holds no frame end state to compare"
+                ));
+                continue;
+            }
             if let Some(sparse) = residency.get(&id) {
                 let mut gap_bytes: u64 = 0;
                 for &(memory, offset, size) in &sparse.memory_ranges {

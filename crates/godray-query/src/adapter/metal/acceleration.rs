@@ -271,6 +271,8 @@ fn structure_input(
                 geometries,
                 instances: None,
                 source,
+
+                restored: false,
             })
         }
         md::AccelerationStructureDescriptor::Instance(instance) => {
@@ -321,6 +323,8 @@ fn structure_input(
                     indirect: false,
                 }),
                 source,
+
+                restored: false,
             })
         }
     }

@@ -3982,6 +3982,17 @@ pub fn acceleration_inputs(targets: &mut BTreeSet<ObjectId>) {
         }
     }
     targets.extend(collected);
+    let live: Vec<ObjectId> = tables()
+        .pending_read()
+        .values()
+        .filter_map(|entry| match &entry.object {
+            godray_model::vulkan::Object::AccelerationStructure(structure) => {
+                structure.backing.filter(|backing| !backing.is_none())
+            }
+            _ => None,
+        })
+        .collect();
+    targets.extend(live);
 }
 
 pub fn mapped_bytes_from_pointer(pointer: usize) -> Option<u64> {

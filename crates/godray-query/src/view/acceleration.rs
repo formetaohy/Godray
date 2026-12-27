@@ -444,6 +444,7 @@ pub struct AccelerationStructureView {
     pub primitives: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<AccelerationKeyView>,
+    pub restored: bool,
     pub geometry: Vec<AccelerationGeometryView>,
     pub instance: Vec<AccelerationInstanceView>,
 }
@@ -464,6 +465,7 @@ impl From<&Structure> for AccelerationStructureView {
                 .map(Geometry::primitive_count)
                 .sum(),
             source: structure.source.map(Into::into),
+            restored: structure.restored,
             geometry: structure
                 .geometries
                 .iter()

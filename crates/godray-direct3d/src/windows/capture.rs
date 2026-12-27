@@ -739,6 +739,8 @@ struct State {
     info_queue_available: Option<bool>,
     content_generations: BTreeMap<u32, u64>,
     content_baselines: BTreeMap<u32, ContentBaseline>,
+    render_work: bool,
+    deferred_trigger: u32,
     dxgi: dxgi::DxgiState,
 }
 
@@ -1142,6 +1144,8 @@ pub extern "system" fn godray_direct3d_attach() -> u32 {
         info_queue_available: None,
         content_generations: BTreeMap::new(),
         content_baselines: BTreeMap::new(),
+        render_work: false,
+        deferred_trigger: 0,
         dxgi: dxgi::DxgiState::default(),
     };
     if STATE.set(Mutex::new(initial)).is_err() {
@@ -2597,6 +2601,14 @@ fn poll_live_trigger(guard: &mut State) {
     if !control.has_pending() {
         return;
     }
+    if !guard.render_work
+        && control.pending_requested_api() == Some(None)
+        && guard.deferred_trigger < 30
+    {
+        guard.deferred_trigger += 1;
+        return;
+    }
+    guard.deferred_trigger = 0;
     let Some(trigger) = control.try_claim(godray_control::TriggerApi::Direct3d) else {
         return;
     };
@@ -7977,6 +7989,7 @@ unsafe extern "system" fn device_create_graphics_pipeline_state(
         unsafe { *output = wrapped };
         return result;
     }
+    guard.render_work = true;
     let parsed = {
         let original = unsafe { &*desc };
         pipeline::graphics_from_windows(original, &mut |pointer| {
@@ -8042,6 +8055,7 @@ unsafe extern "system" fn device_create_compute_pipeline_state(
         unsafe { *output = wrapped };
         return result;
     }
+    guard.render_work = true;
     let parsed = {
         let original = unsafe { &*desc };
         pipeline::compute_from_windows(original, &mut |pointer| {

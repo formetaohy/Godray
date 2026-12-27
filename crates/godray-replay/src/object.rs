@@ -464,7 +464,7 @@ pub struct AccelerationStructureResources {
     pub nv_handle: vk::AccelerationStructureNV,
     pub nv_reference: u64,
     pub buffer: vk::Buffer,
-    pub memory: vk::DeviceMemory,
+    pub memory: Option<vk::DeviceMemory>,
     pub size: u64,
     pub address: vk::DeviceAddress,
 }
@@ -657,6 +657,7 @@ impl Scene {
         capture: &Capture,
         frame: u32,
         warnings: &mut Vec<String>,
+        restored_accelerations: &BTreeSet<ObjectId>,
     ) -> Result<Self, Error> {
         let realm_count = federation.realms.len();
         let external_plan = plan_external_memory(capture);
@@ -1004,6 +1005,7 @@ impl Scene {
                     capture,
                     entry.id,
                     structure,
+                    restored_accelerations.contains(&entry.id),
                 )?;
             }
         }
@@ -1227,8 +1229,60 @@ impl Scene {
             }
         }
         scene.reset_query_pools(federation, capture, frame)?;
+        scene.relocate_restored_acceleration_contents(capture, restored_accelerations)?;
 
         Ok(scene)
+    }
+
+    fn relocate_restored_acceleration_contents(
+        &mut self,
+        capture: &Capture,
+        restored: &BTreeSet<ObjectId>,
+    ) -> Result<(), Error> {
+        let captured_structures = crate::scan::acceleration_addresses(capture);
+        let mut addresses: BTreeMap<u64, u64> = BTreeMap::new();
+        for (captured, id) in captured_structures {
+            if let Ok(resources) = self.acceleration_structure(id)
+                && resources.address != 0
+                && resources.address != captured
+            {
+                addresses.insert(captured, resources.address);
+            }
+        }
+        for (id, replay) in &self.buffer_addresses {
+            if let Some(captured) = capture.buffer_addresses.get(id)
+                && *captured != *replay
+            {
+                addresses.insert(*captured, *replay);
+            }
+        }
+        let mut backings: BTreeSet<ObjectId> = BTreeSet::new();
+        for id in restored {
+            let Some(entry) = capture.objects.get(*id) else {
+                continue;
+            };
+            let Object::AccelerationStructure(structure) = &entry.object else {
+                continue;
+            };
+            if let Some(backing) = structure.backing.filter(|backing| !backing.is_none()) {
+                backings.insert(backing);
+            }
+        }
+        for backing in backings {
+            let Some(snapshot) = self.start_contents.get_mut(&backing) else {
+                continue;
+            };
+            let Content::Buffer { data, .. } = &mut snapshot.content else {
+                continue;
+            };
+            for chunk in data.as_chunks_mut::<8>().0 {
+                let value = u64::from_le_bytes(*chunk);
+                if let Some(replacement) = addresses.get(&value) {
+                    *chunk = replacement.to_le_bytes();
+                }
+            }
+        }
+        Ok(())
     }
 
     fn reset_query_pools(
@@ -2400,6 +2454,7 @@ impl Scene {
         capture: &Capture,
         id: ObjectId,
         structure: &godray_model::vulkan::AccelerationStructure,
+        restored: bool,
     ) -> Result<(), Error> {
         let kind = crate::acceleration::effective_acceleration_structure_kind(capture, id)
             .unwrap_or(structure.kind);
@@ -2417,6 +2472,49 @@ impl Scene {
             0 => self.acceleration_structure_size(context, capture, id)?,
             size => size,
         };
+        if restored {
+            let backing = structure
+                .backing
+                .filter(|backing| !backing.is_none())
+                .ok_or(Error::MissingObject(id.raw()))?;
+            let buffer = *self
+                .buffers
+                .get(&backing)
+                .ok_or(Error::MissingObject(backing.raw()))?;
+            let create = vk::AccelerationStructureCreateInfoKHR::default()
+                .create_flags(
+                    vk::AccelerationStructureCreateFlagsKHR::from_raw(structure.flags)
+                        & !vk::AccelerationStructureCreateFlagsKHR::DEVICE_ADDRESS_CAPTURE_REPLAY,
+                )
+                .buffer(buffer)
+                .offset(structure.backing_offset)
+                .size(size)
+                .ty(vk::AccelerationStructureTypeKHR::from_raw(
+                    structure.kind as i32,
+                ));
+            let handle = check("vkCreateAccelerationStructureKHR", unsafe {
+                self.accelerations[self.owner(id)?].create_acceleration_structure(&create, None)
+            })?;
+            let address_info = vk::AccelerationStructureDeviceAddressInfoKHR::default()
+                .acceleration_structure(handle);
+            let address = unsafe {
+                self.accelerations[self.owner(id)?]
+                    .get_acceleration_structure_device_address(&address_info)
+            };
+            self.acceleration_structures.insert(
+                id,
+                AccelerationStructureResources {
+                    handle,
+                    nv_handle: vk::AccelerationStructureNV::null(),
+                    nv_reference: 0,
+                    buffer: vk::Buffer::null(),
+                    memory: None,
+                    size,
+                    address,
+                },
+            );
+            return Ok(());
+        }
         let resources = self.allocate_acceleration_structure(
             context,
             self.owner(id)?,
@@ -2640,7 +2738,7 @@ impl Scene {
                 nv_handle: handle,
                 nv_reference: reference,
                 buffer: vk::Buffer::null(),
-                memory,
+                memory: Some(memory),
                 size: requirements.size,
                 address: 0,
             },
@@ -2788,7 +2886,7 @@ impl Scene {
             nv_handle: vk::AccelerationStructureNV::null(),
             nv_reference: 0,
             buffer,
-            memory,
+            memory: Some(memory),
             size,
             address,
         })
@@ -7037,7 +7135,12 @@ impl Scene {
                 for structure in temporary {
                     accelerations[realm].destroy_acceleration_structure(structure.handle, None);
                     devices[realm].destroy_buffer(structure.buffer, None);
-                    devices[realm].free_memory(structure.memory, None);
+                    devices[realm].free_memory(
+                        structure
+                            .memory
+                            .expect("temporary acceleration structure owns memory"),
+                        None,
+                    );
                 }
             }
             for (realm, buffers) in std::mem::take(&mut self.temporary_buffers)
@@ -7070,7 +7173,9 @@ impl Scene {
                 if structure.buffer != vk::Buffer::null() {
                     devices[realm].destroy_buffer(structure.buffer, None);
                 }
-                devices[realm].free_memory(structure.memory, None);
+                if let Some(memory) = structure.memory {
+                    devices[realm].free_memory(memory, None);
+                }
             }
             for (id, buffer) in std::mem::take(&mut self.buffers) {
                 device_of(id).destroy_buffer(buffer, None);

@@ -255,6 +255,15 @@ impl Controller {
         self.pending.load(Ordering::Acquire)
     }
 
+    pub fn pending_requested_api(&self) -> Option<Option<TriggerApi>> {
+        if !self.has_pending() {
+            return None;
+        }
+        let bytes = std::fs::read(request_path(&self.directory)).ok()?;
+        let trigger = Trigger::decode(&bytes).ok()?;
+        Some(trigger.api)
+    }
+
     pub fn try_claim(&self, api: TriggerApi) -> Option<Trigger> {
         if !self.has_pending() {
             return None;

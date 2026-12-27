@@ -702,7 +702,8 @@ fn execute_core_with(
 ) -> Result<(Replayer, Option<Vec<u8>>), Error> {
     let frame = verify_capture(capture, options)?;
     let scan = crate::scan::FrameScan::load_with_model(capture, frame, model)?;
-    verify_acceleration_structures(capture, &scan)?;
+    let prestate = prestate_order(capture, frame, &scan.built(), &scan)?;
+    verify_acceleration_structures(capture, &scan, &prestate)?;
     trace("create federation");
     let federation = match provided_federation {
         Some(federation) => federation,
@@ -763,7 +764,13 @@ fn execute_core_with(
     let _performance_query_locks = performance_query_locks;
     crate::bordercolor::plan_private(&federation, capture);
     trace("create scene");
-    let mut scene = Scene::create(&federation, capture, frame, &mut warnings)?;
+    let mut scene = Scene::create(
+        &federation,
+        capture,
+        frame,
+        &mut warnings,
+        &prestate.restored,
+    )?;
     for entry in capture.objects.iter() {
         if !matches!(entry.object, Object::Buffer(_)) {
             continue;
@@ -882,8 +889,8 @@ fn execute_core_with(
     trace("create indirect commands objects");
     scene.create_indirect_objects(capture)?;
     trace("reserve acceleration scratch");
-    let prestate = prestate_order(capture, &scan.built(), &scan)?;
-    let scratch_realms = scratch_requirement(&scene, &federation, capture, &prestate, &scan)?;
+    let scratch_realms =
+        scratch_requirement(&scene, &federation, capture, &prestate.rebuild, &scan)?;
     for (realm, size) in scratch_realms {
         scene.reserve_scratch(federation.realm(realm), realm, size)?;
     }
@@ -997,7 +1004,13 @@ fn execute_core_with(
     trace("micromap prestate");
     replayer.execute_micromap_prestate(capture, frame)?;
     trace("acceleration prestate");
-    replayer.execute_prestate(capture, frame, &prestate)?;
+    replayer.execute_prestate(capture, frame, &prestate.rebuild)?;
+    if !prestate.restored.is_empty() {
+        replayer.warnings.push(format!(
+            "restored {} acceleration structure(s) from their captured backing content because their pre-frame build inputs are not in the capture",
+            prestate.restored.len()
+        ));
+    }
     trace("update pipeline indirect buffers");
     replayer.update_pipeline_indirect_buffers(capture, frame)?;
     trace("load sparse binds");
@@ -13758,11 +13771,17 @@ fn collect_builds(
     Ok(builds)
 }
 
+pub(crate) struct Prestate {
+    pub rebuild: Vec<(ObjectId, Vec<AccelerationStructureBuild>)>,
+    pub restored: BTreeSet<ObjectId>,
+}
+
 fn prestate_order(
     capture: &Capture,
+    frame: u32,
     built: &BTreeSet<ObjectId>,
     scan: &crate::scan::FrameScan,
-) -> Result<Vec<(ObjectId, Vec<AccelerationStructureBuild>)>, Error> {
+) -> Result<Prestate, Error> {
     let dependencies = crate::scan::acceleration_dependencies(
         capture,
         scan.frame(),
@@ -13812,7 +13831,7 @@ fn prestate_order(
             .or_default()
             .push(build);
     }
-    let mut restore: BTreeMap<ObjectId, Vec<AccelerationStructureBuild>> = BTreeMap::new();
+    let mut candidates: BTreeMap<ObjectId, Vec<AccelerationStructureBuild>> = BTreeMap::new();
     for (structure, chain) in &capture.acceleration_builds {
         if chain.is_empty()
             || capture.objects.get(*structure).is_none()
@@ -13841,17 +13860,39 @@ fn prestate_order(
                 )));
             }
             let prefix = chain[..chain.len() - builds.len()].to_vec();
-            restore.insert(*structure, prefix);
+            candidates.insert(*structure, prefix);
             continue;
         }
-        restore.insert(*structure, chain.clone());
+        candidates.insert(*structure, chain.clone());
+    }
+    let mut rebuild: BTreeMap<ObjectId, Vec<AccelerationStructureBuild>> = BTreeMap::new();
+    let mut restored: BTreeSet<ObjectId> = BTreeSet::new();
+    for (structure, chain) in candidates {
+        if crate::scan::chain_rebuildable(capture, frame, scan, &chain) {
+            rebuild.insert(structure, chain);
+        } else if crate::scan::acceleration_content_restorable(capture, frame, scan, structure) {
+            restored.insert(structure);
+        } else {
+            rebuild.insert(structure, chain);
+        }
+    }
+    for structure in &reachable {
+        if built.contains(structure)
+            || rebuild.contains_key(structure)
+            || restored.contains(structure)
+        {
+            continue;
+        }
+        if crate::scan::acceleration_content_restorable(capture, frame, scan, *structure) {
+            restored.insert(*structure);
+        }
     }
     for (structure, needed) in &dependencies {
-        if !restore.contains_key(structure) {
+        if !rebuild.contains_key(structure) {
             continue;
         }
         for id in needed {
-            if restore.contains_key(id) {
+            if rebuild.contains_key(id) || restored.contains(id) {
                 continue;
             }
             let rebuilt = if built.contains(id) {
@@ -13866,14 +13907,14 @@ fn prestate_order(
     }
     let mut order: Vec<(ObjectId, Vec<AccelerationStructureBuild>)> = Vec::new();
     let mut placed: BTreeSet<ObjectId> = BTreeSet::new();
-    let mut ready: BTreeSet<ObjectId> = restore
+    let mut ready: BTreeSet<ObjectId> = rebuild
         .keys()
         .copied()
         .filter(|structure| dependencies.get(structure).is_none_or(BTreeSet::is_empty))
         .collect();
     while let Some(structure) = ready.pop_first() {
         placed.insert(structure);
-        let Some(chain) = restore.get(&structure).cloned() else {
+        let Some(chain) = rebuild.get(&structure).cloned() else {
             continue;
         };
         order.push((structure, chain));
@@ -13881,34 +13922,40 @@ fn prestate_order(
             if placed.contains(candidate) || !needed.is_subset(&placed) {
                 continue;
             }
-            if restore.contains_key(candidate) {
+            if rebuild.contains_key(candidate) {
                 ready.insert(*candidate);
             }
         }
     }
-    if order.len() != restore.len() {
+    if order.len() != rebuild.len() {
         return Err(Error::UnsupportedCapture(
             "the pre-frame acceleration structure instances refer to each other in a cycle"
                 .to_owned(),
         ));
     }
-    Ok(order)
+    Ok(Prestate {
+        rebuild: order,
+        restored,
+    })
 }
 
 fn verify_acceleration_structures(
     capture: &Capture,
     scan: &crate::scan::FrameScan,
+    prestate: &Prestate,
 ) -> Result<(), Error> {
     if scan.empty() {
         return Ok(());
     }
     let built = scan.built();
-    let prestate: BTreeSet<ObjectId> = prestate_order(capture, &built, scan)?
-        .into_iter()
-        .map(|(structure, _)| structure)
+    let prestate_ids: BTreeSet<ObjectId> = prestate
+        .rebuild
+        .iter()
+        .map(|(structure, _)| *structure)
         .collect();
     let available: BTreeSet<ObjectId> = built
-        .union(&prestate)
+        .union(&prestate_ids)
+        .chain(prestate.restored.iter())
         .chain(scan.deserialized())
         .copied()
         .collect();

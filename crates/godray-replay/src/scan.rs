@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use godray_core::ObjectId;
 use godray_frame::{Capture, Frame, FrameOp};
 use godray_model::vulkan::{
-    AccelerationStructureBuild, BufferBarrier, BuildGeometry, BuildRange, Command, Content,
-    ContentSnapshot, ContentStage, ImageBarrier, IndirectBuild, MemoryBarrier, Object,
+    AccelerationStructureBuild, BufferBarrier, BuildGeometry, BuildRange, BuildRanges, Command,
+    Content, ContentSnapshot, ContentStage, ImageBarrier, IndirectBuild, MemoryBarrier, Object,
 };
 
 use crate::error::Error;
@@ -731,6 +731,186 @@ fn collect_references(
         }
     }
     Ok(())
+}
+
+pub fn content_len(capture: &Capture, frame: u32, scan: &FrameScan, id: ObjectId) -> Option<u64> {
+    let content = capture.resource_content(frame, id)?;
+    if let Some(start) = content.at(ContentStage::Start) {
+        return start.is_complete().then(|| start.content.byte_len());
+    }
+    let end = content.at(ContentStage::End)?;
+    (end.is_complete()
+        && !scan.write_positions.contains_key(&id)
+        && !scan.unpositioned_writers.contains(&id))
+    .then(|| end.content.byte_len())
+}
+
+pub fn content_available(capture: &Capture, frame: u32, scan: &FrameScan, id: ObjectId) -> bool {
+    id.is_none() || content_len(capture, frame, scan, id).is_some()
+}
+
+fn geometry_input_available(
+    capture: &Capture,
+    frame: u32,
+    scan: &FrameScan,
+    slice: &godray_model::vulkan::BufferSlice,
+) -> bool {
+    if slice.buffer.is_none() {
+        return true;
+    }
+    let Some(entry) = capture.objects.get(slice.buffer) else {
+        return false;
+    };
+    let Object::Buffer(buffer) = &entry.object else {
+        return false;
+    };
+    buffer.contains_usage(u64::from(
+        ash::vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw(),
+    )) && capture.buffer_addresses.contains_key(&slice.buffer)
+        && content_available(capture, frame, scan, slice.buffer)
+        && content_len(capture, frame, scan, slice.buffer).is_some_and(|length| {
+            slice
+                .offset
+                .checked_add(1)
+                .is_some_and(|start| start <= length)
+        })
+}
+
+pub fn build_inputs_available(
+    capture: &Capture,
+    frame: u32,
+    scan: &FrameScan,
+    build: &AccelerationStructureBuild,
+) -> bool {
+    if let Some(source) = build.source.filter(|source| !source.is_none())
+        && capture.objects.get(source).is_none()
+    {
+        return false;
+    }
+    if let BuildRanges::Indirect { indirect, .. } = &build.ranges
+        && !geometry_input_available(capture, frame, scan, &indirect.address)
+    {
+        return false;
+    }
+    for geometry in &build.geometries {
+        let available = match geometry {
+            BuildGeometry::Triangles {
+                vertex,
+                index,
+                transform,
+                micromap,
+                ..
+            } => {
+                geometry_input_available(capture, frame, scan, vertex)
+                    && index
+                        .as_ref()
+                        .is_none_or(|s| geometry_input_available(capture, frame, scan, s))
+                    && transform
+                        .as_ref()
+                        .is_none_or(|s| geometry_input_available(capture, frame, scan, s))
+                    && micromap.as_ref().is_none_or(|micromap| {
+                        (!micromap.khr
+                            || micromap.micromap.is_none()
+                            || capture.objects.get(micromap.micromap).is_some())
+                            && micromap
+                                .index_buffer
+                                .as_ref()
+                                .is_none_or(|s| geometry_input_available(capture, frame, scan, s))
+                    })
+            }
+            BuildGeometry::Aabbs { aabbs, .. } => {
+                geometry_input_available(capture, frame, scan, aabbs)
+            }
+            BuildGeometry::Instances { instances, .. } => {
+                geometry_input_available(capture, frame, scan, instances)
+            }
+            BuildGeometry::Micromap {
+                data,
+                triangle_array,
+                ..
+            } => {
+                geometry_input_available(capture, frame, scan, data)
+                    && geometry_input_available(capture, frame, scan, triangle_array)
+            }
+            BuildGeometry::Spheres {
+                vertex,
+                radius,
+                index,
+                ..
+            }
+            | BuildGeometry::LinearSweptSpheres {
+                vertex,
+                radius,
+                index,
+                ..
+            } => {
+                geometry_input_available(capture, frame, scan, vertex)
+                    && geometry_input_available(capture, frame, scan, radius)
+                    && index
+                        .as_ref()
+                        .is_none_or(|s| geometry_input_available(capture, frame, scan, s))
+            }
+            BuildGeometry::DenseGeometryFormatTriangles {
+                compressed_data, ..
+            } => geometry_input_available(capture, frame, scan, compressed_data),
+        };
+        if !available {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn chain_rebuildable(
+    capture: &Capture,
+    frame: u32,
+    scan: &FrameScan,
+    chain: &[AccelerationStructureBuild],
+) -> bool {
+    chain
+        .iter()
+        .all(|build| build_inputs_available(capture, frame, scan, build))
+}
+
+pub fn acceleration_content_restorable(
+    capture: &Capture,
+    frame: u32,
+    scan: &FrameScan,
+    structure: ObjectId,
+) -> bool {
+    let Some(entry) = capture.objects.get(structure) else {
+        return false;
+    };
+    let Object::AccelerationStructure(object) = &entry.object else {
+        return false;
+    };
+    if object.nv.is_some()
+        || object.kind
+            == godray_model::vulkan::acceleration::ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR
+    {
+        return false;
+    }
+    let Some(backing) = object.backing.filter(|backing| !backing.is_none()) else {
+        return false;
+    };
+    let Some(backing_entry) = capture.objects.get(backing) else {
+        return false;
+    };
+    let Object::Buffer(buffer) = &backing_entry.object else {
+        return false;
+    };
+    if !buffer.contains_usage(u64::from(
+        ash::vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR.as_raw(),
+    )) {
+        return false;
+    }
+    let Some(length) = content_len(capture, frame, scan, backing) else {
+        return false;
+    };
+    object
+        .backing_offset
+        .checked_add(object.size)
+        .is_some_and(|end| end <= length)
 }
 
 pub fn acceleration_dependencies(

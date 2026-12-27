@@ -523,6 +523,7 @@ fn structure_input(
         geometries,
         instances,
         source: build.source.map(|id| StructureKey { id, offset: 0 }),
+        restored: false,
     })
 }
 
@@ -603,6 +604,7 @@ fn micromap_structure_input(event: u32, build: &MicromapBuild) -> StructureInput
         geometries: Vec::new(),
         instances: None,
         source: None,
+        restored: false,
     }
 }
 
@@ -1010,6 +1012,8 @@ fn cluster_structures(
                     geometries,
                     instances: None,
                     source: Some(source),
+
+                    restored: false,
                 }
             }
             CLUSTER_OP_BUILD_CLUSTERS_BOTTOM_LEVEL => {
@@ -1036,6 +1040,8 @@ fn cluster_structures(
                     geometries,
                     instances: None,
                     source: None,
+
+                    restored: false,
                 }
             }
             CLUSTER_OP_BUILD_TRIANGLE_CLUSTER | CLUSTER_OP_BUILD_TRIANGLE_CLUSTER_TEMPLATE => {
@@ -1094,6 +1100,8 @@ fn cluster_structures(
                     geometries: vec![geometry],
                     instances: None,
                     source: None,
+
+                    restored: false,
                 }
             }
             CLUSTER_OP_INSTANTIATE_TRIANGLE_CLUSTER => {
@@ -1132,6 +1140,8 @@ fn cluster_structures(
                     geometries: vec![geometry],
                     instances: None,
                     source: template_key,
+
+                    restored: false,
                 }
             }
             _ => continue,
@@ -1302,6 +1312,8 @@ fn partition_structure_input(
             id: slice.buffer,
             offset: slice.offset,
         }),
+
+        restored: false,
     })
 }
 
@@ -1416,6 +1428,29 @@ fn scene_input(capture: &Capture, frame: &Frame) -> Result<Input, Error> {
         structures.entry(structure.key).or_default().push(structure);
     }
     input.structures = structures.into_values().flatten().collect();
+    for structure in &mut input.structures {
+        if structure.event != 0 {
+            continue;
+        }
+        let probe = Input {
+            frame: input.frame,
+            structures: vec![structure.clone()],
+            address_space: input.address_space.clone(),
+            references: input.references.clone(),
+        };
+        match probe.decode(&contents) {
+            Ok(_) => {}
+            Err(
+                crate::acceleration::Error::MissingBufferContent { .. }
+                | crate::acceleration::Error::BufferOverrun { .. },
+            ) => {
+                structure.restored = true;
+                structure.geometries.clear();
+                structure.instances = None;
+            }
+            Err(error) => return Err(acceleration_error(error)),
+        }
+    }
     Ok(input)
 }
 
