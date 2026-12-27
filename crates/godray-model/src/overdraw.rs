@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 
 use godray_core::overdraw::{
-    OVERDRAW_LOG_DECODE_BUDGET, OVERDRAW_LOG_DENSE_PIXELS, OVERDRAW_LOG_HEADER_BYTES,
-    OVERDRAW_LOG_RECORD_BYTES,
+    OVERDRAW_LOG_HEADER_BYTES, OVERDRAW_LOG_OVERFLOW_MESSAGE, OVERDRAW_LOG_RECORD_BYTES,
 };
+
+const DENSE_SMALL_PIXELS: u64 = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OverdrawCoverage {
@@ -119,7 +120,7 @@ pub struct OverdrawLogEvent {
 
 enum LogBucket {
     Dense(Vec<u32>),
-    Sparse(HashMap<u32, u32>),
+    Sparse(Vec<u32>),
 }
 
 pub fn decode_overdraw_log(
@@ -132,7 +133,7 @@ pub fn decode_overdraw_log(
     }
     let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     if count > capacity {
-        return Err("overdraw log overflowed its fragment budget".to_owned());
+        return Err(OVERDRAW_LOG_OVERFLOW_MESSAGE.to_owned());
     }
     let count = count as usize;
     let length = (OVERDRAW_LOG_HEADER_BYTES as usize)
@@ -146,16 +147,10 @@ pub fn decode_overdraw_log(
         .get(OVERDRAW_LOG_HEADER_BYTES as usize..length)
         .ok_or_else(|| "overdraw log output is truncated".to_owned())?;
     let mut tags = HashMap::with_capacity(events.len());
-    let mut buckets = Vec::with_capacity(events.len());
+    let mut totals = vec![0u32; events.len()];
     for (index, event) in events.iter().enumerate() {
         if tags.insert(event.tag, index).is_some() {
             return Err("overdraw log event tags are not unique".to_owned());
-        }
-        let pixels = u64::from(event.width) * u64::from(event.height);
-        if pixels <= OVERDRAW_LOG_DENSE_PIXELS {
-            buckets.push(LogBucket::Dense(vec![0u32; pixels as usize]));
-        } else {
-            buckets.push(LogBucket::Sparse(HashMap::new()));
         }
     }
     for record in records
@@ -171,14 +166,29 @@ pub fn decode_overdraw_log(
         if u64::from(pixel) >= u64::from(event.width) * u64::from(event.height) {
             return Err("overdraw log pixel index is out of range".to_owned());
         }
+        totals[index] = totals[index].saturating_add(1);
+    }
+    let mut buckets = Vec::with_capacity(events.len());
+    for (event, &total) in events.iter().zip(&totals) {
+        let pixels = u64::from(event.width) * u64::from(event.height);
+        if pixels <= DENSE_SMALL_PIXELS || u64::from(total) * 4 >= pixels {
+            buckets.push(LogBucket::Dense(vec![0u32; pixels as usize]));
+        } else {
+            buckets.push(LogBucket::Sparse(Vec::with_capacity(total as usize)));
+        }
+    }
+    for record in records
+        .as_chunks::<{ OVERDRAW_LOG_RECORD_BYTES as usize }>()
+        .0
+    {
+        let pixel = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
+        let tag = u32::from_le_bytes([record[4], record[5], record[6], record[7]]);
+        let index = tags[&tag];
         match &mut buckets[index] {
             LogBucket::Dense(counts) => {
                 counts[pixel as usize] = counts[pixel as usize].saturating_add(1);
             }
-            LogBucket::Sparse(counts) => {
-                let total = counts.entry(pixel).or_insert(0);
-                *total = total.saturating_add(1);
-            }
+            LogBucket::Sparse(pixels) => pixels.push(pixel),
         }
     }
     let mut results = Vec::with_capacity(events.len());
@@ -187,9 +197,20 @@ pub fn decode_overdraw_log(
             LogBucket::Dense(counts) => results.push(OverdrawSamples::Dense(
                 OverdrawCoverage::new(event.width, event.height, counts),
             )),
-            LogBucket::Sparse(counts) => {
-                let mut counts: Vec<(u32, u32)> = counts.into_iter().collect();
-                counts.sort_unstable_by_key(|entry| entry.0);
+            LogBucket::Sparse(mut pixels) => {
+                pixels.sort_unstable();
+                let mut counts: Vec<(u32, u32)> = Vec::new();
+                let mut index = 0usize;
+                while index < pixels.len() {
+                    let pixel = pixels[index];
+                    let mut end = index + 1;
+                    while end < pixels.len() && pixels[end] == pixel {
+                        end += 1;
+                    }
+                    let total = u32::try_from(end - index).unwrap_or(u32::MAX);
+                    counts.push((pixel, total));
+                    index = end;
+                }
                 results.push(OverdrawSamples::Sparse(OverdrawSparse::new(
                     event.width,
                     event.height,
@@ -202,34 +223,15 @@ pub fn decode_overdraw_log(
 }
 
 pub fn plan_overdraw_log_batches(dimensions: &[(u32, u32)]) -> Vec<Vec<usize>> {
-    const MAX_EVENTS_PER_BATCH: usize = 512;
-    let mut batches = Vec::new();
-    let mut start = 0usize;
-    while start < dimensions.len() {
-        let mut dense_bytes = 0u64;
-        let mut end = start;
-        while end < dimensions.len() {
-            let (width, height) = dimensions[end];
-            let pixels = u64::from(width) * u64::from(height);
-            let cost = if pixels <= OVERDRAW_LOG_DENSE_PIXELS {
-                pixels.saturating_mul(4)
-            } else {
-                0
-            };
-            let count = end - start;
-            if count > 0
-                && (count >= MAX_EVENTS_PER_BATCH
-                    || dense_bytes.saturating_add(cost) > OVERDRAW_LOG_DECODE_BUDGET)
-            {
-                break;
-            }
-            dense_bytes = dense_bytes.saturating_add(cost);
-            end += 1;
-        }
-        batches.push((start..end).collect());
-        start = end;
-    }
-    batches
+    const MAX_EVENTS_PER_BATCH: usize = 1024;
+    dimensions
+        .chunks(MAX_EVENTS_PER_BATCH)
+        .enumerate()
+        .map(|(batch, chunk)| {
+            let start = batch * MAX_EVENTS_PER_BATCH;
+            (start..start + chunk.len()).collect()
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,10 +280,10 @@ mod tests {
         };
         assert_eq!(second.counts, vec![1, 0, 0, 1]);
         let mut sparse_bytes = Vec::new();
-        sparse_bytes.extend_from_slice(&2u32.to_le_bytes());
+        sparse_bytes.extend_from_slice(&3u32.to_le_bytes());
         sparse_bytes.extend_from_slice(&0u32.to_le_bytes());
-        for _ in 0..2 {
-            sparse_bytes.extend_from_slice(&5u32.to_le_bytes());
+        for pixel in [5u32, 7, 5] {
+            sparse_bytes.extend_from_slice(&pixel.to_le_bytes());
             sparse_bytes.extend_from_slice(&0u32.to_le_bytes());
         }
         let decoded = decode_overdraw_log(
@@ -297,7 +299,7 @@ mod tests {
         let OverdrawSamples::Sparse(sparse) = &decoded[0] else {
             panic!("large target decodes to a sparse grid");
         };
-        assert_eq!(sparse.counts, vec![(5, 2)]);
+        assert_eq!(sparse.counts, vec![(5, 2), (7, 1)]);
     }
 
     #[test]
@@ -323,16 +325,11 @@ mod tests {
     }
 
     #[test]
-    fn log_batches_split_on_event_limit_and_dense_budget() {
-        let large = [(8192u32, 8192u32); 520];
+    fn log_batches_split_on_event_limit() {
+        let large = [(8192u32, 8192u32); 1025];
         let batches = plan_overdraw_log_batches(&large);
         assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].len(), 512);
-        assert_eq!(batches[1].len(), 8);
-        let dense = [(1024u32, 1024u32); 100];
-        let batches = plan_overdraw_log_batches(&dense);
-        assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].len(), 64);
-        assert_eq!(batches[1].len(), 36);
+        assert_eq!(batches[0].len(), 1024);
+        assert_eq!(batches[1].len(), 1);
     }
 }

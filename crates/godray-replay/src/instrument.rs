@@ -77,11 +77,19 @@ pub struct ShaderProbe {
     pub instrumentation: Instrumentation,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ShaderProbePushConstant {
+    pub layout: ObjectId,
+    pub offset: u32,
+    pub value: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct ShaderProbeWindow {
     pub binding: ShaderProbeBinding,
     pub start: u32,
     pub end: u32,
+    pub push_constant: Option<ShaderProbePushConstant>,
 }
 
 pub struct ShaderProbeBatch {

@@ -407,6 +407,7 @@ pub struct ResourceDesc {
 pub const RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: u32 = 0x2;
 pub const RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS: u32 = 0x4;
 pub const RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE: u32 = 0x100;
+pub const RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE: u32 = 0x40_0000;
 
 impl ResourceDesc {
     pub fn allows_unordered_access(&self) -> bool {
@@ -504,7 +505,9 @@ impl ResourceDesc {
     }
 
     pub fn is_acceleration_structure_buffer(&self) -> bool {
-        self.is_buffer() && self.flags & RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE != 0
+        self.is_buffer()
+            && (self.flags & RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE != 0
+                || self.initial_state == RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)
     }
 
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {

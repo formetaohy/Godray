@@ -488,6 +488,7 @@ struct ActiveFrame {
     mapped_synced: BTreeSet<u32>,
     pending_readbacks: Vec<StartReadbackBatch>,
     writes: BTreeSet<u32>,
+    reads: BTreeSet<u32>,
     states: BTreeMap<u32, Vec<u32>>,
     layouts: BTreeMap<u32, Vec<Option<u32>>>,
     queries: query::QueryCapture,
@@ -701,6 +702,7 @@ struct State {
     mode: FrameMode,
     records: Vec<md::Record>,
     video_prestate_journal: VideoPrestateJournal,
+    acceleration_prestate: Vec<md::Command>,
     resources: BTreeMap<u32, LiveResource>,
     gpu_buffers: BTreeMap<u64, Vec<GpuBufferEntry>>,
     gpu_interval_overlap: bool,
@@ -1103,6 +1105,7 @@ pub extern "system" fn godray_direct3d_attach() -> u32 {
             MAX_VIDEO_PRESTATE_ENTRIES,
             MAX_VIDEO_PRESTATE_BYTES,
         ),
+        acceleration_prestate: Vec::new(),
         resources: BTreeMap::new(),
         gpu_buffers: BTreeMap::new(),
         gpu_interval_overlap: false,
@@ -2824,6 +2827,7 @@ fn clear_capture_state(guard: &mut State) {
     guard.heaps.clear();
     guard.content_generations.clear();
     guard.content_baselines.clear();
+    guard.acceleration_prestate.clear();
     guard.dxgi.swapchains.clear();
     guard.internal.clear();
 }
@@ -13792,7 +13796,7 @@ unsafe extern "system" fn command_list_build_raytracing_acceleration_structure(
             postbuild,
         )
     };
-    record_command(wrapper, |guard| {
+    record_state_command(wrapper, |guard| {
         let mut resolve = |address: u64| -> Result<md::BufferAddress, String> {
             let (resource, offset) = guard.resolve_gpu_address(address)?;
             Ok(md::BufferAddress { resource, offset })
@@ -13828,7 +13832,7 @@ unsafe extern "system" fn command_list_emit_raytracing_postbuild_info(
             sources,
         )
     };
-    record_command(wrapper, |guard| {
+    record_state_command(wrapper, |guard| {
         let mut resolve = |address: u64| -> Result<md::BufferAddress, String> {
             let (resource, offset) = guard.resolve_gpu_address(address)?;
             Ok(md::BufferAddress { resource, offset })
@@ -13850,7 +13854,7 @@ unsafe extern "system" fn command_list_copy_raytracing_acceleration_structure(
     unsafe {
         (vtable.CopyRaytracingAccelerationStructure)(wrapper.inner, destination, source, mode)
     };
-    record_command(wrapper, |guard| {
+    record_state_command(wrapper, |guard| {
         let mut resolve = |address: u64| -> Result<md::BufferAddress, String> {
             let (resource, offset) = guard.resolve_gpu_address(address)?;
             Ok(md::BufferAddress { resource, offset })
@@ -14763,6 +14767,7 @@ unsafe extern "system" fn queue_execute_command_lists(
             reject_incomplete_frame(&mut guard, frame);
         }
         if frame < guard.settings.first {
+            journal_acceleration_prestate(&mut guard, &submitted);
             if guard.settings.path.is_some() {
                 if let Err(message) = record_video_prestate(&mut guard, queue_id, &submitted) {
                     fail_capture_session(&mut guard, &message);
@@ -14801,7 +14806,10 @@ unsafe extern "system" fn queue_execute_command_lists(
         record_pending_diagnostics(&mut guard, frame, &pending_diagnostics);
         apply_descriptor_copies(&mut guard.descriptor_heaps, &commands);
         let referenced = submission_references(&mut guard, &commands);
-        let start_ids: BTreeSet<ObjectId> = referenced.keys().copied().collect();
+        let mut start_ids: BTreeSet<ObjectId> = referenced.keys().copied().collect();
+        start_ids.extend(acceleration_prestate_references(
+            &guard.acceleration_prestate,
+        ));
         flush_mapped_buffers(&mut guard, Some(&start_ids));
         let capture_list = match ensure_start_resources_deferred(&mut guard, queue_id, &start_ids) {
             Ok(list) => list,
@@ -14817,6 +14825,13 @@ unsafe extern "system" fn queue_execute_command_lists(
             referenced
                 .iter()
                 .filter(|(_, access)| access.writes())
+                .map(|(resource, _)| *resource),
+        );
+        mark_active_reads(
+            &mut guard,
+            referenced
+                .iter()
+                .filter(|(_, access)| access.reads())
                 .map(|(resource, _)| *resource),
         );
         if let State {
@@ -14866,6 +14881,9 @@ unsafe extern "system" fn queue_execute_command_lists(
     }
     let frame_active = frame_is_active(&guard, frame);
     if !frame_active {
+        if frame < guard.settings.first {
+            journal_acceleration_prestate(&mut guard, &submitted);
+        }
         if guard.settings.path.is_some() && frame < guard.settings.first {
             if let Err(message) = record_video_prestate(&mut guard, queue_id, &submitted) {
                 fail_capture_session(&mut guard, &message);
@@ -14905,7 +14923,10 @@ unsafe extern "system" fn queue_execute_command_lists(
     let mut capture_list = None;
     if guard.active.is_some() {
         let referenced = submission_references(&mut guard, &commands);
-        let start_ids: BTreeSet<ObjectId> = referenced.keys().copied().collect();
+        let mut start_ids: BTreeSet<ObjectId> = referenced.keys().copied().collect();
+        start_ids.extend(acceleration_prestate_references(
+            &guard.acceleration_prestate,
+        ));
         flush_mapped_buffers(&mut guard, Some(&start_ids));
         capture_list = match ensure_start_resources_deferred(&mut guard, queue_id, &start_ids) {
             Ok(list) => list,
@@ -14921,6 +14942,13 @@ unsafe extern "system" fn queue_execute_command_lists(
             referenced
                 .iter()
                 .filter(|(_, access)| access.writes())
+                .map(|(resource, _)| *resource),
+        );
+        mark_active_reads(
+            &mut guard,
+            referenced
+                .iter()
+                .filter(|(_, access)| access.reads())
                 .map(|(resource, _)| *resource),
         );
     }
@@ -15621,6 +15649,79 @@ fn journal_video_prestate(guard: &mut State, queue_id: ObjectId, submitted: &[Su
     guard.video_prestate_journal.push(queue_id, prestate);
 }
 
+fn journal_acceleration_prestate(guard: &mut State, submitted: &[SubmittedList]) {
+    for entry in submitted {
+        let ops = if entry.full {
+            entry.commands.as_slice()
+        } else {
+            entry.state_ops.as_slice()
+        };
+        let mut relevant = BTreeSet::new();
+        for command in ops {
+            if matches!(
+                command,
+                md::Command::BuildRaytracingAccelerationStructure { .. }
+                    | md::Command::CopyRaytracingAccelerationStructure { .. }
+                    | md::Command::EmitRaytracingPostbuildInfo { .. }
+            ) {
+                let mut references = md::CommandReferences::default();
+                md::collect_command_references(command, &mut references);
+                for (reference, _) in references.into_accesses() {
+                    if let md::CommandReference::Resource(resource) = reference
+                        && !resource.is_none()
+                    {
+                        relevant.insert(resource);
+                    }
+                }
+            }
+        }
+        if relevant.is_empty() {
+            continue;
+        }
+        for command in ops {
+            match command {
+                md::Command::Barrier(_) | md::Command::EnhancedBarriers { .. } => {
+                    let mut references = md::CommandReferences::default();
+                    md::collect_command_references(command, &mut references);
+                    let touches = references.into_accesses().into_iter().any(|(reference, _)| {
+                        matches!(
+                            reference,
+                            md::CommandReference::Resource(resource) if relevant.contains(&resource)
+                        )
+                    });
+                    if touches {
+                        guard.acceleration_prestate.push(command.clone());
+                    }
+                }
+                md::Command::BuildRaytracingAccelerationStructure { .. }
+                | md::Command::CopyRaytracingAccelerationStructure { .. }
+                | md::Command::EmitRaytracingPostbuildInfo { .. } => {
+                    guard.acceleration_prestate.push(command.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn acceleration_prestate_references(commands: &[md::Command]) -> BTreeSet<ObjectId> {
+    let mut resources = BTreeSet::new();
+    for command in commands {
+        let mut references = md::CommandReferences::default();
+        md::collect_command_references(command, &mut references);
+        for (reference, access) in references.into_accesses() {
+            if let md::CommandReference::Resource(resource) = reference
+                && !resource.is_none()
+                && access.reads()
+                && !access.writes()
+            {
+                resources.insert(resource);
+            }
+        }
+    }
+    resources
+}
+
 fn build_video_prestate(
     guard: &mut State,
     queue_id: ObjectId,
@@ -15792,8 +15893,16 @@ fn descriptor_resources_valid(descriptor: &md::Descriptor, valid: &BTreeSet<u32>
     };
     match descriptor {
         md::Descriptor::ConstantBufferView { buffer, .. } => present(*buffer),
-        md::Descriptor::ShaderResourceView { resource, .. }
-        | md::Descriptor::RenderTargetView { resource, .. }
+        md::Descriptor::ShaderResourceView { resource, desc } => {
+            present(*resource)
+                && match desc.as_ref().map(|desc| &desc.dimension) {
+                    Some(md::SrvDimension::AccelerationStructure {
+                        location: Some(location),
+                    }) => valid.contains(&location.resource.raw()),
+                    _ => true,
+                }
+        }
+        md::Descriptor::RenderTargetView { resource, .. }
         | md::Descriptor::DepthStencilView { resource, .. } => present(*resource),
         md::Descriptor::UnorderedAccessView {
             resource,
@@ -15936,6 +16045,78 @@ fn compact_records(guard: &mut State) {
     });
 }
 
+fn emit_acceleration_prestate(guard: &mut State) {
+    if guard.acceleration_prestate.is_empty() {
+        return;
+    }
+    let commands = std::mem::take(&mut guard.acceleration_prestate);
+    let mut kept = Vec::with_capacity(commands.len());
+    let mut dropped = 0usize;
+    for command in commands {
+        let mut references = md::CommandReferences::default();
+        md::collect_command_references(&command, &mut references);
+        let live = references
+            .into_references()
+            .into_iter()
+            .all(|reference| match reference {
+                md::CommandReference::Resource(resource) => {
+                    resource.is_none() || guard.resources.contains_key(&resource.raw())
+                }
+                md::CommandReference::Descriptor(_) => true,
+            });
+        if live {
+            kept.push(command);
+        } else {
+            dropped += 1;
+        }
+    }
+    if dropped != 0 {
+        guard.records.push(md::Record::Warning(format!(
+            "Direct3D 12 acceleration structure prestate dropped {dropped} command(s) that reference resources not alive in the captured frame"
+        )));
+    }
+    let mut latest = BTreeMap::new();
+    for (index, command) in kept.iter().enumerate() {
+        match command {
+            md::Command::BuildRaytracingAccelerationStructure { build }
+                if build.source.is_none() =>
+            {
+                latest.insert(
+                    (build.destination.resource, build.destination.offset),
+                    index,
+                );
+            }
+            md::Command::CopyRaytracingAccelerationStructure { copy } => {
+                latest.insert((copy.destination.resource, copy.destination.offset), index);
+            }
+            _ => {}
+        }
+    }
+    let kept: Vec<md::Command> = kept
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, command)| match &command {
+            md::Command::BuildRaytracingAccelerationStructure { build }
+                if build.source.is_none() =>
+            {
+                (latest[&(build.destination.resource, build.destination.offset)] == index)
+                    .then_some(command)
+            }
+            md::Command::CopyRaytracingAccelerationStructure { copy } => {
+                (latest[&(copy.destination.resource, copy.destination.offset)] == index)
+                    .then_some(command)
+            }
+            _ => Some(command),
+        })
+        .collect();
+    if !kept.is_empty() {
+        guard
+            .records
+            .push(md::Record::AccelerationPrestate(kept.clone()));
+    }
+    guard.acceleration_prestate = kept;
+}
+
 fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     ensure_internal(guard, guard.device_inner)?;
     wait_all_queues_idle(guard)?;
@@ -15943,6 +16124,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     let _ = drain_d3d12_diagnostics(guard, None, None);
     if frame == guard.settings.first {
         compact_records(guard);
+        emit_acceleration_prestate(guard);
     }
     let live: Vec<LiveSnapshot> = guard
         .resources
@@ -16026,6 +16208,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         mapped_synced: BTreeSet::new(),
         pending_readbacks: Vec::new(),
         writes: BTreeSet::new(),
+        reads: BTreeSet::new(),
         states,
         layouts,
         queries: query::QueryCapture::default(),
@@ -16125,6 +16308,18 @@ fn mark_active_writes(guard: &mut State, resources: impl IntoIterator<Item = Obj
     }
     for resource in written {
         crate::windows::com::bump_content_generation(&mut guard.content_generations, resource);
+    }
+}
+
+fn mark_active_reads(guard: &mut State, resources: impl IntoIterator<Item = ObjectId>) {
+    let mut read = Vec::new();
+    for resource in resources {
+        if !resource.is_none() {
+            read.push(resource.raw());
+        }
+    }
+    if let Some(active) = guard.active.as_mut() {
+        active.reads.extend(read);
     }
 }
 
@@ -16412,6 +16607,7 @@ fn finish_frame(
         mut start_reused,
         pending_readbacks,
         writes,
+        reads,
         states,
         layouts,
         mut queries,
@@ -16428,7 +16624,7 @@ fn finish_frame(
         .iter()
         .filter(|resource| {
             (start.contains_key(&resource.id) || start_reused.contains_key(&resource.id))
-                && writes.contains(&resource.id)
+                && (writes.contains(&resource.id) || reads.contains(&resource.id))
         })
         .map(|resource| {
             let mut request = ReadRequest::new(resource);
@@ -16442,6 +16638,18 @@ fn finish_frame(
         })
         .collect();
     let mut end = read_live(guard, &end_requests)?;
+    let externally_written: Vec<u32> = reads
+        .iter()
+        .copied()
+        .filter(|id| !writes.contains(id))
+        .collect();
+    for raw in externally_written {
+        if let Some(data) = end.remove(&raw) {
+            start.remove(&raw);
+            start_reused.remove(&raw);
+            start.insert(raw, data);
+        }
+    }
     let mut capture_stats = godray_model::ContentCaptureStats::default();
     for resource in &live {
         let bytes = start

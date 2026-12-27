@@ -928,6 +928,7 @@ struct ReplayState {
     profile: Option<D3d12Profiler>,
     instrumentation: Option<InstrumentationState>,
     relocation: Relocation,
+    acceleration_prestate_applied: bool,
     descriptor_heaps: BTreeMap<ObjectId, ReplayHeap>,
     scratch_descriptors: ScratchDescriptors,
     bound_heaps: Vec<ObjectId>,
@@ -2005,6 +2006,7 @@ impl ReplayState {
             profile: None,
             instrumentation: None,
             relocation: Relocation::default(),
+            acceleration_prestate_applied: false,
             descriptor_heaps: BTreeMap::new(),
             scratch_descriptors,
             bound_heaps: Vec::new(),
@@ -2751,8 +2753,16 @@ fn descriptor_resources(descriptor: &md::Descriptor, resources: &mut BTreeSet<Ob
     };
     match descriptor {
         md::Descriptor::ConstantBufferView { buffer, .. } => insert(*buffer),
-        md::Descriptor::ShaderResourceView { resource, .. }
-        | md::Descriptor::RenderTargetView { resource, .. }
+        md::Descriptor::ShaderResourceView { resource, desc } => {
+            insert(*resource);
+            if let Some(md::SrvDimension::AccelerationStructure {
+                location: Some(location),
+            }) = desc.as_ref().map(|desc| &desc.dimension)
+            {
+                insert(Some(location.resource));
+            }
+        }
+        md::Descriptor::RenderTargetView { resource, .. }
         | md::Descriptor::DepthStencilView { resource, .. } => insert(*resource),
         md::Descriptor::UnorderedAccessView {
             resource,
@@ -3235,7 +3245,7 @@ fn declare_buffer_patches(
             copies,
         });
     };
-    for command in entry.commands() {
+    for command in entry.commands().chain(capture.acceleration_prestate.iter()) {
         match command {
             md::Command::BuildRaytracingAccelerationStructure { build } => {
                 if let md::AccelerationStructureInputs::TopLevel {
@@ -5003,7 +5013,29 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
                 .map(|data| (id, data))
         })
         .collect();
-    upload_contents(state, &contents)
+    upload_contents(state, &contents)?;
+    if !state.acceleration_prestate_applied {
+        state.acceleration_prestate_applied = true;
+        apply_acceleration_prestate(state, capture)?;
+    }
+    Ok(())
+}
+
+fn apply_acceleration_prestate(state: &mut ReplayState, capture: &Capture) -> Result<(), Error> {
+    if capture.acceleration_prestate.is_empty() {
+        return Ok(());
+    }
+    state.internal.begin()?;
+    let list = state.internal.list.clone();
+    for command in &capture.acceleration_prestate {
+        if let Err(error) = record_command(state, &list, command) {
+            let _ = state.internal.close();
+            return Err(error);
+        }
+    }
+    state.internal.close()?;
+    state.internal.finish()?;
+    Ok(())
 }
 
 fn upload_contents(state: &mut ReplayState, contents: &[(ObjectId, &[u8])]) -> Result<(), Error> {
@@ -13369,7 +13401,7 @@ fn run_overdraw_batch_inner(
             }
             Ok(OverdrawBatchOutcome::Results(results))
         }
-        Err(error) if error == "overdraw log overflowed its fragment budget" => {
+        Err(error) if error == godray_model::OVERDRAW_LOG_OVERFLOW_MESSAGE => {
             Ok(OverdrawBatchOutcome::Overflow)
         }
         Err(error) => {

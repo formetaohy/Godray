@@ -151,6 +151,7 @@ pub mod ids {
     pub const D3D_DUMP_FILE: ChunkId = chunk_id(b"D3DF");
     pub const D3D_VIDEO: ChunkId = chunk_id(b"D3VD");
     pub const D3D_VIDEO_PRESTATE: ChunkId = chunk_id(b"D3VP");
+    pub const D3D_ACCELERATION_PRESTATE: ChunkId = chunk_id(b"D3AX");
     pub const D3D_FAULT: ChunkId = chunk_id(b"D3FT");
     pub const D3D_RUNTIME: ChunkId = chunk_id(b"D3RT");
     pub const D3D_DEPTH_UAV: ChunkId = chunk_id(b"D3DU");
@@ -231,7 +232,7 @@ pub mod ids {
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
     pub const SHADER_DEBUG_FILE: ChunkId = chunk_id(b"SHDB");
 
-    pub const KNOWN: [ChunkId; 188] = [
+    pub const KNOWN: [ChunkId; 189] = [
         CAPTURE_INFO,
         CAPTURE_ENVIRONMENT,
         INSTANCE,
@@ -341,6 +342,7 @@ pub mod ids {
         D3D_DUMP_FILE,
         D3D_VIDEO,
         D3D_VIDEO_PRESTATE,
+        D3D_ACCELERATION_PRESTATE,
         D3D_FAULT,
         D3D_RUNTIME,
         D3D_DEPTH_UAV,

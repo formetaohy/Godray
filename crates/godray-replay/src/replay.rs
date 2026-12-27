@@ -972,6 +972,7 @@ fn execute_core_with(
                         binding: probe.binding.clone(),
                         start: probe.start,
                         end: probe.end,
+                        push_constant: None,
                         active: false,
                     });
                     replayer.prepare_shader_sbt(capture, probe)?;
@@ -983,6 +984,7 @@ fn execute_core_with(
                             binding: window.binding.clone(),
                             start: window.start,
                             end: window.end,
+                            push_constant: window.push_constant,
                             active: false,
                         }));
                 }
@@ -1303,6 +1305,7 @@ struct ShaderWindow {
     binding: crate::instrument::ShaderProbeBinding,
     start: u32,
     end: u32,
+    push_constant: Option<crate::instrument::ShaderProbePushConstant>,
     active: bool,
 }
 
@@ -3333,10 +3336,34 @@ impl Replayer {
         }
     }
 
+    fn push_shader_constant(
+        &self,
+        buffer: vk::CommandBuffer,
+        push: &crate::instrument::ShaderProbePushConstant,
+    ) -> Result<(), Error> {
+        let layout = *self
+            .scene
+            .pipeline_layouts
+            .get(&push.layout)
+            .ok_or(Error::MissingObject(push.layout.raw()))?;
+        let data = push.value.to_le_bytes();
+        unsafe {
+            self.realm().device.cmd_push_constants(
+                buffer,
+                layout,
+                vk::ShaderStageFlags::FRAGMENT,
+                push.offset,
+                &data,
+            )
+        };
+        Ok(())
+    }
+
     fn enter_shader_window(
         &mut self,
         buffer: vk::CommandBuffer,
         binding: &crate::instrument::ShaderProbeBinding,
+        push_constant: Option<crate::instrument::ShaderProbePushConstant>,
     ) -> Result<bool, Error> {
         match binding {
             crate::instrument::ShaderProbeBinding::Pipeline {
@@ -3359,6 +3386,9 @@ impl Replayer {
                     buffer,
                     vk::PipelineBindPoint::from_raw(*bind_point as i32),
                 )?;
+                if let Some(push) = push_constant {
+                    self.push_shader_constant(buffer, &push)?;
+                }
                 Ok(true)
             }
             crate::instrument::ShaderProbeBinding::ShaderObjects(bindings) => {
@@ -3480,7 +3510,8 @@ impl Replayer {
             .position(|window| !window.active && ordinal == window.start)
         {
             let binding = self.shader_windows[index].binding.clone();
-            if !self.enter_shader_window(buffer, &binding)? {
+            let push_constant = self.shader_windows[index].push_constant;
+            if !self.enter_shader_window(buffer, &binding, push_constant)? {
                 break;
             }
             self.shader_windows[index].active = true;
@@ -3696,12 +3727,14 @@ impl Replayer {
                             && ordinal >= window.start
                             && ordinal < window.end =>
                         {
-                            Some((index, *alternate))
+                            Some((index, *alternate, window.push_constant))
                         }
                         _ => None,
                     },
                 );
-                let handle = if let Some((index, alternate)) = trace_handle {
+                let mut push_constant = None;
+                let handle = if let Some((index, alternate, push)) = trace_handle {
+                    push_constant = push;
                     self.shader_windows[index].active = true;
                     match *bind_point {
                         raw if raw == vk::PipelineBindPoint::GRAPHICS.as_raw() as u32 => *self
@@ -3778,6 +3811,9 @@ impl Replayer {
                     buffer,
                     vk::PipelineBindPoint::from_raw(*bind_point as i32),
                 )?;
+                if let Some(push) = push_constant {
+                    self.push_shader_constant(buffer, &push)?;
+                }
             }
             Command::BindDescriptorSets {
                 bind_point,

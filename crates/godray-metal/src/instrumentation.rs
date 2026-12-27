@@ -456,7 +456,9 @@ pub fn overdraw_batch(
                 .iter()
                 .map(|entry| (entry.width, entry.height))
                 .collect();
-            for chunk in godray_model::plan_overdraw_log_batches(&dimensions) {
+            let mut pending = godray_model::plan_overdraw_log_batches(&dimensions);
+            pending.reverse();
+            while let Some(chunk) = pending.pop() {
                 let mut entries = Vec::with_capacity(chunk.len());
                 for &index in &chunk {
                     let entry = &planned[index];
@@ -493,6 +495,16 @@ pub fn overdraw_batch(
                             Ok(decoded) => {
                                 for (entry, samples) in entries.iter().zip(decoded) {
                                     results[entry.0] = Some(Ok(samples));
+                                }
+                            }
+                            Err(error) if error == godray_model::OVERDRAW_LOG_OVERFLOW_MESSAGE => {
+                                if chunk.len() == 1 {
+                                    let message = format!("Metal overdraw decoding: {error}");
+                                    results[entries[0].0] = Some(Err(message));
+                                } else {
+                                    let middle = chunk.len() / 2;
+                                    pending.push(chunk[middle..].to_vec());
+                                    pending.push(chunk[..middle].to_vec());
                                 }
                             }
                             Err(error) => {

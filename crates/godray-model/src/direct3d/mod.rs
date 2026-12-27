@@ -410,6 +410,7 @@ pub enum Record {
         object: VideoObject,
     },
     VideoPrestate(VideoPrestate),
+    AccelerationPrestate(Vec<Command>),
     PsdbBinding {
         object: ObjectId,
         binding: Option<PsdbBinding>,
@@ -500,6 +501,7 @@ impl Record {
             Self::ShaderCacheSession { .. } => ids::D3D_SHADER_CACHE_SESSION,
             Self::Video { .. } => ids::D3D_VIDEO,
             Self::VideoPrestate(_) => ids::D3D_VIDEO_PRESTATE,
+            Self::AccelerationPrestate(_) => ids::D3D_ACCELERATION_PRESTATE,
             Self::PsdbBinding { .. } => ids::D3D_PSDB_BINDING,
             Self::ApplicationIdentity(_) => ids::D3D_APPLICATION_IDENTITY,
             Self::Runtime(_) => ids::D3D_RUNTIME,
@@ -820,6 +822,12 @@ impl Record {
             Self::Diagnostic(message) => message.encode(&mut writer)?,
             Self::DebugFile(file) => file.encode(&mut writer)?,
             Self::VideoPrestate(prestate) => prestate.encode(&mut writer)?,
+            Self::AccelerationPrestate(commands) => {
+                writer.count(commands.len())?;
+                for command in commands {
+                    command.encode(&mut writer)?;
+                }
+            }
         }
         Ok(writer.finish())
     }
@@ -1136,6 +1144,13 @@ impl Record {
             Self::DebugFile(DebugFile::decode(&mut reader)?)
         } else if id == ids::D3D_VIDEO_PRESTATE {
             Self::VideoPrestate(VideoPrestate::decode(&mut reader)?)
+        } else if id == ids::D3D_ACCELERATION_PRESTATE {
+            let count = reader.count()?;
+            let mut commands = Vec::with_capacity(count.min(1 << 16));
+            for _ in 0..count {
+                commands.push(Command::decode(&mut reader)?);
+            }
+            Self::AccelerationPrestate(commands)
         } else {
             return Err(Error::UnknownChunk(id));
         };

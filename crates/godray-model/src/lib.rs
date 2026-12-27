@@ -23,6 +23,7 @@ pub use crate::stage::{
 pub use annotation::{Annotation, AnnotationRecord, AnnotationTarget, Annotations};
 pub use diagnostic::{DiagnosticMessage, DiagnosticSeverity, d3d_category_name};
 pub use error::{Error, Result};
+pub use godray_core::overdraw::OVERDRAW_LOG_OVERFLOW_MESSAGE;
 pub use overdraw::{
     OverdrawCoverage, OverdrawLogEvent, OverdrawRequest, OverdrawSamples, OverdrawSparse,
     decode_overdraw_log, plan_overdraw_log_batches,

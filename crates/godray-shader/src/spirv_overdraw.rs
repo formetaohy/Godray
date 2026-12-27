@@ -159,10 +159,17 @@ impl<'a> Emitter<'a> {
     }
 }
 
+struct PushTag {
+    variable: Word,
+    member: Word,
+    pointer_type: Word,
+}
+
 struct LogEmitter<'a> {
     edit: &'a mut EditModule,
     base: Word,
-    tag: Word,
+    tag: Option<Word>,
+    push_tag: Option<PushTag>,
     uint: Word,
     ulong: Word,
     boolean: Word,
@@ -184,11 +191,12 @@ impl<'a> LogEmitter<'a> {
     fn new(
         edit: &'a mut EditModule,
         base: Word,
-        tag: Word,
+        tag: Option<Word>,
+        push_offset: Option<u32>,
         width: u32,
         height: u32,
         capacity: u32,
-    ) -> Self {
+    ) -> Result<Self> {
         let uint = edit.type_int(32, false);
         let ulong = edit.type_int(64, false);
         let boolean = edit.type_bool();
@@ -204,10 +212,15 @@ impl<'a> LogEmitter<'a> {
         let record_bytes = edit.constant_u32(crate::overdraw::LOG_RECORD_BYTES as u32);
         let header_bytes = edit.constant_u32(crate::overdraw::LOG_HEADER_BYTES as u32);
         let four64 = edit.constant_u64(4);
-        Self {
+        let push_tag = match push_offset {
+            Some(offset) => Some(acquire_push_tag(edit, uint, offset)?),
+            None => None,
+        };
+        Ok(Self {
             edit,
             base,
             tag,
+            push_tag,
             uint,
             ulong,
             boolean,
@@ -223,7 +236,7 @@ impl<'a> LogEmitter<'a> {
             record_bytes,
             header_bytes,
             four64,
-        }
+        })
     }
 
     fn append(
@@ -369,14 +382,112 @@ impl<'a> LogEmitter<'a> {
             self.pointer,
             vec![Operand::IdRef(tag_address)],
         );
+        let tag_value = if let Some(push) = &self.push_tag {
+            let pointer = self.append(
+                out,
+                Op::AccessChain,
+                push.pointer_type,
+                vec![Operand::IdRef(push.variable), Operand::IdRef(push.member)],
+            );
+            self.append(out, Op::Load, self.uint, vec![Operand::IdRef(pointer)])
+        } else {
+            self.tag.expect("log emitter has a tag source")
+        };
         out.push(inst(
             Op::Store,
             None,
             None,
-            vec![Operand::IdRef(tag_pointer), Operand::IdRef(self.tag)],
+            vec![Operand::IdRef(tag_pointer), Operand::IdRef(tag_value)],
         ));
         Ok(())
     }
+}
+
+fn acquire_push_tag(edit: &mut EditModule, uint: Word, offset: u32) -> Result<PushTag> {
+    let pointer_type = edit.type_pointer(StorageClass::PushConstant, uint);
+    let existing = edit
+        .module
+        .types_global_values
+        .iter()
+        .find_map(|instruction| {
+            if instruction.class.opcode == Op::Variable
+                && matches!(
+                    instruction.operands.as_slice(),
+                    [Operand::StorageClass(StorageClass::PushConstant)]
+                )
+            {
+                instruction.result_type
+            } else {
+                None
+            }
+        });
+    let (variable, struct_type, member) = if let Some(pointer) = existing {
+        let struct_type = edit
+            .module
+            .types_global_values
+            .iter()
+            .find_map(|instruction| {
+                if instruction.class.opcode == Op::TypePointer
+                    && instruction.result_id == Some(pointer)
+                {
+                    match instruction.operands.as_slice() {
+                        [
+                            Operand::StorageClass(StorageClass::PushConstant),
+                            Operand::IdRef(pointee),
+                        ] => Some(*pointee),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            })
+            .ok_or(Error::OverdrawPushConstant)?;
+        let variable = edit
+            .module
+            .types_global_values
+            .iter()
+            .find_map(|instruction| {
+                (instruction.class.opcode == Op::Variable
+                    && instruction.result_type == Some(pointer)
+                    && matches!(
+                        instruction.operands.as_slice(),
+                        [Operand::StorageClass(StorageClass::PushConstant)]
+                    ))
+                .then_some(instruction.result_id)
+                .flatten()
+            })
+            .ok_or(Error::OverdrawPushConstant)?;
+        let structure = edit
+            .module
+            .types_global_values
+            .iter_mut()
+            .find(|instruction| {
+                instruction.class.opcode == Op::TypeStruct
+                    && instruction.result_id == Some(struct_type)
+            })
+            .ok_or(Error::OverdrawPushConstant)?;
+        let member = structure.operands.len() as u32;
+        structure.operands.push(Operand::IdRef(uint));
+        (variable, struct_type, member)
+    } else {
+        let struct_type = edit.fresh_struct(&[uint]);
+        edit.add_decoration(struct_type, Decoration::Block, Vec::new());
+        let pointer = edit.type_pointer(StorageClass::PushConstant, struct_type);
+        let variable = edit.add_global_variable(pointer, StorageClass::PushConstant);
+        (variable, struct_type, 0)
+    };
+    edit.add_member_decoration(
+        struct_type,
+        member,
+        Decoration::Offset,
+        vec![Operand::LiteralBit32(offset)],
+    );
+    let member = edit.constant_u32(member);
+    Ok(PushTag {
+        variable,
+        member,
+        pointer_type,
+    })
 }
 
 fn insertion_point(instructions: &[Instruction]) -> usize {
@@ -549,13 +660,14 @@ pub fn instrument(
     })
 }
 
-pub fn instrument_log(
+fn instrument_log_impl(
     words: &[Word],
     width: u32,
     height: u32,
     capacity: u32,
     spec_id: Option<u32>,
-) -> Result<InstrumentedLog> {
+    push_offset: Option<u32>,
+) -> Result<(Instrumented, Option<u32>)> {
     if width == 0 || height == 0 || capacity == 0 {
         return Err(Error::OverdrawBuffer {
             bytes: 0,
@@ -565,10 +677,13 @@ pub fn instrument_log(
     }
     let mut edit = EditModule::parse(words)?;
     let spec_id = resolve_instrument_spec_id(&edit, spec_id)?;
-    let tag_spec_id = resolve_instrument_spec_id_after(&edit, spec_id);
+    let tag_spec_id = match push_offset {
+        Some(_) => None,
+        None => Some(resolve_instrument_spec_id_after(&edit, spec_id)),
+    };
     prepare_physical_module(&mut edit);
     let base = emit_address_spec_constant(&mut edit, spec_id);
-    let tag = emit_u32_spec_constant(&mut edit, tag_spec_id, 0);
+    let tag = tag_spec_id.map(|tag_spec_id| emit_u32_spec_constant(&mut edit, tag_spec_id, 0));
     let entries = fragment_entries(&edit);
     if entries.is_empty() {
         return Err(Error::NoStageEntry { stage: "fragment" });
@@ -576,7 +691,8 @@ pub fn instrument_log(
     let (frag_coord, _) = acquire_frag_coord(&mut edit, &entries)?;
     let mut records = Vec::with_capacity(entries.len());
     {
-        let mut emitter = LogEmitter::new(&mut edit, base, tag, width, height, capacity);
+        let mut emitter =
+            LogEmitter::new(&mut edit, base, tag, push_offset, width, height, capacity)?;
         for _ in &entries {
             let mut out = Vec::new();
             emitter.record(&mut out, frag_coord)?;
@@ -584,9 +700,38 @@ pub fn instrument_log(
         }
     }
     splices_increments(&mut edit, &entries, &mut records)?;
-    Ok(InstrumentedLog {
-        spirv: edit.assemble(),
-        spec_id,
+    Ok((
+        Instrumented {
+            spirv: edit.assemble(),
+            spec_id,
+        },
         tag_spec_id,
+    ))
+}
+
+pub fn instrument_log(
+    words: &[Word],
+    width: u32,
+    height: u32,
+    capacity: u32,
+    spec_id: Option<u32>,
+) -> Result<InstrumentedLog> {
+    let (instrumented, tag_spec_id) =
+        instrument_log_impl(words, width, height, capacity, spec_id, None)?;
+    Ok(InstrumentedLog {
+        spirv: instrumented.spirv,
+        spec_id: instrumented.spec_id,
+        tag_spec_id: tag_spec_id.expect("spec tag instrumentation has a tag constant"),
     })
+}
+
+pub fn instrument_log_push(
+    words: &[Word],
+    width: u32,
+    height: u32,
+    capacity: u32,
+    spec_id: Option<u32>,
+    push_offset: u32,
+) -> Result<Instrumented> {
+    Ok(instrument_log_impl(words, width, height, capacity, spec_id, Some(push_offset))?.0)
 }

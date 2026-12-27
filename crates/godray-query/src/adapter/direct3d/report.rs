@@ -3148,18 +3148,36 @@ fn d3d12_descriptor_binding(
                 } => Some((offset, size, structure_byte_stride, flags)),
                 _ => None,
             });
+            let acceleration = desc.as_ref().and_then(|desc| match &desc.dimension {
+                md::SrvDimension::AccelerationStructure {
+                    location: Some(location),
+                } => Some(*location),
+                _ => None,
+            });
+            let resource = (*resource).or_else(|| acceleration.map(|location| location.resource));
+            let offset = byte_offset
+                .map_or(0, |(offset, _, _, _)| offset)
+                .max(acceleration.map_or(0, |location| location.offset));
+            let acceleration_detail = acceleration.map_or_else(String::new, |location| {
+                format!(
+                    " acceleration={}@{}",
+                    crate::adapter::format::reference(location.resource),
+                    location.offset
+                )
+            });
             BindingReport {
-                resource: *resource,
-                offset: byte_offset.map_or(0, |(offset, _, _, _)| offset),
+                resource,
+                offset,
                 size: byte_offset.and_then(|(_, size, _, _)| (size != 0).then_some(size)),
                 detail: Some(format!(
-                    "{} format={}{}",
+                    "{} format={}{}{}",
                     base.detail.unwrap_or_default(),
                     desc.as_ref()
                         .map_or_else(|| "-".to_owned(), |desc| names::dxgi_format(desc.format)),
                     byte_offset.map_or_else(String::new, |(_, size, stride, flags)| format!(
                         " byteOffset size={size} stride={stride} flags={flags:#x}"
-                    ))
+                    )),
+                    acceleration_detail
                 )),
                 ..base
             }
@@ -3722,9 +3740,17 @@ fn heap_descriptor_fields(descriptor: &md::Descriptor) -> (Option<ObjectId>, u64
                 md::SrvDimension::BufferByteOffset { offset, size, .. } => Some((offset, size)),
                 _ => None,
             });
+            let acceleration = desc.as_ref().and_then(|desc| match &desc.dimension {
+                md::SrvDimension::AccelerationStructure {
+                    location: Some(location),
+                } => Some(*location),
+                _ => None,
+            });
             (
-                *resource,
-                byte_offset.map_or(0, |(offset, _)| offset),
+                (*resource).or_else(|| acceleration.map(|location| location.resource)),
+                byte_offset
+                    .map_or(0, |(offset, _)| offset)
+                    .max(acceleration.map_or(0, |location| location.offset)),
                 byte_offset.and_then(|(_, size)| (size != 0).then_some(size)),
             )
         }

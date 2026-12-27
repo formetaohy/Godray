@@ -21,8 +21,15 @@ pub fn descriptor_resource(
 pub fn descriptor_resource_id(descriptor: &md::Descriptor) -> Option<ObjectId> {
     match descriptor {
         md::Descriptor::ConstantBufferView { buffer, .. } => *buffer,
-        md::Descriptor::ShaderResourceView { resource, .. }
-        | md::Descriptor::UnorderedAccessView { resource, .. }
+        md::Descriptor::ShaderResourceView { resource, desc } => {
+            resource.or_else(|| match desc.as_ref().map(|desc| &desc.dimension) {
+                Some(md::SrvDimension::AccelerationStructure {
+                    location: Some(location),
+                }) => Some(location.resource),
+                _ => None,
+            })
+        }
+        md::Descriptor::UnorderedAccessView { resource, .. }
         | md::Descriptor::RenderTargetView { resource, .. }
         | md::Descriptor::DepthStencilView { resource, .. } => *resource,
         md::Descriptor::Sampler(_) => None,

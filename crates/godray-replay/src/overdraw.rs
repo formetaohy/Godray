@@ -12,15 +12,18 @@ use godray_shader::trace::TraceStage;
 use crate::error::Error;
 use crate::instrument::{
     Instrumentation, InstrumentedModule, InstrumentedTag, ModulePatch, ShaderObjectBinding,
-    ShaderProbe, ShaderProbeBatch, ShaderProbeBinding, ShaderProbeWindow,
+    ShaderProbe, ShaderProbeBatch, ShaderProbeBinding, ShaderProbePushConstant, ShaderProbeWindow,
 };
 use crate::replay::{Boundary, Options, ProbeResult};
 use crate::shader_probe::{ProbeBinding, StageTarget};
 
+type PushLayout = (ObjectId, u32);
+type InstrumentationKey = (ObjectId, u32, u32, Option<PushLayout>);
+
 struct CachedInstrumentation {
     spirv: Vec<u32>,
     spec_id: u32,
-    tag_spec_id: u32,
+    tag_spec_id: Option<u32>,
     module_id: ObjectId,
 }
 
@@ -32,10 +35,41 @@ struct PlannedOverdraw {
     target: StageTarget,
     spirv: Vec<u32>,
     spec_id: u32,
-    tag_spec_id: u32,
+    tag_spec_id: Option<u32>,
     module_id: ObjectId,
+    push_layout: Option<PushLayout>,
+    destination: ObjectId,
     shader_object_delta: Option<u32>,
     shader_object_members: Vec<(ObjectId, u32)>,
+}
+
+fn pipeline_push_layout(capture: &Capture, target: &StageTarget) -> Option<PushLayout> {
+    if !matches!(target.binding, ProbeBinding::Pipeline { bind_point: 0 })
+        || !matches!(target.patch, ModulePatch::Stage | ModulePatch::InsertStage)
+    {
+        return None;
+    }
+    let entry = capture.objects.get(target.pipeline)?;
+    let godray_model::vulkan::Object::GraphicsPipeline(pipeline) = &entry.object else {
+        return None;
+    };
+    let layout_entry = capture.objects.get(pipeline.layout)?;
+    let godray_model::vulkan::Object::PipelineLayout(layout) = &layout_entry.object else {
+        return None;
+    };
+    Some((pipeline.layout, layout.overdraw_push_offset()?))
+}
+
+fn allocate_alternate(used: &mut BTreeSet<ObjectId>, next: &mut u32) -> ObjectId {
+    loop {
+        let raw = *next;
+        *next = next.wrapping_add(1);
+        let id = ObjectId::from_raw(raw);
+        if raw != 0 && !used.contains(&id) {
+            used.insert(id);
+            return id;
+        }
+    }
 }
 
 const SHADER_OBJECT_ALTERNATE_START: u32 = 0x2000_0000;
@@ -207,7 +241,9 @@ pub fn probe_batch(
         starts.push(running_start);
         running_start = running_start.max(event.command_end);
     }
-    let mut cache: HashMap<(ObjectId, u32, u32), CachedInstrumentation> = HashMap::new();
+    let mut cache: HashMap<InstrumentationKey, CachedInstrumentation> = HashMap::new();
+    let mut alternates: HashMap<(ObjectId, u32, u32, u32), ObjectId> = HashMap::new();
+    let mut alternate_next = 0x7ffa_0000u32;
     let mut used: BTreeSet<ObjectId> = capture.objects.iter().map(|entry| entry.id).collect();
     for position in 0..requests.len() {
         used.insert(ObjectId::from_raw(
@@ -279,7 +315,8 @@ pub fn probe_batch(
                 continue;
             }
         };
-        let key = (target.module, request.width, request.height);
+        let push_candidate = pipeline_push_layout(capture, &target);
+        let key = (target.module, request.width, request.height, push_candidate);
         let cached = if let Some(cached) = cache.get(&key) {
             (
                 cached.spirv.clone(),
@@ -288,13 +325,49 @@ pub fn probe_batch(
                 cached.module_id,
             )
         } else {
-            let instrumented = match godray_shader::spirv_overdraw::instrument_log(
-                &target.code,
-                request.width,
-                request.height,
-                capacity,
-                None,
-            ) {
+            let instrumented: Result<(Vec<u32>, u32, Option<u32>), String> = match push_candidate {
+                Some((_, offset)) => match godray_shader::spirv_overdraw::instrument_log_push(
+                    &target.code,
+                    request.width,
+                    request.height,
+                    capacity,
+                    None,
+                    offset,
+                ) {
+                    Ok(instrumented) => Ok((instrumented.spirv, instrumented.spec_id, None)),
+                    Err(_) => godray_shader::spirv_overdraw::instrument_log(
+                        &target.code,
+                        request.width,
+                        request.height,
+                        capacity,
+                        None,
+                    )
+                    .map(|instrumented| {
+                        (
+                            instrumented.spirv,
+                            instrumented.spec_id,
+                            Some(instrumented.tag_spec_id),
+                        )
+                    })
+                    .map_err(|error| error.to_string()),
+                },
+                None => godray_shader::spirv_overdraw::instrument_log(
+                    &target.code,
+                    request.width,
+                    request.height,
+                    capacity,
+                    None,
+                )
+                .map(|instrumented| {
+                    (
+                        instrumented.spirv,
+                        instrumented.spec_id,
+                        Some(instrumented.tag_spec_id),
+                    )
+                })
+                .map_err(|error| error.to_string()),
+            };
+            let (spirv, spec_id, tag_spec_id) = match instrumented {
                 Ok(instrumented) => instrumented,
                 Err(error) => {
                     results[request_index] =
@@ -308,22 +381,35 @@ pub fn probe_batch(
             }
             let module_id = ObjectId::from_raw(raw);
             used.insert(module_id);
-            let entry = (
-                instrumented.spirv.clone(),
-                instrumented.spec_id,
-                instrumented.tag_spec_id,
-                module_id,
-            );
+            let entry = (spirv.clone(), spec_id, tag_spec_id, module_id);
             cache.insert(
                 key,
                 CachedInstrumentation {
-                    spirv: instrumented.spirv,
-                    spec_id: instrumented.spec_id,
-                    tag_spec_id: instrumented.tag_spec_id,
+                    spirv,
+                    spec_id,
+                    tag_spec_id,
                     module_id,
                 },
             );
             entry
+        };
+        let push_layout = if cached.2.is_none() {
+            push_candidate
+        } else {
+            None
+        };
+        let destination = if let Some((_, offset)) = push_layout {
+            let alternate_key = (target.pipeline, request.width, request.height, offset);
+            match alternates.get(&alternate_key) {
+                Some(destination) => *destination,
+                None => {
+                    let destination = allocate_alternate(&mut used, &mut alternate_next);
+                    alternates.insert(alternate_key, destination);
+                    destination
+                }
+            }
+        } else {
+            ObjectId::NONE
         };
         let shader_object_delta = if matches!(target.binding, ProbeBinding::ShaderObject) {
             match allocate_shader_object_delta(&shader_object_members, &mut used) {
@@ -346,6 +432,8 @@ pub fn probe_batch(
             spec_id: cached.1,
             tag_spec_id: cached.2,
             module_id: cached.3,
+            push_layout,
+            destination,
             shader_object_delta,
             shader_object_members,
         });
@@ -355,27 +443,51 @@ pub fn probe_batch(
         .iter()
         .map(|entry| (entry.width, entry.height))
         .collect();
-    let chunks = plan_overdraw_log_batches(&dimensions);
+    let mut pending: Vec<Vec<usize>> = plan_overdraw_log_batches(&dimensions);
+    pending.reverse();
     crate::replay::trace("overdraw plan");
-    for chunk_indices in chunks {
+    while let Some(chunk_indices) = pending.pop() {
         let chunk: Vec<&PlannedOverdraw> =
             chunk_indices.iter().map(|&index| &planned[index]).collect();
         let mut windows = Vec::with_capacity(chunk.len());
         let mut modules = Vec::with_capacity(chunk.len());
+        let mut shared_modules = BTreeSet::new();
         let mut entries = Vec::with_capacity(chunk.len());
         for (tag, entry) in chunk.iter().enumerate() {
             let tag = tag as u32;
-            let alternate = ObjectId::from_raw(0x7ffd_0000 + tag);
             let module_id = entry.module_id;
-            let (binding, destination) = match entry.target.binding {
-                ProbeBinding::Pipeline { bind_point } => (
-                    ShaderProbeBinding::Pipeline {
-                        original: entry.target.pipeline,
-                        alternate,
-                        bind_point,
-                    },
-                    alternate,
-                ),
+            let (binding, destination, push_constant, shared_module) = match entry.target.binding {
+                ProbeBinding::Pipeline { bind_point } => {
+                    if let (Some((layout, offset)), None) = (entry.push_layout, entry.tag_spec_id) {
+                        let alternate = entry.destination;
+                        (
+                            ShaderProbeBinding::Pipeline {
+                                original: entry.target.pipeline,
+                                alternate,
+                                bind_point,
+                            },
+                            alternate,
+                            Some(ShaderProbePushConstant {
+                                layout,
+                                offset,
+                                value: tag,
+                            }),
+                            true,
+                        )
+                    } else {
+                        let alternate = ObjectId::from_raw(0x7ffd_0000 + tag);
+                        (
+                            ShaderProbeBinding::Pipeline {
+                                original: entry.target.pipeline,
+                                alternate,
+                                bind_point,
+                            },
+                            alternate,
+                            None,
+                            false,
+                        )
+                    }
+                }
                 ProbeBinding::ShaderObject => {
                     let delta = entry
                         .shader_object_delta
@@ -392,6 +504,8 @@ pub fn probe_batch(
                     (
                         ShaderProbeBinding::ShaderObjects(bindings),
                         ObjectId::from_raw(delta.wrapping_add(entry.target.module.raw())),
+                        None,
+                        false,
                     )
                 }
             };
@@ -399,22 +513,27 @@ pub fn probe_batch(
                 binding,
                 start: entry.target.start,
                 end: entry.target.end,
+                push_constant,
             });
-            modules.push(InstrumentedModule {
-                pipeline: entry.target.pipeline,
-                destination,
-                stage: entry.target.stage_flag,
-                module: module_id,
-                original: entry.target.module,
-                spirv: entry.spirv.clone(),
-                spec_id: entry.spec_id,
-                patch: entry.target.patch,
-                offset: 0,
-                tag: Some(InstrumentedTag {
-                    spec_id: entry.tag_spec_id,
-                    value: tag,
-                }),
-            });
+            if !shared_module || shared_modules.insert(destination) {
+                modules.push(InstrumentedModule {
+                    pipeline: entry.target.pipeline,
+                    destination,
+                    stage: entry.target.stage_flag,
+                    module: module_id,
+                    original: entry.target.module,
+                    spirv: entry.spirv.clone(),
+                    spec_id: entry.spec_id,
+                    patch: entry.target.patch,
+                    offset: 0,
+                    tag: (!shared_module).then(|| InstrumentedTag {
+                        spec_id: entry
+                            .tag_spec_id
+                            .expect("non-push overdraw instrumentation carries a tag constant"),
+                        value: tag,
+                    }),
+                });
+            }
             entries.push((
                 entry.request_index,
                 entry.event,
@@ -472,6 +591,26 @@ pub fn probe_batch(
             Ok(decoded) => {
                 for ((request_index, ..), result) in entries.iter().zip(decoded) {
                     results[*request_index] = Some(Ok(result));
+                }
+            }
+            Err(message) if message == godray_model::OVERDRAW_LOG_OVERFLOW_MESSAGE => {
+                if chunk_indices.len() == 1 {
+                    let entry = &planned[chunk_indices[0]];
+                    results[entry.request_index] = Some(
+                        single_overdraw(
+                            capture,
+                            frame,
+                            entry.event,
+                            entry.width,
+                            entry.height,
+                            validate,
+                        )
+                        .map(OverdrawSamples::Dense),
+                    );
+                } else {
+                    let middle = chunk_indices.len() / 2;
+                    pending.push(chunk_indices[middle..].to_vec());
+                    pending.push(chunk_indices[..middle].to_vec());
                 }
             }
             Err(_message) => {

@@ -848,6 +848,7 @@ fn probe_frame_selected(
                 binding: entry.binding.probe_binding(),
                 start: entry.start,
                 end: entry.end,
+                push_constant: None,
             });
             for stage in &entry.stages {
                 modules.push(InstrumentedModule {

@@ -3597,6 +3597,49 @@ pub struct PipelineLayout {
     pub push_constants: Vec<PushConstantRange>,
 }
 
+const VULKAN_SHADER_STAGE_FRAGMENT: u32 = 0x10;
+const OVERDRAW_PUSH_LIMIT: u32 = 128;
+
+impl PipelineLayout {
+    pub fn overdraw_push_offset(&self) -> Option<u32> {
+        let mut fragment_end: Option<u32> = None;
+        let mut all_end = 0u32;
+        for range in &self.push_constants {
+            let end = range.offset.checked_add(range.size)?;
+            all_end = all_end.max(end);
+            if range.stages & VULKAN_SHADER_STAGE_FRAGMENT != 0 {
+                fragment_end = Some(fragment_end.map_or(end, |current| current.max(end)));
+            }
+        }
+        let offset = fragment_end.unwrap_or(all_end);
+        offset
+            .checked_add(4)
+            .filter(|end| *end <= OVERDRAW_PUSH_LIMIT)?;
+        Some(offset)
+    }
+
+    pub fn push_constants_with_overdraw_tag(&self) -> Vec<PushConstantRange> {
+        let mut ranges = self.push_constants.clone();
+        let Some(offset) = self.overdraw_push_offset() else {
+            return ranges;
+        };
+        if let Some(range) = ranges
+            .iter_mut()
+            .filter(|range| range.stages & VULKAN_SHADER_STAGE_FRAGMENT != 0)
+            .max_by_key(|range| range.offset.saturating_add(range.size))
+        {
+            range.size = offset.saturating_sub(range.offset).saturating_add(4);
+        } else {
+            ranges.push(PushConstantRange {
+                stages: VULKAN_SHADER_STAGE_FRAGMENT,
+                offset,
+                size: 4,
+            });
+        }
+        ranges
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ShaderObject {
     pub flags: u32,

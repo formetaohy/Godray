@@ -432,7 +432,7 @@ fn run_overdraw_batch(
         Ok(decoded) => Ok(OverdrawBatchOutcome::Results(
             decoded.into_iter().map(Ok).collect(),
         )),
-        Err(error) if error == "overdraw log overflowed its fragment budget" => {
+        Err(error) if error == godray_model::OVERDRAW_LOG_OVERFLOW_MESSAGE => {
             Ok(OverdrawBatchOutcome::Overflow)
         }
         Err(error) => Ok(OverdrawBatchOutcome::Results(

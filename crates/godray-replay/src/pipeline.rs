@@ -1091,7 +1091,7 @@ impl Scene {
             })
             .collect::<Result<_, _>>()?;
         let ranges: Vec<vk::PushConstantRange> = layout
-            .push_constants
+            .push_constants_with_overdraw_tag()
             .iter()
             .map(|range| {
                 vk::PushConstantRange::default()
