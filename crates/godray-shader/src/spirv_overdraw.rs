@@ -462,6 +462,56 @@ fn splices_increments(
     Ok(())
 }
 
+pub fn empty_fragment() -> Vec<Word> {
+    const OP_CAPABILITY: u32 = 17;
+    const OP_MEMORY_MODEL: u32 = 14;
+    const OP_ENTRY_POINT: u32 = 15;
+    const OP_EXECUTION_MODE: u32 = 16;
+    const OP_TYPE_VOID: u32 = 19;
+    const OP_TYPE_FUNCTION: u32 = 33;
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_END: u32 = 56;
+    const OP_LABEL: u32 = 248;
+    const OP_RETURN: u32 = 253;
+    const fn inst(word_count: u32, opcode: u32) -> u32 {
+        (word_count << 16) | opcode
+    }
+    vec![
+        0x0723_0203,
+        0x0001_0000,
+        0,
+        5,
+        0,
+        inst(2, OP_CAPABILITY),
+        1,
+        inst(3, OP_MEMORY_MODEL),
+        0,
+        1,
+        inst(5, OP_ENTRY_POINT),
+        4,
+        3,
+        u32::from_le_bytes(*b"main"),
+        0,
+        inst(3, OP_EXECUTION_MODE),
+        3,
+        7,
+        inst(2, OP_TYPE_VOID),
+        1,
+        inst(3, OP_TYPE_FUNCTION),
+        2,
+        1,
+        inst(5, OP_FUNCTION),
+        1,
+        3,
+        0,
+        2,
+        inst(2, OP_LABEL),
+        4,
+        inst(1, OP_RETURN),
+        inst(1, OP_FUNCTION_END),
+    ]
+}
+
 pub fn instrument(
     words: &[Word],
     width: u32,

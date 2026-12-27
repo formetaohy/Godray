@@ -9,7 +9,7 @@ use godray_shader::{ArrayShape, BindingKind, HeapKind};
 use crate::adapter::shader_access::binding_class;
 use crate::pipeline::{
     PipelineIssue, ShaderInput, VertexAttribute, VertexBuffer, dedupe_pipeline_issues,
-    draw_state_issues, vertex_input_issues,
+    draw_state_issues_with_depth_rule, vertex_input_issues,
 };
 use crate::view::GeometryStageColumnView;
 
@@ -826,7 +826,7 @@ pub fn pipeline_issues_cached(
             continue;
         };
         if event.kind == EventKind::Draw {
-            issues.extend(draw_state_issues(event_id, &report));
+            issues.extend(draw_state_issues_with_depth_rule(event_id, &report, false));
             issues.extend(vertex_issues(capture, frame, event, event_id, cache));
         }
         issues.extend(binding_issues(capture, frame, event, event_id, cache));

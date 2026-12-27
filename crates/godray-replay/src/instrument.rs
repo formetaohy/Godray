@@ -12,6 +12,7 @@ use crate::object::Scene;
 pub enum ModulePatch {
     #[default]
     Stage,
+    InsertStage,
     RayTracingStage {
         stage_index: u32,
     },
@@ -228,6 +229,20 @@ pub(crate) fn apply_instrumentation(
                 let mut patched: GraphicsPipeline = pipeline.as_ref().clone();
                 for module in &modules {
                     let address = module_address(address, module)?;
+                    if module.patch == ModulePatch::InsertStage {
+                        let mut stage = PipelineStage {
+                            stage: module.stage,
+                            module: module.module,
+                            entry_point: "main".to_owned(),
+                            specialization: Specialization::default(),
+                            mappings: Vec::new(),
+                            node: None,
+                            robustness: None,
+                        };
+                        merge_module_specialization(&mut stage.specialization, module, address);
+                        patched.stages.push(stage);
+                        continue;
+                    }
                     for stage in patched.stages.iter_mut() {
                         if stage.stage == module.stage && stage.module == module.original {
                             stage.module = module.module;
@@ -271,6 +286,12 @@ pub(crate) fn apply_instrumentation(
                 for module in &modules {
                     let module_address = module_address(address, module)?;
                     match module.patch {
+                        ModulePatch::InsertStage => {
+                            return Err(Error::UnsupportedCapture(format!(
+                                "ray tracing pipeline {} cannot insert a shader stage",
+                                pipeline_id.raw()
+                            )));
+                        }
                         ModulePatch::Stage => {
                             patch_matching_stage(&mut patched, module, module_address);
                         }

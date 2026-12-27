@@ -1178,15 +1178,18 @@ fn push_enhanced(
         } => {
             let mut row = SyncOperation::new(event, "enhanced-texture", command.to_owned());
             resource_fields(capture, &mut row, *resource);
-            row.range = Some(format!(
-                "mip={}+{} layer={}+{} plane={}+{}",
-                range.index_or_first_mip,
-                range.num_mip_levels,
-                range.first_array_slice,
-                range.num_array_slices,
-                range.first_plane,
-                range.num_planes
-            ));
+            row.range = Some(match range.index_or_first_mip == u32::MAX {
+                true => "all".to_owned(),
+                false => format!(
+                    "mip={}+{} layer={}+{} plane={}+{}",
+                    range.index_or_first_mip,
+                    range.num_mip_levels,
+                    range.first_array_slice,
+                    range.num_array_slices,
+                    range.first_plane,
+                    range.num_planes
+                ),
+            });
             row.before = Some(barrier_layout_name(*layout_before));
             row.after = Some(barrier_layout_name(*layout_after));
             row.source_stage = Some(barrier_sync_name(*sync_before));
@@ -1222,7 +1225,10 @@ fn push_enhanced(
         } => {
             let mut row = SyncOperation::new(event, "enhanced-buffer", command.to_owned());
             resource_fields(capture, &mut row, *resource);
-            row.range = Some(format!("offset={offset}+{size}"));
+            row.range = Some(match *size == u64::MAX {
+                true => format!("offset={offset}+all"),
+                false => format!("offset={offset}+{size}"),
+            });
             row.source_stage = Some(barrier_sync_name(*sync_before));
             row.source_access = Some(barrier_access_name(*access_before));
             row.destination_stage = Some(barrier_sync_name(*sync_after));

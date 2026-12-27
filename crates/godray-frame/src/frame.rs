@@ -1261,6 +1261,14 @@ fn stencil_read_only(layout: u32) -> bool {
     )
 }
 
+fn depth_format_attachment(attachment: &EventAttachment) -> bool {
+    attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL)
+        || attachment.format.is_some_and(|format| {
+            format.aspect_bytes(ImageAspect::Depth).is_some()
+                || format.aspect_bytes(ImageAspect::Stencil).is_some()
+        })
+}
+
 fn depth_target_of(attachments: &[EventAttachment]) -> Option<ObjectId> {
     attachments
         .iter()
@@ -7810,7 +7818,7 @@ impl<'a> Walker<'a> {
             {
                 continue;
             }
-            let depth = attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL);
+            let depth = depth_format_attachment(attachment);
             let write_detail = match depth {
                 true => crate::access::DEPTH_STENCIL_WRITE_DETAIL,
                 false => crate::access::COLOR_ATTACHMENT_WRITE_DETAIL,
@@ -7841,7 +7849,7 @@ impl<'a> Walker<'a> {
             {
                 continue;
             }
-            let depth = attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL);
+            let depth = depth_format_attachment(attachment);
             let write_detail = match depth {
                 true => crate::access::DEPTH_STENCIL_WRITE_DETAIL,
                 false => crate::access::COLOR_ATTACHMENT_WRITE_DETAIL,

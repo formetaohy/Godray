@@ -1241,6 +1241,22 @@ struct PassDependency {
 struct PassInstance {
     dependencies: Vec<PassDependency>,
     end: usize,
+    layouts: BTreeMap<ObjectId, BTreeMap<u32, u32>>,
+}
+
+impl PassInstance {
+    fn layout_transitions(&self, resource: ObjectId, edge: &PassDependency) -> bool {
+        if edge.source == EXTERNAL || edge.destination == EXTERNAL {
+            return false;
+        }
+        let Some(layouts) = self.layouts.get(&resource) else {
+            return false;
+        };
+        match (layouts.get(&edge.source), layouts.get(&edge.destination)) {
+            (Some(source), Some(destination)) => source != destination,
+            _ => false,
+        }
+    }
 }
 
 fn pass_dependency_masks(masks: SyncMasks) -> SyncMasks {
@@ -1297,6 +1313,27 @@ fn pass_instances(capture: &Capture, events: &[Event]) -> BTreeMap<usize, PassIn
                     end = position;
                     break;
                 }
+            }
+        }
+        let mut layouts: BTreeMap<ObjectId, BTreeMap<u32, u32>> = BTreeMap::new();
+        for position in (index + 1)..end {
+            if events[position].kind != crate::frame::EventKind::Subpass {
+                continue;
+            }
+            let Some((owner, subpass)) = pass_attribution(events, position) else {
+                continue;
+            };
+            if owner != index {
+                continue;
+            }
+            for attachment in &events[position].attachments {
+                if attachment.image.is_none() {
+                    continue;
+                }
+                layouts
+                    .entry(attachment.image)
+                    .or_default()
+                    .insert(subpass, attachment.layout);
             }
         }
         let mut dependencies: Vec<PassDependency> = Vec::new();
@@ -1362,7 +1399,14 @@ fn pass_instances(capture: &Capture, events: &[Event]) -> BTreeMap<usize, PassIn
                 }
             }
         }
-        instances.insert(index, PassInstance { dependencies, end });
+        instances.insert(
+            index,
+            PassInstance {
+                dependencies,
+                end,
+                layouts,
+            },
+        );
     }
     instances
 }
@@ -1392,6 +1436,7 @@ fn pass_side(access: Access, pass: usize, end: usize) -> PassSide {
 
 fn subpass_dependency_proves(
     instances: &BTreeMap<usize, PassInstance>,
+    resource: ObjectId,
     previous: Access,
     current: Access,
 ) -> bool {
@@ -1419,7 +1464,14 @@ fn subpass_dependency_proves(
         let Some(instance) = instances.get(&pass) else {
             continue;
         };
-        if chain_in_pass(instance, pass, previous, current, needs_visibility) {
+        if chain_in_pass(
+            instance,
+            pass,
+            resource,
+            previous,
+            current,
+            needs_visibility,
+        ) {
             return true;
         }
     }
@@ -1429,6 +1481,7 @@ fn subpass_dependency_proves(
 fn chain_in_pass(
     instance: &PassInstance,
     pass: usize,
+    resource: ObjectId,
     previous: Access,
     current: Access,
     needs_visibility: bool,
@@ -1461,6 +1514,7 @@ fn chain_in_pass(
             if dependency_chain_proves(
                 instance,
                 &path,
+                resource,
                 producer,
                 consumer,
                 previous,
@@ -1492,6 +1546,7 @@ fn chain_in_pass(
 fn dependency_chain_proves(
     instance: &PassInstance,
     path: &[usize],
+    resource: ObjectId,
     producer: PassSide,
     consumer: PassSide,
     previous: Access,
@@ -1515,7 +1570,13 @@ fn dependency_chain_proves(
         return false;
     }
     if producer != PassSide::Before && first.first_writes & previous.writes != previous.writes {
-        return false;
+        let attachment_writes_only =
+            previous.writes & access::bits::ATTACHMENT_ACCESSES == previous.writes;
+        let layout_transition = attachment_writes_only
+            && instance.layout_transitions(resource, &instance.dependencies[path[0]]);
+        if !layout_transition {
+            return false;
+        }
     }
     if !needs_visibility {
         return true;
@@ -2134,7 +2195,7 @@ impl Track {
         if barriers.proves(resource, start, end, previous, current) {
             return false;
         }
-        !subpass_dependency_proves(instances, previous, current)
+        !subpass_dependency_proves(instances, resource, previous, current)
     }
 
     fn unproven(&self) -> Vec<(u64, u64)> {

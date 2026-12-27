@@ -18,7 +18,7 @@ pub fn trace(
     capacity: u32,
 ) -> Result<ProbeResult<Trace>, Error> {
     let stage = scope.stage();
-    let target = crate::shader_probe::resolve(capture, frame, event_id, stage, group)?;
+    let target = crate::shader_probe::resolve(capture, frame, event_id, stage, group, false)?;
     let instrumented = trace::instrument(
         &target.code,
         &TraceConfig {

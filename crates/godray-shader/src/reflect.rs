@@ -4,7 +4,7 @@ use rspirv::binary::Disassemble;
 use rspirv::dr::{Instruction, Module, Operand};
 use rspirv::spirv::{Decoration, Dim, ExecutionMode, ExecutionModel, Op, StorageClass};
 
-use crate::access::commutative_atomic;
+use crate::access::{commutative_atomic, is_read_only};
 use crate::binding::{ArrayShape, Binding, BindingKind, WriteMode};
 use crate::cooperative;
 use crate::error::{Error, Result};
@@ -1647,30 +1647,6 @@ fn image_kind(
         multisampled,
         combined,
     }
-}
-
-fn is_read_only(
-    decorations: &DecorationIndex,
-    types: &TypeIndex,
-    variable: u32,
-    layout_type: Option<u32>,
-) -> bool {
-    if decorations.has(variable, Decoration::NonWritable) {
-        return true;
-    }
-    let Some(layout_type) = layout_type else {
-        return false;
-    };
-    if decorations.has(layout_type, Decoration::NonWritable) {
-        return true;
-    }
-    let Some(TypeNode::Struct { members }) = types.node(layout_type) else {
-        return false;
-    };
-    !members.is_empty()
-        && members.iter().enumerate().all(|(index, _)| {
-            decorations.member_has(layout_type, index as u32, Decoration::NonWritable)
-        })
 }
 
 fn array_stride(

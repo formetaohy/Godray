@@ -514,6 +514,7 @@ pub(crate) fn resolve(
     event_id: u32,
     stage: TraceStage,
     group: Option<u32>,
+    synthesize_absent_fragment: bool,
 ) -> Result<StageTarget, Error> {
     let model = Frame::build(capture, frame)?;
     let index = model
@@ -526,8 +527,19 @@ pub(crate) fn resolve(
         .map(|event| event.command_end)
         .max()
         .unwrap_or(0);
-    resolve_event(capture, &model, index, start, event_id, stage, group)
+    resolve_event(
+        capture,
+        &model,
+        index,
+        start,
+        event_id,
+        stage,
+        group,
+        synthesize_absent_fragment,
+    )
 }
+
+const SYNTHETIC_FRAGMENT_MODULE_BASE: u32 = 0x7ffb_0000;
 
 pub(crate) fn resolve_event(
     capture: &Capture,
@@ -537,6 +549,7 @@ pub(crate) fn resolve_event(
     event_id: u32,
     stage: TraceStage,
     group: Option<u32>,
+    synthesize_absent_fragment: bool,
 ) -> Result<StageTarget, Error> {
     let event = &model.events[index];
     if !matches!(event.kind, EventKind::Draw | EventKind::Dispatch) {
@@ -553,6 +566,7 @@ pub(crate) fn resolve_event(
     let flag = stage.shader_stage().vulkan_flag();
     let mut target_group = None;
     let mut target_patch = ModulePatch::Stage;
+    let mut synthetic_fragment = false;
     let (pipeline_id, module_id, stage_flag, binding) = if let Some(pipeline_id) = event.pipeline {
         let object_entry = capture
             .objects
@@ -570,18 +584,26 @@ pub(crate) fn resolve_event(
             (Object::GraphicsPipeline(pipeline), stage)
                 if !stage.is_ray_tracing() && stage != TraceStage::Compute =>
             {
-                let stage_entry = pipeline
-                    .stages
-                    .iter()
-                    .find(|entry| entry.stage == flag)
-                    .ok_or_else(|| {
-                        Error::UnsupportedCapture(format!(
+                match pipeline.stages.iter().find(|entry| entry.stage == flag) {
+                    Some(stage_entry) => (stage_entry.module, stage_entry.stage),
+                    None if synthesize_absent_fragment && stage == TraceStage::Fragment => {
+                        synthetic_fragment = true;
+                        target_patch = ModulePatch::InsertStage;
+                        (
+                            ObjectId::from_raw(
+                                SYNTHETIC_FRAGMENT_MODULE_BASE.wrapping_add(pipeline_id.raw()),
+                            ),
+                            flag,
+                        )
+                    }
+                    None => {
+                        return Err(Error::UnsupportedCapture(format!(
                             "pipeline {} has no {} shader stage",
                             pipeline_id.raw(),
                             stage.name()
-                        ))
-                    })?;
-                (stage_entry.module, stage_entry.stage)
+                        )));
+                    }
+                }
             }
             (Object::ComputePipeline(pipeline), TraceStage::Compute) => {
                 if pipeline.stage.stage != flag {
@@ -657,9 +679,13 @@ pub(crate) fn resolve_event(
         }
         (object_id, object_id, flag, ProbeBinding::ShaderObject)
     };
-    let code = match binding {
-        ProbeBinding::Pipeline { .. } => shader_code(capture, module_id)?,
-        ProbeBinding::ShaderObject => shader_object_code(capture, module_id)?,
+    let code = if synthetic_fragment {
+        godray_shader::spirv_overdraw::empty_fragment()
+    } else {
+        match binding {
+            ProbeBinding::Pipeline { .. } => shader_code(capture, module_id)?,
+            ProbeBinding::ShaderObject => shader_object_code(capture, module_id)?,
+        }
     };
     let end = event.command_end;
     let start = start.min(end);

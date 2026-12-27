@@ -29,7 +29,7 @@ pub fn instrument(
     group: Option<u32>,
     validate: bool,
 ) -> Result<ShaderCounters, Error> {
-    let target = crate::shader_probe::resolve(capture, frame, event_id, stage, group)?;
+    let target = crate::shader_probe::resolve(capture, frame, event_id, stage, group, false)?;
     let instrumented = godray_shader::spirv_counts::instrument(&target.code, None)
         .map_err(|error| Error::UnsupportedCapture(format!("shader instrumentation: {error}")))?;
     let plan = instrumented.plan;

@@ -689,6 +689,43 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
     })
 }
 
+pub(crate) fn is_read_only(
+    decorations: &DecorationIndex,
+    types: &TypeIndex,
+    variable: u32,
+    layout_type: Option<u32>,
+) -> bool {
+    if decorations.has(variable, Decoration::NonWritable) {
+        return true;
+    }
+    let Some(layout_type) = layout_type else {
+        return false;
+    };
+    if decorations.has(layout_type, Decoration::NonWritable) {
+        return true;
+    }
+    let Some(TypeNode::Struct { members }) = types.node(layout_type) else {
+        return false;
+    };
+    !members.is_empty()
+        && members.iter().enumerate().all(|(index, _)| {
+            decorations.member_has(layout_type, index as u32, Decoration::NonWritable)
+        })
+}
+
+fn read_only_storage_class(
+    types: &TypeIndex,
+    decorations: &DecorationIndex,
+    variable: u32,
+    pointee: Option<u32>,
+) -> BindingClass {
+    let layout = pointee.and_then(|ty| peel_array(types, ty));
+    match is_read_only(decorations, types, variable, layout) {
+        true => BindingClass::ShaderResource,
+        false => BindingClass::UnorderedAccess,
+    }
+}
+
 pub(crate) fn classify_variable(
     types: &TypeIndex,
     decorations: &DecorationIndex,
@@ -697,11 +734,21 @@ pub(crate) fn classify_variable(
     pointee: Option<u32>,
 ) -> Option<BindingClass> {
     match storage {
-        StorageClass::StorageBuffer => Some(BindingClass::UnorderedAccess),
+        StorageClass::StorageBuffer => Some(read_only_storage_class(
+            types,
+            decorations,
+            variable,
+            pointee,
+        )),
         StorageClass::Uniform => {
             let layout = pointee.and_then(|ty| peel_array(types, ty));
             if layout.is_some_and(|ty| decorations.has(ty, Decoration::BufferBlock)) {
-                Some(BindingClass::UnorderedAccess)
+                Some(read_only_storage_class(
+                    types,
+                    decorations,
+                    variable,
+                    pointee,
+                ))
             } else {
                 Some(BindingClass::ConstantBuffer)
             }
@@ -712,7 +759,10 @@ pub(crate) fn classify_variable(
                 TypeNode::Image { dim, sampled, .. } => Some(if *dim == Dim::DimSubpassData {
                     BindingClass::ShaderResource
                 } else if *sampled == 2 {
-                    BindingClass::UnorderedAccess
+                    match decorations.has(variable, Decoration::NonWritable) {
+                        true => BindingClass::ShaderResource,
+                        false => BindingClass::UnorderedAccess,
+                    }
                 } else {
                     BindingClass::ShaderResource
                 }),

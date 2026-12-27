@@ -131,48 +131,65 @@ impl Totals {
         }
     }
 
-    fn excluded_bytes(&mut self, base: u64, expected: &[u8], actual: &[u8], skips: &[SkipSpan]) {
-        if skips.is_empty() {
-            self.bytes(base, expected, actual);
-            return;
-        }
+    fn excluded_bytes(
+        &mut self,
+        base: u64,
+        expected: &[u8],
+        actual: &[u8],
+        skips: &[SkipSpan],
+        mask: Option<&ByteMask>,
+    ) {
         let limit = expected.len().min(actual.len()) as u64;
-        let mut index = 0u64;
-        for span in skips {
-            let start = span.offset.max(index);
-            let end = span.offset.saturating_add(span.width).min(limit);
-            if start >= end {
-                continue;
-            }
-            self.bytes(
-                base.saturating_add(index),
-                &expected[index as usize..start as usize],
-                &actual[index as usize..start as usize],
+        if skips.is_empty() {
+            self.compare_range(
+                base,
+                0,
+                &expected[..limit as usize],
+                &actual[..limit as usize],
+                mask,
             );
-            let width = end - start;
-            match span.kind {
-                Skip::Relocated => self.relocated = self.relocated.saturating_add(width),
-                Skip::Nondeterministic => {
-                    self.nondeterministic = self.nondeterministic.saturating_add(width);
+        } else {
+            let mut index = 0u64;
+            for span in skips {
+                let start = span.offset.max(index);
+                let end = span.offset.saturating_add(span.width).min(limit);
+                if start >= end {
+                    continue;
                 }
-                Skip::Unordered => {
-                    self.unordered_bytes = self.unordered_bytes.saturating_add(width);
+                self.compare_range(
+                    base.saturating_add(index),
+                    index,
+                    &expected[index as usize..start as usize],
+                    &actual[index as usize..start as usize],
+                    mask,
+                );
+                let width = end - start;
+                match span.kind {
+                    Skip::Relocated => self.relocated = self.relocated.saturating_add(width),
+                    Skip::Nondeterministic => {
+                        self.nondeterministic = self.nondeterministic.saturating_add(width);
+                    }
+                    Skip::Unordered => {
+                        self.unordered_bytes = self.unordered_bytes.saturating_add(width);
+                    }
+                    Skip::Unproven => {
+                        self.conditional_bytes(
+                            &expected[start as usize..end as usize],
+                            &actual[start as usize..end as usize],
+                        );
+                    }
                 }
-                Skip::Unproven => {
-                    self.conditional_bytes(
-                        &expected[start as usize..end as usize],
-                        &actual[start as usize..end as usize],
-                    );
-                }
+                index = end;
             }
-            index = end;
-        }
-        if index < limit {
-            self.bytes(
-                base.saturating_add(index),
-                &expected[index as usize..limit as usize],
-                &actual[index as usize..limit as usize],
-            );
+            if index < limit {
+                self.compare_range(
+                    base.saturating_add(index),
+                    index,
+                    &expected[index as usize..limit as usize],
+                    &actual[index as usize..limit as usize],
+                    mask,
+                );
+            }
         }
         if (actual.len() as u64) < expected.len() as u64 {
             self.bytes(
@@ -180,6 +197,43 @@ impl Totals {
                 &expected[actual.len()..],
                 &[],
             );
+        }
+    }
+
+    fn compare_range(
+        &mut self,
+        base: u64,
+        position: u64,
+        expected: &[u8],
+        actual: &[u8],
+        mask: Option<&ByteMask>,
+    ) {
+        let Some(mask) = mask else {
+            self.bytes(base, expected, actual);
+            return;
+        };
+        let width = mask.line.len();
+        let mut column = (position % width as u64) as usize;
+        for (offset, (&left, &right)) in expected.iter().zip(actual.iter()).enumerate() {
+            let bits = mask.line[column];
+            column += 1;
+            if column == width {
+                column = 0;
+            }
+            if bits == 0 {
+                self.nondeterministic = self.nondeterministic.saturating_add(1);
+                continue;
+            }
+            let left = left & bits;
+            let right = right & bits;
+            self.compared = self.compared.saturating_add(1);
+            if left != right {
+                self.differing = self.differing.saturating_add(1);
+                self.max_difference = self.max_difference.max(left.abs_diff(right));
+                if self.first_difference.is_none() {
+                    self.first_difference = Some(base.saturating_add(offset as u64));
+                }
+            }
         }
     }
 
@@ -811,11 +865,47 @@ struct ImageCompareMeta {
     row_pitch: u32,
 }
 
+struct ByteMask {
+    line: Vec<u8>,
+}
+
+impl ByteMask {
+    fn new(
+        format: PixelFormat,
+        aspect: ImageAspect,
+        element_bytes: u32,
+        row_bytes: u32,
+        row_pitch: u32,
+    ) -> Option<Self> {
+        let channels = format.aspect_channels(aspect)?;
+        let element_bytes = element_bytes as usize;
+        let mut element = vec![0u8; element_bytes];
+        for channel in channels {
+            if channel.role.is_padding() {
+                continue;
+            }
+            for bit in 0..u32::from(channel.bits) {
+                let absolute = u32::from(channel.offset) + bit;
+                element[(absolute / 8) as usize] |= 1 << (absolute % 8);
+            }
+        }
+        if element.iter().all(|bits| *bits == u8::MAX) {
+            return None;
+        }
+        let mut line = vec![0u8; row_pitch as usize];
+        for column in 0..row_bytes as usize {
+            line[column] = element[column % element_bytes];
+        }
+        Some(Self { line })
+    }
+}
+
 struct Compare<'a> {
     base: u64,
     expected: Expected<'a>,
     skips: Vec<SkipSpan>,
     image: Option<ImageCompareMeta>,
+    mask: Option<ByteMask>,
 }
 
 struct Item<'a> {
@@ -913,6 +1003,7 @@ impl<'s, 'a> Planner<'s, 'a> {
                 expected: Expected::Borrowed(expected),
                 skips,
                 image: None,
+                mask: None,
             },
         );
         Ok(())
@@ -973,6 +1064,7 @@ impl<'s, 'a> Planner<'s, 'a> {
                 expected: Expected::Owned(expected),
                 skips,
                 image: None,
+                mask: None,
             },
         );
         Ok(())
@@ -996,6 +1088,7 @@ impl<'s, 'a> Planner<'s, 'a> {
                     expected: Expected::Borrowed(&layer.data),
                     skips,
                     image: None,
+                    mask: None,
                 },
             );
             return Ok(());
@@ -1055,6 +1148,13 @@ impl<'s, 'a> Planner<'s, 'a> {
                     sample: layer.sample,
                     row_pitch: layer.row_pitch,
                 }),
+                mask: ByteMask::new(
+                    format,
+                    layer.aspect,
+                    layer_geometry.layout.element_bytes,
+                    geometry.row_bytes,
+                    layer.row_pitch,
+                ),
             },
         );
         Ok(())
@@ -1087,10 +1187,32 @@ impl<'s, 'a> Planner<'s, 'a> {
                     expected: Expected::Borrowed(&layer.data),
                     skips,
                     image: None,
+                    mask: None,
                 },
             );
             return Ok(());
         }
+        let row_bytes = mip[0].saturating_mul(packing.texel_bytes());
+        let plane_bytes = packing.plane_bytes(mip[0], mip[1]);
+        let skips = if size > plane_bytes {
+            combine_skips(
+                &skips,
+                vec![SkipSpan {
+                    offset: plane_bytes,
+                    width: size - plane_bytes,
+                    kind: Skip::Nondeterministic,
+                }],
+            )
+        } else {
+            skips
+        };
+        let mask = ByteMask::new(
+            format,
+            layer.aspect,
+            packing.texel_bytes(),
+            row_bytes,
+            row_bytes,
+        );
         let view_format =
             godray_multisample::sample_view_format(format, layer.aspect, format.vulkan_code())
                 .ok_or(Error::UnreadableSample {
@@ -1147,6 +1269,7 @@ impl<'s, 'a> Planner<'s, 'a> {
                     sample: layer.sample,
                     row_pitch: layer.row_pitch,
                 }),
+                mask,
             },
         );
         Ok(())
@@ -2458,6 +2581,7 @@ pub fn run(
                 item.compare.expected.bytes(),
                 &read.result,
                 &item.compare.skips,
+                item.compare.mask.as_ref(),
             );
             let item_differing = item_totals.differing;
             let mut item_tolerated = 0u64;

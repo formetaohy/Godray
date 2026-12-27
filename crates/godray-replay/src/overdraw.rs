@@ -102,7 +102,7 @@ pub fn probe(
     let buffer_bytes = godray_shader::overdraw::buffer_bytes(width, height)
         .map_err(|error| Error::UnsupportedCapture(format!("overdraw buffer: {error}")))?;
     let target =
-        crate::shader_probe::resolve(capture, frame, event_id, TraceStage::Fragment, None)?;
+        crate::shader_probe::resolve(capture, frame, event_id, TraceStage::Fragment, None, true)?;
     let instrumented = godray_shader::spirv_overdraw::instrument(&target.code, width, height, None)
         .map_err(|error| Error::UnsupportedCapture(format!("overdraw instrumentation: {error}")))?;
     let alternate = ObjectId::from_raw(0x7fff_5000 + target.pipeline.raw());
@@ -238,6 +238,7 @@ pub fn probe_batch(
             request.event,
             TraceStage::Fragment,
             None,
+            true,
         ) {
             Ok(target) => target,
             Err(error) => {
@@ -246,7 +247,9 @@ pub fn probe_batch(
             }
         };
         let shader_object_members = match target.binding {
-            ProbeBinding::Pipeline { bind_point: 0 } if target.patch == ModulePatch::Stage => {
+            ProbeBinding::Pipeline { bind_point: 0 }
+                if matches!(target.patch, ModulePatch::Stage | ModulePatch::InsertStage) =>
+            {
                 Vec::new()
             }
             ProbeBinding::ShaderObject if target.patch == ModulePatch::Stage => {
