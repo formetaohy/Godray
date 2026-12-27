@@ -2066,6 +2066,47 @@ pub struct Frame {
 
 type DiscardedSubresource = (ObjectId, godray_image::ImageAspect, u32, u32);
 
+fn apply_pass_discard(
+    discarded: &mut std::collections::BTreeSet<DiscardedSubresource>,
+    attachments: &[EventAttachment],
+) {
+    use godray_image::ImageAspect;
+    for attachment in attachments {
+        if attachment.image.is_none() {
+            continue;
+        }
+        if attachment.usage.contains(AttachmentUsage::COLOR) {
+            mark(
+                discarded,
+                attachment,
+                ImageAspect::Color,
+                attachment.store_op,
+            );
+        }
+        if attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL) {
+            mark(
+                discarded,
+                attachment,
+                ImageAspect::Depth,
+                attachment.store_op,
+            );
+            mark(
+                discarded,
+                attachment,
+                ImageAspect::Stencil,
+                attachment.stencil_store_op,
+            );
+        }
+        if let (Some(resolve), Some(range)) = (attachment.resolve, attachment.resolve_subresource) {
+            discarded.retain(|key| {
+                !(key.0 == resolve
+                    && key.1 == ImageAspect::Color
+                    && range.covers(godray_model::vulkan::layout::ASPECT_COLOR, key.2, key.3))
+            });
+        }
+    }
+}
+
 fn mark(
     discarded: &mut std::collections::BTreeSet<DiscardedSubresource>,
     attachment: &EventAttachment,
@@ -2105,10 +2146,17 @@ impl Frame {
     }
 
     pub fn discarded_subresources(&self) -> std::collections::BTreeSet<DiscardedSubresource> {
-        use godray_image::ImageAspect;
         let mut discarded: std::collections::BTreeSet<DiscardedSubresource> =
             std::collections::BTreeSet::new();
-        for event in &self.events {
+        let mut open: Vec<usize> = Vec::new();
+        for (index, event) in self.events.iter().enumerate() {
+            while let Some(&top) = open.last() {
+                if event.depth > self.events[top].depth {
+                    break;
+                }
+                open.pop();
+                apply_pass_discard(&mut discarded, &self.events[top].attachments);
+            }
             if matches!(event.kind, EventKind::Clear | EventKind::HostImage) {
                 for edge in &event.edges {
                     if !edge.access.writes() {
@@ -2130,47 +2178,11 @@ impl Frame {
                 }
             }
             if let EventKind::Pass = event.kind {
-                for attachment in &event.attachments {
-                    if attachment.image.is_none() {
-                        continue;
-                    }
-                    if attachment.usage.contains(AttachmentUsage::COLOR) {
-                        mark(
-                            &mut discarded,
-                            attachment,
-                            ImageAspect::Color,
-                            attachment.store_op,
-                        );
-                    }
-                    if attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL) {
-                        mark(
-                            &mut discarded,
-                            attachment,
-                            ImageAspect::Depth,
-                            attachment.store_op,
-                        );
-                        mark(
-                            &mut discarded,
-                            attachment,
-                            ImageAspect::Stencil,
-                            attachment.stencil_store_op,
-                        );
-                    }
-                    if let (Some(resolve), Some(range)) =
-                        (attachment.resolve, attachment.resolve_subresource)
-                    {
-                        discarded.retain(|key| {
-                            !(key.0 == resolve
-                                && key.1 == ImageAspect::Color
-                                && range.covers(
-                                    godray_model::vulkan::layout::ASPECT_COLOR,
-                                    key.2,
-                                    key.3,
-                                ))
-                        });
-                    }
-                }
+                open.push(index);
             }
+        }
+        while let Some(index) = open.pop() {
+            apply_pass_discard(&mut discarded, &self.events[index].attachments);
         }
         discarded
     }

@@ -477,6 +477,9 @@ struct StartReadbackBatch {
     items: Vec<PendingReadback>,
 }
 
+const MAX_RESOURCE_CONTENT_BYTES: u64 = 256 << 20;
+const MAX_FRAME_CONTENT_BYTES: u64 = 2 << 30;
+
 struct ActiveFrame {
     frame: u32,
     record_start: usize,
@@ -489,6 +492,8 @@ struct ActiveFrame {
     pending_readbacks: Vec<StartReadbackBatch>,
     writes: BTreeSet<u32>,
     reads: BTreeSet<u32>,
+    content_skipped: BTreeSet<u32>,
+    snapshot_bytes: u64,
     states: BTreeMap<u32, Vec<u32>>,
     layouts: BTreeMap<u32, Vec<Option<u32>>>,
     queries: query::QueryCapture,
@@ -8691,6 +8696,24 @@ fn record_mapped_changes(
     let Some(frame) = state.active.as_ref().map(|active| active.frame) else {
         return;
     };
+    if state
+        .active
+        .as_ref()
+        .is_some_and(|active| active.content_skipped.contains(&resource_id))
+    {
+        return;
+    }
+    if state
+        .resources
+        .get(&resource_id)
+        .and_then(|resource| resource.desc.buffer_size())
+        .is_some_and(|size| size > MAX_RESOURCE_CONTENT_BYTES)
+    {
+        if let Some(active) = state.active.as_mut() {
+            active.content_skipped.insert(resource_id);
+        }
+        return;
+    }
     let created_unsynced = state.active.as_ref().is_some_and(|active| {
         active.created.contains(&resource_id) && !active.mapped_synced.contains(&resource_id)
     });
@@ -8756,8 +8779,46 @@ fn flush_mapped_buffers(state: &mut State, referenced: Option<&BTreeSet<ObjectId
         })
         .map(|(id, _)| *id)
         .collect();
-    let mut upload_items: BTreeMap<usize, Vec<(u32, usize, u64)>> = BTreeMap::new();
+    let mut accepted = Vec::new();
+    let mut skipped_now = Vec::new();
+    let mut used = state
+        .active
+        .as_ref()
+        .map_or(0, |active| active.snapshot_bytes);
     for &id in &ids {
+        let Some(resource) = state.resources.get(&id) else {
+            continue;
+        };
+        let (skipped, tracked) = state.active.as_ref().map_or((false, false), |active| {
+            (
+                active.content_skipped.contains(&id),
+                active.mapped_synced.contains(&id)
+                    || active.start.contains_key(&id)
+                    || active.start_reused.contains_key(&id)
+                    || active.start_pending.contains(&id),
+            )
+        });
+        if skipped {
+            continue;
+        }
+        if !tracked {
+            let size = estimated_resource_size(&resource.desc);
+            if size > MAX_RESOURCE_CONTENT_BYTES
+                || used.saturating_add(size) > MAX_FRAME_CONTENT_BYTES
+            {
+                skipped_now.push(id);
+                continue;
+            }
+            used = used.saturating_add(size);
+        }
+        accepted.push(id);
+    }
+    if let Some(active) = state.active.as_mut() {
+        active.snapshot_bytes = used;
+        active.content_skipped.extend(skipped_now);
+    }
+    let mut upload_items: BTreeMap<usize, Vec<(u32, usize, u64)>> = BTreeMap::new();
+    for &id in &accepted {
         let Some(resource) = state.resources.get(&id) else {
             continue;
         };
@@ -8786,7 +8847,7 @@ fn flush_mapped_buffers(state: &mut State, referenced: Option<&BTreeSet<ObjectId
             Err(message) => abort_capture(&message),
         }
     }
-    for id in ids {
+    for id in accepted {
         let Some(resource) = state.resources.get(&id) else {
             continue;
         };
@@ -16209,6 +16270,8 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         pending_readbacks: Vec::new(),
         writes: BTreeSet::new(),
         reads: BTreeSet::new(),
+        content_skipped: BTreeSet::new(),
+        snapshot_bytes: 0,
         states,
         layouts,
         queries: query::QueryCapture::default(),
@@ -16426,7 +16489,7 @@ fn estimated_resource_size(desc: &md::ResourceDesc) -> u64 {
 }
 
 fn collect_start_requests(
-    guard: &State,
+    guard: &mut State,
     resources: &BTreeSet<ObjectId>,
 ) -> (Vec<ReadRequest>, Vec<(u32, ContentBaseline)>) {
     let Some(active) = guard.active.as_ref() else {
@@ -16434,9 +16497,12 @@ fn collect_start_requests(
     };
     let mut requests: Vec<ReadRequest> = Vec::new();
     let mut reused: Vec<(u32, ContentBaseline)> = Vec::new();
+    let mut skip: Vec<u32> = Vec::new();
+    let mut used = active.snapshot_bytes;
     for resource in resources {
         let id = resource.raw();
-        if active.start.contains_key(&id)
+        if active.content_skipped.contains(&id)
+            || active.start.contains_key(&id)
             || active.start_reused.contains_key(&id)
             || active.start_pending.contains(&id)
         {
@@ -16456,6 +16522,13 @@ fn collect_start_requests(
         let Some(snapshot) = active.live.iter().find(|candidate| candidate.id == id) else {
             continue;
         };
+        let size = estimated_resource_size(&snapshot.desc);
+        if size > MAX_RESOURCE_CONTENT_BYTES || used.saturating_add(size) > MAX_FRAME_CONTENT_BYTES
+        {
+            skip.push(id);
+            continue;
+        }
+        used = used.saturating_add(size);
         let mut request = ReadRequest::new(snapshot);
         if let Some(states) = active.states.get(&id) {
             request.states = states.clone();
@@ -16464,6 +16537,10 @@ fn collect_start_requests(
             request.layouts = layouts.clone();
         }
         requests.push(request);
+    }
+    if let Some(active) = guard.active.as_mut() {
+        active.snapshot_bytes = used;
+        active.content_skipped.extend(skip);
     }
     (requests, reused)
 }
@@ -16477,6 +16554,44 @@ fn ensure_start_resources(guard: &mut State, resources: &BTreeSet<ObjectId>) -> 
     };
     if let Some(active) = guard.active.as_mut() {
         active.start_reused.extend(reused);
+        active.start.extend(read);
+    }
+    Ok(())
+}
+
+fn ensure_present_start(guard: &mut State, image: ObjectId) -> Result<(), String> {
+    let id = image.raw();
+    let needed = guard.active.as_ref().is_some_and(|active| {
+        !active.start.contains_key(&id)
+            && !active.start_reused.contains_key(&id)
+            && !active.start_pending.contains(&id)
+    });
+    if !needed {
+        return Ok(());
+    }
+    let Some(mut request) = guard
+        .active
+        .as_ref()
+        .and_then(|active| active.live.iter().find(|candidate| candidate.id == id))
+        .map(ReadRequest::new)
+    else {
+        return Ok(());
+    };
+    if let Some(active) = guard.active.as_ref() {
+        if let Some(states) = active.states.get(&id) {
+            request.states = states.clone();
+        }
+        if let Some(layouts) = active.layouts.get(&id) {
+            request.layouts = layouts.clone();
+        }
+    }
+    let read = read_live(guard, std::slice::from_ref(&request))?;
+    if let Some(active) = guard.active.as_mut() {
+        active.content_skipped.remove(&id);
+        active.start_pending.insert(id);
+        active.snapshot_bytes = active
+            .snapshot_bytes
+            .saturating_add(estimated_resource_size(&request.desc));
         active.start.extend(read);
     }
     Ok(())
@@ -16580,6 +16695,7 @@ fn finish_frame(
     {
         let image = present.image;
         ensure_start_resources(guard, &BTreeSet::from([image]))?;
+        ensure_present_start(guard, image)?;
         mark_active_writes(guard, [image]);
     }
     let synced: BTreeSet<ObjectId> = guard
@@ -16608,6 +16724,7 @@ fn finish_frame(
         pending_readbacks,
         writes,
         reads,
+        content_skipped,
         states,
         layouts,
         mut queries,
@@ -16672,6 +16789,39 @@ fn finish_frame(
             capture_stats.skipped_bytes = capture_stats
                 .skipped_bytes
                 .saturating_add(estimated_resource_size(&resource.desc));
+        }
+    }
+    if !content_skipped.is_empty() {
+        let mut oversized = (0usize, 0u64);
+        let mut budget = (0usize, 0u64);
+        for id in &content_skipped {
+            let size = guard
+                .resources
+                .get(id)
+                .map_or(0, |resource| estimated_resource_size(&resource.desc));
+            if size > MAX_RESOURCE_CONTENT_BYTES {
+                oversized.0 += 1;
+                oversized.1 = oversized.1.saturating_add(size);
+            } else {
+                budget.0 += 1;
+                budget.1 = budget.1.saturating_add(size);
+            }
+        }
+        if oversized.0 > 0 {
+            guard.records.push(md::Record::Warning(format!(
+                "Direct3D 12 content capture skipped {} resource(s) totaling {} bytes because each exceeds the {} MiB per-resource snapshot limit",
+                oversized.0,
+                oversized.1,
+                MAX_RESOURCE_CONTENT_BYTES >> 20
+            )));
+        }
+        if budget.0 > 0 {
+            guard.records.push(md::Record::Warning(format!(
+                "Direct3D 12 content capture skipped {} resource(s) totaling {} bytes because they exceed the {} MiB per-frame snapshot budget",
+                budget.0,
+                budget.1,
+                MAX_FRAME_CONTENT_BYTES >> 20
+            )));
         }
     }
     if let Some(present) = present {
@@ -17264,7 +17414,22 @@ fn prepare_readbacks(
     let device = unsafe { ManuallyDrop::new(ID3D12Device::from_raw(device_inner as *mut c_void)) };
     let mut results = BTreeMap::new();
     let mut pending = Vec::new();
+    let mut skipped = BTreeSet::new();
     let mut needs_list = false;
+    let describe = |desc: &md::ResourceDesc| match &desc.kind {
+        md::ResourceKind::Texture(texture) => format!(
+            "{}x{}x{} mips={} format={} samples={} layout={} flags={:#x}",
+            texture.width,
+            texture.height,
+            texture.depth_or_array_size,
+            texture.mip_levels,
+            texture.format,
+            texture.sample_count,
+            texture.layout,
+            desc.flags
+        ),
+        md::ResourceKind::Buffer { size } => format!("{size} bytes"),
+    };
     for request in requests {
         if request.protected
             || request.desc.is_acceleration_structure_buffer()
@@ -17287,12 +17452,23 @@ fn prepare_readbacks(
                 results.insert(request.id, Vec::new());
                 continue;
             }
-            let readback = create_buffer(
+            let readback = match create_buffer(
                 &device,
                 md::HeapType::Readback,
                 size,
                 D3D12_RESOURCE_STATE_COPY_DEST,
-            )?;
+            ) {
+                Ok(readback) => readback,
+                Err(error) => {
+                    guard.records.push(md::Record::Warning(format!(
+                        "resource #{} ({}) was captured without content: {error}",
+                        request.id,
+                        describe(&request.desc)
+                    )));
+                    skipped.insert(request.id);
+                    continue;
+                }
+            };
             pending.push(PendingReadback::Buffer {
                 id: request.id,
                 readback,
@@ -17300,38 +17476,76 @@ fn prepare_readbacks(
             });
             needs_list = true;
         } else if request.desc.sample_count() > 1 {
-            let plan = multisample::plan(&request.desc)?;
-            let total = plan.layout.total_bytes;
-            let temp = multisample::create_shader_readable_temp(&device, &request.desc)?;
-            let source_raw = match &temp {
-                Some(resource) => Interface::as_raw(resource),
-                None => request.inner as *mut c_void,
-            };
-            let srvs = multisample::create_extract_srvs(&device, source_raw, &plan)?;
-            let output = multisample::create_uav_buffer(&device, total)?;
-            let readback = create_buffer(
-                &device,
-                md::HeapType::Readback,
-                total,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )?;
-            pending.push(PendingReadback::Msaa {
-                id: request.id,
-                readback,
-                output,
-                temp,
-                srvs,
-                plan,
-            });
-            needs_list = true;
+            let prepared = (|| -> Result<PendingReadback, String> {
+                let plan = multisample::plan(&request.desc)?;
+                let total = plan.layout.total_bytes;
+                let temp = multisample::create_shader_readable_temp(&device, &request.desc)?;
+                let source_raw = match &temp {
+                    Some(resource) => Interface::as_raw(resource),
+                    None => request.inner as *mut c_void,
+                };
+                let srvs = multisample::create_extract_srvs(&device, source_raw, &plan)?;
+                let output = multisample::create_uav_buffer(&device, total)?;
+                let readback = create_buffer(
+                    &device,
+                    md::HeapType::Readback,
+                    total,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )?;
+                Ok(PendingReadback::Msaa {
+                    id: request.id,
+                    readback,
+                    output,
+                    temp,
+                    srvs,
+                    plan,
+                })
+            })();
+            match prepared {
+                Ok(prepared) => {
+                    pending.push(prepared);
+                    needs_list = true;
+                }
+                Err(error) => {
+                    guard.records.push(md::Record::Warning(format!(
+                        "resource #{} ({}) was captured without content: {error}",
+                        request.id,
+                        describe(&request.desc)
+                    )));
+                    skipped.insert(request.id);
+                    continue;
+                }
+            }
         } else {
-            let (layouts, total) = texture_layouts(&device, &request.desc)?;
-            let readback = create_buffer(
+            let (layouts, total) = match texture_layouts(&device, &request.desc) {
+                Ok(layout) => layout,
+                Err(error) => {
+                    guard.records.push(md::Record::Warning(format!(
+                        "resource #{} ({}) was captured without content: {error}",
+                        request.id,
+                        describe(&request.desc)
+                    )));
+                    skipped.insert(request.id);
+                    continue;
+                }
+            };
+            let readback = match create_buffer(
                 &device,
                 md::HeapType::Readback,
                 total,
                 D3D12_RESOURCE_STATE_COPY_DEST,
-            )?;
+            ) {
+                Ok(readback) => readback,
+                Err(error) => {
+                    guard.records.push(md::Record::Warning(format!(
+                        "resource #{} ({}) was captured without content: {error}",
+                        request.id,
+                        describe(&request.desc)
+                    )));
+                    skipped.insert(request.id);
+                    continue;
+                }
+            };
             pending.push(PendingReadback::Texture {
                 id: request.id,
                 readback,
@@ -17364,6 +17578,7 @@ fn prepare_readbacks(
                 & (D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY.0
                     | D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY.0) as u32
                 != 0
+            || skipped.contains(&request.id)
         {
             continue;
         }
@@ -17659,32 +17874,23 @@ impl StartReadbackBatch {
     }
 }
 
-fn read_upload_buffers_gpu(
+const UPLOAD_READBACK_CHUNK: u64 = 32 * 1024 * 1024;
+
+fn read_upload_range(
     guard: &mut State,
+    device: &ID3D12Device,
     device_inner: usize,
-    items: &[(u32, usize, u64)],
-) -> Result<BTreeMap<u32, Vec<u8>>, String> {
-    ensure_internal(guard, device_inner)?;
-    let total: u64 = items.iter().map(|(_, _, size)| *size).sum();
-    if total == 0 {
-        return Ok(items.iter().map(|(id, _, _)| (*id, Vec::new())).collect());
-    }
-    let device = unsafe { ManuallyDrop::new(ID3D12Device::from_raw(device_inner as *mut c_void)) };
+    inner: usize,
+    offset: u64,
+    size: u64,
+) -> Result<Vec<u8>, String> {
     let readback = create_buffer(
-        &device,
+        device,
         md::HeapType::Readback,
-        total,
+        size,
         D3D12_RESOURCE_STATE_COPY_DEST,
     )?;
     let readback_raw = Interface::as_raw(&readback);
-    let mut layouts = Vec::with_capacity(items.len());
-    let mut cursor = 0u64;
-    for (id, _, size) in items {
-        let offset = usize::try_from(cursor)
-            .map_err(|_| "mapped readback offset does not fit this host".to_owned())?;
-        layouts.push((*id, offset, usize::try_from(*size).unwrap_or(0)));
-        cursor = cursor.saturating_add(*size);
-    }
     let internal = guard
         .internal
         .get_mut(&device_inner)
@@ -17700,29 +17906,81 @@ fn read_upload_buffers_gpu(
         unsafe { allocator.Reset() }.map_err(|error| format!("Reset allocator failed: {error}"))?;
         unsafe { list.Reset(&*allocator, None::<&ID3D12PipelineState>) }
             .map_err(|error| format!("Reset list failed: {error}"))?;
-        for ((_, inner, size), (_, offset, _)) in items.iter().zip(layouts.iter()) {
-            if *size != 0 {
-                unsafe {
-                    list_copy_buffer(
-                        list_raw,
-                        readback_raw,
-                        *offset as u64,
-                        *inner as *mut c_void,
-                        0,
-                        *size,
-                    );
-                }
-            }
+        unsafe {
+            list_copy_buffer(
+                list_raw,
+                readback_raw,
+                0,
+                inner as *mut c_void,
+                offset,
+                size,
+            );
         }
         unsafe { list.Close() }.map_err(|error| format!("Close readback list failed: {error}"))?;
         let queue_raw = Interface::as_raw(&*queue);
         unsafe { execute_queue(queue_raw, &[list_raw]) };
     }
     wait_internal_idle(internal)?;
-    let mapped = unsafe { map_read(Interface::as_raw(&readback), total)? };
+    unsafe { map_read(readback_raw, size) }
+}
+
+fn read_upload_range_cpu(guard: &State, id: u32, offset: u64, size: u64) -> Option<Vec<u8>> {
+    let mapped = guard.resources.get(&id)?.mapped.get(&0)?;
+    if mapped.pointer == 0 {
+        return None;
+    }
+    let offset = usize::try_from(offset).ok()?;
+    let size = usize::try_from(size).ok()?;
+    Some(
+        unsafe { std::slice::from_raw_parts((mapped.pointer as *const u8).add(offset), size) }
+            .to_vec(),
+    )
+}
+
+fn read_upload_buffers_gpu(
+    guard: &mut State,
+    device_inner: usize,
+    items: &[(u32, usize, u64)],
+) -> Result<BTreeMap<u32, Vec<u8>>, String> {
+    ensure_internal(guard, device_inner)?;
+    let device = unsafe { ManuallyDrop::new(ID3D12Device::from_raw(device_inner as *mut c_void)) };
     let mut results = BTreeMap::new();
-    for (id, offset, size) in layouts {
-        results.insert(id, mapped[offset..offset + size].to_vec());
+    for &(id, inner, size) in items {
+        if size == 0 {
+            results.insert(id, Vec::new());
+            continue;
+        }
+        let mut data = Vec::new();
+        let mut offset = 0u64;
+        let mut complete = true;
+        while offset < size {
+            let piece = (size - offset).min(UPLOAD_READBACK_CHUNK);
+            let mut bytes = match read_upload_range(
+                guard,
+                &device,
+                device_inner,
+                inner,
+                offset,
+                piece,
+            ) {
+                Ok(bytes) => bytes,
+                Err(gpu_error) => match read_upload_range_cpu(guard, id, offset, piece) {
+                    Some(bytes) => bytes,
+                    None => {
+                        guard.records.push(md::Record::Warning(format!(
+                            "upload buffer #{id} ({size} bytes) was captured without content: {gpu_error}"
+                        )));
+                        complete = false;
+                        break;
+                    }
+                },
+            };
+            data.append(&mut bytes);
+            offset += piece;
+        }
+        if complete {
+            results.insert(id, data);
+        }
     }
     Ok(results)
 }

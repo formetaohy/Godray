@@ -66,6 +66,20 @@ impl CommandStream {
         self.remaining
     }
 
+    pub fn skip(&mut self, count: u32) {
+        let count = count.min(self.remaining);
+        if let Source::Memory { position, .. } = &mut self.source {
+            *position += count as usize;
+            self.remaining -= count;
+            return;
+        }
+        for _ in 0..count {
+            if !matches!(self.next_command(), Some(Ok(_))) {
+                break;
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.remaining == 0
     }

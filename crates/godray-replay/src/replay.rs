@@ -2752,6 +2752,7 @@ impl Replayer {
         let pass_mark = passes.len();
         let mut commands = capture.command_stream(recording)?;
         let mut cut = false;
+        let mut position = 0u32;
         while let Some(command) = commands.next_command() {
             if self
                 .remaining
@@ -2761,6 +2762,18 @@ impl Replayer {
                 break;
             }
             let command = command?;
+            if let Command::BeginRendering { flags, .. } = command.as_ref()
+                && !vk::RenderingFlags::from_raw(*flags).contains(vk::RenderingFlags::RESUMING)
+            {
+                self.prepare_dynamic_rendering_layouts(
+                    capture,
+                    buffer,
+                    recording,
+                    position,
+                    command.as_ref(),
+                )?;
+            }
+            position = position.saturating_add(1);
             let ordinal = self.ordinal;
             self.ordinal = self.ordinal.saturating_add(1);
             let inside_pass = !passes.is_empty();
@@ -9237,6 +9250,191 @@ impl Replayer {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn collect_binding_layout_requests(
+        &self,
+        bindings: &[DescriptorBindingContent],
+        attachments: &BTreeSet<ObjectId>,
+        requests: &mut Vec<(ObjectId, SubresourceRange, u32)>,
+    ) {
+        for binding in bindings {
+            if let DescriptorContent::Image { view, layout, .. } = &binding.content
+                && let Some((image, range)) = self.view_layout(*view)
+                && !attachments.contains(&image)
+            {
+                requests.push((image, range, *layout));
+            }
+        }
+    }
+
+    fn descend_rendering_commands(
+        &self,
+        capture: &Capture,
+        recording: u32,
+        attachments: &BTreeSet<ObjectId>,
+        visited: &mut BTreeSet<u32>,
+        requests: &mut Vec<(ObjectId, SubresourceRange, u32)>,
+    ) -> Result<(), Error> {
+        if !visited.insert(recording) {
+            return Ok(());
+        }
+        let mut stream = capture.command_stream(recording)?;
+        while let Some(command) = stream.next_command() {
+            let command = command?;
+            match command.as_ref() {
+                Command::BindDescriptorSets { sets, .. } => {
+                    for set in sets {
+                        if let Some(bindings) =
+                            capture.descriptor_bindings(*set, self.descriptor_sequence)
+                        {
+                            self.collect_binding_layout_requests(bindings, attachments, requests);
+                        }
+                    }
+                }
+                Command::PushDescriptorSet { bindings, .. } => {
+                    self.collect_binding_layout_requests(bindings, attachments, requests);
+                }
+                Command::SetDescriptorBufferOffsets { sets, .. } => {
+                    for set in sets {
+                        if let Some(content) = capture.descriptor_buffer_bindings(
+                            set.buffer,
+                            set.offset,
+                            set.layout,
+                            self.descriptor_sequence,
+                        ) {
+                            self.collect_binding_layout_requests(
+                                &content.bindings,
+                                attachments,
+                                requests,
+                            );
+                        }
+                    }
+                }
+                Command::ExecuteCommands { command_buffers } => {
+                    for entry in command_buffers {
+                        self.descend_rendering_commands(
+                            capture,
+                            entry.recording,
+                            attachments,
+                            visited,
+                            requests,
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        visited.remove(&recording);
+        Ok(())
+    }
+
+    fn prepare_dynamic_rendering_layouts(
+        &mut self,
+        capture: &Capture,
+        buffer: vk::CommandBuffer,
+        recording: u32,
+        position: u32,
+        command: &Command,
+    ) -> Result<(), Error> {
+        let Command::BeginRendering {
+            flags,
+            colors,
+            depth,
+            stencil,
+            ..
+        } = command
+        else {
+            unreachable!("dynamic rendering layout preparation requires a begin rendering command");
+        };
+        let flags = vk::RenderingFlags::from_raw(*flags);
+        let mut attachments = BTreeSet::new();
+        for view in colors
+            .iter()
+            .chain(depth.iter())
+            .chain(stencil.iter())
+            .flat_map(|attachment| [Some(attachment.view), attachment.resolve_view])
+            .flatten()
+        {
+            if let Some((image, _)) = self.view_layout(view) {
+                attachments.insert(image);
+            }
+        }
+        let mut requests = Vec::new();
+        let mut visited = BTreeSet::new();
+        visited.insert(recording);
+        let mut stream = capture.command_stream(recording)?;
+        stream.skip(position.saturating_add(1));
+        let mut depth = 1i32;
+        let mut suspended = flags.contains(vk::RenderingFlags::SUSPENDING);
+        while let Some(command) = stream.next_command() {
+            let command = command?;
+            match command.as_ref() {
+                Command::BeginRendering { .. } => depth += 1,
+                Command::EndRendering { .. } => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if suspended {
+                            suspended = false;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                Command::BindDescriptorSets { sets, .. } if depth > 0 => {
+                    for set in sets {
+                        if let Some(bindings) =
+                            capture.descriptor_bindings(*set, self.descriptor_sequence)
+                        {
+                            self.collect_binding_layout_requests(
+                                bindings,
+                                &attachments,
+                                &mut requests,
+                            );
+                        }
+                    }
+                }
+                Command::PushDescriptorSet { bindings, .. } if depth > 0 => {
+                    self.collect_binding_layout_requests(bindings, &attachments, &mut requests);
+                }
+                Command::SetDescriptorBufferOffsets { sets, .. } if depth > 0 => {
+                    for set in sets {
+                        if let Some(content) = capture.descriptor_buffer_bindings(
+                            set.buffer,
+                            set.offset,
+                            set.layout,
+                            self.descriptor_sequence,
+                        ) {
+                            self.collect_binding_layout_requests(
+                                &content.bindings,
+                                &attachments,
+                                &mut requests,
+                            );
+                        }
+                    }
+                }
+                Command::ExecuteCommands { command_buffers } if depth > 0 => {
+                    for entry in command_buffers {
+                        self.descend_rendering_commands(
+                            capture,
+                            entry.recording,
+                            &attachments,
+                            &mut visited,
+                            &mut requests,
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut applied = BTreeSet::new();
+        for (image, range, layout) in requests {
+            if !applied.insert((image, range, layout)) || self.active_pass_attachment(image) {
+                continue;
+            }
+            self.ensure_image_layout(buffer, image, &range, layout)?;
         }
         Ok(())
     }

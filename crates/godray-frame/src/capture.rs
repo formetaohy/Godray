@@ -1445,6 +1445,26 @@ impl Capture {
                 }
             }
         }
+        let remap_physical = |index: &mut u32| {
+            if let Some(position) = physical_device_index.get(index) {
+                *index = *position as u32;
+            }
+        };
+        for (position, physical) in capture.physical_devices.iter_mut().enumerate() {
+            physical.index = position as u32;
+        }
+        for device in &mut capture.devices {
+            remap_physical(&mut device.physical_device);
+            for member in &mut device.group_physical_devices {
+                remap_physical(member);
+            }
+        }
+        let driver_states = std::mem::take(&mut capture.driver_states);
+        for (mut key, mut state) in driver_states {
+            remap_physical(&mut key);
+            remap_physical(&mut state.physical_device);
+            capture.driver_states.insert(key, state);
+        }
         if apply_annotations {
             for (object, name) in capture.annotations.renames() {
                 capture.objects.rename(*object, name.clone());
