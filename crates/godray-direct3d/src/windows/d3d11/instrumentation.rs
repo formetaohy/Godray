@@ -235,6 +235,15 @@ pub fn overdraw_batch(
             results[request_index] = Some(Err(format!("Direct3D 11 overdraw buffer: {error}")));
             continue;
         }
+        let capacity = godray_shader::overdraw::log_capacity();
+        let pixels = u64::from(request.width).saturating_mul(u64::from(request.height));
+        if pixels > u64::from(capacity) {
+            results[request_index] = Some(Err(format!(
+                "Direct3D 11 overdraw render target {}x{} can cover {pixels} fragments, exceeding the overdraw log capacity {capacity}",
+                request.width, request.height
+            )));
+            continue;
+        }
         candidates.push(OverdrawCandidate {
             index: request_index,
             event: request.event,
@@ -256,7 +265,8 @@ pub fn overdraw_batch(
         .iter()
         .map(|candidate| (candidate.width, candidate.height))
         .collect();
-    for chunk in godray_model::plan_overdraw_log_batches(&dimensions) {
+    let mut batches: Vec<Vec<usize>> = godray_model::plan_overdraw_log_batches(&dimensions);
+    while let Some(chunk) = batches.pop() {
         let mut probes = Vec::with_capacity(chunk.len());
         for (tag, &candidate_index) in chunk.iter().enumerate() {
             let candidate = &candidates[candidate_index];
@@ -307,9 +317,22 @@ pub fn overdraw_batch(
             continue;
         }
         match run_overdraw_batch(capture, frame, &frame_entry.commands, &probes, validate) {
-            Ok(outcomes) => {
+            Ok(OverdrawBatchOutcome::Results(outcomes)) => {
                 for (probe, outcome) in probes.iter().zip(outcomes) {
                     results[probe.index] = Some(outcome);
+                }
+            }
+            Ok(OverdrawBatchOutcome::Overflow) => {
+                if chunk.len() == 1 {
+                    let candidate = &candidates[chunk[0]];
+                    results[candidate.index] = Some(Err(format!(
+                        "Direct3D 11 overdraw render target {}x{} overflowed the overdraw log capacity {capacity}",
+                        candidate.width, candidate.height
+                    )));
+                } else {
+                    let middle = chunk.len() / 2;
+                    batches.push(chunk[..middle].to_vec());
+                    batches.push(chunk[middle..].to_vec());
                 }
             }
             Err(error) => {
@@ -328,13 +351,18 @@ pub fn overdraw_batch(
         .collect()
 }
 
+enum OverdrawBatchOutcome {
+    Results(Vec<Result<godray_model::OverdrawSamples, String>>),
+    Overflow,
+}
+
 fn run_overdraw_batch(
     capture: &crate::d3d11::Capture,
     frame: u32,
     commands: &[md::Command],
     probes: &[OverdrawBatchProbe],
     validate: bool,
-) -> Result<Vec<Result<godray_model::OverdrawSamples, String>>, Error> {
+) -> Result<OverdrawBatchOutcome, Error> {
     let capacity = godray_shader::overdraw::log_capacity();
     let buffer_bytes = godray_shader::overdraw::log_buffer_bytes(capacity)
         .map_err(|error| windows_error(format!("Direct3D 11 overdraw log buffer: {error}")))?;
@@ -401,11 +429,18 @@ fn run_overdraw_batch(
         })
         .collect();
     match godray_model::decode_overdraw_log(&bytes, capacity, &events) {
-        Ok(decoded) => Ok(decoded.into_iter().map(Ok).collect()),
-        Err(error) => Ok(probes
-            .iter()
-            .map(|_| Err(format!("Direct3D 11 overdraw decoding: {error}")))
-            .collect()),
+        Ok(decoded) => Ok(OverdrawBatchOutcome::Results(
+            decoded.into_iter().map(Ok).collect(),
+        )),
+        Err(error) if error == "overdraw log overflowed its fragment budget" => {
+            Ok(OverdrawBatchOutcome::Overflow)
+        }
+        Err(error) => Ok(OverdrawBatchOutcome::Results(
+            probes
+                .iter()
+                .map(|_| Err(format!("Direct3D 11 overdraw decoding: {error}")))
+                .collect(),
+        )),
     }
 }
 

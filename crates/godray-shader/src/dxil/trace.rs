@@ -823,10 +823,20 @@ impl Emitter<'_> {
         if u32::try_from(words.len()).ok()? > MAX_PAYLOAD_WORDS {
             return None;
         }
-        lines.push(format!(
-            "  %tr.slot{point} = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %tr.h, i32 0, i32 {}, i32 undef, i32 undef, i32 1)",
-            self.counter_address
-        ));
+        if self.workgroup {
+            lines.push(format!(
+                "  %tr.slot{point} = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %tr.h, i32 0, i32 {}, i32 undef, i32 undef, i32 1)",
+                self.counter_address
+            ));
+        } else {
+            lines.push(format!(
+                "  %tr.slot{point} = load i32, i32* %tr.counter.ptr, align 4"
+            ));
+            lines.push(format!("  %tr.next{point} = add i32 %tr.slot{point}, 1"));
+            lines.push(format!(
+                "  store i32 %tr.next{point}, i32* %tr.counter.ptr, align 4"
+            ));
+        }
         lines.push(format!(
             "  %tr.cmp{point} = icmp ult i32 %tr.slot{point}, {}",
             self.capacity
@@ -1307,6 +1317,11 @@ impl ModuleText {
         for line in &mut lines {
             *line = line.replace("%tr.", "%tr.g");
         }
+        if let Some(last) = lines.last_mut()
+            && let Some(rest) = last.strip_prefix("  %tr.gm = ")
+        {
+            *last = format!("  %tr.gcond = {rest}");
+        }
         Ok(lines)
     }
 
@@ -1352,8 +1367,31 @@ impl ModuleText {
                 code.push(line);
             }
         }
+        if !emitter.workgroup {
+            body.push("  %tr.counter.ptr = alloca i32, align 4".to_owned());
+            body.push("  store i32 0, i32* %tr.counter.ptr, align 4".to_owned());
+        }
         body.extend(handle.iter().cloned());
         body.extend(guard.iter().cloned());
+        if emitter.workgroup {
+            body.push("  %tr.gm = and i1 %tr.gcond, %tr.gcond".to_owned());
+        } else {
+            body.push("  br i1 %tr.gcond, label %tr.claim.take, label %tr.claim.skip".to_owned());
+            body.push("tr.claim.take:".to_owned());
+            body.push(format!(
+                "  %tr.claim = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %tr.h, i32 0, i32 {}, i32 undef, i32 undef, i32 1)",
+                emitter.counter_address
+            ));
+            body.push("  %tr.won = icmp eq i32 %tr.claim, 0".to_owned());
+            body.push("  br label %tr.claim.join".to_owned());
+            body.push("tr.claim.skip:".to_owned());
+            body.push("  br label %tr.claim.join".to_owned());
+            body.push("tr.claim.join:".to_owned());
+            body.push(
+                "  %tr.gm = phi i1 [ %tr.won, %tr.claim.take ], [ false, %tr.claim.skip ]"
+                    .to_owned(),
+            );
+        }
         let mut trace_blocks = 0u32;
         let mut pending = Vec::new();
         let mut block_label = Some("0".to_owned());

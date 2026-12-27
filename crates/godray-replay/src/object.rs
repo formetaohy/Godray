@@ -275,6 +275,23 @@ struct CapturedMemory {
     external_handle_types: u32,
 }
 
+struct MemoryChoice {
+    size: u64,
+    primary: u32,
+    fallbacks: Vec<u32>,
+}
+
+fn out_of_memory(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Vulkan {
+            source: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            ..
+        }
+    )
+}
+
+#[derive(Clone, Copy)]
 struct ResourceRequirement {
     requirements: vk::MemoryRequirements,
     offset: u64,
@@ -3503,8 +3520,11 @@ impl Scene {
             }
             None
         };
-        let (mut size, memory_type) =
+        let allocation_choice =
             self.memory_allocation(context, id, memory, allocation.is_some(), warnings)?;
+        let mut size = allocation_choice.size;
+        let primary = allocation_choice.primary;
+        let mut memory_type = primary;
         let allocation = if let Some(key) = host_shared {
             let handle_type = host_pointer
                 .expect("host shared key implies host pointer")
@@ -3599,17 +3619,38 @@ impl Scene {
             None => None,
         };
         let realm = self.owner(id)?;
-        let handle = context.allocate_memory_with(
-            size,
-            memory_type,
-            dedicated,
-            device_address,
-            allocation,
-            tensor_dedicated,
-            memory.device_address_alignment,
-            memory.allocation_flags,
-            memory.device_mask,
-        )?;
+        let mut handle = None;
+        let mut last_error = None;
+        for candidate in std::iter::once(primary).chain(allocation_choice.fallbacks) {
+            let result = context.allocate_memory_with(
+                size,
+                candidate,
+                dedicated,
+                device_address,
+                allocation,
+                tensor_dedicated,
+                memory.device_address_alignment,
+                memory.allocation_flags,
+                memory.device_mask,
+            );
+            match result {
+                Ok(allocated) => {
+                    if candidate != primary {
+                        warnings.push(format!(
+                            "captured memory #{id} of {size} bytes could not use replay type {primary}; replay allocated it with type {candidate} instead because the device ran out of memory in the captured heap"
+                        ));
+                        memory_type = candidate;
+                    }
+                    handle = Some(allocated);
+                    break;
+                }
+                Err(error) if out_of_memory(&error) => {
+                    last_error = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let handle = handle.ok_or_else(|| last_error.expect("a memory type was attempted"))?;
         if export_required {
             if export_handle.is_none() && !self.external_fallback_warned {
                 self.external_fallback_warned = true;
@@ -3686,7 +3727,7 @@ impl Scene {
         memory: &godray_model::vulkan::Memory,
         external: bool,
         warnings: &mut Vec<String>,
-    ) -> Result<(u64, u32), Error> {
+    ) -> Result<MemoryChoice, Error> {
         let captured =
             self.captured_memory_type(context, id, memory.memory_type_index, warnings)?;
         let mut size = memory.allocation_size.max(1);
@@ -3730,7 +3771,49 @@ impl Scene {
                 memory.memory_type_index
             ));
         }
-        Ok((size, memory_type))
+        let fallbacks = if external {
+            Vec::new()
+        } else {
+            self.memory_type_fallbacks(context, bits, captured.captured_flags, memory_type)
+        };
+        Ok(MemoryChoice {
+            size,
+            primary: memory_type,
+            fallbacks,
+        })
+    }
+
+    fn memory_type_fallbacks(
+        &self,
+        context: &Context,
+        bits: u32,
+        captured: vk::MemoryPropertyFlags,
+        primary: u32,
+    ) -> Vec<u32> {
+        let hard = captured
+            & (vk::MemoryPropertyFlags::PROTECTED | vk::MemoryPropertyFlags::LAZILY_ALLOCATED);
+        let properties = &context.memory_properties;
+        let mut candidates: Vec<(u8, u32)> = properties.memory_types
+            [..properties.memory_type_count as usize]
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| bits & (1 << index) != 0 && *index as u32 != primary)
+            .filter(|(_, memory)| memory.property_flags.contains(hard))
+            .map(|(index, memory)| {
+                let flags = memory.property_flags;
+                let local = flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
+                let visible = flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+                let rank = match (local, visible) {
+                    (true, false) => 0,
+                    (true, true) => 1,
+                    (false, true) => 2,
+                    (false, false) => 3,
+                };
+                (rank, index as u32)
+            })
+            .collect();
+        candidates.sort_unstable();
+        candidates.into_iter().map(|(_, index)| index).collect()
     }
 
     fn captured_memory_type(

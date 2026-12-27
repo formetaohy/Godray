@@ -13009,10 +13009,16 @@ pub fn shader_overdraw(
         tag: event,
         plan,
     }];
-    run_overdraw_batch(capture, frame, &planned, validate)
-        .pop()
-        .unwrap_or_else(|| Err("Direct3D 12 overdraw produced no result".to_owned()))
-        .map_err(Error::Windows)
+    match run_overdraw_batch(capture, frame, &planned, validate)? {
+        OverdrawBatchOutcome::Results(mut results) => results
+            .pop()
+            .unwrap_or_else(|| Err("Direct3D 12 overdraw produced no result".to_owned()))
+            .map_err(Error::Windows),
+        OverdrawBatchOutcome::Overflow => Err(Error::Windows(format!(
+            "Direct3D 12 overdraw render target {width}x{height} overflowed the overdraw log capacity {}",
+            godray_shader::overdraw::log_capacity()
+        ))),
+    }
 }
 
 fn create_trace_buffer(device: &ID3D12Device, size: u64) -> Result<ID3D12Resource, Error> {
@@ -13058,7 +13064,16 @@ pub fn shader_overdraw_batch(
     let mut results: Vec<Option<Result<godray_model::OverdrawSamples, String>>> =
         requests.iter().map(|_| None).collect();
     let mut draw_requests = Vec::new();
+    let capacity = godray_shader::overdraw::log_capacity();
     for (index, request) in requests.iter().enumerate() {
+        let pixels = u64::from(request.width).saturating_mul(u64::from(request.height));
+        if pixels > u64::from(capacity) {
+            results[index] = Some(Err(format!(
+                "Direct3D 12 overdraw render target {}x{} can cover {pixels} fragments, exceeding the overdraw log capacity {capacity}",
+                request.width, request.height
+            )));
+            continue;
+        }
         let draw = usize::try_from(request.event.saturating_sub(1))
             .ok()
             .and_then(|event| capture.frames.get(&frame)?.commands().nth(event))
@@ -13089,7 +13104,8 @@ pub fn shader_overdraw_batch(
         .iter()
         .map(|&(_, _, width, height)| (width, height))
         .collect();
-    for chunk in godray_model::plan_overdraw_log_batches(&dimensions) {
+    let mut batches: Vec<Vec<usize>> = godray_model::plan_overdraw_log_batches(&dimensions);
+    while let Some(chunk) = batches.pop() {
         let inputs: Vec<(u32, u32, u32)> = chunk
             .iter()
             .map(|&local| {
@@ -13140,11 +13156,34 @@ pub fn shader_overdraw_batch(
                 }
             }
         }
-        if !planned.is_empty() {
-            planned.sort_by_key(|entry| entry.event);
-            let outcomes = run_overdraw_batch(capture, frame, &planned, validate);
-            for (entry, outcome) in planned.iter().zip(outcomes) {
-                results[entry.index] = Some(outcome);
+        if planned.is_empty() {
+            continue;
+        }
+        planned.sort_by_key(|entry| entry.event);
+        match run_overdraw_batch(capture, frame, &planned, validate) {
+            Ok(OverdrawBatchOutcome::Results(outcomes)) => {
+                for (entry, outcome) in planned.iter().zip(outcomes) {
+                    results[entry.index] = Some(outcome);
+                }
+            }
+            Ok(OverdrawBatchOutcome::Overflow) => {
+                if chunk.len() == 1 {
+                    let entry = &planned[0];
+                    results[entry.index] = Some(Err(format!(
+                        "Direct3D 12 overdraw render target {}x{} overflowed the overdraw log capacity {capacity}",
+                        entry.width, entry.height
+                    )));
+                } else {
+                    let middle = chunk.len() / 2;
+                    batches.push(chunk[..middle].to_vec());
+                    batches.push(chunk[middle..].to_vec());
+                }
+            }
+            Err(error) => {
+                let message = error.to_string();
+                for entry in &planned {
+                    results[entry.index] = Some(Err(message.clone()));
+                }
             }
         }
     }
@@ -13156,19 +13195,18 @@ pub fn shader_overdraw_batch(
         .collect()
 }
 
+enum OverdrawBatchOutcome {
+    Results(Vec<Result<godray_model::OverdrawSamples, String>>),
+    Overflow,
+}
+
 fn run_overdraw_batch(
     capture: &Capture,
     frame: u32,
     plans: &[OverdrawBatchPlan],
     validate: bool,
-) -> Vec<Result<godray_model::OverdrawSamples, String>> {
-    match run_overdraw_batch_inner(capture, frame, plans, validate) {
-        Ok(results) => results,
-        Err(error) => {
-            let message = error.to_string();
-            plans.iter().map(|_| Err(message.clone())).collect()
-        }
-    }
+) -> Result<OverdrawBatchOutcome, Error> {
+    run_overdraw_batch_inner(capture, frame, plans, validate)
 }
 
 fn read_overdraw_log(
@@ -13230,7 +13268,7 @@ fn run_overdraw_batch_inner(
     frame: u32,
     plans: &[OverdrawBatchPlan],
     validate: bool,
-) -> Result<Vec<Result<godray_model::OverdrawSamples, String>>, Error> {
+) -> Result<OverdrawBatchOutcome, Error> {
     let frame_ref = capture.check_replayable(frame)?;
     let capacity = godray_shader::overdraw::log_capacity();
     let buffer_bytes = godray_shader::overdraw::log_buffer_bytes(capacity)
@@ -13282,7 +13320,7 @@ fn run_overdraw_batch_inner(
         }
     }
     if slots.is_empty() {
-        return Ok(results);
+        return Ok(OverdrawBatchOutcome::Results(results));
     }
     let max_event = slots
         .iter()
@@ -13328,14 +13366,18 @@ fn run_overdraw_batch_inner(
             for (slot, samples) in slots.iter().zip(decoded) {
                 results[slot.plan_index] = Ok(samples);
             }
+            Ok(OverdrawBatchOutcome::Results(results))
+        }
+        Err(error) if error == "overdraw log overflowed its fragment budget" => {
+            Ok(OverdrawBatchOutcome::Overflow)
         }
         Err(error) => {
             for slot in &slots {
                 results[slot.plan_index] = Err(format!("Direct3D 12 overdraw decoding: {error}"));
             }
+            Ok(OverdrawBatchOutcome::Results(results))
         }
     }
-    Ok(results)
 }
 
 pub fn shader_instrumentation(

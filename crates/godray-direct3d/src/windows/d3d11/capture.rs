@@ -40,6 +40,8 @@ use super::translate;
 use crate::d3d11::{planar_layout, resource_layout};
 
 const CAPTURE_ACTIVE_ENV: &str = "GODRAY_CAPTURE";
+const MAX_RESOURCE_CONTENT_BYTES: u64 = 256 << 20;
+const MAX_FRAME_CONTENT_BYTES: u64 = 2 << 30;
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static FAILURE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -265,6 +267,8 @@ struct ActiveFrame {
     frame: u32,
     start: BTreeMap<u32, Vec<u8>>,
     start_reused: BTreeMap<u32, ContentBaseline>,
+    content_skipped: BTreeSet<u32>,
+    snapshot_bytes: u64,
     writes: BTreeSet<u32>,
     commands: Vec<md::Command>,
     command_stacks: Vec<u32>,
@@ -482,20 +486,13 @@ fn capture_start_resources(guard: &mut State, resources: &[u32]) -> Result<(), S
     let context = ManuallyDrop::new(unsafe {
         ID3D11DeviceContext::from_raw(guard.context_inner as *mut c_void)
     });
-    for id in resources {
-        if guard.active.as_ref().is_some_and(|active| {
-            active.start.contains_key(id) || active.start_reused.contains_key(id)
-        }) {
-            continue;
-        }
-        let id = *id;
-        if let Some(baseline) = guard.content_baselines.get(&id)
-            && baseline.generation == guard.content_generations.get(&id).copied().unwrap_or(0)
-        {
-            let baseline = baseline.clone();
-            if let Some(active) = guard.active.as_mut() {
-                active.start_reused.insert(id, baseline);
-            }
+    for &id in resources {
+        let skip = guard.active.as_ref().is_some_and(|active| {
+            active.start.contains_key(&id)
+                || active.start_reused.contains_key(&id)
+                || active.content_skipped.contains(&id)
+        });
+        if skip {
             continue;
         }
         let Some((inner, desc)) = guard
@@ -509,6 +506,30 @@ fn capture_start_resources(guard: &mut State, resources: &[u32]) -> Result<(), S
             continue;
         }
         if content::is_tile_pool(&desc) && guard.pool_texture_mapped(id) {
+            continue;
+        }
+        let size = crate::d3d11::canonical_size(&desc).unwrap_or(0);
+        let used = guard
+            .active
+            .as_ref()
+            .map_or(0, |active| active.snapshot_bytes);
+        if size > MAX_RESOURCE_CONTENT_BYTES || used.saturating_add(size) > MAX_FRAME_CONTENT_BYTES
+        {
+            if let Some(active) = guard.active.as_mut() {
+                active.content_skipped.insert(id);
+            }
+            continue;
+        }
+        if let Some(active) = guard.active.as_mut() {
+            active.snapshot_bytes = active.snapshot_bytes.saturating_add(size);
+        }
+        if let Some(baseline) = guard.content_baselines.get(&id)
+            && baseline.generation == guard.content_generations.get(&id).copied().unwrap_or(0)
+        {
+            let baseline = baseline.clone();
+            if let Some(active) = guard.active.as_mut() {
+                active.start_reused.insert(id, baseline);
+            }
             continue;
         }
         let mapped = guard
@@ -6502,6 +6523,8 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         frame,
         start: BTreeMap::new(),
         start_reused: BTreeMap::new(),
+        content_skipped: BTreeSet::new(),
+        snapshot_bytes: 0,
         writes: BTreeSet::new(),
         commands: initial_commands,
         command_stacks: initial_stacks,
@@ -6642,39 +6665,10 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
             .skipped_bytes
             .saturating_add(crate::d3d11::canonical_size(&resource.desc).unwrap_or(0));
     }
-    let mut end = BTreeMap::new();
-    for (id, inner, desc) in &resources {
-        let data = if content::is_tile_pool(desc) {
-            let md::ResourceKind::Buffer(buffer) = &desc.kind else {
-                unreachable!("tile pool is a buffer");
-            };
-            unsafe {
-                content::read_tile_pool(
-                    &device,
-                    &context,
-                    *inner as *mut c_void,
-                    u64::from(buffer.byte_width),
-                )
-            }
-        } else {
-            let key = guard.keyed_mutex_key(*id);
-            let held = guard.keyed_mutex_acquired(*id);
-            unsafe {
-                content::read_contents_keyed(
-                    &device,
-                    &context,
-                    *inner as *mut c_void,
-                    desc,
-                    key,
-                    held,
-                )
-            }
-        }
-        .map_err(|message| {
-            format!("Direct3D 11 capture could not read resource {id} end content: {message}")
-        })?;
-        end.insert(*id, data);
-    }
+    let end_inputs: BTreeMap<u32, usize> = resources
+        .iter()
+        .map(|(id, inner, _)| (*id, *inner))
+        .collect();
     if !active.commands.is_empty() {
         guard.records.push(md::Record::Commands {
             frame,
@@ -6707,11 +6701,52 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
     let ActiveFrame {
         start: mut start_data,
         mut start_reused,
+        content_skipped,
         ..
     } = active;
+    let mut skip_warnings = Vec::new();
+    if !content_skipped.is_empty() {
+        let mut oversized = (0usize, 0u64);
+        let mut budget = (0usize, 0u64);
+        for id in &content_skipped {
+            let Some(resource) = guard.resources.get(id) else {
+                continue;
+            };
+            let size = crate::d3d11::canonical_size(&resource.desc).unwrap_or(0);
+            if size > MAX_RESOURCE_CONTENT_BYTES {
+                oversized.0 += 1;
+                oversized.1 = oversized.1.saturating_add(size);
+            } else {
+                budget.0 += 1;
+                budget.1 = budget.1.saturating_add(size);
+            }
+        }
+        if oversized.0 > 0 {
+            skip_warnings.push(format!(
+                "Direct3D 11 content capture skipped {} resource(s) totaling {} bytes because each exceeds the {} MiB per-resource snapshot limit",
+                oversized.0,
+                oversized.1,
+                MAX_RESOURCE_CONTENT_BYTES >> 20
+            ));
+        }
+        if budget.0 > 0 {
+            skip_warnings.push(format!(
+                "Direct3D 11 content capture skipped {} resource(s) totaling {} bytes because they exceed the {} MiB per-frame snapshot budget",
+                budget.0,
+                budget.1,
+                MAX_FRAME_CONTENT_BYTES >> 20
+            ));
+        }
+    }
+    for warning in skip_warnings {
+        guard.records.push(md::Record::Warning(warning));
+    }
     for id in start_ids {
         let resource = ObjectId::from_raw(id);
         let desc = guard.resources.get(&id).map(|entry| entry.desc.clone());
+        let needs_full = desc
+            .as_ref()
+            .is_some_and(|desc| crate::d3d11::content_ranges(desc).is_some());
         let previous_baseline = guard.content_baselines.get(&id).cloned();
         let generation = guard.content_generations.get(&id).copied().unwrap_or(0);
         let mut had_start = false;
@@ -6750,14 +6785,14 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
                 emitted = true;
             }
             if !emitted {
-                let snapshot = Arc::new(data.clone());
+                let snapshot = needs_full.then(|| Arc::new(data.clone()));
                 guard.records.push(md::Record::Content {
                     frame,
                     stage: ContentStage::Start,
                     resource,
                     data,
                 });
-                start_full = Some(snapshot);
+                start_full = snapshot;
                 start_actual = true;
             }
         } else if let Some(baseline) = &reused {
@@ -6771,7 +6806,41 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
             );
             start_full = Some(baseline.data.clone());
         }
-        if let Some(data) = end.remove(&id) {
+        let end_data = if let (Some(inner), Some(desc)) = (end_inputs.get(&id), desc.as_ref()) {
+            let data = if content::is_tile_pool(desc) {
+                let md::ResourceKind::Buffer(buffer) = &desc.kind else {
+                    unreachable!("tile pool is a buffer");
+                };
+                unsafe {
+                    content::read_tile_pool(
+                        &device,
+                        &context,
+                        *inner as *mut c_void,
+                        u64::from(buffer.byte_width),
+                    )
+                }
+            } else {
+                let key = guard.keyed_mutex_key(id);
+                let held = guard.keyed_mutex_acquired(id);
+                unsafe {
+                    content::read_contents_keyed(
+                        &device,
+                        &context,
+                        *inner as *mut c_void,
+                        desc,
+                        key,
+                        held,
+                    )
+                }
+            }
+            .map_err(|message| {
+                format!("Direct3D 11 capture could not read resource {id} end content: {message}")
+            })?;
+            Some(data)
+        } else {
+            None
+        };
+        if let Some(data) = end_data {
             let bytes = u64::try_from(data.len())
                 .map_err(|_| "Direct3D 11 content length does not fit in u64".to_owned())?;
             let mut emitted = false;
@@ -6827,14 +6896,14 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
                 let baseline_data = if emitted {
                     Arc::new(data)
                 } else {
-                    let snapshot = Arc::new(data.clone());
+                    let snapshot = needs_full.then(|| Arc::new(data.clone()));
                     guard.records.push(md::Record::Content {
                         frame,
                         stage: ContentStage::End,
                         resource,
                         data,
                     });
-                    snapshot
+                    snapshot.unwrap_or_else(|| Arc::new(Vec::new()))
                 };
                 guard.content_baselines.insert(
                     id,
