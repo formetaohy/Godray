@@ -505,7 +505,59 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     attach_result?;
                     Ok(federation_result?)
                 })?;
-            let report = godray_replay::replay_with_federation(&data, &options, federation)?;
+            let mut report = godray_replay::replay_with_federation(&data, &options, federation)?;
+            if let Some(comparison) = report.comparison.as_mut() {
+                let candidates: BTreeSet<_> = comparison
+                    .differences
+                    .iter()
+                    .map(|difference| difference.resource)
+                    .collect();
+                let atomic = godray_query::adapter::vulkan::atomic_written_resources(
+                    &data,
+                    &frame,
+                    &candidates,
+                );
+                if !atomic.is_empty() {
+                    let mut excluded = 0u64;
+                    let mut resources = Vec::new();
+                    comparison.differences.retain(|difference| {
+                        if atomic.contains(&difference.resource) {
+                            excluded += difference.differing;
+                            resources.push(difference.resource);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if excluded > 0 {
+                        comparison.differing_bytes =
+                            comparison.differing_bytes.saturating_sub(excluded);
+                        comparison.max_difference = comparison
+                            .differences
+                            .iter()
+                            .map(|difference| difference.max_difference)
+                            .max()
+                            .unwrap_or(0);
+                        comparison.first_difference = comparison
+                            .differences
+                            .first()
+                            .map(|difference| (difference.resource, difference.first_difference));
+                        if comparison.differing_bytes == 0 && comparison.proven {
+                            comparison.identical = true;
+                        }
+                        resources.sort_unstable();
+                        report.warnings.push(format!(
+                            "excluded {} byte(s) in resource(s) {} from content comparison because their writing shader performs atomic operations that can change memory ordering between capture and replay",
+                            excluded,
+                            resources
+                                .iter()
+                                .map(|id| format!("#{}", id.raw()))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                }
+            }
             if let Some(directory) = image_compare.diff_out.as_deref() {
                 let images = report
                     .comparison

@@ -676,6 +676,31 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
             incomplete = true;
         }
     }
+    let atomics = module.all_inst_iter().any(|instruction| {
+        matches!(
+            instruction.class.opcode,
+            Op::AtomicStore
+                | Op::AtomicExchange
+                | Op::AtomicCompareExchange
+                | Op::AtomicCompareExchangeWeak
+                | Op::AtomicIIncrement
+                | Op::AtomicIDecrement
+                | Op::AtomicIAdd
+                | Op::AtomicISub
+                | Op::AtomicSMin
+                | Op::AtomicUMin
+                | Op::AtomicSMax
+                | Op::AtomicUMax
+                | Op::AtomicAnd
+                | Op::AtomicOr
+                | Op::AtomicXor
+                | Op::AtomicFlagTestAndSet
+                | Op::AtomicFlagClear
+                | Op::AtomicFAddEXT
+                | Op::AtomicFMinEXT
+                | Op::AtomicFMaxEXT
+        )
+    });
     Some(AccessSet {
         reads,
         writes,
@@ -685,7 +710,7 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
         heap_writes: BTreeSet::new(),
         elements,
         complete: !incomplete,
-        atomics: false,
+        atomics,
     })
 }
 

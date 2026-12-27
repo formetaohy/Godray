@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use ash::vk;
 use godray_core::ObjectId;
 use godray_frame::{Capture, FrameOp};
 use godray_model::vulkan::{
@@ -346,7 +347,15 @@ impl Patcher {
                 )?;
             }
         }
-        discover_reference_positions(capture, frame, recordings, &addresses, &mut positions)?;
+        discover_reference_positions(
+            capture,
+            frame,
+            model,
+            recordings,
+            &addresses,
+            &mut positions,
+        )?;
+        discover_acceleration_reference_positions(capture, frame, &references, &mut positions);
         propagate_copies(capture, recordings, &mut positions)?;
         let handle_sizes: BTreeMap<ObjectId, usize> = positions
             .keys()
@@ -2733,6 +2742,7 @@ fn memory_coverage(capture: &Capture, frame: u32, buffer: ObjectId) -> Vec<(u64,
 fn discover_reference_positions(
     capture: &Capture,
     frame: u32,
+    model: &godray_frame::Frame,
     recordings: &BTreeSet<u32>,
     addresses: &AddressSpace,
     positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
@@ -2840,7 +2850,161 @@ fn discover_reference_positions(
             }
         }
     }
+    for event in &model.events {
+        let Some(state) = event.state.as_ref() else {
+            continue;
+        };
+        let Some(pipeline) = state.pipeline_at(event.bind_point) else {
+            continue;
+        };
+        let Some(layout) = capture
+            .objects
+            .get(pipeline)
+            .and_then(|entry| match &entry.object {
+                Object::GraphicsPipeline(pipeline) => Some(pipeline.layout),
+                Object::ComputePipeline(pipeline) => Some(pipeline.layout),
+                Object::RayTracingPipeline(pipeline) => Some(pipeline.layout),
+                _ => None,
+            })
+        else {
+            continue;
+        };
+        let Some(modules) = layout_modules.get(&layout) else {
+            continue;
+        };
+        for binding in state.descriptors_at(event.bind_point, capture, event.submission) {
+            if !binding.bound
+                || !matches!(
+                    binding.kind,
+                    godray_model::vulkan::DescriptorKind::UniformBuffer
+                        | godray_model::vulkan::DescriptorKind::StorageBuffer
+                        | godray_model::vulkan::DescriptorKind::UniformBufferDynamic
+                        | godray_model::vulkan::DescriptorKind::StorageBufferDynamic
+                )
+            {
+                continue;
+            }
+            let Some(resource) = binding.resource else {
+                continue;
+            };
+            let Some(Object::Buffer(buffer)) =
+                capture.objects.get(resource).map(|entry| &entry.object)
+            else {
+                continue;
+            };
+            let buffer_size = buffer.size;
+            let start = binding.offset;
+            let limit = binding.size.map_or(buffer_size, |size| {
+                start.saturating_add(size).min(buffer_size)
+            });
+            if start >= buffer_size || start >= limit {
+                continue;
+            }
+            for &(_, module) in modules {
+                let layout = module_layouts.entry(module).or_insert_with(|| {
+                    match capture.objects.get(module).map(|entry| &entry.object) {
+                        Some(Object::Shader(shader)) => ReferenceLayout::parse(&shader.code),
+                        _ => None,
+                    }
+                });
+                let Some(layout) = layout.as_ref() else {
+                    continue;
+                };
+                for pattern in layout.bindings() {
+                    if pattern.set != binding.slot || pattern.binding != binding.binding {
+                        continue;
+                    }
+                    walk_reference_pattern(
+                        capture,
+                        frame,
+                        addresses,
+                        resource,
+                        limit,
+                        &pattern.pattern,
+                        start,
+                        layout,
+                        positions,
+                        &mut visited,
+                        0,
+                    );
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+fn discover_acceleration_reference_positions(
+    capture: &Capture,
+    frame: u32,
+    references: &BTreeMap<u64, u64>,
+    positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
+) {
+    if references.is_empty() {
+        return;
+    }
+    let Some(&minimum) = references.keys().next() else {
+        return;
+    };
+    let Some(&maximum) = references.keys().next_back() else {
+        return;
+    };
+    for entry in capture.objects.iter() {
+        let Object::Buffer(buffer) = &entry.object else {
+            continue;
+        };
+        let usage = buffer.usage;
+        let relevant = usage
+            & (u64::from(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw())
+                | u64::from(vk::BufferUsageFlags::STORAGE_BUFFER.as_raw())
+                | u64::from(vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER.as_raw())
+                | 0x0008_0000);
+        if relevant == 0 {
+            continue;
+        }
+        let Some(content) = capture.resource_content(frame, entry.id) else {
+            continue;
+        };
+        let mut offsets = BTreeSet::new();
+        for stage in [ContentStage::Start, ContentStage::End] {
+            let Some(snapshot) = content.at(stage) else {
+                continue;
+            };
+            if !snapshot.is_complete() {
+                continue;
+            }
+            let Content::Buffer { data, .. } = &snapshot.content else {
+                continue;
+            };
+            for index in (0..data.len().saturating_sub(7)).step_by(8) {
+                let value =
+                    u64::from_le_bytes(data[index..index + 8].try_into().expect("eight bytes"));
+                if value >= minimum && value <= maximum && references.contains_key(&value) {
+                    offsets.insert(index as u64);
+                }
+            }
+        }
+        if offsets.is_empty() {
+            continue;
+        }
+        let entries = positions.entry(entry.id).or_default();
+        for offset in offsets {
+            if entries.iter().any(|position| {
+                position.offset == offset
+                    && matches!(
+                        position.kind,
+                        PatchKind::Reference | PatchKind::AddressOptional
+                    )
+            }) {
+                continue;
+            }
+            entries.push(PatchPosition {
+                offset,
+                kind: PatchKind::AddressOptional,
+                node: 0,
+            });
+        }
+    }
 }
 
 fn collect_push_pointer_fields(pattern: &PointerPattern, base: u64, fields: &mut Vec<(u64, u32)>) {

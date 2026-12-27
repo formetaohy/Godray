@@ -26,6 +26,7 @@ pub struct FrameScan {
     events: BTreeMap<u32, Vec<BuildEvent>>,
     write_positions: std::collections::BTreeMap<ObjectId, Vec<BuildPosition>>,
     build_positions: BTreeMap<(u32, u32), BuildPosition>,
+    command_positions: BTreeMap<(u32, u32), BuildPosition>,
     positioned_builds: Vec<(BuildPosition, AccelerationStructureBuild)>,
     unpositioned_writers: BTreeSet<ObjectId>,
     deserialized: BTreeSet<ObjectId>,
@@ -123,6 +124,7 @@ impl FrameScan {
                     ))
                 })?;
                 let position = BuildPosition(base.0, offset);
+                scan.command_positions.insert((recording, step), position);
                 step += 1;
                 match &*command {
                     Command::ExecuteCommands { command_buffers } => {
@@ -193,6 +195,7 @@ impl FrameScan {
             }
             scan.events.insert(recording, events);
         }
+        let mut command_events: BTreeMap<(u32, u32), u32> = BTreeMap::new();
         for event in &frame_model.events {
             if !matches!(
                 event.kind,
@@ -200,9 +203,34 @@ impl FrameScan {
             ) {
                 continue;
             }
+            if let Some(key) = event.command {
+                *command_events.entry(key).or_default() += 1;
+            }
+        }
+        for event in &frame_model.events {
+            if !matches!(
+                event.kind,
+                godray_frame::EventKind::Draw | godray_frame::EventKind::Dispatch
+            ) {
+                continue;
+            }
+            let position = event.command.and_then(|key| {
+                (command_events.get(&key) == Some(&1))
+                    .then(|| scan.command_positions.get(&key).copied())
+                    .flatten()
+            });
             for edge in event.all_edges() {
                 if edge.access.writes() && !edge.resource.is_none() {
-                    scan.unpositioned_writers.insert(edge.resource);
+                    match position {
+                        Some(position) => scan
+                            .write_positions
+                            .entry(edge.resource)
+                            .or_default()
+                            .push(position),
+                        None => {
+                            scan.unpositioned_writers.insert(edge.resource);
+                        }
+                    }
                 }
             }
         }

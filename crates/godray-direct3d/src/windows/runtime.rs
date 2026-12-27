@@ -275,6 +275,7 @@ fn directory_with_separator(path: &Path) -> String {
 pub fn select(
     capture: Option<&RuntimeInfo>,
     captured_executable: Option<&str>,
+    validate: bool,
 ) -> Result<Option<SelectedRuntime>, String> {
     let required = capture.map_or(0, |runtime| runtime.sdk_version);
     let system = system_runtime_version();
@@ -288,6 +289,7 @@ pub fn select(
         capture.map(|runtime| runtime.library_path.as_str()),
         captured_executable,
     );
+    let mut compatible = None;
     for candidate in &candidates {
         if !candidate.is_file() {
             continue;
@@ -298,6 +300,14 @@ pub fn select(
         if version < required {
             continue;
         }
+        if validate
+            && !candidate
+                .parent()
+                .is_some_and(|directory| directory.join("d3d12SDKLayers.dll").is_file())
+        {
+            compatible.get_or_insert(version);
+            continue;
+        }
         let directory = candidate
             .parent()
             .map(Path::to_path_buf)
@@ -306,6 +316,16 @@ pub fn select(
             sdk_version: version,
             directory: directory_with_separator(&directory),
         }));
+    }
+    if validate && let Some(version) = compatible {
+        let searched = candidates
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "Direct3D 12 validation for runtime SDK version {version} requires d3d12SDKLayers.dll beside D3D12Core.dll, but none was found in: {searched}; run godray init or set {RUNTIME_ENV} to a Direct3D 12 runtime that includes both files"
+        ));
     }
     let searched = candidates
         .iter()

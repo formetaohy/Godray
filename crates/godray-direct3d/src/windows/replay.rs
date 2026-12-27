@@ -1927,6 +1927,7 @@ impl ReplayState {
         let runtime = crate::windows::runtime::select(
             capture.runtime.as_ref(),
             capture.info.as_ref().map(|info| info.executable.as_str()),
+            validate,
         )
         .map_err(Error::Windows)?;
         if let Some(runtime) = runtime.as_ref() {

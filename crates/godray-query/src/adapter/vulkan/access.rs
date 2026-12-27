@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use godray_core::ObjectId;
 use godray_frame::{Capture, Event as FrameEvent};
@@ -21,6 +21,63 @@ pub(super) const SHADER_STAGE_MASK: u64 = godray_frame::access::stage::VERTEX_SH
     | godray_frame::access::stage::SUBPASS_SHADING
     | godray_frame::access::stage::CLUSTER_CULLING
     | godray_frame::access::stage::INVOCATION_MASK;
+
+pub fn atomic_written_resources(
+    capture: &Capture,
+    frame: &godray_frame::Frame,
+    candidates: &BTreeSet<ObjectId>,
+) -> BTreeSet<ObjectId> {
+    let mut result = BTreeSet::new();
+    if candidates.is_empty() {
+        return result;
+    }
+    let mut module_atomics: BTreeMap<ObjectId, bool> = BTreeMap::new();
+    let mut pipeline_atomics: BTreeMap<ObjectId, bool> = BTreeMap::new();
+    for event in &frame.events {
+        let Some(pipeline) = event.pipeline else {
+            continue;
+        };
+        if !event
+            .all_edges()
+            .any(|edge| edge.access.writes() && candidates.contains(&edge.resource))
+        {
+            continue;
+        }
+        let atomics = *pipeline_atomics.entry(pipeline).or_insert_with(|| {
+            let Some(entry) = capture.objects.get(pipeline) else {
+                return false;
+            };
+            let modules: Vec<ObjectId> = match &entry.object {
+                Object::GraphicsPipeline(pipeline) => {
+                    pipeline.stages.iter().map(|stage| stage.module).collect()
+                }
+                Object::ComputePipeline(pipeline) => vec![pipeline.stage.module],
+                Object::RayTracingPipeline(pipeline) => {
+                    pipeline.stages.iter().map(|stage| stage.module).collect()
+                }
+                _ => return false,
+            };
+            modules.into_iter().any(|module| {
+                *module_atomics.entry(module).or_insert_with(|| {
+                    match capture.objects.get(module).map(|entry| &entry.object) {
+                        Some(Object::Shader(shader)) => godray_shader::access::spirv(&shader.code)
+                            .is_some_and(|access| access.atomics),
+                        _ => false,
+                    }
+                })
+            })
+        });
+        if !atomics {
+            continue;
+        }
+        for edge in event.all_edges() {
+            if edge.access.writes() && candidates.contains(&edge.resource) {
+                result.insert(edge.resource);
+            }
+        }
+    }
+    result
+}
 
 pub(crate) fn validated_stages<'a>(
     capture: &Capture,

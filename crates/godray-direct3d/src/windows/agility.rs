@@ -58,6 +58,10 @@ pub const CLSID_SDK_CONFIGURATION: GUID =
     GUID::from_u128(0x7cda_6aca_a03e_49c8_9458_0334_d20e_07ce);
 pub const IID_SDK_CONFIGURATION1: GUID = GUID::from_u128(0x8aaf_9303_ad25_48b9_9a57_d9c3_7e00_9d9f);
 pub const IID_DEVICE_FACTORY: GUID = GUID::from_u128(0x61f3_07d3_d34e_4e7c_8374_3ba4_de23_cccb);
+pub const IID_DEVICE_CONFIGURATION: GUID =
+    GUID::from_u128(0x78db_f87b_f766_422b_a61c_c8c4_46bd_b9ad);
+pub const IID_DEVICE_CONFIGURATION1: GUID =
+    GUID::from_u128(0xed34_2442_6343_4e16_bb82_a3a5_7787_4e56);
 pub const CLSID_DEVICE_FACTORY: GUID = GUID::from_u128(0x1148_63bf_c386_4aee_b39d_8f0b_bb06_2955);
 pub const CLSID_DEBUG: GUID = GUID::from_u128(0xf2352aeb_dd84_49fe_b97b_a9dcfdcc1b4f);
 pub const IID_DEBUG: GUID = GUID::from_u128(0x344488b7_6846_474b_b989_f027448245e0);

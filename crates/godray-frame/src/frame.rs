@@ -1718,7 +1718,7 @@ fn bda_write_edge(edge: &ResourceEdge) -> bool {
     edge.span == ResourceSpan::Whole
         && edge.access == ResourceAccess::Write
         && edge.detail.reads == crate::access::bits::NONE
-        && edge.detail.writes == crate::access::bits::SHADER_WRITE
+        && edge.detail.writes == crate::access::bits::SHADER_STORAGE_WRITE
 }
 
 fn dedup_bda_writes(events: &mut [Event]) {
@@ -8152,7 +8152,7 @@ impl<'a> Walker<'a> {
         let detail = crate::access::AccessDetail::of(
             stages,
             crate::access::bits::NONE,
-            crate::access::bits::SHADER_WRITE,
+            crate::access::bits::SHADER_STORAGE_WRITE,
         );
         for buffer in &self.bda.buffers {
             edges.push(ResourceEdge::write(*buffer).detailed(detail));

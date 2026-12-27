@@ -3849,6 +3849,15 @@ unsafe extern "system" fn wrapper_query_interface(
         }
         return HRESULT(-2147467262);
     }
+    if wrapper.kind == Kind::Device
+        && (*iid == agility::IID_DEVICE_CONFIGURATION || *iid == agility::IID_DEVICE_CONFIGURATION1)
+    {
+        if let Some(raw) = unsafe { raw_query_interface_object(wrapper.inner, iid) } {
+            unsafe { *output = raw };
+            return HRESULT(0);
+        }
+        return HRESULT(-2147467262);
+    }
     if wrapper.kind == Kind::CommandList {
         let proxy_kind = if *iid == agility::IID_COMMAND_LIST_RAYTRACING2 {
             Some(ProxyKind::CommandListRaytracing2)

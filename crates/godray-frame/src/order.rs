@@ -1795,9 +1795,7 @@ impl Track {
             writes: access::expand_access_mask(edge.detail.writes),
             pass: pass_attribution(events, index),
         };
-        let drained_read = event.kind == crate::frame::EventKind::Snapshot
-            && event.queue != HOST_QUEUE
-            && !edge.access.writes();
+        let drained_read = event.kind == crate::frame::EventKind::Snapshot && !edge.access.writes();
         let writes = edge.access.writes();
         let writers_ordered = self.open_writers.iter().all(|&position| {
             execution_ordered(position, (access.pos.queue, access.pos.sequence), order)
