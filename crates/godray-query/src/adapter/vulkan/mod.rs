@@ -47,4 +47,6 @@ pub use texel::texel_data;
 pub use timing::timing_text;
 pub use view::{events_view, frame_view, frames_view, passes_view};
 
-pub use access::{atomic_written_resources, probe_event, probe_events, probe_frame};
+pub use access::{
+    atomic_derived_resources, atomic_written_resources, probe_event, probe_events, probe_frame,
+};

@@ -199,6 +199,28 @@ pub fn capture_addresses(skip: usize) -> StackAddresses {
     platform::capture_addresses(skip)
 }
 
+#[cfg(windows)]
+pub fn pin_current_module() {
+    use std::sync::Once;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
+    };
+    static PIN: Once = Once::new();
+    PIN.call_once(|| {
+        let mut module = std::ptr::null_mut();
+        unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                pin_current_module as *const u16,
+                &mut module,
+            );
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn pin_current_module() {}
+
 pub fn resolve_addresses(addresses: &StackAddresses) -> CallStack {
     let mut frames = Vec::new();
     for (module, offset) in platform::resolve_addresses(addresses) {

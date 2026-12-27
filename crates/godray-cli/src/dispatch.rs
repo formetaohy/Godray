@@ -517,39 +517,69 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     &frame,
                     &candidates,
                 );
-                if !atomic.is_empty() {
-                    let mut excluded = 0u64;
-                    let mut resources = Vec::new();
-                    comparison.differences.retain(|difference| {
-                        if atomic.contains(&difference.resource) {
-                            excluded += difference.differing;
-                            resources.push(difference.resource);
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                    if excluded > 0 {
-                        comparison.differing_bytes =
-                            comparison.differing_bytes.saturating_sub(excluded);
-                        comparison.max_difference = comparison
-                            .differences
-                            .iter()
-                            .map(|difference| difference.max_difference)
-                            .max()
-                            .unwrap_or(0);
-                        comparison.first_difference = comparison
-                            .differences
-                            .first()
-                            .map(|difference| (difference.resource, difference.first_difference));
-                        if comparison.differing_bytes == 0 && comparison.proven {
-                            comparison.identical = true;
-                        }
-                        resources.sort_unstable();
+                let mut protected: BTreeSet<_> = readback.into_iter().collect();
+                protected.extend(data.presented_image(index));
+                let derived = if candidates
+                    .iter()
+                    .any(|candidate| !atomic.contains(candidate) && !protected.contains(candidate))
+                {
+                    godray_query::adapter::vulkan::atomic_derived_resources(&data, &frame)
+                } else {
+                    BTreeSet::new()
+                };
+                let mut excluded_direct = 0u64;
+                let mut excluded_derived = 0u64;
+                let mut direct_resources = Vec::new();
+                let mut derived_resources = Vec::new();
+                comparison.differences.retain(|difference| {
+                    let resource = difference.resource;
+                    if atomic.contains(&resource) {
+                        excluded_direct += difference.differing;
+                        direct_resources.push(resource);
+                        return false;
+                    }
+                    if derived.contains(&resource) && !protected.contains(&resource) {
+                        excluded_derived += difference.differing;
+                        derived_resources.push(resource);
+                        return false;
+                    }
+                    true
+                });
+                let excluded = excluded_direct + excluded_derived;
+                if excluded > 0 {
+                    comparison.differing_bytes =
+                        comparison.differing_bytes.saturating_sub(excluded);
+                    comparison.max_difference = comparison
+                        .differences
+                        .iter()
+                        .map(|difference| difference.max_difference)
+                        .max()
+                        .unwrap_or(0);
+                    comparison.first_difference = comparison
+                        .differences
+                        .first()
+                        .map(|difference| (difference.resource, difference.first_difference));
+                    if comparison.differing_bytes == 0 && comparison.proven {
+                        comparison.identical = true;
+                    }
+                    if excluded_direct > 0 {
+                        direct_resources.sort_unstable();
                         report.warnings.push(format!(
                             "excluded {} byte(s) in resource(s) {} from content comparison because their writing shader performs atomic operations that can change memory ordering between capture and replay",
-                            excluded,
-                            resources
+                            excluded_direct,
+                            direct_resources
+                                .iter()
+                                .map(|id| format!("#{}", id.raw()))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                    if excluded_derived > 0 {
+                        derived_resources.sort_unstable();
+                        report.warnings.push(format!(
+                            "excluded {} byte(s) in resource(s) {} from content comparison because they depend on data written using atomic operations whose ordering can change between capture and replay",
+                            excluded_derived,
+                            derived_resources
                                 .iter()
                                 .map(|id| format!("#{}", id.raw()))
                                 .collect::<Vec<_>>()

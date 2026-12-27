@@ -166,13 +166,13 @@ fn instrument_module(
     };
     module.transform_function(&entry_symbol, &handle_lines, &guard, &mut emitter)?;
     let points = emitter.points;
+    module.ensure_declaration(
+        "declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32)",
+        "nounwind",
+    );
     if !points.is_empty() || emitter.barrier_sites > 0 {
         module.ensure_declaration(
             "declare void @dx.op.bufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8)",
-            "nounwind",
-        );
-        module.ensure_declaration(
-            "declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32)",
             "nounwind",
         );
     }

@@ -12,6 +12,7 @@ use crate::ffi::{
 use crate::state::{self, DeviceData};
 
 pub fn initialize() {
+    godray_core::pin_current_module();
     crate::abi::verify();
     crate::clock::calibrate();
     crate::finalize::register_exit();

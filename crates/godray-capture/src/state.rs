@@ -637,6 +637,7 @@ pub struct PendingObject {
     pub name: String,
     pub object: Object,
     pub written: bool,
+    pub stack: u32,
 }
 
 #[derive(Default)]
@@ -1197,6 +1198,7 @@ pub struct RecordingBuffer {
     pub commands: u32,
     pub stack_batch: Vec<u32>,
     pub stack_batch_start: u32,
+    pub stack_batches: Vec<(u32, Vec<u32>)>,
     pub state: RecordingState,
     pub submitted: bool,
     pub superseded: bool,
@@ -1285,11 +1287,7 @@ impl RecordingBuffer {
             return;
         }
         let stacks = std::mem::take(&mut self.stack_batch);
-        tables().push_final_meta_record(godray_model::Record::CommandStacks {
-            recording: self.recording,
-            command: self.stack_batch_start,
-            stacks,
-        });
+        self.stack_batches.push((self.stack_batch_start, stacks));
     }
 
     pub fn seal(&mut self) {
@@ -2225,7 +2223,7 @@ impl Tables {
     }
 
     pub fn capture_stack(&self) -> u32 {
-        if !self.capturing() || !self.request_active() {
+        if !self.capturing() {
             return 0;
         }
         let addresses = godray_core::capture_addresses(0);
@@ -2251,11 +2249,22 @@ impl Tables {
         }
         let id = table.next.max(1);
         table.next = id.saturating_add(1);
-        table.ids.insert(stack.clone(), id);
+        table.ids.insert(stack, id);
         table.raw.insert(addresses, id);
-        drop(table);
-        self.push_meta_record(Record::CallStack { id, stack });
         id
+    }
+
+    pub fn push_call_stacks(&self) {
+        let table = self
+            .stacks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (stack, &id) in table.ids.iter() {
+            self.push_final_meta_record(Record::CallStack {
+                id,
+                stack: stack.clone(),
+            });
+        }
     }
 
     pub fn content_stream(&self) -> Option<godray_format::ContentStream> {
@@ -2414,6 +2423,10 @@ impl Tables {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *spool = godray_format::ChunkSpool::new(&self.spool);
         }
+        *self
+            .stacks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = StackTable::default();
     }
 
     pub fn snapshot_object_spools(
@@ -3006,7 +3019,12 @@ pub fn write_object_shared(id: ObjectId) {
             return;
         }
         entry.written = true;
-        (entry.device, entry.name.clone(), entry.object.clone())
+        (
+            entry.device,
+            entry.name.clone(),
+            entry.object.clone(),
+            entry.stack,
+        )
     };
     tables().push_object_record_for(
         id,
@@ -3017,6 +3035,15 @@ pub fn write_object_shared(id: ObjectId) {
             object: Box::new(snapshot.2),
         },
     );
+    if snapshot.3 != 0 {
+        tables().push_object_record_for(
+            id,
+            Record::ResourceStack {
+                resource: id,
+                stack: snapshot.3,
+            },
+        );
+    }
 }
 
 pub fn device_index_of_handle(device: usize) -> Option<u32> {
@@ -3073,6 +3100,7 @@ pub fn register_allocated_object_shared(
     let mut references = Vec::new();
     object.references(&mut references);
     store_object_references(id, references);
+    let stack = tables().capture_stack();
     tables().pending_write().insert(
         id,
         PendingObject {
@@ -3080,24 +3108,11 @@ pub fn register_allocated_object_shared(
             name: String::new(),
             object,
             written: false,
+            stack,
         },
     );
     tables().resources_write().insert(id, entry);
     write_object_shared(id);
-    let stack = if tables().request_active() {
-        tables().capture_stack()
-    } else {
-        0
-    };
-    if stack != 0 {
-        tables().push_object_record_for(
-            id,
-            Record::ResourceStack {
-                resource: id,
-                stack,
-            },
-        );
-    }
 }
 
 pub fn update_object_shared(id: ObjectId, update: impl FnOnce(&mut Object)) {
@@ -5254,7 +5269,7 @@ impl Layer {
         for id in ids {
             self.write_object(id);
         }
-        let retired: Vec<(ObjectId, Option<u32>, String, Object)> = {
+        let retired: Vec<(ObjectId, Option<u32>, String, Object, u32)> = {
             let mut graph = tables()
                 .object_graph
                 .write()
@@ -5265,11 +5280,17 @@ impl Layer {
                     continue;
                 }
                 entry.written = true;
-                items.push((id, entry.device, entry.name.clone(), entry.object.clone()));
+                items.push((
+                    id,
+                    entry.device,
+                    entry.name.clone(),
+                    entry.object.clone(),
+                    entry.stack,
+                ));
             }
             items
         };
-        for (id, device, name, object) in retired {
+        for (id, device, name, object, stack) in retired {
             tables().push_object_record_for(
                 id,
                 Record::ObjectCreated {
@@ -5279,6 +5300,15 @@ impl Layer {
                     object: Box::new(object),
                 },
             );
+            if stack != 0 {
+                tables().push_object_record_for(
+                    id,
+                    Record::ResourceStack {
+                        resource: id,
+                        stack,
+                    },
+                );
+            }
         }
     }
 
@@ -6921,6 +6951,13 @@ impl Layer {
                 }
                 buffer.seal();
                 buffer.flush_blocks();
+                for (command, stacks) in buffer.stack_batches.drain(..) {
+                    tables().push_final_meta_record(Record::CommandStacks {
+                        recording: id,
+                        command,
+                        stacks,
+                    });
+                }
                 let offset = spool.len();
                 let copy = buffer.stream.duplicate()?;
                 spool.merge(copy)?;
@@ -6931,6 +6968,7 @@ impl Layer {
                 });
             }
         }
+        tables().push_call_stacks();
         let payload = Record::CommandIndex { runs }
             .encode()
             .map_err(record_error)?;

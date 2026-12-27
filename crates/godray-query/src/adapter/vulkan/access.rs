@@ -22,28 +22,21 @@ pub(super) const SHADER_STAGE_MASK: u64 = godray_frame::access::stage::VERTEX_SH
     | godray_frame::access::stage::CLUSTER_CULLING
     | godray_frame::access::stage::INVOCATION_MASK;
 
-pub fn atomic_written_resources(
-    capture: &Capture,
-    frame: &godray_frame::Frame,
-    candidates: &BTreeSet<ObjectId>,
-) -> BTreeSet<ObjectId> {
-    let mut result = BTreeSet::new();
-    if candidates.is_empty() {
-        return result;
-    }
-    let mut module_atomics: BTreeMap<ObjectId, bool> = BTreeMap::new();
-    let mut pipeline_atomics: BTreeMap<ObjectId, bool> = BTreeMap::new();
-    for event in &frame.events {
-        let Some(pipeline) = event.pipeline else {
-            continue;
-        };
-        if !event
-            .all_edges()
-            .any(|edge| edge.access.writes() && candidates.contains(&edge.resource))
-        {
-            continue;
+struct AtomicPipelines {
+    modules: BTreeMap<ObjectId, bool>,
+    pipelines: BTreeMap<ObjectId, bool>,
+}
+
+impl AtomicPipelines {
+    fn new() -> Self {
+        Self {
+            modules: BTreeMap::new(),
+            pipelines: BTreeMap::new(),
         }
-        let atomics = *pipeline_atomics.entry(pipeline).or_insert_with(|| {
+    }
+
+    fn uses_atomics(&mut self, capture: &Capture, pipeline: ObjectId) -> bool {
+        *self.pipelines.entry(pipeline).or_insert_with(|| {
             let Some(entry) = capture.objects.get(pipeline) else {
                 return false;
             };
@@ -58,7 +51,7 @@ pub fn atomic_written_resources(
                 _ => return false,
             };
             modules.into_iter().any(|module| {
-                *module_atomics.entry(module).or_insert_with(|| {
+                *self.modules.entry(module).or_insert_with(|| {
                     match capture.objects.get(module).map(|entry| &entry.object) {
                         Some(Object::Shader(shader)) => godray_shader::access::spirv(&shader.code)
                             .is_some_and(|access| access.atomics),
@@ -66,8 +59,31 @@ pub fn atomic_written_resources(
                     }
                 })
             })
-        });
-        if !atomics {
+        })
+    }
+}
+
+pub fn atomic_written_resources(
+    capture: &Capture,
+    frame: &godray_frame::Frame,
+    candidates: &BTreeSet<ObjectId>,
+) -> BTreeSet<ObjectId> {
+    let mut result = BTreeSet::new();
+    if candidates.is_empty() {
+        return result;
+    }
+    let mut pipelines = AtomicPipelines::new();
+    for event in &frame.events {
+        let Some(pipeline) = event.pipeline else {
+            continue;
+        };
+        if !event
+            .all_edges()
+            .any(|edge| edge.access.writes() && candidates.contains(&edge.resource))
+        {
+            continue;
+        }
+        if !pipelines.uses_atomics(capture, pipeline) {
             continue;
         }
         for edge in event.all_edges() {
@@ -77,6 +93,33 @@ pub fn atomic_written_resources(
         }
     }
     result
+}
+
+pub fn atomic_derived_resources(
+    capture: &Capture,
+    frame: &godray_frame::Frame,
+) -> BTreeSet<ObjectId> {
+    let mut pipelines = AtomicPipelines::new();
+    let mut tainted = BTreeSet::new();
+    for event in &frame.events {
+        let mut atomic = event
+            .pipeline
+            .is_some_and(|pipeline| pipelines.uses_atomics(capture, pipeline));
+        if !atomic {
+            atomic = event
+                .all_edges()
+                .any(|edge| edge.access.reads() && tainted.contains(&edge.resource));
+        }
+        if !atomic {
+            continue;
+        }
+        for edge in event.all_edges() {
+            if edge.access.writes() {
+                tainted.insert(edge.resource);
+            }
+        }
+    }
+    tainted
 }
 
 pub(crate) fn validated_stages<'a>(
