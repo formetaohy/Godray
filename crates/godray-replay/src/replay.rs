@@ -988,7 +988,54 @@ fn execute_core_with(
                             active: false,
                         }));
                 }
-                Probe::Mesh(..) => {}
+                Probe::Mesh(instrumentation, _) => {
+                    if let (Some(boundary), Some(module)) =
+                        (options.boundary, instrumentation.modules.first())
+                    {
+                        let bind_point = match capture
+                            .objects
+                            .get(module.pipeline)
+                            .map(|entry| &entry.object)
+                        {
+                            Some(godray_model::vulkan::Object::GraphicsPipeline(_)) => {
+                                vk::PipelineBindPoint::GRAPHICS.as_raw() as u32
+                            }
+                            _ => {
+                                return Err(Error::UnsupportedCapture(
+                                    "mesh extraction of a shader object pipeline".to_owned(),
+                                ));
+                            }
+                        };
+                        let index = model
+                            .events
+                            .iter()
+                            .position(|event| event.id.raw() == boundary.event)
+                            .ok_or(Error::MissingEvent(boundary.event))?;
+                        let end = model.events[index].command_end;
+                        let start = model.events[..index]
+                            .iter()
+                            .map(|event| event.command_end)
+                            .max()
+                            .unwrap_or(0)
+                            .min(end);
+                        if start == end {
+                            return Err(Error::UnsupportedCommand(
+                                "mesh extraction of an event whose commands the frame model does not cover",
+                            ));
+                        }
+                        replayer.shader_windows.push(ShaderWindow {
+                            binding: crate::instrument::ShaderProbeBinding::Pipeline {
+                                original: module.pipeline,
+                                alternate: module.destination,
+                                bind_point,
+                            },
+                            start,
+                            end,
+                            push_constant: None,
+                            active: false,
+                        });
+                    }
+                }
             }
             (Some(instrumentation), Some(state))
         }

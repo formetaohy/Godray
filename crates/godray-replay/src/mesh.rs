@@ -109,7 +109,7 @@ pub(crate) fn instrument_pipeline(
             .map_err(|error| Error::UnsupportedCapture(format!("mesh instrumentation: {error}")))?;
             Some(InstrumentedModule {
                 pipeline: task.target,
-                destination: task.target,
+                destination: ObjectId::from_raw(0x7fff_8000u32.wrapping_add(task.target.raw())),
                 stage: task.stage,
                 module: ObjectId::from_raw(0x7fff_1000 + task.target.raw()),
                 original: task.module,
@@ -147,7 +147,7 @@ pub(crate) fn instrument_pipeline(
     };
     let mut modules = vec![InstrumentedModule {
         pipeline: stage.target,
-        destination: stage.target,
+        destination: ObjectId::from_raw(0x7fff_8000u32.wrapping_add(stage.target.raw())),
         stage: stage.stage,
         module,
         original: stage.module,

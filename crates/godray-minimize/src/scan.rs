@@ -312,11 +312,11 @@ impl crate::backend::Plan for CapturePlan {
 }
 
 fn absorb(structural: &mut BTreeSet<ObjectId>, event: &godray_frame::Event) {
+    if event.kind == godray_frame::EventKind::Snapshot {
+        return;
+    }
     for edge in event.all_edges() {
         insert_resource(structural, edge.resource);
-    }
-    for sync in event.all_syncs() {
-        insert_resource(structural, sync.resource);
     }
     for target in &event.targets {
         insert_resource(structural, *target);

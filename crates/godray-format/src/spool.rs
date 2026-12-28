@@ -818,12 +818,15 @@ impl ChunkSpool {
             });
         }
         if chunk.id == crate::chunk::ids::DEDUP_BLOCK {
-            let mut raw = [0u8; CHUNK_HEADER_LEN];
-            raw.copy_from_slice(&bytes[..CHUNK_HEADER_LEN]);
-            let header = crate::reader::parse_raw_header(&raw)?;
-            let payload =
-                crate::reader::decode_payload(&header, bytes[CHUNK_HEADER_LEN..].to_vec())?;
-            let key = dedup_key_of(&payload)?;
+            if chunk.stored_len < DEDUP_KEY_BYTES as u32 || chunk.raw_len < DEDUP_KEY_BYTES as u32 {
+                return Err(Error::DedupIndex(
+                    "a dedup block payload is shorter than its key",
+                ));
+            }
+            let start = CHUNK_HEADER_LEN;
+            let key: [u8; DEDUP_KEY_BYTES] = bytes[start..start + DEDUP_KEY_BYTES]
+                .try_into()
+                .expect("godray dedup key length is fixed");
             let offset = self.len();
             self.append(bytes)?;
             self.register_dedup(key, offset);

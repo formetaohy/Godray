@@ -1067,15 +1067,39 @@ fn draw_list_text(
     out
 }
 
+fn mesh_indirect_options(frame: u32, event: u32, depth: u32, validate: bool) -> Options {
+    Options {
+        compare: false,
+        validate,
+        profile: false,
+        profile_counters: false,
+        boundary: Some(Boundary {
+            event,
+            depth,
+            resource: None,
+            probe: None,
+        }),
+        target: None,
+        frame: Some(frame),
+        variant: None,
+        overrides: Default::default(),
+        state: Default::default(),
+        image_compare: None,
+    }
+}
+
 fn mesh_indirect_contents(
     capture: &Capture,
     frame: &Frame,
+    frame_index: u32,
     event: u32,
-) -> BTreeMap<ObjectId, Vec<u8>> {
+    validate: bool,
+) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
     let mut contents = BTreeMap::new();
     let Some(entry) = frame.event(event) else {
-        return contents;
+        return Ok(contents);
     };
+    let depth = entry.depth;
     let mut buffers = Vec::new();
     match entry.draw.clone() {
         Some(DrawCall::MeshTasksIndirect { buffer, .. }) => buffers.push(buffer),
@@ -1089,36 +1113,63 @@ fn mesh_indirect_contents(
         }
         _ => {}
     }
+    let mut ranges = Vec::new();
     for buffer in buffers {
-        if let Some(content) = capture.resource_content(frame.frame, buffer)
-            && let Some(snapshot) = content.start.as_ref()
-            && let godray_model::vulkan::Content::Buffer { data, .. } = &snapshot.content
-        {
-            contents.insert(buffer, data.clone());
-        }
+        let Some(Object::Buffer(object)) = capture.objects.get(buffer).map(|entry| &entry.object)
+        else {
+            continue;
+        };
+        ranges.push(BufferRange {
+            buffer,
+            offset: 0,
+            size: object.size,
+        });
     }
-    contents
+    if ranges.is_empty() {
+        return Ok(contents);
+    }
+    let options = mesh_indirect_options(frame_index, event, depth, validate);
+    let probe = godray_replay::read_buffers(capture, &options, &ranges)?;
+    for read in probe.value {
+        contents.insert(read.buffer, read.data);
+    }
+    Ok(contents)
 }
 
 fn mesh_indirect_patch(
-    capture: &Capture,
     frame: &Frame,
     event: u32,
     sub: u32,
-) -> Result<Option<godray_replay::mesh::MeshPatch>, Error> {
-    let Some(entry) = frame.event(event) else {
-        return Ok(None);
-    };
-    let Some(call) = entry.draw.clone() else {
-        return Ok(None);
-    };
-    let (buffer, offset, stride, count_target) = match call {
+    contents: &BTreeMap<ObjectId, Vec<u8>>,
+) -> Option<godray_replay::mesh::MeshPatch> {
+    let entry = frame.event(event)?;
+    let call = entry.draw.clone()?;
+    let mut writes = Vec::new();
+    match call {
         DrawCall::MeshTasksIndirect {
             buffer,
             offset,
+            draw_count,
             stride,
-            ..
-        } => (buffer, offset, stride, None),
+        } => {
+            let data = contents.get(&buffer)?;
+            let step = stride.max(12);
+            for index in 0..draw_count {
+                let base = offset.checked_add(u64::from(index) * step)?;
+                let end = base.checked_add(12)?;
+                let bytes = if index == sub {
+                    data.get(usize::try_from(base).ok()?..usize::try_from(end).ok()?)?
+                        .to_vec()
+                } else {
+                    vec![0u8; 12]
+                };
+                writes.push(godray_replay::mesh::MeshPatchWrite {
+                    buffer,
+                    offset: base,
+                    bytes,
+                });
+            }
+        }
         DrawCall::MeshTasksIndirectCount {
             buffer,
             offset,
@@ -1126,43 +1177,27 @@ fn mesh_indirect_patch(
             count_buffer,
             count_offset,
             ..
-        } => (buffer, offset, stride, Some((count_buffer, count_offset))),
-        _ => return Ok(None),
-    };
-    let content = capture
-        .resource_content(frame.frame, buffer)
-        .and_then(|content| content.start.as_ref())
-        .and_then(|snapshot| match &snapshot.content {
-            godray_model::vulkan::Content::Buffer { data, .. } => Some(data.clone()),
-            _ => None,
-        });
-    let mut writes = Vec::new();
-    if let Some(data) = content
-        && let Some(base) = offset
-            .checked_add(u64::from(sub) * stride.max(12))
-            .and_then(|base| {
-                base.checked_add(12)
-                    .filter(|end| *end <= data.len() as u64)
-                    .map(|_| base)
-            })
-    {
-        writes.push(godray_replay::mesh::MeshPatchWrite {
-            buffer,
-            offset,
-            bytes: data[base as usize..base as usize + 12].to_vec(),
-        });
+        } => {
+            let data = contents.get(&buffer)?;
+            let base = offset.checked_add(u64::from(sub) * stride.max(12))?;
+            let end = base.checked_add(12)?;
+            let bytes = data
+                .get(usize::try_from(base).ok()?..usize::try_from(end).ok()?)?
+                .to_vec();
+            writes.push(godray_replay::mesh::MeshPatchWrite {
+                buffer,
+                offset,
+                bytes,
+            });
+            writes.push(godray_replay::mesh::MeshPatchWrite {
+                buffer: count_buffer,
+                offset: count_offset,
+                bytes: 1u32.to_le_bytes().to_vec(),
+            });
+        }
+        _ => return None,
     }
-    if let Some((count_buffer, count_offset)) = count_target {
-        writes.push(godray_replay::mesh::MeshPatchWrite {
-            buffer: count_buffer,
-            offset: count_offset,
-            bytes: 1u32.to_le_bytes().to_vec(),
-        });
-    }
-    if writes.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(godray_replay::mesh::MeshPatch { writes }))
+    (!writes.is_empty()).then_some(godray_replay::mesh::MeshPatch { writes })
 }
 
 fn mesh_geometry_data(
@@ -1180,7 +1215,7 @@ fn mesh_geometry_data(
     data.attach_content(path, |frame_id, _, stage| {
         frame_id == index && stage == ContentStage::Start
     })?;
-    let contents = mesh_indirect_contents(data, model, event);
+    let contents = mesh_indirect_contents(data, model, index, event, validate)?;
     let draws = godray_replay::mesh::mesh_draws(data, index, event, &contents)?;
     let chosen = sub.unwrap_or(0);
     if chosen as usize >= draws.len() {
@@ -1192,7 +1227,7 @@ fn mesh_geometry_data(
     }
     let mesh_draw = &draws[chosen as usize];
     let slots = mesh_draw.meshlets();
-    let patch = mesh_indirect_patch(data, model, event, chosen)?;
+    let patch = mesh_indirect_patch(model, event, chosen, &contents);
     let entry = model.event(event).ok_or_else(|| Error::MissingEvent {
         path: path.to_path_buf(),
         event,
@@ -1604,7 +1639,7 @@ fn export_obj_text(
             if !mesh_pipeline {
                 return Err(stage_missing(event, target));
             }
-            let contents = mesh_indirect_contents(capture, frame, event);
+            let contents = mesh_indirect_contents(capture, frame, frame_index, event, validate)?;
             let draws = godray_replay::mesh::mesh_draws(capture, frame_index, event, &contents)?;
             let chosen = sub.unwrap_or(0);
             if chosen as usize >= draws.len() {
@@ -1616,7 +1651,7 @@ fn export_obj_text(
             }
             let mesh_draw = &draws[chosen as usize];
             let slots = mesh_draw.meshlets();
-            let patch = mesh_indirect_patch(capture, frame, event, chosen)?;
+            let patch = mesh_indirect_patch(frame, event, chosen, &contents);
             let extraction = godray_replay::mesh::extract(
                 capture,
                 event,

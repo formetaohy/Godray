@@ -9,7 +9,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE,
-    MEM_RESET, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS,
     PAGE_READWRITE, SEC_COMMIT, UnmapViewOfFile, VirtualAlloc, VirtualFree, VirtualProtect,
 };
 pub fn page_size() -> u64 {
@@ -112,14 +112,6 @@ impl Block {
     pub fn open_pages(&self, pages: &[usize]) {
         for (address, length) in super::runs(pages, self.size, self.app(), page_size()) {
             protect(address, length, PAGE_READWRITE);
-        }
-    }
-
-    pub fn discard_pages(&self, pages: &[usize]) {
-        for (address, length) in super::runs(pages, self.size, self.app(), page_size()) {
-            unsafe {
-                VirtualAlloc(address.cast(), length, MEM_RESET, PAGE_READWRITE);
-            }
         }
     }
 }

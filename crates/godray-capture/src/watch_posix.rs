@@ -141,14 +141,6 @@ impl Block {
             self.set(address, length, libc::PROT_READ | libc::PROT_WRITE);
         }
     }
-
-    pub fn discard_pages(&self, pages: &[usize]) {
-        for (address, length) in super::runs(pages, self.size, self.app, page_size()) {
-            unsafe {
-                libc::madvise(address.cast(), length, libc::MADV_DONTNEED);
-            }
-        }
-    }
 }
 
 impl Drop for Block {

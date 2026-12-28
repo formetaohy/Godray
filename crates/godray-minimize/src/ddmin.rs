@@ -5,7 +5,7 @@ use crate::backend::Plan;
 use crate::oracle::{Error, Oracle, Verdict};
 use crate::scan::Selection;
 
-const PROBE_BATCH: usize = 8;
+const PROBE_BATCH: usize = 16;
 
 pub struct Progress {
     pub iterations: usize,
@@ -256,10 +256,13 @@ fn minimize_set<K: Copy + Ord>(
     let mut current: BTreeSet<K> = universe.iter().copied().collect();
     while current.len() >= 2 {
         let mut reduced = false;
-        let mut divisor = 2usize;
-        while divisor <= 16 && current.len() >= 2 {
+        let mut parts = 2usize;
+        while parts <= 16 && current.len() >= 2 {
             let elements: Vec<K> = current.iter().copied().collect();
-            let chunk = elements.len().div_ceil(divisor).max(1);
+            let chunk = elements.len().div_ceil(parts).max(1);
+            if chunk <= 1 {
+                break;
+            }
             let mut subsets = Vec::new();
             for part in elements.chunks(chunk) {
                 subsets.push(part.iter().copied().collect::<BTreeSet<K>>());
@@ -295,7 +298,7 @@ fn minimize_set<K: Copy + Ord>(
                 reduced = true;
                 break;
             }
-            divisor *= 2;
+            parts = parts.saturating_mul(2);
         }
         if reduced {
             continue;
