@@ -64,6 +64,7 @@ pub enum TargetState {
 pub struct TargetRecord {
     pub name: String,
     pub pid: u32,
+    pub started: u64,
     pub log: PathBuf,
 }
 
@@ -166,7 +167,7 @@ impl<'a> Decoder<'a> {
 const TRIGGER_MAGIC: &[u8] = b"LCT2";
 const RESULT_MAGIC: &[u8] = b"LCR1";
 const STATUS_MAGIC: &[u8] = b"LCS1";
-const TARGET_MAGIC: &[u8] = b"LCG1";
+const TARGET_MAGIC: &[u8] = b"LCG2";
 
 impl Trigger {
     pub fn encode(&self) -> Vec<u8> {
@@ -314,6 +315,7 @@ impl TargetRecord {
         let mut out = Encoder::new(TARGET_MAGIC);
         out.bytes(self.name.as_bytes());
         out.u32(self.pid);
+        out.u64(self.started);
         out.bytes(&path::encode(&self.log));
         out.finish()
     }
@@ -323,8 +325,14 @@ impl TargetRecord {
         let name = String::from_utf8(input.bytes()?.to_vec())
             .map_err(|error| Error::Format(error.to_string()))?;
         let pid = input.u32()?;
+        let started = input.u64()?;
         let log = path::decode(input.bytes()?).map_err(Error::Format)?;
         input.finish()?;
-        Ok(Self { name, pid, log })
+        Ok(Self {
+            name,
+            pid,
+            started,
+            log,
+        })
     }
 }

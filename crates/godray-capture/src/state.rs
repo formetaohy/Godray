@@ -643,6 +643,7 @@ pub struct PendingObject {
 #[derive(Default)]
 pub struct ObjectGraph {
     pub references: HashMap<ObjectId, Vec<ObjectId>>,
+    pub history: HashMap<ObjectId, Vec<ObjectId>>,
     pub referrers: HashMap<ObjectId, usize>,
     pub retired: HashMap<ObjectId, PendingObject>,
 }
@@ -3166,6 +3167,9 @@ fn store_object_references(id: ObjectId, references: Vec<ObjectId>) {
         .object_graph
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !references.is_empty() {
+        graph.history.insert(id, references.clone());
+    }
     let old = if references.is_empty() {
         graph.references.remove(&id).unwrap_or_default()
     } else {
@@ -3193,7 +3197,7 @@ pub fn object_closure(keep: &mut HashSet<ObjectId>) {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut pending: Vec<ObjectId> = keep.iter().copied().collect();
     while let Some(id) = pending.pop() {
-        if let Some(children) = graph.references.get(&id) {
+        if let Some(children) = graph.references.get(&id).or_else(|| graph.history.get(&id)) {
             for &child in children {
                 if keep.insert(child) {
                     pending.push(child);
@@ -3208,6 +3212,16 @@ pub fn clear_object_graph() {
         .object_graph
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = ObjectGraph::default();
+}
+
+pub fn prune_object_history() {
+    let live: std::collections::HashSet<ObjectId> =
+        tables().pending_write().keys().copied().collect();
+    let mut graph = tables()
+        .object_graph
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    graph.history.retain(|id, _| live.contains(id));
 }
 
 fn exported_memory_handles() -> &'static Mutex<BTreeMap<(u8, u64), ObjectId>> {

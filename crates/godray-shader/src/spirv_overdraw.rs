@@ -457,6 +457,29 @@ fn acquire_push_tag(edit: &mut EditModule, uint: Word, offset: u32) -> Result<Pu
                 .flatten()
             })
             .ok_or(Error::OverdrawPushConstant)?;
+        let structure_index = edit
+            .module
+            .types_global_values
+            .iter()
+            .position(|instruction| {
+                instruction.class.opcode == Op::TypeStruct
+                    && instruction.result_id == Some(struct_type)
+            })
+            .ok_or(Error::OverdrawPushConstant)?;
+        if let Some(type_index) = edit
+            .module
+            .types_global_values
+            .iter()
+            .position(|instruction| {
+                instruction.class.opcode == Op::TypeInt && instruction.result_id == Some(uint)
+            })
+            && type_index > structure_index
+        {
+            let definition = edit.module.types_global_values.remove(type_index);
+            edit.module
+                .types_global_values
+                .insert(structure_index, definition);
+        }
         let structure = edit
             .module
             .types_global_values

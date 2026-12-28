@@ -61,6 +61,7 @@ pub fn instrument(
         TraceScope::Invocation(invocation),
         capacity,
         reserved_uav_slots,
+        None,
     )
 }
 
@@ -69,6 +70,7 @@ pub fn instrument_scope(
     scope: TraceScope,
     capacity: u32,
     reserved_uav_slots: &UavRanges,
+    position_row: Option<u32>,
 ) -> Result<Instrumented> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;
@@ -81,7 +83,14 @@ pub fn instrument_scope(
     let entry = module
         .entry_point_from_node(entry)?
         .ok_or(Error::DxilMalformed("missing entry point function"))?;
-    instrument_module(module, entry, scope, capacity, reserved_uav_slots)
+    instrument_module(
+        module,
+        entry,
+        scope,
+        capacity,
+        reserved_uav_slots,
+        position_row,
+    )
 }
 
 pub fn instrument_library(
@@ -97,6 +106,7 @@ pub fn instrument_library(
         TraceScope::Invocation(invocation),
         capacity,
         reserved_uav_slots,
+        None,
     )
 }
 
@@ -106,12 +116,20 @@ pub fn instrument_library_scope(
     scope: TraceScope,
     capacity: u32,
     reserved_uav_slots: &UavRanges,
+    position_row: Option<u32>,
 ) -> Result<Instrumented> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;
     let module = ModuleText::parse(&lines[start..])?;
     let entry = module.library_entry(export, scope.stage())?;
-    instrument_module(module, entry, scope, capacity, reserved_uav_slots)
+    instrument_module(
+        module,
+        entry,
+        scope,
+        capacity,
+        reserved_uav_slots,
+        position_row,
+    )
 }
 
 fn instrument_module(
@@ -120,6 +138,7 @@ fn instrument_module(
     scope: TraceScope,
     capacity: u32,
     reserved_uav_slots: &UavRanges,
+    position_row: Option<u32>,
 ) -> Result<Instrumented> {
     if capacity == 0 || capacity > MAX_CAPACITY {
         return Err(Error::TraceCapacity {
@@ -151,7 +170,7 @@ fn instrument_module(
     module.ensure_type("%struct.RWByteAddressBuffer = type { i32 }");
     let binding = major > 6 || (major == 6 && minor >= 6);
     let handle_lines = module.handle_access(&trace_resource, binding, library)?;
-    let guard = module.build_guard(entry_node, scope)?;
+    let guard = module.build_guard(entry_node, scope, position_row)?;
     let debug = module.debug_resolver();
     let type_defs = parse_type_defs(&module.body);
     let mut emitter = Emitter {
@@ -1073,6 +1092,7 @@ impl ModuleText {
         &mut self,
         entry_node: u32,
         scope: TraceScope,
+        position_row: Option<u32>,
     ) -> Result<Vec<String>> {
         let mut lines = Vec::new();
         let mut conditions = Vec::new();
@@ -1129,7 +1149,7 @@ impl ModuleText {
                         "declare float @dx.op.loadInput.f32(i32, i32, i32, i8, i32)",
                         "nounwind readnone",
                     );
-                    let sig = self.ensure_signature_element(
+                    let sig = self.ensure_signature_element_at(
                         entry_node,
                         "SV_Position",
                         &[
@@ -1141,11 +1161,12 @@ impl ModuleText {
                             "i8 4",
                             "i32 1",
                             "i8 4",
-                            "i8 {row}",
+                            "i32 {row}",
                             "i8 0",
                             "!{usage}",
                         ],
                         3,
+                        position_row,
                     )?;
                     lines.push(format!(
                     "  %tr.px = call float @dx.op.loadInput.f32(i32 4, i32 {sig}, i32 0, i8 0, i32 undef)"
@@ -1180,7 +1201,7 @@ impl ModuleText {
                             "i8 0",
                             "i32 1",
                             "i8 1",
-                            "i8 {row}",
+                            "i32 {row}",
                             "i8 0",
                             "!{usage}",
                         ],
@@ -1198,7 +1219,7 @@ impl ModuleText {
                             "i8 0",
                             "i32 1",
                             "i8 1",
-                            "i8 {row}",
+                            "i32 {row}",
                             "i8 0",
                             "!{usage}",
                         ],

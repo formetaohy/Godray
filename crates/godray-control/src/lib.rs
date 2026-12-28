@@ -10,7 +10,9 @@ mod path;
 mod process;
 mod protocol;
 
-pub use process::{alive as process_alive, terminate as terminate_process};
+pub use process::{
+    alive as process_alive, start_time as process_start_time, terminate as terminate_process,
+};
 pub use protocol::{
     Error, METADATA_FILE, REQUEST_FILE, STATUS_FILE, TargetRecord, TargetState, Trigger,
     TriggerApi, decode_result, encode_result,

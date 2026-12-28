@@ -17,8 +17,17 @@ pub fn instrument_log(
     reserved_uav_slots: &UavRanges,
     capacity: u32,
     tag: u32,
+    position_row: Option<u32>,
 ) -> Result<Instrumented> {
-    instrument_shader(ir, width, height, reserved_uav_slots, capacity, tag)
+    instrument_shader(
+        ir,
+        width,
+        height,
+        reserved_uav_slots,
+        capacity,
+        tag,
+        position_row,
+    )
 }
 
 fn instrument_shader(
@@ -28,6 +37,7 @@ fn instrument_shader(
     reserved_uav_slots: &UavRanges,
     capacity: u32,
     tag: u32,
+    position_row: Option<u32>,
 ) -> Result<Instrumented> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;
@@ -56,6 +66,7 @@ fn instrument_shader(
         height,
         capacity,
         tag,
+        position_row,
     )
 }
 
@@ -68,6 +79,7 @@ pub fn instrument_log_library(
     reserved_uav_slots: &UavRanges,
     capacity: u32,
     tag: u32,
+    position_row: Option<u32>,
 ) -> Result<Instrumented> {
     if stage != TraceStage::Fragment {
         return Err(Error::DxilUnsupported(
@@ -86,6 +98,7 @@ pub fn instrument_log_library(
         height,
         capacity,
         tag,
+        position_row,
     )
 }
 
@@ -97,6 +110,7 @@ fn instrument_module(
     height: u32,
     capacity: u32,
     tag: u32,
+    position_row: Option<u32>,
 ) -> Result<Instrumented> {
     crate::overdraw::buffer_bytes(width, height)?;
     let buffer_bytes = crate::overdraw::log_buffer_bytes(capacity)?;
@@ -123,7 +137,7 @@ fn instrument_module(
         "declare void @dx.op.bufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8)",
         "nounwind",
     );
-    let position_signature = module.ensure_signature_element(
+    let position_signature = module.ensure_signature_element_at(
         entry_node,
         "SV_Position",
         &[
@@ -135,11 +149,12 @@ fn instrument_module(
             "i8 4",
             "i32 1",
             "i8 4",
-            "i8 {row}",
+            "i32 {row}",
             "i8 0",
             "!{usage}",
         ],
         3,
+        position_row,
     )?;
     let start = module
         .body

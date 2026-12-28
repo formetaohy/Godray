@@ -87,6 +87,7 @@ fn capture_trigger_claims_request_writes_result_and_rearms_after_capture() {
         &TargetRecord {
             name: "app".to_owned(),
             pid: std::process::id(),
+            started: godray_control::process_start_time(std::process::id()).unwrap_or(0),
             log: log.clone(),
         },
     )
@@ -231,6 +232,7 @@ fn capture_timeout_removes_request_and_reports_error() {
         &TargetRecord {
             name: "idle".to_owned(),
             pid: std::process::id(),
+            started: godray_control::process_start_time(std::process::id()).unwrap_or(0),
             log: target.join("output.log"),
         },
     )

@@ -227,6 +227,38 @@ fn event_accesses(
     (accesses, dynamic)
 }
 
+pub fn atomic_derived_resources(
+    capture: &Capture,
+    frame: u32,
+) -> std::collections::BTreeSet<ObjectId> {
+    let query = query_frame(capture, frame);
+    let mut cache = super::cache::Cache::new(capture);
+    let mut pipeline_atomics = std::collections::BTreeMap::new();
+    let mut tainted = std::collections::BTreeSet::new();
+    for event in &query.events {
+        let mut atomic = event.pipeline.is_some_and(|pipeline| {
+            *pipeline_atomics
+                .entry(pipeline)
+                .or_insert_with(|| pipeline_uses_atomics(capture, &mut cache, pipeline))
+        });
+        if !atomic {
+            atomic = event.accesses.iter().any(|access| {
+                matches!(access.access, Access::Read | Access::ReadWrite)
+                    && tainted.contains(&access.resource)
+            });
+        }
+        if !atomic {
+            continue;
+        }
+        for access in &event.accesses {
+            if access.access.is_write() {
+                tainted.insert(access.resource);
+            }
+        }
+    }
+    tainted
+}
+
 pub fn atomic_written_resources(
     capture: &Capture,
     frame: u32,

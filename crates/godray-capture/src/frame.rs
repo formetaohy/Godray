@@ -2407,6 +2407,7 @@ impl Layer {
         crate::state::clear_optical_flow_resources();
         crate::state::clear_dirty_queues();
         tables().referenced.clear();
+        crate::state::prune_object_history();
         tables().clear_capture_messages();
         tables().serialized_host_spans_write().clear();
         crate::hostpointer::clear();

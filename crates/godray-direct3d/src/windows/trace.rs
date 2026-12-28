@@ -174,6 +174,30 @@ fn stream_stage_shader(stream: &md::StreamPipeline, stage: TraceStage) -> Option
         })
 }
 
+fn preceding_position_row(description: &md::PipelineDesc) -> Option<u32> {
+    let bytecode = match description {
+        md::PipelineDesc::Graphics(graphics) => {
+            if !graphics.gs.is_empty() {
+                &graphics.gs
+            } else if !graphics.ds.is_empty() {
+                &graphics.ds
+            } else {
+                &graphics.vs
+            }
+        }
+        md::PipelineDesc::Stream(stream) => [
+            TraceStage::Mesh,
+            TraceStage::Geometry,
+            TraceStage::TessellationEvaluation,
+            TraceStage::Vertex,
+        ]
+        .into_iter()
+        .find_map(|stage| stream_stage_shader(stream, stage))?,
+        _ => return None,
+    };
+    godray_shader::dxil::reflect::output_position_row(bytecode)
+}
+
 fn pipeline_bytecode(
     pipeline: ObjectId,
     stage: TraceStage,
@@ -1372,6 +1396,7 @@ fn prepare_state_object_data(
                 scope,
                 capacity,
                 &context.occupied_uav_slots,
+                None,
             )
             .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
             (
@@ -1428,6 +1453,7 @@ fn prepare_state_object_data(
                 site_base,
                 capacity,
                 &context.occupied_uav_slots,
+                None,
             )
             .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?
             else {
@@ -1530,6 +1556,7 @@ fn prepare_state_object_data(
                 &context.occupied_uav_slots,
                 capacity,
                 tag,
+                None,
             )
             .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
             (
@@ -1774,6 +1801,9 @@ fn plan_instrumented(
             pipeline: pipeline.raw(),
         })?;
     let bytecode = pipeline_bytecode(pipeline, stage, pipeline_desc, word)?;
+    let position_row = (stage == TraceStage::Fragment)
+        .then(|| preceding_position_row(pipeline_desc))
+        .flatten();
     let root = capture
         .root_signatures
         .get(&root_signature)
@@ -1804,7 +1834,14 @@ fn plan_instrumented(
         (traced, Some(instrumented.sites))
     } else {
         (
-            instrument_pipeline_shader(stage, &bytecode, &occupied, mode, lines.as_ref())?,
+            instrument_pipeline_shader(
+                stage,
+                &bytecode,
+                &occupied,
+                mode,
+                lines.as_ref(),
+                position_row,
+            )?,
             None,
         )
     };
@@ -1835,16 +1872,20 @@ fn instrument_pipeline_shader(
     occupied: &godray_shader::dxil::UavRanges,
     mode: PlanMode,
     lines: Option<&godray_shader::dxbc::spdb::LineTable>,
+    position_row: Option<u32>,
 ) -> Result<TracedShader, Error> {
     if godray_shader::dxil::is_dxil_container(bytecode) {
         let ir = super::dxc::disassemble_ir(bytecode).map_err(windows_error)?;
         match mode {
             PlanMode::Trace { scope, capacity } => {
-                let instrumented =
-                    godray_shader::dxil::trace::instrument_scope(&ir, scope, capacity, occupied)
-                        .map_err(|error| {
-                            windows_error(format!("{}: {error}", mode.error_prefix()))
-                        })?;
+                let instrumented = godray_shader::dxil::trace::instrument_scope(
+                    &ir,
+                    scope,
+                    capacity,
+                    occupied,
+                    position_row,
+                )
+                .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
                 let assembled =
                     super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
                 Ok(TracedShader {
@@ -1884,7 +1925,12 @@ fn instrument_pipeline_shader(
                 capacity,
             } => {
                 let Some(instrumented) = godray_shader::dxil::message::instrument(
-                    &ir, stage, site_base, capacity, occupied,
+                    &ir,
+                    stage,
+                    site_base,
+                    capacity,
+                    occupied,
+                    position_row,
                 )
                 .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?
                 else {
@@ -1929,7 +1975,13 @@ fn instrument_pipeline_shader(
                     )));
                 }
                 let instrumented = godray_shader::dxil::overdraw::instrument_log(
-                    &ir, width, height, occupied, capacity, tag,
+                    &ir,
+                    width,
+                    height,
+                    occupied,
+                    capacity,
+                    tag,
+                    position_row,
                 )
                 .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
                 let assembled =
@@ -2160,18 +2212,53 @@ pub(super) fn plan_overdraw_many(
 ) -> Result<Vec<Result<TracePlan, Error>>, Error> {
     let frame_entry = capture.check_replayable(frame)?;
     let command_count = frame_entry.commands().count();
-    Ok(requests
+    let plan_one = |event: u32, width: u32, height: u32| -> Result<TracePlan, Error> {
+        if event == 0 {
+            return Err(windows_error("Direct3D 12 overdraw event ids start at 1"));
+        }
+        if usize::try_from(event).map_or(true, |index| index > command_count) {
+            return Err(windows_error(format!(
+                "Direct3D 12 frame {frame} has no event {event}"
+            )));
+        }
+        plan_overdraw(capture, frame, event, width, height)
+    };
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZero::get)
+        .unwrap_or(1)
+        .min(requests.len())
+        .max(1);
+    if workers == 1 {
+        return Ok(requests
+            .iter()
+            .map(|&(event, width, height)| plan_one(event, width, height))
+            .collect());
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<Result<TracePlan, Error>>>> = requests
         .iter()
-        .map(|&(event, width, height)| {
-            if event == 0 {
-                return Err(windows_error("Direct3D 12 overdraw event ids start at 1"));
-            }
-            if usize::try_from(event).map_or(true, |index| index > command_count) {
-                return Err(windows_error(format!(
-                    "Direct3D 12 frame {frame} has no event {event}"
-                )));
-            }
-            plan_overdraw(capture, frame, event, width, height)
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(event, width, height)) = requests.get(index) else {
+                        break;
+                    };
+                    let result = plan_one(event, width, height);
+                    *slots[index].lock().expect("overdraw plan slot lock") = Some(result);
+                }
+            });
+        }
+    });
+    Ok(slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .expect("overdraw plan slot lock")
+                .expect("overdraw plan slot filled")
         })
         .collect())
 }
@@ -3021,6 +3108,9 @@ pub(super) fn plan_messages(
     let root_blob = root_signature::resolve_root_signature_blob(root).map_err(windows_error)?;
     let (root_parameter, occupied) = inspect_root_signature(&root_blob)?;
     let lines = crate::debug::shader_lines(&capture.path, &capture.debug_files, bytecode);
+    let position_row = (stage == TraceStage::Fragment)
+        .then(|| preceding_position_row(pipeline_desc))
+        .flatten();
     let instrumented = instrument_pipeline_shader(
         stage,
         bytecode,
@@ -3031,6 +3121,7 @@ pub(super) fn plan_messages(
             capacity,
         },
         lines.as_ref(),
+        position_row,
     )?;
     if instrumented.message_sites.is_empty() {
         return unreachable();

@@ -178,6 +178,33 @@ pub fn parse_runtime_data(code: &[u8]) -> Result<Option<RuntimeData>> {
     rdat::parse(chunk).map(Some)
 }
 
+pub fn output_position_row(code: &[u8]) -> Option<u32> {
+    if let Some(data) = parse_runtime_data(code).ok().flatten() {
+        let from_runtime = data.functions.iter().find_map(|function| {
+            let elements = match function.extension.as_ref()? {
+                rdat::StageExtension::Vertex(info) => &info.output,
+                rdat::StageExtension::Geometry(info) => &info.output,
+                rdat::StageExtension::Domain(info) => &info.output,
+                rdat::StageExtension::Mesh(info) => &info.output,
+                _ => return None,
+            };
+            elements
+                .iter()
+                .find(|element| element.semantic_kind == 3)
+                .map(|element| u32::from(element.start_row))
+        });
+        if from_runtime.is_some() {
+            return from_runtime;
+        }
+    }
+    let signature = crate::dxbc::signature::output_signature(code).ok()?;
+    signature
+        .parameter
+        .iter()
+        .find(|parameter| parameter.system_value == crate::dxbc::signature::SYSTEM_VALUE_POSITION)
+        .map(|parameter| parameter.register)
+}
+
 fn chunk_bitcode(chunk: &[u8]) -> Option<&[u8]> {
     if chunk.get(8..12)? != b"DXIL" {
         return None;

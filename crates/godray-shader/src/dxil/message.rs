@@ -328,6 +328,7 @@ fn invocation(
     module: &mut ModuleText,
     entry_node: u32,
     stage: TraceStage,
+    position_row: Option<u32>,
 ) -> Result<(Vec<String>, [String; 4])> {
     let mut lines = Vec::new();
     let words = match stage {
@@ -349,7 +350,7 @@ fn invocation(
                     "i8 0",
                     "i32 1",
                     "i8 1",
-                    "i8 {row}",
+                    "i32 {row}",
                     "i8 0",
                     "!{usage}",
                 ],
@@ -367,7 +368,7 @@ fn invocation(
                     "i8 0",
                     "i32 1",
                     "i8 1",
-                    "i8 {row}",
+                    "i32 {row}",
                     "i8 0",
                     "!{usage}",
                 ],
@@ -471,7 +472,7 @@ fn invocation(
                 "declare float @dx.op.loadInput.f32(i32, i32, i32, i8, i32)",
                 "nounwind readnone",
             );
-            let sig = module.ensure_signature_element(
+            let sig = module.ensure_signature_element_at(
                 entry_node,
                 "SV_Position",
                 &[
@@ -483,11 +484,12 @@ fn invocation(
                     "i8 4",
                     "i32 1",
                     "i8 4",
-                    "i8 {row}",
+                    "i32 {row}",
                     "i8 0",
                     "!{usage}",
                 ],
                 3,
+                position_row,
             )?;
             lines.push(format!(
                 "  {PREFIX}.px = call float @dx.op.loadInput.f32(i32 4, i32 {sig}, i32 0, i8 0, i32 undef)"
@@ -596,6 +598,7 @@ fn instrument_module(
     site_base: u32,
     capacity: u32,
     reserved_uav_slots: &UavRanges,
+    position_row: Option<u32>,
 ) -> Result<Option<Instrumented>> {
     if capacity == 0 || capacity > MAX_CAPACITY {
         return Err(Error::MessageCapacity {
@@ -650,7 +653,8 @@ fn instrument_module(
     let (major, minor) = module.shader_model();
     let binding = major > 6 || (major == 6 && minor >= 6);
     let handle_lines = module.handle_access(&resource, binding, library)?;
-    let (invocation_lines, invocation_words) = invocation(&mut module, entry.node, stage)?;
+    let (invocation_lines, invocation_words) =
+        invocation(&mut module, entry.node, stage, position_row)?;
     let mut generated: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for raw in &raw_sites {
         let mut lines = Vec::new();
@@ -747,6 +751,7 @@ pub fn instrument(
     site_base: u32,
     capacity: u32,
     reserved_uav_slots: &UavRanges,
+    position_row: Option<u32>,
 ) -> Result<Option<Instrumented>> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;
@@ -767,6 +772,7 @@ pub fn instrument(
         site_base,
         capacity,
         reserved_uav_slots,
+        position_row,
     )
 }
 
@@ -777,6 +783,7 @@ pub fn instrument_library(
     site_base: u32,
     capacity: u32,
     reserved_uav_slots: &UavRanges,
+    position_row: Option<u32>,
 ) -> Result<Option<Instrumented>> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;
@@ -789,5 +796,6 @@ pub fn instrument_library(
         site_base,
         capacity,
         reserved_uav_slots,
+        position_row,
     )
 }

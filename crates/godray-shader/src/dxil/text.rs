@@ -486,6 +486,17 @@ impl ModuleText {
         template: &[&str],
         required_mask: u32,
     ) -> Result<u32> {
+        self.ensure_signature_element_at(entry_node, semantic, template, required_mask, None)
+    }
+
+    pub(crate) fn ensure_signature_element_at(
+        &mut self,
+        entry_node: u32,
+        semantic: &str,
+        template: &[&str],
+        required_mask: u32,
+        preferred_row: Option<u32>,
+    ) -> Result<u32> {
         let (signature_id, elements) = self.signature_elements(entry_node)?;
         if let Some(element) = elements.iter().find(|element| element.name == semantic) {
             let sig_id = element.sig_id;
@@ -537,6 +548,7 @@ impl ModuleText {
                 "shader input signature has no free row for tracing".to_owned(),
             ));
         }
+        let used_rows = preferred_row.unwrap_or(used_rows);
         let sig_id = elements.len() as u32;
         let shared = self.add_node("!{i32 0}".to_owned());
         let usage = self.add_node(format!("!{{i32 3, i32 {required_mask}}}"));

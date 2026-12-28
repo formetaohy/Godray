@@ -6650,7 +6650,19 @@ enum TraceBuildKey {
     },
 }
 
-type TracePipelineCache = BTreeMap<TraceBuildKey, (ID3D12RootSignature, TraceBinding)>;
+struct TracePipelineCache {
+    pipelines: BTreeMap<TraceBuildKey, (ID3D12RootSignature, TraceBinding)>,
+    root_signatures: BTreeMap<(ObjectId, u32), ID3D12RootSignature>,
+}
+
+impl TracePipelineCache {
+    fn new() -> Self {
+        Self {
+            pipelines: BTreeMap::new(),
+            root_signatures: BTreeMap::new(),
+        }
+    }
+}
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -6697,7 +6709,7 @@ fn build_trace_state(
     capture: &Capture,
     plan: &d3d_trace::TracePlan,
     batch: Option<TraceBatchPlacement<'_>>,
-    cache: Option<&mut TracePipelineCache>,
+    mut cache: Option<&mut TracePipelineCache>,
 ) -> Result<TraceState, Error> {
     match &plan.target {
         d3d_trace::TraceTarget::Pipeline {
@@ -6710,8 +6722,9 @@ fn build_trace_state(
                 root_signature: *root_signature_id,
                 shader: hash_bytes(&plan.instrumented.bytecode),
             };
-            if let Some((root_signature, binding)) =
-                cache.as_ref().and_then(|cache| cache.get(&cache_key))
+            if let Some((root_signature, binding)) = cache
+                .as_ref()
+                .and_then(|cache| cache.pipelines.get(&cache_key))
             {
                 return build_trace_state_finish(
                     state,
@@ -6722,19 +6735,35 @@ fn build_trace_state(
                     batch,
                 );
             }
-            let root = capture.root_signatures.get(root_signature_id).ok_or(
-                Error::MissingRootSignature {
-                    root_signature: root_signature_id.raw(),
-                },
-            )?;
-            let blob = root_signature::resolve_root_signature_blob(root).map_err(Error::Windows)?;
-            let extended_blob =
-                d3d_trace::materialize_root_signature(&blob, plan.instrumented.uav_slot)?;
-            let root_signature = d3d_trace::create_root_signature_from_blob(
-                &state.device,
-                root.node_mask,
-                &extended_blob,
-            )?;
+            let root_key = (*root_signature_id, plan.instrumented.uav_slot);
+            let root_signature = match cache
+                .as_ref()
+                .and_then(|cache| cache.root_signatures.get(&root_key))
+            {
+                Some(root_signature) => root_signature.clone(),
+                None => {
+                    let root = capture.root_signatures.get(root_signature_id).ok_or(
+                        Error::MissingRootSignature {
+                            root_signature: root_signature_id.raw(),
+                        },
+                    )?;
+                    let blob = root_signature::resolve_root_signature_blob(root)
+                        .map_err(Error::Windows)?;
+                    let extended_blob =
+                        d3d_trace::materialize_root_signature(&blob, plan.instrumented.uav_slot)?;
+                    let root_signature = d3d_trace::create_root_signature_from_blob(
+                        &state.device,
+                        root.node_mask,
+                        &extended_blob,
+                    )?;
+                    if let Some(cache) = cache.as_deref_mut() {
+                        cache
+                            .root_signatures
+                            .insert(root_key, root_signature.clone());
+                    }
+                    root_signature
+                }
+            };
             apply_default_psdb(
                 state,
                 capture.psdb_bindings.get(pipeline).copied().flatten(),
@@ -6945,7 +6974,9 @@ fn build_trace_state(
                 compute,
             };
             if let Some(cache) = cache {
-                cache.insert(cache_key, (root_signature.clone(), binding.clone()));
+                cache
+                    .pipelines
+                    .insert(cache_key, (root_signature.clone(), binding.clone()));
             }
             build_trace_state_finish(state, plan, *root_parameter, root_signature, binding, batch)
         }
@@ -7029,8 +7060,9 @@ fn build_trace_state(
                 program_name: program_name.clone(),
                 shader: state_object_patches_hash(patches, root_blob, *root_node_mask),
             };
-            if let Some((root_signature, binding)) =
-                cache.as_ref().and_then(|cache| cache.get(&cache_key))
+            if let Some((root_signature, binding)) = cache
+                .as_ref()
+                .and_then(|cache| cache.pipelines.get(&cache_key))
             {
                 return build_trace_state_finish(
                     state,
@@ -7062,7 +7094,9 @@ fn build_trace_state(
                 _keep_alive: keep_alive,
             };
             if let Some(cache) = cache {
-                cache.insert(cache_key, (root_signature.clone(), binding.clone()));
+                cache
+                    .pipelines
+                    .insert(cache_key, (root_signature.clone(), binding.clone()));
             }
             build_trace_state_finish(state, plan, *root_parameter, root_signature, binding, batch)
         }

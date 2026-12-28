@@ -47,11 +47,17 @@ fn control_error(error: godray_control::Error) -> Error {
     Error::Target(error.to_string())
 }
 
+fn target_alive(record: &TargetRecord) -> bool {
+    godray_control::process_alive(record.pid)
+        && (record.started == 0
+            || godray_control::process_start_time(record.pid) == Some(record.started))
+}
+
 fn prune_dead(registry: &Path) -> Result<Vec<(TargetRecord, PathBuf)>, Error> {
     let mut live = Vec::new();
     for record in godray_control::list_targets(registry).map_err(control_error)? {
         let directory = godray_control::target_directory(registry, &record.name);
-        if godray_control::process_alive(record.pid) {
+        if target_alive(&record) {
             live.push((record, directory));
         }
     }
@@ -80,7 +86,7 @@ fn resolve_target(
                     name: name.to_owned(),
                 });
             };
-            if !godray_control::process_alive(record.pid) {
+            if !target_alive(&record) {
                 return Err(Error::TargetExited {
                     name: record.name,
                     pid: record.pid,
@@ -150,7 +156,7 @@ pub fn launch(args: LaunchArgs) -> Result<String, Error> {
         Some(name) => {
             godray_control::validate_name(&name).map_err(Error::Target)?;
             if let Some((record, _)) = find_record(&registry, &name)?
-                && godray_control::process_alive(record.pid)
+                && target_alive(&record)
             {
                 return Err(Error::TargetRunning {
                     name,
@@ -259,9 +265,11 @@ pub fn launch(args: LaunchArgs) -> Result<String, Error> {
         }
     };
     let pid = child.id();
+    let started = godray_control::process_start_time(pid).unwrap_or(0);
     let record = TargetRecord {
         name: name.clone(),
         pid,
+        started,
         log: log.clone(),
     };
     if let Err(error) = godray_control::write_target(&directory, &record) {
@@ -378,7 +386,7 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
             }
             _ => {}
         }
-        if !godray_control::process_alive(record.pid) {
+        if !target_alive(&record) {
             if let Ok(Some(Ok(path))) = godray_control::read_result(&directory, id) {
                 godray_control::remove_result(&directory, id);
                 return finish_capture(&path);
@@ -500,7 +508,7 @@ pub fn stop(args: StopArgs) -> Result<String, Error> {
             let records = godray_control::list_targets(&registry).map_err(control_error)?;
             let live = records
                 .iter()
-                .filter(|record| godray_control::process_alive(record.pid))
+                .filter(|record| target_alive(record))
                 .cloned()
                 .collect::<Vec<_>>();
             let fallback = if live.is_empty() { records } else { live };
@@ -522,20 +530,20 @@ pub fn stop(args: StopArgs) -> Result<String, Error> {
             }
         }
     };
-    if godray_control::process_alive(record.pid) {
+    if target_alive(&record) {
         godray_control::terminate_process(record.pid, false).map_err(Error::Target)?;
         let deadline = Instant::now() + Duration::from_secs(args.timeout);
-        while godray_control::process_alive(record.pid) && Instant::now() < deadline {
+        while target_alive(&record) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        if godray_control::process_alive(record.pid) {
+        if target_alive(&record) {
             godray_control::terminate_process(record.pid, true).map_err(Error::Target)?;
             let forced = Instant::now() + Duration::from_secs(2);
-            while godray_control::process_alive(record.pid) && Instant::now() < forced {
+            while target_alive(&record) && Instant::now() < forced {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        if godray_control::process_alive(record.pid) {
+        if target_alive(&record) {
             return Err(Error::Target(format!(
                 "target {} pid {} did not exit",
                 record.name, record.pid

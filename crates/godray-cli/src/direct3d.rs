@@ -560,38 +560,74 @@ pub(crate) fn dispatch(
                     .iter()
                     .map(|id| ObjectId::from_raw(*id))
                     .collect();
-                let unordered = godray_query::adapter::direct3d::atomic_written_resources(
+                let atomic = godray_query::adapter::direct3d::atomic_written_resources(
                     data,
                     index,
                     &candidates,
                 );
+                let mut protected: std::collections::BTreeSet<ObjectId> =
+                    target.into_iter().collect();
+                protected.extend(data.presented_image(index));
+                let derived = if candidates
+                    .iter()
+                    .any(|candidate| !atomic.contains(candidate) && !protected.contains(candidate))
+                {
+                    godray_query::adapter::direct3d::atomic_derived_resources(data, index)
+                } else {
+                    std::collections::BTreeSet::new()
+                };
+                let mut excluded_direct = 0u64;
+                let mut excluded_derived = 0u64;
+                let mut direct_resources = Vec::new();
+                let mut derived_resources = Vec::new();
+                outcome.comparison.differences.retain(|difference| {
+                    let resource = ObjectId::from_raw(difference.resource);
+                    if atomic.contains(&resource) {
+                        excluded_direct += difference.differing;
+                        direct_resources.push(resource);
+                        return false;
+                    }
+                    if derived.contains(&resource) && !protected.contains(&resource) {
+                        excluded_derived += difference.differing;
+                        derived_resources.push(resource);
+                        return false;
+                    }
+                    true
+                });
+                let unordered: std::collections::BTreeSet<ObjectId> = atomic
+                    .iter()
+                    .chain(derived.iter().filter(|id| !protected.contains(id)))
+                    .copied()
+                    .collect();
                 if !unordered.is_empty() {
-                    let mut excluded = 0u64;
-                    let mut resources = Vec::new();
-                    outcome.comparison.differences.retain(|difference| {
-                        if unordered.contains(&ObjectId::from_raw(difference.resource)) {
-                            excluded += difference.differing;
-                            resources.push(difference.resource);
-                            false
-                        } else {
-                            true
-                        }
-                    });
                     outcome
                         .comparison
                         .differing_resources
                         .retain(|id| !unordered.contains(&ObjectId::from_raw(*id)));
+                    let excluded = excluded_direct + excluded_derived;
                     outcome.comparison.differing =
                         outcome.comparison.differing.saturating_sub(excluded);
                     if outcome.comparison.differing == 0 && outcome.comparison.proven {
                         outcome.comparison.identical = true;
                     }
-                    if excluded > 0 {
-                        resources.sort_unstable();
+                    if excluded_direct > 0 {
+                        direct_resources.sort_unstable();
                         outcome.comparison.warnings.push(format!(
                             "excluded {} byte(s) in resource(s) {} from content comparison because their writing shader performs unordered atomic operations that can change memory ordering between capture and replay",
-                            excluded,
-                            resources
+                            excluded_direct,
+                            direct_resources
+                                .iter()
+                                .map(|id| format!("#{id}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                    if excluded_derived > 0 {
+                        derived_resources.sort_unstable();
+                        outcome.comparison.warnings.push(format!(
+                            "excluded {} byte(s) in resource(s) {} from content comparison because they depend on data written using atomic operations whose ordering can change between capture and replay",
+                            excluded_derived,
+                            derived_resources
                                 .iter()
                                 .map(|id| format!("#{id}"))
                                 .collect::<Vec<_>>()
