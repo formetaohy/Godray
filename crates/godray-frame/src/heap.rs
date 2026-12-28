@@ -1589,10 +1589,18 @@ fn stage_push_constants(state: &DrawState, stages: u32) -> Vec<u8> {
         return Vec::new();
     }
     let mut bytes = vec![0u8; end];
-    for range in &state.push_constants {
-        if range.bank == 0 && range.stages & stages != 0 {
-            let start = range.offset as usize;
-            bytes[start..start + range.data.len()].copy_from_slice(&range.data);
+    let mut covered = vec![false; end];
+    for range in state.push_constants.iter().rev() {
+        if range.bank != 0 || range.stages & stages == 0 {
+            continue;
+        }
+        let start = range.offset as usize;
+        for (index, byte) in range.data.iter().enumerate() {
+            let slot = start + index;
+            if !covered[slot] {
+                bytes[slot] = *byte;
+                covered[slot] = true;
+            }
         }
     }
     bytes

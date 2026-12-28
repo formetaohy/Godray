@@ -77,6 +77,8 @@ struct AddressSpace {
     replay: BTreeMap<ObjectId, u64>,
     replay_ranges: Vec<(u64, u64)>,
     devices: BTreeMap<ObjectId, usize>,
+    address_min: u64,
+    address_max: u64,
 }
 
 impl AddressSpace {
@@ -116,6 +118,18 @@ impl AddressSpace {
             ranges.sort_unstable_by_key(|range| range.base);
         }
         space.replay_ranges.sort_unstable();
+        space.address_min = space
+            .captured
+            .values()
+            .flat_map(|ranges| ranges.iter().map(|range| range.base))
+            .min()
+            .unwrap_or(u64::MAX);
+        space.address_max = space
+            .captured
+            .values()
+            .flat_map(|ranges| ranges.iter().map(|range| range.end))
+            .max()
+            .unwrap_or(0);
         space
     }
 
@@ -140,6 +154,9 @@ impl AddressSpace {
     }
 
     fn locate_any(&self, address: u64) -> Option<(usize, ObjectId, u64)> {
+        if address < self.address_min || address >= self.address_max {
+            return None;
+        }
         for (&device, ranges) in &self.captured {
             let index = ranges.partition_point(|range| range.base <= address);
             let Some(range) = index
@@ -2840,8 +2857,24 @@ fn discover_reference_positions(
     if layout_modules.is_empty() {
         return Ok(());
     }
-    let mut module_layouts: HashMap<ObjectId, Option<ReferenceLayout>> = HashMap::new();
+    let mut modules = std::collections::BTreeSet::new();
+    for stages in layout_modules.values() {
+        for &(_, module) in stages {
+            modules.insert(module);
+        }
+    }
+    let module_layouts: HashMap<ObjectId, Option<ReferenceLayout>> = modules
+        .into_iter()
+        .map(|module| {
+            let layout = match capture.objects.get(module).map(|entry| &entry.object) {
+                Some(Object::Shader(shader)) => ReferenceLayout::parse(&shader.code),
+                _ => None,
+            };
+            (module, layout)
+        })
+        .collect();
     let mut visited: BTreeSet<(ObjectId, u32, u64)> = BTreeSet::new();
+    let mut array_scans: BTreeMap<(ObjectId, usize, u64, u64), (u64, bool)> = BTreeMap::new();
     for recording in recordings {
         if !capture.recordings.contains_key(recording) {
             continue;
@@ -2868,13 +2901,10 @@ fn discover_reference_positions(
                 if stages & stage == 0 {
                     continue;
                 }
-                let layout = module_layouts.entry(module).or_insert_with(|| {
-                    match capture.objects.get(module).map(|entry| &entry.object) {
-                        Some(Object::Shader(shader)) => ReferenceLayout::parse(&shader.code),
-                        _ => None,
-                    }
-                });
-                let Some(layout) = layout.as_ref() else {
+                let Some(layout) = module_layouts
+                    .get(&module)
+                    .and_then(|layout| layout.as_ref())
+                else {
                     continue;
                 };
                 for pattern in layout.push() {
@@ -2904,6 +2934,7 @@ fn discover_reference_positions(
                             target,
                             positions,
                             &mut visited,
+                            &mut array_scans,
                             0,
                         );
                     }
@@ -2961,14 +2992,18 @@ fn discover_reference_positions(
             if start >= buffer_size || start >= limit {
                 continue;
             }
+            let Some(content) = capture
+                .resource_content(frame, resource)
+                .map(CapturedContent::of)
+                .filter(|content| content.usable())
+            else {
+                continue;
+            };
             for &(_, module) in modules {
-                let layout = module_layouts.entry(module).or_insert_with(|| {
-                    match capture.objects.get(module).map(|entry| &entry.object) {
-                        Some(Object::Shader(shader)) => ReferenceLayout::parse(&shader.code),
-                        _ => None,
-                    }
-                });
-                let Some(layout) = layout.as_ref() else {
+                let Some(layout) = module_layouts
+                    .get(&module)
+                    .and_then(|layout| layout.as_ref())
+                else {
                     continue;
                 };
                 for pattern in layout.bindings() {
@@ -2986,7 +3021,9 @@ fn discover_reference_positions(
                         layout,
                         positions,
                         &mut visited,
+                        &mut array_scans,
                         0,
+                        content,
                     );
                 }
             }
@@ -3248,6 +3285,7 @@ fn apply_reference_pattern(
     target: u32,
     positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
     visited: &mut BTreeSet<(ObjectId, u32, u64)>,
+    array_scans: &mut BTreeMap<(ObjectId, usize, u64, u64), (u64, bool)>,
     depth: u32,
 ) {
     if depth >= 8 || !visited.insert((buffer, target, base)) {
@@ -3260,8 +3298,27 @@ fn apply_reference_pattern(
         Some(Object::Buffer(object)) => object.size,
         _ => return,
     };
+    let Some(content) = capture
+        .resource_content(frame, buffer)
+        .map(CapturedContent::of)
+        .filter(|content| content.usable())
+    else {
+        return;
+    };
     let found = walk_reference_pattern(
-        capture, frame, addresses, buffer, size, pattern, base, layout, positions, visited, depth,
+        capture,
+        frame,
+        addresses,
+        buffer,
+        size,
+        pattern,
+        base,
+        layout,
+        positions,
+        visited,
+        array_scans,
+        depth,
+        content,
     );
     let PointerPattern::Struct { size: stride, .. } = pattern else {
         return;
@@ -3273,12 +3330,74 @@ fn apply_reference_pattern(
     let mut offset = base.saturating_add(stride);
     while offset.saturating_add(8) <= size {
         if !walk_reference_pattern(
-            capture, frame, addresses, buffer, size, pattern, offset, layout, positions, visited,
+            capture,
+            frame,
+            addresses,
+            buffer,
+            size,
+            pattern,
+            offset,
+            layout,
+            positions,
+            visited,
+            array_scans,
             depth,
+            content,
         ) {
             break;
         }
         offset = offset.saturating_add(stride);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CapturedContent<'a> {
+    start: Option<&'a [u8]>,
+    end: Option<&'a [u8]>,
+}
+
+impl<'a> CapturedContent<'a> {
+    fn of(content: &'a godray_frame::capture::ResourceContent) -> Self {
+        let bytes = |stage| {
+            let snapshot = content.at(stage)?;
+            if !snapshot.is_complete() {
+                return None;
+            }
+            match &snapshot.content {
+                Content::Buffer { data, .. } => Some(data.as_slice()),
+                _ => None,
+            }
+        };
+        Self {
+            start: bytes(ContentStage::Start),
+            end: bytes(ContentStage::End),
+        }
+    }
+
+    fn usable(self) -> bool {
+        self.start.is_some() || self.end.is_some()
+    }
+
+    fn values(self, offset: u64) -> ([u64; 2], usize) {
+        let mut values = [0u64; 2];
+        let mut count = 0usize;
+        let Ok(start) = usize::try_from(offset) else {
+            return (values, count);
+        };
+        let Some(end) = start.checked_add(8) else {
+            return (values, count);
+        };
+        for bytes in [self.start, self.end].into_iter().flatten() {
+            let Some(slice) = bytes.get(start..end) else {
+                continue;
+            };
+            let value = u64::from_le_bytes(slice.try_into().expect("eight bytes"));
+            if !values[..count].contains(&value) {
+                values[count] = value;
+                count += 1;
+            }
+        }
+        (values, count)
     }
 }
 
@@ -3293,7 +3412,9 @@ fn walk_reference_pattern(
     layout: &ReferenceLayout,
     positions: &mut BTreeMap<ObjectId, Vec<PatchPosition>>,
     visited: &mut BTreeSet<(ObjectId, u32, u64)>,
+    array_scans: &mut BTreeMap<(ObjectId, usize, u64, u64), (u64, bool)>,
     depth: u32,
+    content: CapturedContent<'_>,
 ) -> bool {
     match pattern {
         PointerPattern::Pointer { target } => {
@@ -3301,7 +3422,8 @@ fn walk_reference_pattern(
                 return false;
             }
             let mut valid = false;
-            for value in captured_u64_values(capture, frame, buffer, base) {
+            let (values, count) = content.values(base);
+            for &value in &values[..count] {
                 if value == 0 {
                     continue;
                 }
@@ -3319,6 +3441,7 @@ fn walk_reference_pattern(
                     *target,
                     positions,
                     visited,
+                    array_scans,
                     depth + 1,
                 );
             }
@@ -3345,7 +3468,9 @@ fn walk_reference_pattern(
                     layout,
                     positions,
                     visited,
+                    array_scans,
                     depth,
+                    content,
                 );
             }
             found
@@ -3368,57 +3493,62 @@ fn walk_reference_pattern(
                             break;
                         }
                         found |= walk_reference_pattern(
-                            capture, frame, addresses, buffer, size, element, offset, layout,
-                            positions, visited, depth,
+                            capture,
+                            frame,
+                            addresses,
+                            buffer,
+                            size,
+                            element,
+                            offset,
+                            layout,
+                            positions,
+                            visited,
+                            array_scans,
+                            depth,
+                            content,
                         );
                     }
                 }
                 None => {
+                    let key = (
+                        buffer,
+                        std::ptr::from_ref(pattern) as usize,
+                        stride,
+                        base % stride,
+                    );
+                    let existing = array_scans.get(&key).copied();
+                    let (limit, previous) = match existing {
+                        Some((start, found)) if base >= start => return found,
+                        Some((start, found)) => (start, found),
+                        None => (size, false),
+                    };
                     let mut offset = base;
-                    while offset < size {
+                    while offset < limit {
                         found |= walk_reference_pattern(
-                            capture, frame, addresses, buffer, size, element, offset, layout,
-                            positions, visited, depth,
+                            capture,
+                            frame,
+                            addresses,
+                            buffer,
+                            size,
+                            element,
+                            offset,
+                            layout,
+                            positions,
+                            visited,
+                            array_scans,
+                            depth,
+                            content,
                         );
                         offset = offset.saturating_add(stride);
                     }
+                    let total = found || previous;
+                    array_scans.insert(key, (base, total));
+                    return total;
                 }
             }
             found
         }
     }
-}
-
-fn captured_u64_values(capture: &Capture, frame: u32, buffer: ObjectId, offset: u64) -> Vec<u64> {
-    let mut values = Vec::new();
-    let Some(content) = capture.resource_content(frame, buffer) else {
-        return values;
-    };
-    let Ok(start) = usize::try_from(offset) else {
-        return values;
-    };
-    let Some(end) = start.checked_add(8) else {
-        return values;
-    };
-    for stage in [ContentStage::Start, ContentStage::End] {
-        let Some(snapshot) = content.at(stage) else {
-            continue;
-        };
-        if !snapshot.is_complete() {
-            continue;
-        }
-        let Content::Buffer { data, .. } = &snapshot.content else {
-            continue;
-        };
-        let Some(bytes) = data.get(start..end) else {
-            continue;
-        };
-        let value = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
-        if !values.contains(&value) {
-            values.push(value);
-        }
-    }
-    values
 }
 
 struct CopyEdge {

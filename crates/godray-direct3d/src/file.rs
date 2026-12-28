@@ -1599,7 +1599,7 @@ impl Capture {
             } => {}
             md::Command::SetGraphicsRootDescriptorTable { base, .. }
             | md::Command::SetComputeRootDescriptorTable { base, .. } => {
-                self.require_descriptor_ref_in(frame, *base, descriptors)?;
+                self.require_descriptor_bounds(*base, 1)?;
             }
             md::Command::SetGraphicsRootBufferView { resource, .. }
             | md::Command::SetComputeRootBufferView { resource, .. } => {

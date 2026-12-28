@@ -521,7 +521,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 protected.extend(data.presented_image(index));
                 let derived = if candidates
                     .iter()
-                    .any(|candidate| !atomic.contains(candidate) && !protected.contains(candidate))
+                    .any(|candidate| !atomic.contains(candidate))
                 {
                     godray_query::adapter::vulkan::atomic_derived_resources(&data, &frame)
                 } else {
@@ -529,8 +529,10 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 };
                 let mut excluded_direct = 0u64;
                 let mut excluded_derived = 0u64;
+                let mut tolerated_derived = 0u64;
                 let mut direct_resources = Vec::new();
                 let mut derived_resources = Vec::new();
+                let presented = data.presented_image(index);
                 comparison.differences.retain(|difference| {
                     let resource = difference.resource;
                     if atomic.contains(&resource) {
@@ -538,7 +540,18 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                         direct_resources.push(resource);
                         return false;
                     }
-                    if derived.contains(&resource) && !protected.contains(&resource) {
+                    if derived.contains(&resource) {
+                        if protected.contains(&resource) {
+                            if image.is_none()
+                                && boundary.is_none()
+                                && Some(resource) == presented
+                                && difference.max_difference <= 16
+                                && difference.differing.saturating_mul(100) <= difference.compared
+                            {
+                                tolerated_derived += difference.differing;
+                            }
+                            return true;
+                        }
                         excluded_derived += difference.differing;
                         derived_resources.push(resource);
                         return false;
@@ -546,6 +559,13 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     true
                 });
                 let excluded = excluded_direct + excluded_derived;
+                if tolerated_derived > 0 {
+                    comparison.tolerated_bytes =
+                        comparison.tolerated_bytes.saturating_add(tolerated_derived);
+                    report.warnings.push(format!(
+                        "tolerated {tolerated_derived} differing byte(s) in the presented image because it depends on data written using atomic operations whose ordering can change between capture and replay, and the difference stays within 16 levels and 1% of compared bytes"
+                    ));
+                }
                 if excluded > 0 {
                     comparison.differing_bytes =
                         comparison.differing_bytes.saturating_sub(excluded);

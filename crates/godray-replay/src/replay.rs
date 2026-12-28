@@ -935,6 +935,7 @@ fn execute_core_with(
         profile_data: None,
         discarded: model.discarded_subresources(),
         nondeterministic: BTreeMap::new(),
+        nondeterministic_copies: Vec::new(),
         frame_resources: frame_resources(model),
         neutralized_events: BTreeSet::new(),
         host_joined: BTreeSet::new(),
@@ -1419,6 +1420,7 @@ fn sparse_binds(capture: &Capture, frame: u32) -> Vec<godray_model::vulkan::Spar
 }
 
 struct Replayer {
+    nondeterministic_copies: Vec<NondeterministicCopy>,
     transfers: Vec<Option<crate::transfer::Transfer>>,
     scene: Scene,
     federation: crate::federation::Federation,
@@ -1470,6 +1472,15 @@ struct Replayer {
     gpa_samples: HashMap<(ObjectId, u32), u32>,
     gpa_results_warned: bool,
     deferred_contents: crate::content::DeferredStartContents,
+}
+
+#[derive(Clone, Copy)]
+struct NondeterministicCopy {
+    source: ObjectId,
+    source_offset: u64,
+    destination: ObjectId,
+    destination_offset: u64,
+    size: u64,
 }
 
 enum PreparedEditKind {
@@ -5874,6 +5885,17 @@ impl Replayer {
                 destination,
                 regions,
             } => {
+                for region in regions {
+                    if region.size > 0 {
+                        self.nondeterministic_copies.push(NondeterministicCopy {
+                            source: *source,
+                            source_offset: region.source_offset,
+                            destination: *destination,
+                            destination_offset: region.destination_offset,
+                            size: region.size,
+                        });
+                    }
+                }
                 let source = self.scene.buffer(*source)?;
                 let destination = self.scene.buffer(*destination)?;
                 let regions: Vec<vk::BufferCopy> = regions
@@ -10135,6 +10157,89 @@ impl Replayer {
             .push(crate::patch::Span { offset, width });
     }
 
+    fn propagate_nondeterministic(&mut self, capture: &Capture) {
+        if self.nondeterministic.is_empty() && self.nondeterministic_copies.is_empty() {
+            return;
+        }
+        let aliases: Vec<(ObjectId, ObjectId, u64, u64)> = capture
+            .objects
+            .iter()
+            .filter_map(|entry| {
+                let Object::Buffer(buffer) = &entry.object else {
+                    return None;
+                };
+                let memory = buffer.memory.memory.filter(|id| !id.is_none())?;
+                (buffer.size > 0).then_some((entry.id, memory, buffer.memory.offset, buffer.size))
+            })
+            .collect();
+        let copies = std::mem::take(&mut self.nondeterministic_copies);
+        let mut spans = std::mem::take(&mut self.nondeterministic);
+        for list in spans.values_mut() {
+            merge_nondeterministic_spans(list);
+        }
+        loop {
+            let snapshot = spans.clone();
+            let mut added = false;
+            for &(buffer, memory, offset, size) in &aliases {
+                if let Some(list) = snapshot.get(&buffer) {
+                    for span in list {
+                        let start = span.offset;
+                        let end = start.saturating_add(span.width).min(size);
+                        if end > start {
+                            added |= push_nondeterministic_span(
+                                &mut spans,
+                                memory,
+                                offset.saturating_add(start),
+                                end - start,
+                            );
+                        }
+                    }
+                }
+                if let Some(list) = snapshot.get(&memory) {
+                    let limit = offset.saturating_add(size);
+                    for span in list {
+                        let start = span.offset.max(offset);
+                        let end = span.offset.saturating_add(span.width).min(limit);
+                        if end > start {
+                            added |= push_nondeterministic_span(
+                                &mut spans,
+                                buffer,
+                                start - offset,
+                                end - start,
+                            );
+                        }
+                    }
+                }
+            }
+            for copy in &copies {
+                let Some(list) = snapshot.get(&copy.source) else {
+                    continue;
+                };
+                let copy_end = copy.source_offset.saturating_add(copy.size);
+                for span in list {
+                    let start = span.offset.max(copy.source_offset);
+                    let end = span.offset.saturating_add(span.width).min(copy_end);
+                    if end > start {
+                        added |= push_nondeterministic_span(
+                            &mut spans,
+                            copy.destination,
+                            copy.destination_offset
+                                .saturating_add(start - copy.source_offset),
+                            end - start,
+                        );
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+            for list in spans.values_mut() {
+                merge_nondeterministic_spans(list);
+            }
+        }
+        self.nondeterministic = spans;
+    }
+
     fn pipeline_layout_of(
         &self,
         capture: &Capture,
@@ -12868,6 +12973,7 @@ impl Replayer {
         unordered: &[godray_frame::UnorderedSpan],
         image_compare: Option<godray_image::ImageCompareOptions>,
     ) -> Result<Comparison, Error> {
+        self.propagate_nondeterministic(capture);
         let totals = crate::verify::run(
             &self.scene,
             &self.federation,
@@ -13575,6 +13681,48 @@ pub(crate) fn barrier(
 
 fn align(value: u64) -> u64 {
     value.div_ceil(16) * 16
+}
+
+fn merge_nondeterministic_spans(spans: &mut Vec<crate::patch::Span>) {
+    spans.retain(|span| span.width > 0);
+    spans.sort_unstable_by_key(|span| span.offset);
+    let mut merged: Vec<crate::patch::Span> = Vec::with_capacity(spans.len());
+    for span in spans.drain(..) {
+        let span_end = span.offset.saturating_add(span.width);
+        match merged.last_mut() {
+            Some(last) => {
+                let last_end = last.offset.saturating_add(last.width);
+                if span.offset <= last_end {
+                    last.width = last_end.max(span_end).saturating_sub(last.offset);
+                    continue;
+                }
+                merged.push(span);
+            }
+            None => merged.push(span),
+        }
+    }
+    *spans = merged;
+}
+
+fn push_nondeterministic_span(
+    spans: &mut BTreeMap<ObjectId, Vec<crate::patch::Span>>,
+    resource: ObjectId,
+    offset: u64,
+    width: u64,
+) -> bool {
+    if width == 0 || resource.is_none() {
+        return false;
+    }
+    let end = offset.saturating_add(width);
+    let list = spans.entry(resource).or_default();
+    if list
+        .iter()
+        .any(|span| offset >= span.offset && end <= span.offset.saturating_add(span.width))
+    {
+        return false;
+    }
+    list.push(crate::patch::Span { offset, width });
+    true
 }
 
 fn latest_query_results(

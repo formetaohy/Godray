@@ -279,10 +279,18 @@ pub unsafe fn device_extension_supported(
 }
 
 pub fn timeline_features_in_chain(info: &vk::DeviceCreateInfo<'_>) -> Option<bool> {
-    let features = unsafe {
+    if let Some(features) = unsafe {
         crate::ffi::chain_find::<vk::PhysicalDeviceTimelineSemaphoreFeatures>(
             info.p_next,
             vk::StructureType::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES.as_raw(),
+        )
+    } {
+        return Some(unsafe { &*features }.timeline_semaphore == vk::TRUE);
+    }
+    let features = unsafe {
+        crate::ffi::chain_find::<vk::PhysicalDeviceVulkan12Features>(
+            info.p_next,
+            vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES.as_raw(),
         )
     }?;
     Some(unsafe { &*features }.timeline_semaphore == vk::TRUE)

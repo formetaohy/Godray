@@ -211,13 +211,6 @@ impl Watch {
         let page_offset = page * platform::page_size() as usize;
         let plan = crate::writerproof::plan(self.memory, start, end);
         let clean = plan.ranges.is_empty();
-        if !plan.cached && clean {
-            self.synced[page].store(1, Ordering::Release);
-            if !self.baseline_seeded(page) {
-                self.seed_baseline_from_shadow(page, mappings);
-            }
-            return;
-        }
         for (first, last, real) in self.real_spans(start, end, mappings) {
             let delta = usize::try_from(first - start).unwrap_or(0);
             let length = usize::try_from(last - first).unwrap_or(0);

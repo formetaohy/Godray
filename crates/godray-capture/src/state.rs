@@ -2430,6 +2430,51 @@ impl Tables {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = StackTable::default();
     }
 
+    pub fn reset_capture_objects(&self, live: &std::collections::HashSet<ObjectId>) {
+        for shard in &self.object_spools {
+            let mut spool = shard
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if spool.is_empty() {
+                continue;
+            }
+            let Ok(filtered) = spool.filter(|id, payload| {
+                let Ok(record) = Record::decode(id, payload) else {
+                    return true;
+                };
+                if record_is_setup(&record) || matches!(record, Record::CallStack { .. }) {
+                    return true;
+                }
+                if matches!(
+                    record,
+                    Record::ObjectCreated { .. }
+                        | Record::ObjectDestroyed(_)
+                        | Record::ObjectNamed { .. }
+                        | Record::ObjectMemory { .. }
+                        | Record::ResourceStack { .. }
+                        | Record::DescriptorSetSnapshot { .. }
+                        | Record::DescriptorBufferSet { .. }
+                        | Record::ImageLayout(_)
+                ) {
+                    return false;
+                }
+                match record_object_key(&record) {
+                    Some(owner) => live.contains(&owner),
+                    None => true,
+                }
+            }) else {
+                continue;
+            };
+            *spool = filtered;
+        }
+        for shard in &self.event_spools {
+            let mut spool = shard
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *spool = godray_format::ChunkSpool::new(&self.spool);
+        }
+    }
+
     pub fn snapshot_object_spools(
         &self,
         keep: &HashSet<ObjectId>,
@@ -2916,6 +2961,19 @@ pub fn tables() -> &'static Tables {
             Tables::new(spool, request)
         }
     })
+}
+
+fn record_is_setup(record: &Record) -> bool {
+    matches!(
+        record,
+        Record::CaptureInfo(_)
+            | Record::CaptureEnvironment(_)
+            | Record::Instance(_)
+            | Record::PhysicalDevice(_)
+            | Record::DriverState(_)
+            | Record::Device(_)
+            | Record::Queue(_)
+    )
 }
 
 fn record_is_persistent(record: &Record) -> bool {

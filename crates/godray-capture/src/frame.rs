@@ -2420,6 +2420,32 @@ impl Layer {
             }
         }
         self.retain_recordings();
+        let live: std::collections::HashSet<ObjectId> = {
+            let pending = tables().pending_write();
+            let mut graph = tables()
+                .object_graph
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut live: std::collections::HashSet<ObjectId> = pending.keys().copied().collect();
+            live.extend(graph.retired.keys().copied());
+            for entry in graph.retired.values_mut() {
+                entry.written = false;
+            }
+            live
+        };
+        {
+            let mut pending = tables().pending_write();
+            for entry in pending.values_mut() {
+                entry.written = false;
+            }
+        }
+        tables().reset_capture_objects(&live);
+        tables()
+            .descriptor_sequences
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.descriptor_buffer_sequences.clear();
         for write in tables().host_descriptor_baseline() {
             tables().push_setup_record(Record::HostDescriptor(write));
         }

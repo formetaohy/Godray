@@ -199,7 +199,7 @@ fn push_constant_bytes_from_ranges(
     let end = base.checked_add(size as u64)?;
     let mut bytes = vec![0u8; size];
     let mut covered = vec![false; size];
-    for range in ranges {
+    for range in ranges.iter().rev() {
         if range.bank != bank || range.stages & flags == 0 {
             continue;
         }
@@ -213,8 +213,13 @@ fn push_constant_bytes_from_ranges(
         let destination = usize::try_from(copy_start - base).ok()?;
         let source = usize::try_from(copy_start - start).ok()?;
         let len = usize::try_from(copy_end - copy_start).ok()?;
-        bytes[destination..destination + len].copy_from_slice(&range.data[source..source + len]);
-        covered[destination..destination + len].fill(true);
+        for index in 0..len {
+            let slot = destination + index;
+            if !covered[slot] {
+                bytes[slot] = range.data[source + index];
+                covered[slot] = true;
+            }
+        }
     }
     covered.iter().all(|value| *value).then_some(bytes)
 }

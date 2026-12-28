@@ -570,7 +570,7 @@ pub(crate) fn dispatch(
                 protected.extend(data.presented_image(index));
                 let derived = if candidates
                     .iter()
-                    .any(|candidate| !atomic.contains(candidate) && !protected.contains(candidate))
+                    .any(|candidate| !atomic.contains(candidate))
                 {
                     godray_query::adapter::direct3d::atomic_derived_resources(data, index)
                 } else {
@@ -578,8 +578,10 @@ pub(crate) fn dispatch(
                 };
                 let mut excluded_direct = 0u64;
                 let mut excluded_derived = 0u64;
+                let mut tolerated_derived = 0u64;
                 let mut direct_resources = Vec::new();
                 let mut derived_resources = Vec::new();
+                let presented = data.presented_image(index).map(ObjectId::raw);
                 outcome.comparison.differences.retain(|difference| {
                     let resource = ObjectId::from_raw(difference.resource);
                     if atomic.contains(&resource) {
@@ -587,7 +589,18 @@ pub(crate) fn dispatch(
                         direct_resources.push(resource);
                         return false;
                     }
-                    if derived.contains(&resource) && !protected.contains(&resource) {
+                    if derived.contains(&resource) {
+                        if protected.contains(&resource) {
+                            if image.is_none()
+                                && boundary.is_none()
+                                && Some(difference.resource) == presented
+                                && difference.max_difference <= 16
+                                && difference.differing.saturating_mul(100) <= difference.compared
+                            {
+                                tolerated_derived += difference.differing;
+                            }
+                            return true;
+                        }
                         excluded_derived += difference.differing;
                         derived_resources.push(resource);
                         return false;
@@ -599,6 +612,15 @@ pub(crate) fn dispatch(
                     .chain(derived.iter().filter(|id| !protected.contains(id)))
                     .copied()
                     .collect();
+                if tolerated_derived > 0 {
+                    outcome.comparison.tolerated = outcome
+                        .comparison
+                        .tolerated
+                        .saturating_add(tolerated_derived);
+                    outcome.comparison.warnings.push(format!(
+                        "tolerated {tolerated_derived} differing byte(s) in the presented image because it depends on data written using atomic operations whose ordering can change between capture and replay, and the difference stays within 16 levels and 1% of compared bytes"
+                    ));
+                }
                 if !unordered.is_empty() {
                     outcome
                         .comparison

@@ -101,7 +101,8 @@ pub fn atomic_derived_resources(
 ) -> BTreeSet<ObjectId> {
     let mut pipelines = AtomicPipelines::new();
     let mut tainted = BTreeSet::new();
-    for event in &frame.events {
+    let mut tainted_events = vec![false; frame.events.len()];
+    for (index, event) in frame.events.iter().enumerate() {
         let mut atomic = event
             .pipeline
             .is_some_and(|pipeline| pipelines.uses_atomics(capture, pipeline));
@@ -111,12 +112,43 @@ pub fn atomic_derived_resources(
                 .any(|edge| edge.access.reads() && tainted.contains(&edge.resource));
         }
         if !atomic {
+            atomic = event
+                .parent
+                .is_some_and(|parent| parent < index && tainted_events[parent]);
+        }
+        if !atomic {
             continue;
         }
-        for edge in event.all_edges() {
-            if edge.access.writes() {
-                tainted.insert(edge.resource);
+        let mut cursor = Some(index);
+        while let Some(current) = cursor {
+            let ancestor = &frame.events[current];
+            tainted_events[current] = true;
+            for edge in ancestor.all_edges() {
+                if edge.access.writes() {
+                    tainted.insert(edge.resource);
+                }
             }
+            for target in &ancestor.targets {
+                if !target.is_none() {
+                    tainted.insert(*target);
+                }
+            }
+            if let Some(depth_target) = ancestor.depth_target
+                && !depth_target.is_none()
+            {
+                tainted.insert(depth_target);
+            }
+            for attachment in &ancestor.attachments {
+                if !attachment.image.is_none() {
+                    tainted.insert(attachment.image);
+                }
+                if let Some(resolve) = attachment.resolve
+                    && !resolve.is_none()
+                {
+                    tainted.insert(resolve);
+                }
+            }
+            cursor = ancestor.parent;
         }
     }
     tainted

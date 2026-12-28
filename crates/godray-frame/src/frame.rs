@@ -8222,15 +8222,34 @@ impl<'a> Walker<'a> {
 
     fn push_constant_u64(&self, stage: u32, offset: u32) -> Option<u64> {
         let end = offset.checked_add(8)?;
-        let range = self.state.push_constants.iter().rev().find(|range| {
-            range.bank == 0
-                && range.stages & stage != 0
-                && range.offset <= offset
-                && u64::from(range.offset) + range.data.len() as u64 >= u64::from(end)
-        })?;
-        let start = usize::try_from(offset - range.offset).ok()?;
-        let bytes = range.data.get(start..start + 8)?;
-        Some(u64::from_le_bytes(bytes.try_into().ok()?))
+        let mut bytes = [0u8; 8];
+        let mut covered = 0u8;
+        for range in self.state.push_constants.iter().rev() {
+            if range.bank != 0 || range.stages & stage == 0 {
+                continue;
+            }
+            let start = u64::from(range.offset);
+            let stop = start + range.data.len() as u64;
+            let first = start.max(u64::from(offset));
+            let last = stop.min(u64::from(end));
+            if last <= first {
+                continue;
+            }
+            let destination = usize::try_from(first - u64::from(offset)).ok()?;
+            let source = usize::try_from(first - start).ok()?;
+            let len = usize::try_from(last - first).ok()?;
+            for index in 0..len {
+                let slot = destination + index;
+                if covered & (1 << slot) == 0 {
+                    bytes[slot] = range.data[source + index];
+                    covered |= 1 << slot;
+                }
+            }
+            if covered == u8::MAX {
+                return Some(u64::from_le_bytes(bytes));
+            }
+        }
+        None
     }
 
     fn pipeline_shader_stages(&self, bind_point: u32) -> u64 {
@@ -8903,7 +8922,6 @@ fn push_constant_ranges(
         bank,
         data: data.to_vec(),
     });
-    replaced.sort_by_key(|range| (range.bank, range.stages, range.offset));
     *ranges = replaced;
 }
 

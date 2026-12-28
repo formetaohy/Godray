@@ -94,11 +94,15 @@ pub fn history(capture: &Capture, args: Args) -> Result<HistoryReport, Error> {
             })
             .collect()
     } else {
-        let workers = std::thread::available_parallelism()
-            .map(|count| count.get())
-            .unwrap_or(1)
-            .min(4)
-            .min(groups_count);
+        let workers = if capture.api == godray_core::GraphicsApi::Vulkan {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(1)
+                .min(4)
+                .min(groups_count)
+        };
         parallel_groups(capture, &plan, &groups, workers, &options)
     };
     for (((_, _, _), positions), result) in groups.iter().zip(results) {
