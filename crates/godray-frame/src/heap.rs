@@ -5,10 +5,12 @@ use std::rc::Rc;
 use godray_core::ObjectId;
 use godray_model::vulkan::{
     Content, ContentStage, DescriptorKind, MappingSource, Object, ResourceDescriptor, SbtRegion,
-    ShaderMapping,
+    ShaderMapping, Specialization,
 };
 use godray_shader::HeapBinding as ReflectedHeapBinding;
-use godray_shader::access::{AccessSet, BindingAccess as ShaderBindingAccess, BindingClass};
+use godray_shader::access::{
+    AccessSet, BindingAccess as ShaderBindingAccess, BindingClass, ElementAccess,
+};
 use godray_shader::{ArrayShape, Binding, BindingKind, HeapKind, Reflection, WriteMode};
 
 use crate::access::{self, AccessDetail};
@@ -180,6 +182,7 @@ struct Stage<'a> {
     module: ObjectId,
     object: bool,
     mappings: &'a [ShaderMapping],
+    specialization: &'a Specialization,
     device: Option<u32>,
 }
 
@@ -296,10 +299,79 @@ fn binding_use(
     Some(BindingUse::of(kind, mode))
 }
 
+fn element_role(
+    access: Option<&AccessSet>,
+    binding: &Binding,
+    element: u32,
+) -> Option<ShaderBindingAccess> {
+    let access = access?;
+    let class = binding_class(binding.kind)?;
+    access.element_access(class, binding.group, binding.binding, element)
+}
+
+#[derive(Clone, Debug)]
+struct ElementUse {
+    kind: BindingKind,
+    mode: WriteMode,
+    elements: ElementAccess,
+}
+
+impl ElementUse {
+    fn new(kind: BindingKind, mode: WriteMode, elements: ElementAccess) -> Self {
+        Self {
+            kind,
+            mode,
+            elements,
+        }
+    }
+
+    fn merge(&mut self, other: &ElementUse) -> bool {
+        if self.kind != other.kind || self.mode != other.mode {
+            return false;
+        }
+        self.elements
+            .reads
+            .extend(other.elements.reads.iter().copied());
+        self.elements
+            .writes
+            .extend(other.elements.writes.iter().copied());
+        self.elements.reads_all |= other.elements.reads_all;
+        self.elements.writes_all |= other.elements.writes_all;
+        true
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
+pub(crate) struct ReflectedUse {
+    pub(crate) usage: BindingUse,
+    pub(crate) stages: u64,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct ReflectedBinding {
     pub(crate) usage: BindingUse,
     pub(crate) stages: u64,
+    elements: Option<ElementUse>,
+}
+
+impl ReflectedBinding {
+    pub(crate) fn usage_for(&self, array_index: u32) -> Option<BindingUse> {
+        let Some(elements) = &self.elements else {
+            return Some(self.usage);
+        };
+        let role = elements.elements.access(array_index);
+        if !role.used() {
+            return None;
+        }
+        binding_use(elements.kind, elements.mode, Some(role))
+    }
+
+    pub(crate) fn resolved(&self, array_index: u32) -> Option<ReflectedUse> {
+        Some(ReflectedUse {
+            usage: self.usage_for(array_index)?,
+            stages: self.stages,
+        })
+    }
 }
 
 pub(crate) struct ReflectedBindings {
@@ -309,13 +381,15 @@ pub(crate) struct ReflectedBindings {
 
 type BufferContentCache = BTreeMap<(u32, u64, ObjectId), Option<Rc<Vec<u8>>>>;
 
+type AccessKey = (ObjectId, bool, Vec<(u32, u64)>);
+
 pub struct HeapModel {
     host_records: Vec<HostDescriptorRecord>,
     host_cursor: std::cell::Cell<usize>,
     descriptors: RefCell<BTreeMap<(ObjectId, u64), DescriptorRecord>>,
     relocations: RefCell<BTreeMap<ObjectId, BTreeSet<u64>>>,
     reflections: RefCell<BTreeMap<ObjectId, Option<Rc<Reflection>>>>,
-    accesses: RefCell<BTreeMap<ObjectId, Option<Rc<AccessSet>>>>,
+    accesses: RefCell<BTreeMap<AccessKey, Option<Rc<AccessSet>>>>,
     contents: RefCell<BufferContentCache>,
 }
 
@@ -478,7 +552,7 @@ impl HeapModel {
             } else {
                 self.fallback_heaps(capture, state, stages_bits, edges)?;
             }
-            let access = self.access(capture, stage.module, stage.object);
+            let access = self.access(capture, stage.module, stage.object, stage.specialization);
             if stage.mappings.is_empty() {
                 continue;
             }
@@ -540,12 +614,17 @@ impl HeapModel {
                 };
                 for record in sources {
                     for &array_index in &indices {
+                        let element_role =
+                            match element_role(access.as_deref(), &binding, array_index) {
+                                Some(role) if !role.used() => continue,
+                                role => role,
+                            };
                         self.resolve_binding(
                             capture,
                             state,
                             &stage,
                             &binding,
-                            role,
+                            element_role,
                             mapping,
                             array_index,
                             record,
@@ -595,15 +674,24 @@ impl HeapModel {
         parsed
     }
 
-    fn access(&self, capture: &Capture, module: ObjectId, object: bool) -> Option<Rc<AccessSet>> {
-        if let Some(cached) = self.accesses.borrow().get(&module) {
+    fn access(
+        &self,
+        capture: &Capture,
+        module: ObjectId,
+        object: bool,
+        specialization: &Specialization,
+    ) -> Option<Rc<AccessSet>> {
+        let key = (module, object, specialization.values());
+        if let Some(cached) = self.accesses.borrow().get(&key) {
             return cached.clone();
         }
         let parsed = capture
             .objects
             .get(module)
             .and_then(|entry| match &entry.object {
-                Object::Shader(shader) if !object => godray_shader::access::spirv(&shader.code),
+                Object::Shader(shader) if !object => {
+                    godray_shader::access::spirv_specialized(&shader.code, &key.2)
+                }
                 Object::ShaderObject(shader) if object && shader.code_type == SPIRV_CODE_TYPE => {
                     if !shader.code.len().is_multiple_of(4) || shader.code.is_empty() {
                         return None;
@@ -615,12 +703,12 @@ impl HeapModel {
                         .iter()
                         .map(|chunk| u32::from_le_bytes(*chunk))
                         .collect();
-                    godray_shader::access::spirv(&words)
+                    godray_shader::access::spirv_specialized(&words, &key.2)
                 }
                 _ => None,
             })
             .map(Rc::new);
-        self.accesses.borrow_mut().insert(module, parsed.clone());
+        self.accesses.borrow_mut().insert(key, parsed.clone());
         parsed
     }
 
@@ -654,7 +742,7 @@ impl HeapModel {
                 complete = false;
                 continue;
             }
-            let access = self.access(capture, stage.module, stage.object);
+            let access = self.access(capture, stage.module, stage.object, stage.specialization);
             let list = entry_bindings(&reflection, stage.entry_point);
             if list.is_empty() && !reflection.bindings.is_empty() {
                 complete = false;
@@ -664,15 +752,29 @@ impl HeapModel {
                 let Some(usage) = binding_use(binding.kind, binding.write_mode, role) else {
                     continue;
                 };
+                let elements = access.as_deref().and_then(|access| {
+                    let class = binding_class(binding.kind)?;
+                    let elements =
+                        access.element_accesses(class, binding.group, binding.binding)?;
+                    Some(ElementUse::new(binding.kind, binding.write_mode, elements))
+                });
                 bindings
                     .entry((binding.group, binding.binding))
                     .and_modify(|existing| {
                         existing.usage = existing.usage.merge(usage);
                         existing.stages |= stage_bits;
+                        existing.elements = match (existing.elements.take(), &elements) {
+                            (Some(mut current), Some(incoming)) => {
+                                current.merge(incoming).then_some(current)
+                            }
+                            (Some(current), None) => Some(current),
+                            (None, _) => None,
+                        };
                     })
                     .or_insert(ReflectedBinding {
                         usage,
                         stages: stage_bits,
+                        elements,
                     });
             }
         }
@@ -1470,6 +1572,7 @@ fn active_stages<'a>(
                             module: stage.module,
                             object: false,
                             mappings: &stage.mappings,
+                            specialization: &stage.specialization,
                             device: entry.device,
                         });
                     }
@@ -1487,6 +1590,7 @@ fn active_stages<'a>(
                     module: record.stage.module,
                     object: false,
                     mappings: &record.stage.mappings,
+                    specialization: &record.stage.specialization,
                     device: entry.device,
                 });
             }
@@ -1511,6 +1615,7 @@ fn active_stages<'a>(
                     module: record.stage.module,
                     object: false,
                     mappings: &record.stage.mappings,
+                    specialization: &record.stage.specialization,
                     device: entry.device,
                 });
             }
@@ -1527,6 +1632,7 @@ fn active_stages<'a>(
                 module: *id,
                 object: true,
                 mappings: &object.mappings,
+                specialization: &object.specialization,
                 device: entry.device,
             });
         }
@@ -1548,6 +1654,7 @@ fn collect_graphics_stages<'a>(
             module: stage.module,
             object: false,
             mappings: &stage.mappings,
+            specialization: &stage.specialization,
             device,
         });
     }
@@ -1577,6 +1684,7 @@ fn collect_ray_stages<'a>(
             module: stage.module,
             object: false,
             mappings: &stage.mappings,
+            specialization: &stage.specialization,
             device,
         });
     }

@@ -4,7 +4,9 @@ use rspirv::dr::{Instruction, Operand};
 use rspirv::spirv::{Capability, Decoration, Op, StorageClass};
 
 use crate::cooperative;
-use crate::rewrite::{ConstantIndex, DecorationIndex, TypeIndex, TypeNode, load_analysis_module};
+use crate::rewrite::{
+    ConstantIndex, DecorationIndex, TypeIndex, TypeNode, id_ref, load_analysis_module,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PointerPattern {
@@ -423,10 +425,44 @@ fn discover_member_pointers(
     member_pointers
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum BdaUse {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteTargets {
     Never,
-    Writes,
+    Push(Vec<u32>),
+    Unknown,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Origin {
+    push: std::collections::BTreeSet<u32>,
+    unknown: bool,
+}
+
+impl Origin {
+    fn unknown() -> Self {
+        Self {
+            push: std::collections::BTreeSet::new(),
+            unknown: true,
+        }
+    }
+
+    fn value() -> Self {
+        Self::default()
+    }
+
+    fn push(offset: u32) -> Self {
+        let mut push = std::collections::BTreeSet::new();
+        push.insert(offset);
+        Self {
+            push,
+            unknown: false,
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.push.extend(other.push);
+        self.unknown |= other.unknown;
+    }
 }
 
 fn physical(capabilities: &[Instruction]) -> bool {
@@ -441,14 +477,13 @@ fn physical(capabilities: &[Instruction]) -> bool {
     })
 }
 
-fn writes_to_pointer(opcode: Op) -> bool {
+fn memory_writes(opcode: Op) -> bool {
     cooperative::memory_operands(opcode)
         .iter()
         .any(|operand| operand.write && operand.index == 0)
         || matches!(
             opcode,
             Op::Store
-                | Op::AtomicLoad
                 | Op::AtomicStore
                 | Op::AtomicExchange
                 | Op::AtomicCompareExchange
@@ -472,18 +507,6 @@ fn writes_to_pointer(opcode: Op) -> bool {
         )
 }
 
-fn storage_of(types: &HashMap<u32, u32>, values: &HashMap<u32, u32>, id: u32) -> Option<u32> {
-    let value_type = values.get(&id).copied()?;
-    types.get(&value_type).copied()
-}
-
-fn storage_bits(pointer: &Instruction) -> Option<u32> {
-    match pointer.operands.first() {
-        Some(Operand::StorageClass(storage)) => Some(*storage as u32),
-        _ => None,
-    }
-}
-
 fn all_instructions(module: &rspirv::dr::Module) -> impl Iterator<Item = &Instruction> {
     module.global_inst_iter().chain(
         module
@@ -493,62 +516,326 @@ fn all_instructions(module: &rspirv::dr::Module) -> impl Iterator<Item = &Instru
     )
 }
 
-pub fn classify(words: &[u32]) -> BdaUse {
-    let Ok(analysis) = load_analysis_module(words) else {
-        return BdaUse::Writes;
-    };
-    if analysis.edits.altered_function || analysis.edits.altered_semantics {
-        return BdaUse::Writes;
+struct WriteAnalyzer<'a> {
+    types: TypeIndex,
+    decorations: DecorationIndex,
+    constants: ConstantIndex,
+    value_types: HashMap<u32, u32>,
+    defs: HashMap<u32, &'a Instruction>,
+    stores: HashMap<u32, Vec<u32>>,
+    push_vars: HashMap<u32, (u32, u32)>,
+    origins: HashMap<u32, Origin>,
+    variables: HashMap<u32, Origin>,
+    visiting: std::collections::HashSet<u32>,
+}
+
+impl<'a> WriteAnalyzer<'a> {
+    fn member_offset(&self, structure: u32, member: u32) -> Option<u32> {
+        self.decorations
+            .member_lit(structure, member, Decoration::Offset)
+            .or_else(|| {
+                self.decorations
+                    .member_id_lit(structure, member, Decoration::OffsetIdEXT)
+                    .and_then(|id| self.constants.u32(id))
+            })
     }
-    let module = analysis.module;
-    if !physical(&module.capabilities) {
-        return BdaUse::Never;
+
+    fn array_stride(&self, type_id: u32) -> Option<u32> {
+        self.decorations
+            .lit(type_id, Decoration::ArrayStride)
+            .or_else(|| {
+                self.decorations
+                    .id_lit(type_id, Decoration::ArrayStrideIdEXT)
+                    .and_then(|id| self.constants.u32(id))
+            })
     }
-    let mut types: HashMap<u32, u32> = HashMap::new();
-    let mut values: HashMap<u32, u32> = HashMap::new();
-    for instruction in all_instructions(&module) {
-        if instruction.class.opcode == Op::TypePointer
-            && let Some(id) = instruction.result_id
-        {
-            match storage_bits(instruction) {
-                Some(bits) => {
-                    types.insert(id, bits);
+
+    fn push_address(&mut self, id: u32) -> Option<u32> {
+        let def = *self.defs.get(&id)?;
+        match def.class.opcode {
+            Op::Variable => {
+                let &(_, base) = self.push_vars.get(&id)?;
+                if self.decorations.lit(id, Decoration::BankNV).unwrap_or(0) != 0 {
+                    return None;
                 }
-                None => {
-                    types.insert(id, u32::MAX);
+                Some(base)
+            }
+            Op::AccessChain | Op::InBoundsAccessChain => {
+                let base = def.operands.first().and_then(id_ref)?;
+                let mut offset = self.push_address(base)?;
+                let base_type = self.value_types.get(&base).copied()?;
+                let mut current = self.types.pointee(base_type)?;
+                for operand in def.operands.iter().skip(1) {
+                    let index_id = id_ref(operand)?;
+                    let index = self.constants.u32(index_id)?;
+                    match self.types.nodes.get(&current)? {
+                        TypeNode::Struct { members } => {
+                            let member = *members.get(index as usize)?;
+                            offset = offset.checked_add(self.member_offset(current, index)?)?;
+                            current = member;
+                        }
+                        TypeNode::Array { element, .. } | TypeNode::RuntimeArray { element } => {
+                            let stride = self.array_stride(current)?;
+                            offset = offset.checked_add(stride.checked_mul(index)?)?;
+                            current = *element;
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(offset)
+            }
+            Op::CopyObject => self.push_address(def.operands.first().and_then(id_ref)?),
+            _ => None,
+        }
+    }
+
+    fn variable_origin(&mut self, variable: u32) -> Origin {
+        if let Some(origin) = self.variables.get(&variable) {
+            return origin.clone();
+        }
+        if !self.visiting.insert(variable) {
+            return Origin::unknown();
+        }
+        let values = self.stores.get(&variable).cloned().unwrap_or_default();
+        let result = if values.is_empty() {
+            Origin::unknown()
+        } else {
+            let mut merged = Origin::value();
+            let mut first = true;
+            for value in values {
+                let origin = self.pointer_origin(value);
+                if first {
+                    merged = origin;
+                    first = false;
+                } else {
+                    merged.merge(origin);
                 }
             }
+            merged
+        };
+        self.visiting.remove(&variable);
+        self.variables.insert(variable, result.clone());
+        result
+    }
+
+    fn pointer_origin(&mut self, id: u32) -> Origin {
+        if let Some(origin) = self.origins.get(&id) {
+            return origin.clone();
         }
-        if let (Some(id), Some(value_type)) = (instruction.result_id, instruction.result_type) {
-            values.insert(id, value_type);
+        if !self.visiting.insert(id) {
+            return Origin::unknown();
+        }
+        let result = self.pointer_origin_inner(id);
+        self.visiting.remove(&id);
+        self.origins.insert(id, result.clone());
+        result
+    }
+
+    fn pointer_origin_inner(&mut self, id: u32) -> Origin {
+        let Some(def) = self.defs.get(&id).copied() else {
+            return Origin::unknown();
+        };
+        match def.class.opcode {
+            Op::AccessChain | Op::InBoundsAccessChain => {
+                let Some(base) = def.operands.first().and_then(id_ref) else {
+                    return Origin::unknown();
+                };
+                let storage = self
+                    .value_types
+                    .get(&base)
+                    .and_then(|type_id| self.types.pointer_storage(*type_id));
+                match storage {
+                    Some(StorageClass::PhysicalStorageBuffer) => self.pointer_origin(base),
+                    _ => Origin::unknown(),
+                }
+            }
+            Op::PtrAccessChain | Op::InBoundsPtrAccessChain => {
+                let Some(base) = def.operands.first().and_then(id_ref) else {
+                    return Origin::unknown();
+                };
+                self.pointer_origin(base)
+            }
+            Op::CopyObject | Op::Bitcast | Op::ConvertUToPtr | Op::ConvertPtrToU | Op::UConvert => {
+                def.operands
+                    .first()
+                    .and_then(id_ref)
+                    .map_or_else(Origin::unknown, |source| self.pointer_origin(source))
+            }
+            Op::IAdd | Op::ISub | Op::BitwiseOr | Op::BitwiseAnd => {
+                let mut merged = Origin::value();
+                let mut first = true;
+                for operand in def.operands.iter().take(2) {
+                    let Some(source) = id_ref(operand) else {
+                        return Origin::unknown();
+                    };
+                    let origin = self.pointer_origin(source);
+                    if first {
+                        merged = origin;
+                        first = false;
+                    } else {
+                        merged.merge(origin);
+                    }
+                }
+                merged
+            }
+            Op::Load => {
+                let Some(pointer) = def.operands.first().and_then(id_ref) else {
+                    return Origin::unknown();
+                };
+                if let Some(offset) = self.push_address(pointer) {
+                    return Origin::push(offset);
+                }
+                let storage = self
+                    .value_types
+                    .get(&pointer)
+                    .and_then(|type_id| self.types.pointer_storage(*type_id));
+                match storage {
+                    Some(StorageClass::Function | StorageClass::Private) => {
+                        self.variable_origin(pointer)
+                    }
+                    _ => Origin::unknown(),
+                }
+            }
+            Op::Phi => {
+                let mut merged: Option<Origin> = None;
+                for pair in def.operands.chunks(2) {
+                    let Some(value) = pair.first().and_then(id_ref) else {
+                        return Origin::unknown();
+                    };
+                    let origin = self.pointer_origin(value);
+                    match merged.as_mut() {
+                        Some(existing) => existing.merge(origin),
+                        None => merged = Some(origin),
+                    }
+                }
+                merged.unwrap_or_else(Origin::unknown)
+            }
+            Op::Select => {
+                let mut merged: Option<Origin> = None;
+                for operand in def.operands.iter().skip(1).take(2) {
+                    let Some(value) = id_ref(operand) else {
+                        return Origin::unknown();
+                    };
+                    let origin = self.pointer_origin(value);
+                    match merged.as_mut() {
+                        Some(existing) => existing.merge(origin),
+                        None => merged = Some(origin),
+                    }
+                }
+                merged.unwrap_or_else(Origin::unknown)
+            }
+            Op::Constant
+            | Op::ConstantNull
+            | Op::ConstantTrue
+            | Op::ConstantFalse
+            | Op::SpecConstant
+            | Op::ConstantComposite => Origin::value(),
+            _ => Origin::unknown(),
         }
     }
-    let physical_bits = StorageClass::PhysicalStorageBuffer as u32;
-    for instruction in analysis.edits.raw().instructions.values() {
-        let Some(word_index) = crate::raw::write_pointer_word(instruction.opcode) else {
+}
+
+pub fn write_targets(words: &[u32]) -> WriteTargets {
+    let Ok(analysis) = load_analysis_module(words) else {
+        return WriteTargets::Unknown;
+    };
+    if analysis.edits.altered_function || analysis.edits.altered_semantics {
+        return WriteTargets::Unknown;
+    }
+    let edits = analysis.edits;
+    let module = analysis.module;
+    if !physical(&module.capabilities) {
+        return WriteTargets::Never;
+    }
+    let types = TypeIndex::collect(&module);
+    let decorations = DecorationIndex::collect(&module);
+    let constants = ConstantIndex::collect(&module, &decorations);
+    let value_types = crate::rewrite::value_types(&module);
+    for raw in edits.raw().instructions.values() {
+        let Some(word_index) = crate::raw::write_pointer_word(raw.opcode) else {
             continue;
         };
-        let Some(pointer) = instruction.words.get(word_index).copied() else {
-            return BdaUse::Writes;
+        let Some(pointer) = raw.words.get(word_index).copied() else {
+            return WriteTargets::Unknown;
         };
-        match storage_of(&types, &values, pointer) {
-            Some(bits) if bits == physical_bits => return BdaUse::Writes,
-            Some(bits) if bits != u32::MAX => {}
-            _ => return BdaUse::Writes,
+        let Some(pointer_type) = value_types.get(&pointer).copied() else {
+            return WriteTargets::Unknown;
+        };
+        match types.pointer_storage(pointer_type) {
+            Some(StorageClass::PhysicalStorageBuffer) => return WriteTargets::Unknown,
+            Some(_) => {}
+            None => return WriteTargets::Unknown,
         }
     }
+    let mut defs: HashMap<u32, &Instruction> = HashMap::new();
+    let mut stores: HashMap<u32, Vec<u32>> = HashMap::new();
     for instruction in all_instructions(&module) {
-        if !writes_to_pointer(instruction.class.opcode) {
-            continue;
+        if let Some(result_id) = instruction.result_id {
+            defs.insert(result_id, instruction);
         }
-        let Some(Operand::IdRef(pointer)) = instruction.operands.first() else {
-            return BdaUse::Writes;
-        };
-        match storage_of(&types, &values, *pointer) {
-            Some(bits) if bits == physical_bits => return BdaUse::Writes,
-            Some(bits) if bits != u32::MAX => {}
-            _ => return BdaUse::Writes,
+        if instruction.class.opcode == Op::Store
+            && let (Some(pointer), Some(value)) = (
+                instruction.operands.first().and_then(id_ref),
+                instruction.operands.get(1).and_then(id_ref),
+            )
+        {
+            stores.entry(pointer).or_default().push(value);
         }
     }
-    BdaUse::Never
+    let mut push_vars = HashMap::new();
+    for (&variable, &(pointer_type, storage)) in &types.variables {
+        if storage != StorageClass::PushConstant {
+            continue;
+        }
+        let Some(pointee) = types.pointee(pointer_type) else {
+            continue;
+        };
+        let base = decorations
+            .lit(variable, Decoration::MemberOffsetNV)
+            .unwrap_or(0);
+        push_vars.insert(variable, (pointee, base));
+    }
+    let mut analyzer = WriteAnalyzer {
+        types,
+        decorations,
+        constants,
+        value_types,
+        defs,
+        stores,
+        push_vars,
+        origins: HashMap::new(),
+        variables: HashMap::new(),
+        visiting: std::collections::HashSet::new(),
+    };
+    let mut offsets = std::collections::BTreeSet::new();
+    let mut any_write = false;
+    for instruction in all_instructions(&module) {
+        if !memory_writes(instruction.class.opcode) {
+            continue;
+        }
+        let Some(pointer) = instruction.operands.first().and_then(id_ref) else {
+            return WriteTargets::Unknown;
+        };
+        let Some(pointer_type) = analyzer.value_types.get(&pointer).copied() else {
+            return WriteTargets::Unknown;
+        };
+        match analyzer.types.pointer_storage(pointer_type) {
+            Some(StorageClass::PhysicalStorageBuffer) => {}
+            Some(_) => continue,
+            None => return WriteTargets::Unknown,
+        }
+        any_write = true;
+        let origin = analyzer.pointer_origin(pointer);
+        if origin.unknown || origin.push.is_empty() {
+            return WriteTargets::Unknown;
+        }
+        offsets.extend(origin.push);
+    }
+    if !any_write {
+        return WriteTargets::Never;
+    }
+    if offsets.is_empty() {
+        return WriteTargets::Unknown;
+    }
+    WriteTargets::Push(offsets.into_iter().collect())
 }

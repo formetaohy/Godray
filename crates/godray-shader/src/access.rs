@@ -257,12 +257,435 @@ impl AccessSet {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scalar {
+    Bool(bool),
+    U32(u32),
+    I32(i32),
+    U64(u64),
+    I64(i64),
+}
+
+impl Scalar {
+    fn bits(self) -> Option<u64> {
+        Some(match self {
+            Self::Bool(value) => u64::from(value),
+            Self::U32(value) => u64::from(value),
+            Self::I32(value) => u64::from(value as u32),
+            Self::U64(value) => value,
+            Self::I64(value) => value as u64,
+        })
+    }
+
+    fn as_i64(self) -> Option<i64> {
+        Some(match self {
+            Self::U32(value) => i64::from(value),
+            Self::I32(value) => i64::from(value),
+            Self::U64(value) => i64::try_from(value).ok()?,
+            Self::I64(value) => value,
+            Self::Bool(_) => return None,
+        })
+    }
+
+    fn as_bool(self) -> Option<bool> {
+        match self {
+            Self::Bool(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+fn scalar_of(types: &TypeIndex, type_id: u32, bits: u64) -> Option<Scalar> {
+    Some(match types.node(type_id)? {
+        TypeNode::Bool => Scalar::Bool(bits != 0),
+        TypeNode::Int {
+            width: 32,
+            signed: false,
+        } => Scalar::U32(bits as u32),
+        TypeNode::Int {
+            width: 32,
+            signed: true,
+        } => Scalar::I32(bits as i32),
+        TypeNode::Int {
+            width: 64,
+            signed: false,
+        } => Scalar::U64(bits),
+        TypeNode::Int {
+            width: 64,
+            signed: true,
+        } => Scalar::I64(bits as i64),
+        _ => return None,
+    })
+}
+
+fn literal_bits(operands: &[Operand]) -> Option<u64> {
+    match operands {
+        [Operand::LiteralBit32(value)] => Some(u64::from(*value)),
+        [Operand::LiteralBit64(value)] => Some(*value),
+        _ => None,
+    }
+}
+
+fn operand_scalar(
+    operands: &[Operand],
+    index: usize,
+    values: &HashMap<u32, Scalar>,
+) -> Option<Scalar> {
+    let id = operands.get(index).and_then(id_ref)?;
+    values.get(&id).copied()
+}
+
+fn evaluate_instruction(
+    instruction: &Instruction,
+    types: &TypeIndex,
+    decorations: &DecorationIndex,
+    overrides: &HashMap<u32, u64>,
+    values: &HashMap<u32, Scalar>,
+) -> Option<Scalar> {
+    let opcode = instruction.class.opcode;
+    let result_id = instruction.result_id?;
+    let result_type = instruction.result_type?;
+    let operands = instruction.operands.as_slice();
+    if opcode == Op::SpecConstantOp {
+        let [
+            Operand::LiteralSpecConstantOpInteger(spec_opcode),
+            rest @ ..,
+        ] = operands
+        else {
+            return None;
+        };
+        if *spec_opcode == Op::SpecConstantOp {
+            return None;
+        }
+        let substituted = Instruction::new(
+            *spec_opcode,
+            Some(result_type),
+            Some(result_id),
+            rest.to_vec(),
+        );
+        return evaluate_instruction(&substituted, types, decorations, overrides, values);
+    }
+    let override_value = |result_id: u32| {
+        decorations
+            .lit(result_id, Decoration::SpecId)
+            .and_then(|id| overrides.get(&id).copied())
+    };
+    match opcode {
+        Op::ConstantTrue => Some(Scalar::Bool(true)),
+        Op::ConstantFalse => Some(Scalar::Bool(false)),
+        Op::SpecConstantTrue | Op::SpecConstantFalse => {
+            let default = opcode == Op::SpecConstantTrue;
+            let value = override_value(result_id).map_or(default, |value| value != 0);
+            Some(Scalar::Bool(value))
+        }
+        Op::ConstantNull => scalar_of(types, result_type, 0),
+        Op::Constant => {
+            let bits = literal_bits(operands)?;
+            scalar_of(types, result_type, bits)
+        }
+        Op::SpecConstant => {
+            let bits = override_value(result_id).or_else(|| literal_bits(operands))?;
+            scalar_of(types, result_type, bits)
+        }
+        Op::IEqual | Op::INotEqual => {
+            let left = operand_scalar(operands, 0, values)?.bits()?;
+            let right = operand_scalar(operands, 1, values)?.bits()?;
+            let equal = left == right;
+            Some(Scalar::Bool(match opcode {
+                Op::IEqual => equal,
+                _ => !equal,
+            }))
+        }
+        Op::UGreaterThan | Op::UGreaterThanEqual | Op::ULessThan | Op::ULessThanEqual => {
+            let left = operand_scalar(operands, 0, values)?.bits()?;
+            let right = operand_scalar(operands, 1, values)?.bits()?;
+            Some(Scalar::Bool(match opcode {
+                Op::UGreaterThan => left > right,
+                Op::UGreaterThanEqual => left >= right,
+                Op::ULessThan => left < right,
+                _ => left <= right,
+            }))
+        }
+        Op::SGreaterThan | Op::SGreaterThanEqual | Op::SLessThan | Op::SLessThanEqual => {
+            let left = operand_scalar(operands, 0, values)?.as_i64()?;
+            let right = operand_scalar(operands, 1, values)?.as_i64()?;
+            Some(Scalar::Bool(match opcode {
+                Op::SGreaterThan => left > right,
+                Op::SGreaterThanEqual => left >= right,
+                Op::SLessThan => left < right,
+                _ => left <= right,
+            }))
+        }
+        Op::LogicalEqual | Op::LogicalNotEqual => {
+            let left = operand_scalar(operands, 0, values)?.as_bool()?;
+            let right = operand_scalar(operands, 1, values)?.as_bool()?;
+            Some(Scalar::Bool(match opcode {
+                Op::LogicalEqual => left == right,
+                _ => left != right,
+            }))
+        }
+        Op::LogicalAnd | Op::LogicalOr => {
+            let left = operand_scalar(operands, 0, values)?.as_bool()?;
+            let right = operand_scalar(operands, 1, values)?.as_bool()?;
+            Some(Scalar::Bool(match opcode {
+                Op::LogicalAnd => left && right,
+                _ => left || right,
+            }))
+        }
+        Op::LogicalNot => {
+            let value = operand_scalar(operands, 0, values)?.as_bool()?;
+            Some(Scalar::Bool(!value))
+        }
+        Op::Select => {
+            let condition = operand_scalar(operands, 0, values)?.as_bool()?;
+            operand_scalar(operands, if condition { 1 } else { 2 }, values)
+        }
+        Op::CopyObject => operand_scalar(operands, 0, values),
+        Op::Bitcast => {
+            let bits = operand_scalar(operands, 0, values)?.bits()?;
+            scalar_of(types, result_type, bits)
+        }
+        Op::IAdd | Op::ISub | Op::IMul | Op::BitwiseAnd | Op::BitwiseOr | Op::BitwiseXor => {
+            let left = operand_scalar(operands, 0, values)?.bits()?;
+            let right = operand_scalar(operands, 1, values)?.bits()?;
+            let bits = match opcode {
+                Op::IAdd => left.wrapping_add(right),
+                Op::ISub => left.wrapping_sub(right),
+                Op::IMul => left.wrapping_mul(right),
+                Op::BitwiseAnd => left & right,
+                Op::BitwiseOr => left | right,
+                _ => left ^ right,
+            };
+            scalar_of(types, result_type, bits)
+        }
+        Op::ShiftLeftLogical | Op::ShiftRightLogical | Op::ShiftRightArithmetic => {
+            let left = operand_scalar(operands, 0, values)?.bits()?;
+            let right = operand_scalar(operands, 1, values)?.bits()?;
+            let shift = (right & 63) as u32;
+            let bits = match opcode {
+                Op::ShiftLeftLogical => left.wrapping_shl(shift),
+                Op::ShiftRightLogical => left.wrapping_shr(shift),
+                _ => match types.node(result_type) {
+                    Some(TypeNode::Int { width: 32, .. }) => {
+                        ((left as u32 as i32) >> (shift & 31)) as u32 as u64
+                    }
+                    _ => ((left as i64) >> (shift & 63)) as u64,
+                },
+            };
+            scalar_of(types, result_type, bits)
+        }
+        Op::Not => {
+            let bits = !operand_scalar(operands, 0, values)?.bits()?;
+            scalar_of(types, result_type, bits)
+        }
+        Op::SNegate => {
+            let bits = operand_scalar(operands, 0, values)?.bits()?;
+            scalar_of(types, result_type, 0u64.wrapping_sub(bits))
+        }
+        _ => None,
+    }
+}
+
+fn evaluate_instructions(
+    module: &rspirv::dr::Module,
+    types: &TypeIndex,
+    decorations: &DecorationIndex,
+    overrides: &HashMap<u32, u64>,
+) -> HashMap<u32, Scalar> {
+    let mut values = HashMap::new();
+    let evaluate = |instruction: &Instruction, values: &mut HashMap<u32, Scalar>| {
+        if let Some(result_id) = instruction.result_id
+            && let Some(value) =
+                evaluate_instruction(instruction, types, decorations, overrides, values)
+        {
+            values.insert(result_id, value);
+        }
+    };
+    for instruction in &module.types_global_values {
+        evaluate(instruction, &mut values);
+    }
+    for function in &module.functions {
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                evaluate(instruction, &mut values);
+            }
+        }
+    }
+    values
+}
+
+struct Reachability {
+    functions: BTreeSet<u32>,
+    blocks: HashMap<u32, BTreeSet<usize>>,
+}
+
+fn block_reachable(reachability: &Option<Reachability>, function: u32, block: usize) -> bool {
+    match reachability {
+        None => true,
+        Some(reachability) => {
+            reachability.functions.contains(&function)
+                && reachability
+                    .blocks
+                    .get(&function)
+                    .is_some_and(|blocks| blocks.contains(&block))
+        }
+    }
+}
+
+fn reachable_blocks(
+    module: &rspirv::dr::Module,
+    values: &HashMap<u32, Scalar>,
+) -> Option<Reachability> {
+    if module.entry_points.is_empty() {
+        return None;
+    }
+    let mut functions = HashMap::new();
+    for (index, function) in module.functions.iter().enumerate() {
+        if let Some(id) = function
+            .def
+            .as_ref()
+            .and_then(|definition| definition.result_id)
+        {
+            functions.insert(id, index);
+        }
+    }
+    let mut reachability = Reachability {
+        functions: BTreeSet::new(),
+        blocks: HashMap::new(),
+    };
+    let mut worklist = Vec::new();
+    for entry in &module.entry_points {
+        if let Some(id) = entry.operands.get(1).and_then(id_ref)
+            && functions.contains_key(&id)
+            && reachability.functions.insert(id)
+        {
+            worklist.push(id);
+        }
+    }
+    if worklist.is_empty() {
+        return None;
+    }
+    while let Some(function_id) = worklist.pop() {
+        let function = &module.functions[functions[&function_id]];
+        let mut labels = HashMap::new();
+        for (index, block) in function.blocks.iter().enumerate() {
+            if let Some(label) = block.label.as_ref().and_then(|label| label.result_id) {
+                labels.insert(label, index);
+            }
+        }
+        let mut reached = BTreeSet::new();
+        let mut queue = vec![0usize];
+        while let Some(block_index) = queue.pop() {
+            if !reached.insert(block_index) {
+                continue;
+            }
+            let Some(block) = function.blocks.get(block_index) else {
+                continue;
+            };
+            for instruction in &block.instructions {
+                if instruction.class.opcode == Op::FunctionCall
+                    && let Some(callee) = instruction.operands.first().and_then(id_ref)
+                    && functions.contains_key(&callee)
+                    && reachability.functions.insert(callee)
+                {
+                    worklist.push(callee);
+                }
+            }
+            let Some(terminator) = block.instructions.last() else {
+                continue;
+            };
+            let target = |label: Option<u32>, queue: &mut Vec<usize>| {
+                if let Some(label) = label
+                    && let Some(index) = labels.get(&label)
+                {
+                    queue.push(*index);
+                }
+            };
+            match terminator.class.opcode {
+                Op::Branch => target(terminator.operands.first().and_then(id_ref), &mut queue),
+                Op::BranchConditional => {
+                    let condition = terminator
+                        .operands
+                        .first()
+                        .and_then(id_ref)
+                        .and_then(|id| values.get(&id))
+                        .and_then(|value| value.as_bool());
+                    match condition {
+                        Some(true) => {
+                            target(terminator.operands.get(1).and_then(id_ref), &mut queue)
+                        }
+                        Some(false) => {
+                            target(terminator.operands.get(2).and_then(id_ref), &mut queue)
+                        }
+                        None => {
+                            target(terminator.operands.get(1).and_then(id_ref), &mut queue);
+                            target(terminator.operands.get(2).and_then(id_ref), &mut queue);
+                        }
+                    }
+                }
+                Op::Switch => {
+                    let selector = terminator
+                        .operands
+                        .first()
+                        .and_then(id_ref)
+                        .and_then(|id| values.get(&id))
+                        .and_then(|value| value.bits());
+                    let operands = terminator.operands.as_slice();
+                    let default = operands.get(1).and_then(id_ref);
+                    if let Some(selector) = selector {
+                        let mut selected = default;
+                        let mut index = 2;
+                        while index + 1 < operands.len() {
+                            let literal = match operands[index] {
+                                Operand::LiteralBit32(value) => Some(u64::from(value)),
+                                Operand::LiteralBit64(value) => Some(value),
+                                _ => None,
+                            };
+                            if literal == Some(selector) {
+                                selected = operands.get(index + 1).and_then(id_ref);
+                                break;
+                            }
+                            index += 2;
+                        }
+                        target(selected, &mut queue);
+                    } else {
+                        target(default, &mut queue);
+                        let mut index = 3;
+                        while index < operands.len() {
+                            target(operands.get(index).and_then(id_ref), &mut queue);
+                            index += 2;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        reachability.blocks.insert(function_id, reached);
+    }
+    Some(reachability)
+}
+
 pub fn spirv(words: &[u32]) -> Option<AccessSet> {
+    spirv_specialized(words, &[])
+}
+
+pub fn spirv_specialized(words: &[u32], specialization: &[(u32, u64)]) -> Option<AccessSet> {
     let analysis = load_analysis_module(words).ok()?;
     let module = analysis.module;
     let edits = analysis.edits;
     let types = TypeIndex::collect_preserved(&module, Some(&edits));
     let decorations = DecorationIndex::collect(&module);
+    let overrides: HashMap<u32, u64> = specialization.iter().copied().collect();
+    let scalars = evaluate_instructions(&module, &types, &decorations, &overrides);
+    let reachability = reachable_blocks(&module, &scalars);
+    let constants: HashMap<u32, u32> = scalars
+        .iter()
+        .filter_map(|(&id, value)| match value {
+            Scalar::U32(bits) => Some((id, *bits)),
+            Scalar::I32(bits) => Some((id, *bits as u32)),
+            _ => None,
+        })
+        .collect();
     let mut variables: HashMap<u32, Binding> = HashMap::new();
     let mut array_variables: HashMap<u32, bool> = HashMap::new();
     for variable in types
@@ -288,24 +711,6 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
         });
         array_variables.insert(variable, array);
     }
-    let constants: HashMap<u32, u32> = module
-        .types_global_values
-        .iter()
-        .filter_map(|instruction| {
-            if instruction.class.opcode != Op::Constant
-                && instruction.class.opcode != Op::SpecConstant
-            {
-                return None;
-            }
-            let result = instruction.result_id?;
-            let value = match instruction.operands.as_slice() {
-                [Operand::LiteralBit32(value)] => *value,
-                [Operand::LiteralBit64(value)] => u32::try_from(*value).ok()?,
-                _ => return None,
-            };
-            Some((result, value))
-        })
-        .collect();
     if variables.is_empty() {
         return Some(AccessSet::complete(BTreeSet::new(), BTreeSet::new()));
     }
@@ -357,7 +762,10 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
                 .as_ref()
                 .and_then(|definition| definition.result_id)
                 .unwrap_or(0);
-            for block in &function.blocks {
+            for (block_index, block) in function.blocks.iter().enumerate() {
+                if !block_reachable(&reachability, function_id, block_index) {
+                    continue;
+                }
                 for instruction in &block.instructions {
                     changed |= propagate(
                         instruction,
@@ -397,7 +805,15 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
     let mut instructions: Vec<&Instruction> = Vec::new();
     instructions.extend(module.types_global_values.iter());
     for function in &module.functions {
-        for block in &function.blocks {
+        let function_id = function
+            .def
+            .as_ref()
+            .and_then(|definition| definition.result_id)
+            .unwrap_or(0);
+        for (block_index, block) in function.blocks.iter().enumerate() {
+            if !block_reachable(&reachability, function_id, block_index) {
+                continue;
+            }
             instructions.extend(block.instructions.iter());
         }
     }
@@ -436,7 +852,7 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
             }
         }
     };
-    for instruction in instructions {
+    for instruction in &instructions {
         let opcode = instruction.class.opcode;
         if opcode == Op::Undef
             && let Some(raw) = instruction
@@ -676,7 +1092,7 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
             incomplete = true;
         }
     }
-    let atomics = module.all_inst_iter().any(|instruction| {
+    let atomics = instructions.iter().any(|instruction| {
         matches!(
             instruction.class.opcode,
             Op::AtomicStore

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use godray_core::ObjectId;
 use godray_model::vulkan::Object;
+use godray_shader::WriteTargets;
 
 use crate::capture::Capture;
 
@@ -11,45 +12,99 @@ pub enum SnapshotRoute {
     Host,
 }
 
+enum ModuleWrite {
+    Never,
+    Push(Vec<u32>),
+    Unknown,
+}
+
+struct StageWrite {
+    flag: u32,
+    bits: u64,
+    push: Option<Vec<u32>>,
+}
+
+pub struct BdaWrite {
+    pub stages: u64,
+    pub push_offsets: Option<Vec<(u32, u32)>>,
+}
+
 pub struct BdaModel {
-    pipeline_stages: BTreeMap<ObjectId, Vec<(u32, u64)>>,
-    object_stages: BTreeMap<ObjectId, u64>,
+    pipeline_stages: BTreeMap<ObjectId, Vec<StageWrite>>,
+    object_stages: BTreeMap<ObjectId, StageWrite>,
     pub buffers: Vec<ObjectId>,
 }
 
-fn combine_stage(entries: &mut Vec<(u32, u64)>, flag: u32, bits: u64) {
-    match entries.iter_mut().find(|(existing, _)| *existing == flag) {
-        Some((_, mask)) => *mask |= bits,
-        None => entries.push((flag, bits)),
+fn merge_targets(current: Option<Vec<u32>>, incoming: Option<Vec<u32>>) -> Option<Vec<u32>> {
+    match (current, incoming) {
+        (Some(mut current), Some(incoming)) => {
+            current.extend(incoming);
+            current.sort_unstable();
+            current.dedup();
+            Some(current)
+        }
+        _ => None,
+    }
+}
+
+fn combine_stage(entries: &mut Vec<StageWrite>, flag: u32, bits: u64, push: Option<Vec<u32>>) {
+    match entries.iter_mut().find(|entry| entry.flag == flag) {
+        Some(entry) => {
+            entry.bits |= bits;
+            entry.push = merge_targets(entry.push.take(), push);
+        }
+        None => entries.push(StageWrite { flag, bits, push }),
+    }
+}
+
+fn analyze(words: &[u32]) -> ModuleWrite {
+    match godray_shader::write_targets(words) {
+        WriteTargets::Never => ModuleWrite::Never,
+        WriteTargets::Push(offsets) => ModuleWrite::Push(offsets),
+        WriteTargets::Unknown => ModuleWrite::Unknown,
+    }
+}
+
+fn module_stage(module: &ModuleWrite, flag: u32) -> Option<(u64, Option<Vec<u32>>)> {
+    match module {
+        ModuleWrite::Never => None,
+        ModuleWrite::Push(offsets) => Some((
+            crate::access::shader_stage_bits(flag),
+            Some(offsets.clone()),
+        )),
+        ModuleWrite::Unknown => Some((crate::access::shader_stage_bits(flag), None)),
     }
 }
 
 impl BdaModel {
     pub fn build(capture: &Capture) -> Self {
-        let mut shaders: BTreeMap<ObjectId, bool> = BTreeMap::new();
-        let mut object_stages: BTreeMap<ObjectId, u64> = BTreeMap::new();
+        let mut shaders: BTreeMap<ObjectId, ModuleWrite> = BTreeMap::new();
+        let mut object_stages: BTreeMap<ObjectId, StageWrite> = BTreeMap::new();
         for entry in capture.objects.iter() {
             match &entry.object {
                 Object::Shader(shader) => {
-                    let writes =
-                        godray_shader::bda::classify(&shader.code) == godray_shader::BdaUse::Writes;
-                    shaders.insert(entry.id, writes);
+                    shaders.insert(entry.id, analyze(&shader.code));
                 }
                 Object::ShaderObject(object) => {
                     let words = shader_object_words(&object.code, object.code_type);
-                    let writes =
-                        godray_shader::bda::classify(&words) == godray_shader::BdaUse::Writes;
-                    if writes {
-                        object_stages
-                            .insert(entry.id, crate::access::shader_stage_bits(object.stage));
+                    let module = analyze(&words);
+                    if let Some((bits, push)) = module_stage(&module, object.stage) {
+                        object_stages.insert(
+                            entry.id,
+                            StageWrite {
+                                flag: object.stage,
+                                bits,
+                                push,
+                            },
+                        );
                     }
                 }
                 _ => {}
             }
         }
-        let mut pipeline_stages: BTreeMap<ObjectId, Vec<(u32, u64)>> = BTreeMap::new();
+        let mut pipeline_stages: BTreeMap<ObjectId, Vec<StageWrite>> = BTreeMap::new();
         for entry in capture.objects.iter() {
-            let mut stages: Vec<(u32, u64)> = Vec::new();
+            let mut stages: Vec<StageWrite> = Vec::new();
             match &entry.object {
                 Object::GraphicsPipeline(pipeline) => {
                     let mut visiting = Vec::new();
@@ -62,16 +117,11 @@ impl BdaModel {
                     );
                 }
                 Object::ComputePipeline(pipeline) => {
-                    if shaders
-                        .get(&pipeline.stage.module)
-                        .copied()
-                        .unwrap_or(false)
-                    {
-                        combine_stage(
-                            &mut stages,
-                            pipeline.stage.stage,
-                            crate::access::shader_stage_bits(pipeline.stage.stage),
-                        );
+                    if let Some((bits, push)) = module_stage(
+                        module_of(&shaders, pipeline.stage.module),
+                        pipeline.stage.stage,
+                    ) {
+                        combine_stage(&mut stages, pipeline.stage.stage, bits, push);
                     }
                 }
                 Object::RayTracingPipeline(pipeline) => {
@@ -105,23 +155,50 @@ impl BdaModel {
         self.buffers.is_empty()
     }
 
-    pub fn writes(&self, pipeline: Option<ObjectId>, objects: &BTreeMap<u32, ObjectId>) -> u64 {
-        let mut mask = 0u64;
-        if let Some(stages) = pipeline.and_then(|pipeline| self.pipeline_stages.get(&pipeline)) {
-            for (flag, bits) in stages {
-                if objects.contains_key(flag) {
+    pub fn writes(
+        &self,
+        pipeline: Option<ObjectId>,
+        objects: &BTreeMap<u32, ObjectId>,
+    ) -> BdaWrite {
+        let mut stages = 0u64;
+        let mut offsets: Vec<(u32, u32)> = Vec::new();
+        let mut fallback = false;
+        let mut include = |entry: &StageWrite| {
+            stages |= entry.bits;
+            match &entry.push {
+                Some(entry_offsets) => {
+                    for offset in entry_offsets {
+                        offsets.push((entry.flag, *offset));
+                    }
+                }
+                None => fallback = true,
+            }
+        };
+        if let Some(entries) = pipeline.and_then(|pipeline| self.pipeline_stages.get(&pipeline)) {
+            for entry in entries {
+                if objects.contains_key(&entry.flag) {
                     continue;
                 }
-                mask |= bits;
+                include(entry);
             }
         }
         for object in objects.values() {
-            if let Some(bits) = self.object_stages.get(object) {
-                mask |= bits;
+            if let Some(entry) = self.object_stages.get(object) {
+                include(entry);
             }
         }
-        mask
+        offsets.sort_unstable();
+        offsets.dedup();
+        BdaWrite {
+            stages,
+            push_offsets: (stages != 0 && !fallback && !offsets.is_empty()).then_some(offsets),
+        }
     }
+}
+
+fn module_of(shaders: &BTreeMap<ObjectId, ModuleWrite>, module: ObjectId) -> &ModuleWrite {
+    static NEVER: ModuleWrite = ModuleWrite::Never;
+    shaders.get(&module).unwrap_or(&NEVER)
 }
 
 fn shader_object_words(code: &[u8], code_type: u32) -> Vec<u32> {
@@ -135,24 +212,16 @@ fn shader_object_words(code: &[u8], code_type: u32) -> Vec<u32> {
         .collect()
 }
 
-fn module_writes(shaders: &BTreeMap<ObjectId, bool>, module: ObjectId) -> bool {
-    shaders.get(&module).copied().unwrap_or(false)
-}
-
 fn collect_graphics_stages(
     capture: &Capture,
-    shaders: &BTreeMap<ObjectId, bool>,
+    shaders: &BTreeMap<ObjectId, ModuleWrite>,
     pipeline: &godray_model::vulkan::GraphicsPipeline,
-    stages: &mut Vec<(u32, u64)>,
+    stages: &mut Vec<StageWrite>,
     visiting: &mut Vec<ObjectId>,
 ) {
     for stage in &pipeline.stages {
-        if module_writes(shaders, stage.module) {
-            combine_stage(
-                stages,
-                stage.stage,
-                crate::access::shader_stage_bits(stage.stage),
-            );
+        if let Some((bits, push)) = module_stage(module_of(shaders, stage.module), stage.stage) {
+            combine_stage(stages, stage.stage, bits, push);
         }
     }
     for library in &pipeline.libraries {
@@ -170,18 +239,14 @@ fn collect_graphics_stages(
 
 fn collect_ray_stages(
     capture: &Capture,
-    shaders: &BTreeMap<ObjectId, bool>,
+    shaders: &BTreeMap<ObjectId, ModuleWrite>,
     pipeline: &godray_model::vulkan::RayTracingPipeline,
-    stages: &mut Vec<(u32, u64)>,
+    stages: &mut Vec<StageWrite>,
     visiting: &mut Vec<ObjectId>,
 ) {
     for stage in &pipeline.stages {
-        if module_writes(shaders, stage.module) {
-            combine_stage(
-                stages,
-                stage.stage,
-                crate::access::shader_stage_bits(stage.stage),
-            );
+        if let Some((bits, push)) = module_stage(module_of(shaders, stage.module), stage.stage) {
+            combine_stage(stages, stage.stage, bits, push);
         }
     }
     for library in &pipeline.libraries {

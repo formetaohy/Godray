@@ -1229,6 +1229,17 @@ const fn carries_pass(kind: EventKind) -> bool {
 }
 
 const ATTACHMENT_LOAD_LOAD: u32 = 0;
+fn attachment_has_stencil(attachment: &EventAttachment) -> bool {
+    match attachment.subresource {
+        Some(range) => range.aspect & godray_model::vulkan::layout::ASPECT_STENCIL != 0,
+        None => attachment.format.is_some_and(|format| {
+            format
+                .aspect_bytes(godray_image::ImageAspect::Stencil)
+                .is_some()
+        }),
+    }
+}
+
 const ATTACHMENT_LOAD_CLEAR: u32 = 1;
 const ATTACHMENT_LOAD_DONT_CARE: u32 = 2;
 const ATTACHMENT_STORE_STORE: u32 = 0;
@@ -7286,18 +7297,20 @@ impl<'a> Walker<'a> {
         let sequence = self.capture.descriptor_sequence(self.submission);
         let entries = slot.entries(self.capture, sequence);
         for binding in &entries {
-            let reflected_binding = reflected
-                .bindings
-                .get(&(slot.slot, binding.binding))
-                .copied();
-            if reflected_binding.is_none()
-                && reflected.complete
-                && is_reflected_descriptor(binding.descriptor_type)
-            {
-                continue;
-            }
+            let resolved = match reflected.bindings.get(&(slot.slot, binding.binding)) {
+                Some(entry) => match entry.resolved(binding.array_index) {
+                    Some(resolved) => Some(resolved),
+                    None => continue,
+                },
+                None => {
+                    if reflected.complete && is_reflected_descriptor(binding.descriptor_type) {
+                        continue;
+                    }
+                    None
+                }
+            };
             let dynamic = self.state.dynamic_offset(slot, self.capture, binding)?;
-            self.binding_edge(binding, dynamic, bind_point, reflected_binding, edges)?;
+            self.binding_edge(binding, dynamic, bind_point, resolved, edges)?;
         }
         Ok(())
     }
@@ -7840,7 +7853,10 @@ impl<'a> Walker<'a> {
                 false => crate::access::COLOR_ATTACHMENT_READ_DETAIL,
             };
             let span = self.attachment_render_span(attachment);
-            let loads = [attachment.load_op, attachment.stencil_load_op];
+            let mut loads = vec![attachment.load_op];
+            if attachment_has_stencil(attachment) {
+                loads.push(attachment.stencil_load_op);
+            }
             if loads.contains(&ATTACHMENT_LOAD_CLEAR) {
                 edges.push(ResourceEdge::write_span(attachment.image, span).detailed(write_detail));
             }
@@ -7867,7 +7883,10 @@ impl<'a> Walker<'a> {
                 false => crate::access::COLOR_ATTACHMENT_WRITE_DETAIL,
             };
             let span = self.attachment_render_span(attachment);
-            let stores = [attachment.store_op, attachment.stencil_store_op];
+            let mut stores = vec![attachment.store_op];
+            if attachment_has_stencil(attachment) {
+                stores.push(attachment.stencil_store_op);
+            }
             if stores.contains(&ATTACHMENT_STORE_STORE) {
                 edges.push(ResourceEdge::write_span(attachment.image, span).detailed(write_detail));
             }
@@ -8157,18 +8176,56 @@ impl<'a> Walker<'a> {
             return;
         }
         let pipeline = self.state.pipeline_at(bind_point);
-        let stages = self.bda.writes(pipeline, &self.state.shader_objects);
-        if stages == crate::access::stage::NONE {
+        let write = self.bda.writes(pipeline, &self.state.shader_objects);
+        if write.stages == crate::access::stage::NONE {
             return;
         }
         let detail = crate::access::AccessDetail::of(
-            stages,
+            write.stages,
             crate::access::bits::NONE,
             crate::access::bits::SHADER_STORAGE_WRITE,
         );
-        for buffer in &self.bda.buffers {
-            edges.push(ResourceEdge::write(*buffer).detailed(detail));
+        let mut targets: Vec<ObjectId> = Vec::new();
+        let mut fallback = write.push_offsets.is_none();
+        if let Some(offsets) = &write.push_offsets {
+            for &(stage, offset) in offsets {
+                let Some(address) = self.push_constant_u64(stage, offset) else {
+                    fallback = true;
+                    break;
+                };
+                if address == 0 {
+                    continue;
+                }
+                match captured_buffer_range(self.capture, address, 1) {
+                    Some((buffer, _)) => targets.push(buffer),
+                    None => {
+                        fallback = true;
+                        break;
+                    }
+                }
+            }
         }
+        if fallback {
+            targets.extend_from_slice(&self.bda.buffers);
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        for buffer in targets {
+            edges.push(ResourceEdge::write(buffer).detailed(detail));
+        }
+    }
+
+    fn push_constant_u64(&self, stage: u32, offset: u32) -> Option<u64> {
+        let end = offset.checked_add(8)?;
+        let range = self.state.push_constants.iter().rev().find(|range| {
+            range.bank == 0
+                && range.stages & stage != 0
+                && range.offset <= offset
+                && u64::from(range.offset) + range.data.len() as u64 >= u64::from(end)
+        })?;
+        let start = usize::try_from(offset - range.offset).ok()?;
+        let bytes = range.data.get(start..start + 8)?;
+        Some(u64::from_le_bytes(bytes.try_into().ok()?))
     }
 
     fn pipeline_shader_stages(&self, bind_point: u32) -> u64 {
@@ -8251,7 +8308,7 @@ impl<'a> Walker<'a> {
         binding: &DescriptorBindingContent,
         dynamic: Option<u32>,
         bind_point: u32,
-        reflected: Option<crate::heap::ReflectedBinding>,
+        reflected: Option<crate::heap::ReflectedUse>,
         edges: &mut Vec<ResourceEdge>,
     ) -> Result<(), crate::Error> {
         let stages = match reflected {

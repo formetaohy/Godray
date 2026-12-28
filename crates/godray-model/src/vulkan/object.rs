@@ -1575,6 +1575,24 @@ pub struct Specialization {
     pub data: Vec<u8>,
 }
 
+impl Specialization {
+    pub fn values(&self) -> Vec<(u32, u64)> {
+        self.constants
+            .iter()
+            .filter_map(|constant| {
+                let start = usize::try_from(constant.offset).ok()?;
+                let size = usize::try_from(constant.size).ok()?;
+                let bytes = self.data.get(start..start.checked_add(size)?)?;
+                let mut value = 0u64;
+                for (index, byte) in bytes.iter().take(8).enumerate() {
+                    value |= u64::from(*byte) << (index * 8);
+                }
+                Some((constant.id, value))
+            })
+            .collect()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PipelineStage {
     pub stage: u32,

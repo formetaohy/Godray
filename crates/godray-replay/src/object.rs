@@ -4457,7 +4457,7 @@ impl Scene {
             .sharing_mode(sharing)
             .queue_family_indices(&image.queue_families)
             .initial_layout(vk::ImageLayout::from_raw(initial_layout as i32));
-        let view_formats: Vec<vk::Format> = match &emulated {
+        let mut view_formats: Vec<vk::Format> = match &emulated {
             Some(emulated) if emulated.mutable() => emulated.create_view_formats(),
             Some(_) => Vec::new(),
             None => image
@@ -4466,6 +4466,18 @@ impl Scene {
                 .map(|format| vk::Format::from_raw(*format as i32))
                 .collect(),
         };
+        if emulated.is_none()
+            && !view_formats.is_empty()
+            && let Some(pixel) = godray_image::PixelFormat::from_vulkan_raw(image.format)
+            && let Some(godray_multisample::SamplePacking::Color { texel_bytes }) =
+                godray_multisample::SamplePacking::of(pixel, godray_image::ImageAspect::Color)
+            && let Some(bits) = godray_multisample::color_view_format(texel_bytes)
+        {
+            let required = vk::Format::from_raw(bits as i32);
+            if !view_formats.contains(&required) {
+                view_formats.push(required);
+            }
+        }
         let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
         let mut stencil_usage = vk::ImageStencilUsageCreateInfo::default();
         let extended_stencil = image.stencil_usage_flags2 && extended;

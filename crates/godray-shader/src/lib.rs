@@ -44,7 +44,7 @@ pub(crate) fn align_up(value: u32, alignment: u32) -> Result<u32> {
         .ok_or(Error::LayoutOverflow)
 }
 
-pub use bda::BdaUse;
+pub use bda::{WriteTargets, write_targets};
 pub use binding::{ArrayShape, Binding, BindingKind, BufferSize, WriteMode};
 pub use error::{Error, Result};
 pub use heap::{HeapBinding, HeapKind};

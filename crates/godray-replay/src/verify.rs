@@ -2452,6 +2452,12 @@ pub fn run(
                 }
                 continue;
             }
+            if image_fully_discarded(capture, id, discarded) {
+                totals.discarded = totals
+                    .discarded
+                    .saturating_add(resource_bytes(scene, capture, id));
+                continue;
+            }
             if comparable_resource(capture, id) {
                 totals.uncaptured += 1;
                 totals.uncaptured_bytes = totals
@@ -2651,6 +2657,36 @@ pub fn run(
         totals.add(&resource);
     }
     Ok(totals)
+}
+
+fn image_fully_discarded(
+    capture: &Capture,
+    id: ObjectId,
+    discarded: &std::collections::BTreeSet<(ObjectId, godray_image::ImageAspect, u32, u32)>,
+) -> bool {
+    let Some(godray_model::vulkan::Object::Image(image)) =
+        capture.objects.get(id).map(|entry| &entry.object)
+    else {
+        return false;
+    };
+    let Some(format) = godray_image::PixelFormat::from_vulkan_raw(image.effective_format()) else {
+        return false;
+    };
+    let mut present = false;
+    for aspect in godray_image::ImageAspect::ALL {
+        if format.aspect_layout(aspect).is_none() {
+            continue;
+        }
+        present = true;
+        for mip in 0..image.mip_levels.max(1) {
+            for layer in 0..image.array_layers.max(1) {
+                if !discarded.contains(&(id, aspect, mip, layer)) {
+                    return false;
+                }
+            }
+        }
+    }
+    present
 }
 
 fn comparable_resource(capture: &Capture, id: ObjectId) -> bool {
