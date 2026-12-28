@@ -68,6 +68,9 @@ fn arrays_match(
     if output.array == input.array {
         return true;
     }
+    if from_stage == "mesh" && to_stage == "fragment" {
+        return true;
+    }
     drops_patch_array(from_stage, to_stage, output, input)
 }
 

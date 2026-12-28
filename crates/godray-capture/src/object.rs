@@ -2544,12 +2544,12 @@ pub(crate) fn template_bindings(
             match entry.descriptor_type {
                 0..=3 | 10 => {
                     let info = unsafe { std::ptr::read_unaligned(pointer.cast::<RawImageInfo>()) };
-                    let view = if info.image_view == 0 {
+                    let view = if info.image_view == 0 || entry.descriptor_type == 0 {
                         godray_core::ObjectId::NONE
                     } else {
                         state::object_id_of(ObjectKind::ImageView, info.image_view as usize)
                     };
-                    let sampler = if info.sampler == 0 {
+                    let sampler = if info.sampler == 0 || !matches!(entry.descriptor_type, 0 | 1) {
                         None
                     } else {
                         Some(state::object_id_of(
@@ -2983,18 +2983,26 @@ fn descriptor_contents(
             let images = unsafe {
                 std::slice::from_raw_parts(write.p_image_info, write.descriptor_count as usize)
             };
+            let takes_view = !matches!(write.descriptor_type, vk::DescriptorType::SAMPLER);
+            let takes_sampler = matches!(
+                write.descriptor_type,
+                vk::DescriptorType::SAMPLER | vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+            );
             images
                 .iter()
                 .map(|image| {
-                    let view =
-                        state::object_id_of(ObjectKind::ImageView, handle_of(image.image_view));
-                    let sampler = if image.sampler.is_null() {
-                        None
+                    let view = if takes_view {
+                        state::object_id_of(ObjectKind::ImageView, handle_of(image.image_view))
                     } else {
+                        godray_core::ObjectId::NONE
+                    };
+                    let sampler = if takes_sampler && !image.sampler.is_null() {
                         Some(state::object_id_of(
                             ObjectKind::Sampler,
                             handle_of(image.sampler),
                         ))
+                    } else {
+                        None
                     };
                     (
                         kind,
@@ -3444,6 +3452,8 @@ pub unsafe extern "system" fn get_swapchain_images(
     for image in created {
         let handle = handle_of(*image);
         if state::object_known_shared(ObjectKind::Image, handle) {
+            let id = state::object_id_of(ObjectKind::Image, handle);
+            state::register_swapchain_image_shared(swapchain, id);
             continue;
         }
         let object = Object::Image(godray_model::vulkan::Image {

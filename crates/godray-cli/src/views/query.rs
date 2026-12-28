@@ -296,12 +296,32 @@ fn finish_audit(
     frame_warnings: &[String],
 ) -> godray_query::AuditReport {
     let graph = godray_query::pass_graph(query, passes);
+    let unused: Vec<godray_query::UnusedTarget> = graph
+        .unused
+        .into_iter()
+        .filter(|target| {
+            query.event(target.event).is_some_and(|event| {
+                matches!(
+                    event.kind,
+                    godray_query::EventKind::Draw
+                        | godray_query::EventKind::Dispatch
+                        | godray_query::EventKind::DispatchMesh
+                        | godray_query::EventKind::DispatchRays
+                        | godray_query::EventKind::DispatchGraph
+                        | godray_query::EventKind::RenderPass
+                        | godray_query::EventKind::Resolve
+                        | godray_query::EventKind::ResolveRegion
+                        | godray_query::EventKind::AtomicCopy
+                )
+            })
+        })
+        .collect();
     godray_query::audit_report(
         index,
         godray_query::AuditInput {
             diagnostics,
             sync,
-            unused: &graph.unused,
+            unused: &unused,
             capture_warnings,
             blockers,
             frame_warnings,

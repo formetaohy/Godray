@@ -610,5 +610,6 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
         elements: std::collections::BTreeMap::new(),
         complete,
         atomics,
+        push_indexed: false,
     })
 }

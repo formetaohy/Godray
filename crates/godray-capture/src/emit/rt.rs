@@ -770,7 +770,11 @@ pub fn copy_acceleration_structure(
     if info.mode == vk::CopyAccelerationStructureModeKHR::CLONE
         || info.mode == vk::CopyAccelerationStructureModeKHR::COMPACT
     {
-        state::note_acceleration_clone(source, destination);
+        state::note_acceleration_clone(
+            source,
+            destination,
+            info.mode == vk::CopyAccelerationStructureModeKHR::COMPACT,
+        );
     }
     let mode = info.mode.as_raw() as u32;
     emit_command(entry, |state, writer| {
@@ -1176,7 +1180,11 @@ pub fn copy_acceleration_structure_nv(
     if mode == vk::CopyAccelerationStructureModeKHR::CLONE
         || mode == vk::CopyAccelerationStructureModeKHR::COMPACT
     {
-        state::note_acceleration_clone(source, destination);
+        state::note_acceleration_clone(
+            source,
+            destination,
+            mode == vk::CopyAccelerationStructureModeKHR::COMPACT,
+        );
     }
     let mode = mode.as_raw() as u32;
     emit_command(entry, |state, writer| {

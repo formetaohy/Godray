@@ -3991,8 +3991,11 @@ impl Replayer {
                     .cmd_push_data
                     .ok_or(Error::UnsupportedCommand("descriptor heap push data"))?;
                 let mut patched = data.clone();
-                self.patcher
-                    .relocate_addresses(&mut patched, self.recording_realm)?;
+                self.patcher.relocate_addresses(
+                    &mut patched,
+                    *offset as usize,
+                    self.recording_realm,
+                )?;
                 let bank_info = godray_model::vulkan::push_bank::PushConstantBankInfoNv {
                     s_type:
                         godray_model::vulkan::push_bank::STRUCTURE_TYPE_PUSH_CONSTANT_BANK_INFO_NV,
@@ -4216,8 +4219,13 @@ impl Replayer {
                     return Err(Error::MissingObject(layout.raw()));
                 };
                 let mut patched = data.clone();
-                self.patcher
-                    .relocate_addresses(&mut patched, self.recording_realm)?;
+                self.patcher.relocate_push_constants(
+                    *layout,
+                    *stages,
+                    *offset,
+                    &mut patched,
+                    self.recording_realm,
+                )?;
                 if *bank == 0 {
                     unsafe {
                         self.realm().device.cmd_push_constants(
@@ -4893,7 +4901,7 @@ impl Replayer {
                 let mut patched = params.clone();
                 for param in &mut patched {
                     self.patcher
-                        .relocate_addresses(param, self.recording_realm)?;
+                        .relocate_addresses(param, 0, self.recording_realm)?;
                 }
                 let pointers: Vec<*const std::ffi::c_void> = patched
                     .iter()
@@ -4906,7 +4914,7 @@ impl Replayer {
                         buffer.push(0);
                     }
                     self.patcher
-                        .relocate_addresses(buffer, self.recording_realm)?;
+                        .relocate_addresses(buffer, 0, self.recording_realm)?;
                     [
                         std::ptr::without_provenance::<std::ffi::c_void>(1),
                         buffer.as_ptr().cast::<std::ffi::c_void>(),
@@ -4958,7 +4966,7 @@ impl Replayer {
                 let mut patched = params.clone();
                 for param in &mut patched {
                     self.patcher
-                        .relocate_addresses(param, self.recording_realm)?;
+                        .relocate_addresses(param, 0, self.recording_realm)?;
                 }
                 let pointers: Vec<*const std::ffi::c_void> = patched
                     .iter()
@@ -4971,7 +4979,7 @@ impl Replayer {
                         buffer.push(0);
                     }
                     self.patcher
-                        .relocate_addresses(buffer, self.recording_realm)?;
+                        .relocate_addresses(buffer, 0, self.recording_realm)?;
                     [
                         std::ptr::without_provenance::<std::ffi::c_void>(1),
                         buffer.as_ptr().cast::<std::ffi::c_void>(),
@@ -5900,7 +5908,7 @@ impl Replayer {
                         flat.extend_from_slice(payload);
                     }
                     self.patcher
-                        .relocate_addresses(&mut flat, self.recording_realm)?;
+                        .relocate_addresses(&mut flat, 0, self.recording_realm)?;
                     let payload_count = u32::try_from(info.payloads.len()).map_err(|_| {
                         Error::UnsupportedCapture(
                             "a graph dispatch carries more payloads than the API can express"
@@ -14102,9 +14110,7 @@ fn prestate_order(
     let mut rebuild: BTreeMap<ObjectId, Vec<AccelerationStructureBuild>> = BTreeMap::new();
     let mut restored: BTreeSet<ObjectId> = BTreeSet::new();
     for (structure, chain) in candidates {
-        if crate::scan::chain_rebuildable(capture, frame, scan, &chain) {
-            rebuild.insert(structure, chain);
-        } else if crate::scan::acceleration_content_restorable(capture, frame, scan, structure) {
+        if crate::scan::acceleration_content_restorable(capture, frame, scan, structure) {
             restored.insert(structure);
         } else {
             rebuild.insert(structure, chain);

@@ -13,7 +13,10 @@ pub enum PointerPattern {
     Pointer {
         target: u32,
     },
-    Struct(Vec<(u32, PointerPattern)>),
+    Struct {
+        size: u32,
+        members: Vec<(u32, PointerPattern)>,
+    },
     Array {
         stride: u32,
         count: Option<u32>,
@@ -150,6 +153,7 @@ impl PatternBuilder<'_> {
                 Some(PointerPattern::Pointer { target })
             }
             TypeNode::Struct { members } => {
+                let size = self.type_size(type_id).unwrap_or(0);
                 let mut fields = Vec::new();
                 for (index, member) in members.iter().enumerate() {
                     let child = if let Some(target) =
@@ -174,7 +178,10 @@ impl PatternBuilder<'_> {
                         .unwrap_or(0);
                     fields.push((offset, child));
                 }
-                (!fields.is_empty()).then_some(PointerPattern::Struct(fields))
+                (!fields.is_empty()).then_some(PointerPattern::Struct {
+                    size,
+                    members: fields,
+                })
             }
             TypeNode::Array { element, length } => {
                 let stride = self.stride(type_id)?;
@@ -207,6 +214,67 @@ impl PatternBuilder<'_> {
                     .id_lit(type_id, Decoration::ArrayStrideIdEXT)
                     .and_then(|id| self.constants.u32(id))
             })
+    }
+
+    fn type_size(&self, type_id: u32) -> Option<u32> {
+        let mut active = Vec::new();
+        self.type_layout(type_id, &mut active).map(|(size, _)| size)
+    }
+
+    fn type_layout(&self, type_id: u32, active: &mut Vec<u32>) -> Option<(u32, u32)> {
+        if active.contains(&type_id) {
+            return None;
+        }
+        active.push(type_id);
+        let node = self.types.nodes.get(&type_id)?;
+        let layout = match node {
+            TypeNode::Bool => Some((4, 4)),
+            TypeNode::Int { width, .. } | TypeNode::Float { width, .. } => {
+                let bytes = width.checked_div(8)?;
+                Some((bytes, bytes))
+            }
+            TypeNode::Vector { component, count } => {
+                let (component_size, _) = self.type_layout(*component, active)?;
+                let alignment = component_size.checked_mul(count.next_power_of_two())?;
+                Some((component_size.checked_mul(*count)?, alignment))
+            }
+            TypeNode::Matrix { column, count } => {
+                let (column_size, alignment) = self.type_layout(*column, active)?;
+                Some((column_size.checked_mul(*count)?, alignment))
+            }
+            TypeNode::Array { element, length } => {
+                let stride = self.stride(type_id)?;
+                let count = self.constants.u32(*length)?;
+                let (_, alignment) = self.type_layout(*element, active)?;
+                Some((stride.checked_mul(count)?, alignment))
+            }
+            TypeNode::Struct { members } => {
+                let mut end = 0u32;
+                let mut alignment = 1u32;
+                for (index, member) in members.iter().enumerate() {
+                    let offset = self
+                        .decorations
+                        .member_lit(type_id, index as u32, Decoration::Offset)
+                        .or_else(|| {
+                            self.decorations
+                                .member_id_lit(type_id, index as u32, Decoration::OffsetIdEXT)
+                                .and_then(|id| self.constants.u32(id))
+                        })?;
+                    let (member_size, member_alignment) = self.type_layout(*member, active)?;
+                    end = end.max(offset.checked_add(member_size)?);
+                    alignment = alignment.max(member_alignment);
+                }
+                let size = end.checked_add(alignment - 1)? / alignment * alignment;
+                Some((size, alignment))
+            }
+            TypeNode::Pointer {
+                storage: StorageClass::PhysicalStorageBuffer,
+                ..
+            } => Some((8, 8)),
+            _ => None,
+        };
+        active.pop();
+        layout
     }
 }
 

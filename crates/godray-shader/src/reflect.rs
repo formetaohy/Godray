@@ -1160,26 +1160,31 @@ fn collect_commutative_atomics(module: &Module, types: &TypeIndex) -> HashSet<u3
     let storage: HashSet<u32> = types
         .variables
         .iter()
-        .filter(|(_, (_, class))| matches!(class, StorageClass::StorageBuffer))
+        .filter(|(_, (_, class))| {
+            matches!(class, StorageClass::StorageBuffer | StorageClass::Uniform)
+        })
         .map(|(id, _)| *id)
         .chain(
             types
                 .untyped_variables
                 .iter()
-                .filter(|(_, entry)| matches!(entry.storage, StorageClass::StorageBuffer))
+                .filter(|(_, entry)| {
+                    matches!(
+                        entry.storage,
+                        StorageClass::StorageBuffer | StorageClass::Uniform
+                    )
+                })
                 .map(|(id, _)| *id),
         )
         .collect();
     if storage.is_empty() {
         return HashSet::new();
     }
-    let mut has_call = false;
     let mut has_pointer_merge = false;
     let mut local_vars: HashSet<u32> = HashSet::new();
     let mut chains: HashMap<u32, u32> = HashMap::new();
     let mut inspect = |instruction: &Instruction| match instruction.class.opcode {
-        Op::FunctionCall => has_call = true,
-        Op::Phi | Op::Select => {
+        Op::Phi | Op::Select | Op::FunctionCall => {
             if let Some(result_type) = instruction.result_type
                 && matches!(
                     types.node(result_type),
@@ -1240,7 +1245,7 @@ fn collect_commutative_atomics(module: &Module, types: &TypeIndex) -> HashSet<u3
             }
         }
     }
-    if has_call || has_pointer_merge {
+    if has_pointer_merge {
         return HashSet::new();
     }
     let root_of = |mut id: u32| -> Option<Root> {

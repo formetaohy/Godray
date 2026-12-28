@@ -92,6 +92,11 @@ unsafe extern "system" fn validation_message(
     vk::FALSE
 }
 
+fn instance_creation_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl Federation {
     pub fn create(capture: &Capture, validate: bool) -> Result<Self, Error> {
         Self::create_with(capture, validate, Requirements::default())
@@ -121,6 +126,7 @@ impl Federation {
         }
         let mut warnings: Vec<String> = Vec::new();
         let shared = plans[0].profile.clone();
+        let instance_guard = instance_creation_lock();
         let entry =
             unsafe { ash::Entry::load() }.map_err(|error| Error::Loader(error.to_string()))?;
         trace("entry loaded");
@@ -264,6 +270,7 @@ impl Federation {
         } else {
             None
         };
+        drop(instance_guard);
         let (physical_devices, choices) = crate::device::enumerate_physical_choices(&instance)?;
         let groups = if plans.iter().any(|plan| plan.group_target_names.len() > 1) {
             crate::device::enumerate_physical_groups(&instance, &physical_devices)?

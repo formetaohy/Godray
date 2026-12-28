@@ -3347,21 +3347,54 @@ pub fn object_known_shared(kind: ObjectKind, handle: usize) -> bool {
 }
 
 pub fn apply_descriptor_write_shared(set: ObjectId, bindings: &[DescriptorBindingContent]) {
-    let mut sets = tables()
-        .descriptor_sets
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let state = sets.entry(set).or_default();
-    let entries = Arc::make_mut(&mut state.bindings);
+    let references = {
+        let mut sets = tables()
+            .descriptor_sets
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = sets.entry(set).or_default();
+        let entries = Arc::make_mut(&mut state.bindings);
+        for binding in bindings {
+            match entries.iter_mut().find(|existing| {
+                existing.binding == binding.binding && existing.array_index == binding.array_index
+            }) {
+                Some(existing) => existing.content = binding.content.clone(),
+                None => entries.push(binding.clone()),
+            }
+        }
+        state.generation = state.generation.saturating_add(1);
+        binding_references(entries)
+    };
+    store_object_references(set, references);
+}
+
+fn binding_references(bindings: &[DescriptorBindingContent]) -> Vec<ObjectId> {
+    let mut references = std::collections::BTreeSet::new();
     for binding in bindings {
-        match entries.iter_mut().find(|existing| {
-            existing.binding == binding.binding && existing.array_index == binding.array_index
-        }) {
-            Some(existing) => existing.content = binding.content.clone(),
-            None => entries.push(binding.clone()),
+        match &binding.content {
+            DescriptorContent::Buffer { buffer, .. }
+            | DescriptorContent::TexelBufferRange { buffer, .. }
+            | DescriptorContent::DeviceAddress { buffer, .. } => {
+                references.insert(*buffer);
+            }
+            DescriptorContent::Image { view, sampler, .. } => {
+                references.insert(*view);
+                if let Some(sampler) = sampler {
+                    references.insert(*sampler);
+                }
+            }
+            DescriptorContent::TexelBuffer { view } | DescriptorContent::Tensor { view } => {
+                references.insert(*view);
+            }
+            DescriptorContent::AccelerationStructure {
+                acceleration_structure,
+            } => {
+                references.insert(*acceleration_structure);
+            }
+            DescriptorContent::Unused | DescriptorContent::InlineUniform { .. } => {}
         }
     }
-    state.generation = state.generation.saturating_add(1);
+    references.into_iter().filter(|id| !id.is_none()).collect()
 }
 
 pub fn descriptor_bindings_shared(set: ObjectId) -> Option<Arc<Vec<DescriptorBindingContent>>> {
@@ -3905,8 +3938,12 @@ pub fn note_acceleration_build(build: &AccelerationStructureBuild) {
     chain.push(build.clone());
 }
 
-pub fn note_acceleration_clone(source: ObjectId, destination: ObjectId) {
+pub fn note_acceleration_clone(source: ObjectId, destination: ObjectId, compact: bool) {
     let mut builds = tables().acceleration_builds_write();
+    if compact {
+        builds.remove(&destination);
+        return;
+    }
     let Some(chain) = builds.get(&source).cloned() else {
         builds.remove(&destination);
         return;

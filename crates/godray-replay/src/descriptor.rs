@@ -1082,87 +1082,11 @@ fn fill_unwritten(
             unsafe { context.device.update_descriptor_sets(&[write], &[]) };
             continue;
         }
-        if resolved_type == vk::DescriptorType::ACCELERATION_STRUCTURE_KHR {
-            for element in
-                (0..count).filter(|index| !produced.contains(&(descriptor.binding, *index)))
-            {
-                let structures = [vk::AccelerationStructureKHR::null()];
-                let mut info = vk::WriteDescriptorSetAccelerationStructureKHR::default()
-                    .acceleration_structures(&structures);
-                let write = vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(descriptor.binding)
-                    .dst_array_element(element)
-                    .descriptor_type(resolved_type)
-                    .descriptor_count(1)
-                    .push_next(&mut info);
-                unsafe { context.device.update_descriptor_sets(&[write], &[]) };
-            }
-            continue;
-        }
-        if resolved_type == vk::DescriptorType::ACCELERATION_STRUCTURE_NV {
-            for element in
-                (0..count).filter(|index| !produced.contains(&(descriptor.binding, *index)))
-            {
-                let structures = [vk::AccelerationStructureNV::null()];
-                let mut info = vk::WriteDescriptorSetAccelerationStructureNV::default()
-                    .acceleration_structures(&structures);
-                let write = vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(descriptor.binding)
-                    .dst_array_element(element)
-                    .descriptor_type(resolved_type)
-                    .descriptor_count(1)
-                    .push_next(&mut info);
-                unsafe { context.device.update_descriptor_sets(&[write], &[]) };
-            }
-            continue;
-        }
-        if resolved_type == PARTITIONED_ACCELERATION_STRUCTURE_TYPE {
-            let addresses = [0u64];
-            let info = crate::address::WriteDescriptorSetPartitionedAccelerationStructureNv {
-                s_type: crate::address::STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_PARTITIONED_ACCELERATION_STRUCTURE_NV,
-                p_next: std::ptr::null(),
-                acceleration_structure_count: 1,
-                p_acceleration_structures: addresses.as_ptr(),
-            };
-            for element in
-                (0..count).filter(|index| !produced.contains(&(descriptor.binding, *index)))
-            {
-                let mut write = vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(descriptor.binding)
-                    .dst_array_element(element)
-                    .descriptor_type(resolved_type)
-                    .descriptor_count(1);
-                write.p_next = (&info
-                    as *const crate::address::WriteDescriptorSetPartitionedAccelerationStructureNv)
-                    .cast();
-                unsafe { context.device.update_descriptor_sets(&[write], &[]) };
-            }
-            continue;
-        }
-        if resolved_type == TENSOR_DESCRIPTOR_TYPE {
-            let views = [0u64];
-            let info = godray_model::vulkan::tensor::WriteDescriptorSetTensorArm {
-                s_type:
-                    godray_model::vulkan::tensor::STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_TENSOR_ARM,
-                p_next: std::ptr::null(),
-                tensor_view_count: 1,
-                p_tensor_views: views.as_ptr(),
-            };
-            for element in
-                (0..count).filter(|index| !produced.contains(&(descriptor.binding, *index)))
-            {
-                let mut write = vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(descriptor.binding)
-                    .dst_array_element(element)
-                    .descriptor_type(resolved_type)
-                    .descriptor_count(1);
-                write.p_next = std::ptr::from_ref(&info).cast();
-                unsafe { context.device.update_descriptor_sets(&[write], &[]) };
-            }
+        if resolved_type == vk::DescriptorType::ACCELERATION_STRUCTURE_KHR
+            || resolved_type == vk::DescriptorType::ACCELERATION_STRUCTURE_NV
+            || resolved_type == PARTITIONED_ACCELERATION_STRUCTURE_TYPE
+            || resolved_type == TENSOR_DESCRIPTOR_TYPE
+        {
             continue;
         }
         let missing: Vec<u32> = (0..count)

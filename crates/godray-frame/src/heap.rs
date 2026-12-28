@@ -287,13 +287,12 @@ fn binding_use(
             | BindingKind::Tensor { .. }
     ) {
         return Some(match (role.read, role.write) {
-            (true, true) => BindingUse::StorageWrite,
-            (true, false) => BindingUse::StorageRead,
-            (false, true) => match mode {
+            (_, true) => match mode {
                 WriteMode::AtomicCommutative => BindingUse::StorageAtomicWrite,
+                WriteMode::General if role.read => BindingUse::StorageWrite,
                 WriteMode::General => BindingUse::StorageWriteOnly,
             },
-            (false, false) => BindingUse::StorageRead,
+            (true, false) | (false, false) => BindingUse::StorageRead,
         });
     }
     Some(BindingUse::of(kind, mode))
@@ -381,7 +380,7 @@ pub(crate) struct ReflectedBindings {
 
 type BufferContentCache = BTreeMap<(u32, u64, ObjectId), Option<Rc<Vec<u8>>>>;
 
-type AccessKey = (ObjectId, bool, Vec<(u32, u64)>);
+type AccessKey = (ObjectId, bool, Vec<(u32, u64)>, Vec<u8>);
 
 pub struct HeapModel {
     host_records: Vec<HostDescriptorRecord>,
@@ -552,7 +551,7 @@ impl HeapModel {
             } else {
                 self.fallback_heaps(capture, state, stages_bits, edges)?;
             }
-            let access = self.access(capture, stage.module, stage.object, stage.specialization);
+            let access = self.stage_access(capture, state, &stage);
             if stage.mappings.is_empty() {
                 continue;
             }
@@ -674,14 +673,45 @@ impl HeapModel {
         parsed
     }
 
+    fn stage_access(
+        &self,
+        capture: &Capture,
+        state: &DrawState,
+        stage: &Stage<'_>,
+    ) -> Option<Rc<AccessSet>> {
+        let baseline = self.access(
+            capture,
+            stage.module,
+            stage.object,
+            stage.specialization,
+            &[],
+        );
+        let access = baseline?;
+        if !access.push_indexed {
+            return Some(access);
+        }
+        let push = stage_push_constants(state, stage.stage_flags);
+        if push.is_empty() {
+            return Some(access);
+        }
+        self.access(
+            capture,
+            stage.module,
+            stage.object,
+            stage.specialization,
+            &push,
+        )
+    }
+
     fn access(
         &self,
         capture: &Capture,
         module: ObjectId,
         object: bool,
         specialization: &Specialization,
+        push: &[u8],
     ) -> Option<Rc<AccessSet>> {
-        let key = (module, object, specialization.values());
+        let key = (module, object, specialization.values(), push.to_vec());
         if let Some(cached) = self.accesses.borrow().get(&key) {
             return cached.clone();
         }
@@ -690,7 +720,7 @@ impl HeapModel {
             .get(module)
             .and_then(|entry| match &entry.object {
                 Object::Shader(shader) if !object => {
-                    godray_shader::access::spirv_specialized(&shader.code, &key.2)
+                    godray_shader::access::spirv_specialized_with_push(&shader.code, &key.2, push)
                 }
                 Object::ShaderObject(shader) if object && shader.code_type == SPIRV_CODE_TYPE => {
                     if !shader.code.len().is_multiple_of(4) || shader.code.is_empty() {
@@ -703,7 +733,7 @@ impl HeapModel {
                         .iter()
                         .map(|chunk| u32::from_le_bytes(*chunk))
                         .collect();
-                    godray_shader::access::spirv_specialized(&words, &key.2)
+                    godray_shader::access::spirv_specialized_with_push(&words, &key.2, push)
                 }
                 _ => None,
             })
@@ -742,7 +772,7 @@ impl HeapModel {
                 complete = false;
                 continue;
             }
-            let access = self.access(capture, stage.module, stage.object, stage.specialization);
+            let access = self.stage_access(capture, state, &stage);
             let list = entry_bindings(&reflection, stage.entry_point);
             if list.is_empty() && !reflection.bindings.is_empty() {
                 complete = false;
@@ -1548,6 +1578,26 @@ fn buffer_memory(capture: &Capture, buffer: ObjectId) -> Option<(ObjectId, u64, 
     Some((memory, record.memory.offset, record.size))
 }
 
+fn stage_push_constants(state: &DrawState, stages: u32) -> Vec<u8> {
+    let mut end = 0usize;
+    for range in &state.push_constants {
+        if range.bank == 0 && range.stages & stages != 0 {
+            end = end.max(range.offset as usize + range.data.len());
+        }
+    }
+    if end == 0 {
+        return Vec::new();
+    }
+    let mut bytes = vec![0u8; end];
+    for range in &state.push_constants {
+        if range.bank == 0 && range.stages & stages != 0 {
+            let start = range.offset as usize;
+            bytes[start..start + range.data.len()].copy_from_slice(&range.data);
+        }
+    }
+    bytes
+}
+
 fn active_stages<'a>(
     capture: &'a Capture,
     state: &'a DrawState,
@@ -1793,6 +1843,10 @@ fn kind_detail_role(
         )
     {
         return match (role.read, role.write) {
+            (_, true) if write_mode == WriteMode::AtomicCommutative => (
+                ResourceAccess::Write,
+                access::storage_atomic_write_detail(stages),
+            ),
             (true, true) => (
                 ResourceAccess::ReadWrite,
                 access::storage_readwrite_detail(stages),
@@ -2047,7 +2101,7 @@ fn push_resource_descriptor(
             if buffer.is_none() {
                 return Ok(());
             }
-            let span = crate::frame::buffer_span(capture, *buffer, *offset, Some(*size))?;
+            let span = crate::frame::descriptor_buffer_span(capture, *buffer, *offset, *size);
             edges.push(ResourceEdge::accessed_span(*buffer, access, span).detailed(detail));
         }
         ResourceDescriptor::Image {

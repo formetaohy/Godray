@@ -2334,12 +2334,17 @@ impl Capture {
                 let offset = offset + u64::from(dynamic.unwrap_or(0));
                 format!("{} +{offset} ({range})", self.object_label(*buffer))
             }
-            DescriptorContent::Image { view, sampler, .. } => {
-                let sampler = sampler
-                    .map(|sampler| format!(", {}", self.object_label(sampler)))
-                    .unwrap_or_default();
-                format!("{}{sampler}", self.object_label(*view))
-            }
+            DescriptorContent::Image { view, sampler, .. } => match (view.is_none(), sampler) {
+                (true, Some(sampler)) => self.object_label(*sampler),
+                (false, Some(sampler)) => {
+                    format!(
+                        "{}, {}",
+                        self.object_label(*view),
+                        self.object_label(*sampler)
+                    )
+                }
+                (_, None) => self.object_label(*view),
+            },
             DescriptorContent::TexelBuffer { view } => self.object_label(*view),
             DescriptorContent::TexelBufferRange {
                 buffer,

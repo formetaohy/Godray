@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rspirv::dr::{Instruction, Operand};
 use rspirv::spirv::{Decoration, Dim, Op, StorageClass};
@@ -113,6 +113,7 @@ pub struct AccessSet {
     pub elements: std::collections::BTreeMap<Binding, ElementAccess>,
     pub complete: bool,
     pub atomics: bool,
+    pub push_indexed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -143,6 +144,7 @@ impl AccessSet {
             elements: std::collections::BTreeMap::new(),
             complete: true,
             atomics: false,
+            push_indexed: false,
         }
     }
 
@@ -665,11 +667,228 @@ fn reachable_blocks(
     Some(reachability)
 }
 
+fn push_constant_values(
+    module: &rspirv::dr::Module,
+    types: &TypeIndex,
+    decorations: &DecorationIndex,
+    constants: &HashMap<u32, u32>,
+    push: &[u8],
+) -> (HashMap<u32, u32>, HashSet<u32>) {
+    let mut pointers: HashMap<u32, (u32, u32)> = HashMap::new();
+    for (variable, (pointer, storage)) in &types.variables {
+        if *storage == StorageClass::PushConstant
+            && let Some(pointee) = types.pointee(*pointer)
+        {
+            pointers.insert(*variable, (pointee, 0));
+        }
+    }
+    for (variable, entry) in &types.untyped_variables {
+        if entry.storage == StorageClass::PushConstant
+            && let Some(data_type) = entry.data_type
+        {
+            pointers.insert(*variable, (data_type, 0));
+        }
+    }
+    if pointers.is_empty() {
+        return (HashMap::new(), HashSet::new());
+    }
+    let mut function_params: HashMap<u32, Vec<u32>> = HashMap::new();
+    for function in &module.functions {
+        if let Some(definition) = &function.def
+            && let Some(function_id) = definition.result_id
+        {
+            function_params.insert(
+                function_id,
+                function
+                    .parameters
+                    .iter()
+                    .filter_map(|parameter| parameter.result_id)
+                    .collect(),
+            );
+        }
+    }
+    let instructions: Vec<&Instruction> = module
+        .types_global_values
+        .iter()
+        .chain(module.functions.iter().flat_map(|function| {
+            function
+                .blocks
+                .iter()
+                .flat_map(|block| block.instructions.iter())
+        }))
+        .collect();
+    let mut values: HashMap<u32, u32> = HashMap::new();
+    let mut derived: HashSet<u32> = HashSet::new();
+    loop {
+        let mut changed = false;
+        for instruction in &instructions {
+            let Some(result) = instruction.result_id else {
+                continue;
+            };
+            let opcode = instruction.class.opcode;
+            match opcode {
+                Op::AccessChain | Op::InBoundsAccessChain => {
+                    let Some(base) = instruction.operands.first().and_then(id_ref) else {
+                        continue;
+                    };
+                    let Some(&(mut current_type, mut offset)) = pointers.get(&base) else {
+                        continue;
+                    };
+                    let mut resolved = true;
+                    for operand in instruction.operands.iter().skip(1) {
+                        let Some(index_id) = id_ref(operand) else {
+                            resolved = false;
+                            break;
+                        };
+                        let Some(&index) =
+                            constants.get(&index_id).or_else(|| values.get(&index_id))
+                        else {
+                            resolved = false;
+                            break;
+                        };
+                        let Some(node) = types.node(current_type) else {
+                            resolved = false;
+                            break;
+                        };
+                        match node {
+                            TypeNode::Struct { members } => {
+                                let Some(&member) = members.get(index as usize) else {
+                                    resolved = false;
+                                    break;
+                                };
+                                let Some(member_offset) =
+                                    decorations.member_lit(current_type, index, Decoration::Offset)
+                                else {
+                                    resolved = false;
+                                    break;
+                                };
+                                let Some(next) = offset.checked_add(member_offset) else {
+                                    resolved = false;
+                                    break;
+                                };
+                                offset = next;
+                                current_type = member;
+                            }
+                            TypeNode::Array { element, .. }
+                            | TypeNode::RuntimeArray { element } => {
+                                let Some(stride) =
+                                    decorations.lit(current_type, Decoration::ArrayStride)
+                                else {
+                                    resolved = false;
+                                    break;
+                                };
+                                let Some(advance) = index.checked_mul(stride) else {
+                                    resolved = false;
+                                    break;
+                                };
+                                let Some(next) = offset.checked_add(advance) else {
+                                    resolved = false;
+                                    break;
+                                };
+                                offset = next;
+                                current_type = *element;
+                            }
+                            _ => {
+                                resolved = false;
+                                break;
+                            }
+                        }
+                    }
+                    if resolved && pointers.get(&result) != Some(&(current_type, offset)) {
+                        pointers.insert(result, (current_type, offset));
+                        changed = true;
+                    }
+                }
+                Op::CopyObject | Op::Bitcast => {
+                    if let Some(source) = instruction.operands.first().and_then(id_ref) {
+                        if let Some(entry) = pointers.get(&source).copied()
+                            && pointers.get(&result) != Some(&entry)
+                        {
+                            pointers.insert(result, entry);
+                            changed = true;
+                        }
+                        if derived.contains(&source) && derived.insert(result) {
+                            changed = true;
+                        }
+                    }
+                }
+                Op::Load => {
+                    let Some(pointer) = instruction.operands.first().and_then(id_ref) else {
+                        continue;
+                    };
+                    let Some(&(pointee, offset)) = pointers.get(&pointer) else {
+                        continue;
+                    };
+                    if derived.insert(result) {
+                        changed = true;
+                    }
+                    if matches!(types.node(pointee), Some(TypeNode::Int { width: 32, .. }))
+                        && let Some(bytes) = push.get(offset as usize..offset as usize + 4)
+                    {
+                        let value = u32::from_le_bytes(bytes.try_into().expect("four bytes"));
+                        if values.insert(result, value) != Some(value) {
+                            changed = true;
+                        }
+                    }
+                }
+                Op::FunctionCall => {
+                    if let Some(function) = instruction.operands.first().and_then(id_ref)
+                        && let Some(params) = function_params.get(&function)
+                    {
+                        for (position, parameter) in params.iter().enumerate() {
+                            if let Some(argument) =
+                                instruction.operands.get(position + 1).and_then(id_ref)
+                                && derived.contains(&argument)
+                                && derived.insert(*parameter)
+                            {
+                                changed = true;
+                            }
+                        }
+                    }
+                    if instruction
+                        .operands
+                        .iter()
+                        .skip(1)
+                        .filter_map(id_ref)
+                        .any(|id| derived.contains(&id))
+                        && derived.insert(result)
+                    {
+                        changed = true;
+                    }
+                }
+                _ => {
+                    if instruction
+                        .operands
+                        .iter()
+                        .filter_map(id_ref)
+                        .any(|id| derived.contains(&id))
+                        && derived.insert(result)
+                    {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (values, derived)
+}
+
 pub fn spirv(words: &[u32]) -> Option<AccessSet> {
-    spirv_specialized(words, &[])
+    spirv_specialized_with_push(words, &[], &[])
 }
 
 pub fn spirv_specialized(words: &[u32], specialization: &[(u32, u64)]) -> Option<AccessSet> {
+    spirv_specialized_with_push(words, specialization, &[])
+}
+
+pub fn spirv_specialized_with_push(
+    words: &[u32],
+    specialization: &[(u32, u64)],
+    push: &[u8],
+) -> Option<AccessSet> {
     let analysis = load_analysis_module(words).ok()?;
     let module = analysis.module;
     let edits = analysis.edits;
@@ -686,6 +905,10 @@ pub fn spirv_specialized(words: &[u32], specialization: &[(u32, u64)]) -> Option
             _ => None,
         })
         .collect();
+    let (push_values, push_derived) =
+        push_constant_values(&module, &types, &decorations, &constants, push);
+    let mut constants = constants;
+    constants.extend(push_values);
     let mut variables: HashMap<u32, Binding> = HashMap::new();
     let mut array_variables: HashMap<u32, bool> = HashMap::new();
     for variable in types
@@ -711,11 +934,16 @@ pub fn spirv_specialized(words: &[u32], specialization: &[(u32, u64)]) -> Option
         });
         array_variables.insert(variable, array);
     }
+    let atomics = module_uses_atomics(&module);
     if variables.is_empty() {
-        return Some(AccessSet::complete(BTreeSet::new(), BTreeSet::new()));
+        let mut set = AccessSet::complete(BTreeSet::new(), BTreeSet::new());
+        set.atomics = atomics;
+        return Some(set);
     }
     if module.functions.is_empty() {
-        return Some(AccessSet::unknown());
+        let mut set = AccessSet::unknown();
+        set.atomics = atomics;
+        return Some(set);
     }
     let mut origins: HashMap<u32, BTreeSet<Origin>> = HashMap::new();
     for variable in variables.keys() {
@@ -742,6 +970,7 @@ pub fn spirv_specialized(words: &[u32], specialization: &[(u32, u64)]) -> Option
     }
     let mut returns: HashMap<u32, BTreeSet<Origin>> = HashMap::new();
     let mut incomplete = false;
+    let mut push_indexed = false;
     for _ in 0..128 {
         let mut changed = false;
         for instruction in &module.types_global_values {
@@ -752,6 +981,8 @@ pub fn spirv_specialized(words: &[u32], specialization: &[(u32, u64)]) -> Option
                 &function_params,
                 &array_variables,
                 &constants,
+                &push_derived,
+                &mut push_indexed,
                 &mut origins,
                 &mut returns,
             );
@@ -774,6 +1005,8 @@ pub fn spirv_specialized(words: &[u32], specialization: &[(u32, u64)]) -> Option
                         &function_params,
                         &array_variables,
                         &constants,
+                        &push_derived,
+                        &mut push_indexed,
                         &mut origins,
                         &mut returns,
                     );
@@ -1092,31 +1325,6 @@ pub fn spirv_specialized(words: &[u32], specialization: &[(u32, u64)]) -> Option
             incomplete = true;
         }
     }
-    let atomics = instructions.iter().any(|instruction| {
-        matches!(
-            instruction.class.opcode,
-            Op::AtomicStore
-                | Op::AtomicExchange
-                | Op::AtomicCompareExchange
-                | Op::AtomicCompareExchangeWeak
-                | Op::AtomicIIncrement
-                | Op::AtomicIDecrement
-                | Op::AtomicIAdd
-                | Op::AtomicISub
-                | Op::AtomicSMin
-                | Op::AtomicUMin
-                | Op::AtomicSMax
-                | Op::AtomicUMax
-                | Op::AtomicAnd
-                | Op::AtomicOr
-                | Op::AtomicXor
-                | Op::AtomicFlagTestAndSet
-                | Op::AtomicFlagClear
-                | Op::AtomicFAddEXT
-                | Op::AtomicFMinEXT
-                | Op::AtomicFMaxEXT
-        )
-    });
     Some(AccessSet {
         reads,
         writes,
@@ -1127,7 +1335,45 @@ pub fn spirv_specialized(words: &[u32], specialization: &[(u32, u64)]) -> Option
         elements,
         complete: !incomplete,
         atomics,
+        push_indexed,
     })
+}
+
+fn module_uses_atomics(module: &rspirv::dr::Module) -> bool {
+    module
+        .types_global_values
+        .iter()
+        .chain(module.functions.iter().flat_map(|function| {
+            function
+                .blocks
+                .iter()
+                .flat_map(|block| block.instructions.iter())
+        }))
+        .any(|instruction| {
+            matches!(
+                instruction.class.opcode,
+                Op::AtomicStore
+                    | Op::AtomicExchange
+                    | Op::AtomicCompareExchange
+                    | Op::AtomicCompareExchangeWeak
+                    | Op::AtomicIIncrement
+                    | Op::AtomicIDecrement
+                    | Op::AtomicIAdd
+                    | Op::AtomicISub
+                    | Op::AtomicSMin
+                    | Op::AtomicUMin
+                    | Op::AtomicSMax
+                    | Op::AtomicUMax
+                    | Op::AtomicAnd
+                    | Op::AtomicOr
+                    | Op::AtomicXor
+                    | Op::AtomicFlagTestAndSet
+                    | Op::AtomicFlagClear
+                    | Op::AtomicFAddEXT
+                    | Op::AtomicFMinEXT
+                    | Op::AtomicFMaxEXT
+            )
+        })
 }
 
 pub(crate) fn is_read_only(
@@ -1270,6 +1516,8 @@ fn index_origin(
     origin: Origin,
     array_variables: &HashMap<u32, bool>,
     constants: &HashMap<u32, u32>,
+    push_derived: &HashSet<u32>,
+    push_indexed: &mut bool,
     index_operand: Option<&Operand>,
     dynamic: bool,
 ) -> Origin {
@@ -1282,11 +1530,14 @@ fn index_origin(
     {
         return origin;
     }
+    let index_id = index_operand.and_then(id_ref);
+    if index_id.is_some_and(|id| push_derived.contains(&id)) {
+        *push_indexed = true;
+    }
     let element = if dynamic {
         Element::Unknown
     } else {
-        index_operand
-            .and_then(id_ref)
+        index_id
             .and_then(|id| constants.get(&id).copied())
             .map_or(Element::Unknown, Element::Known)
     };
@@ -1300,6 +1551,8 @@ fn propagate(
     function_params: &HashMap<u32, Vec<u32>>,
     array_variables: &HashMap<u32, bool>,
     constants: &HashMap<u32, u32>,
+    push_derived: &HashSet<u32>,
+    push_indexed: &mut bool,
     origins: &mut HashMap<u32, BTreeSet<Origin>>,
     returns: &mut HashMap<u32, BTreeSet<Origin>>,
 ) -> bool {
@@ -1342,6 +1595,8 @@ fn propagate(
                         origin,
                         array_variables,
                         constants,
+                        push_derived,
+                        push_indexed,
                         instruction.operands.get(1),
                         false,
                     )
@@ -1355,7 +1610,17 @@ fn propagate(
             };
             let incoming: Vec<Origin> = origins_of(origins, base)
                 .into_iter()
-                .map(|origin| index_origin(origin, array_variables, constants, None, true))
+                .map(|origin| {
+                    index_origin(
+                        origin,
+                        array_variables,
+                        constants,
+                        push_derived,
+                        push_indexed,
+                        None,
+                        true,
+                    )
+                })
                 .collect();
             add_origins(origins, result_id, incoming)
         }
@@ -1370,6 +1635,8 @@ fn propagate(
                         origin,
                         array_variables,
                         constants,
+                        push_derived,
+                        push_indexed,
                         instruction.operands.get(2),
                         false,
                     )
@@ -1383,7 +1650,17 @@ fn propagate(
             };
             let incoming: Vec<Origin> = origins_of(origins, base)
                 .into_iter()
-                .map(|origin| index_origin(origin, array_variables, constants, None, true))
+                .map(|origin| {
+                    index_origin(
+                        origin,
+                        array_variables,
+                        constants,
+                        push_derived,
+                        push_indexed,
+                        None,
+                        true,
+                    )
+                })
                 .collect();
             add_origins(origins, result_id, incoming)
         }

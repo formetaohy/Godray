@@ -344,6 +344,7 @@ pub(crate) fn analyze(code: &[u8]) -> Option<Analysis> {
             elements: std::collections::BTreeMap::new(),
             complete,
             atomics,
+            push_indexed: false,
         },
         sites,
     })

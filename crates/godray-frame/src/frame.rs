@@ -1369,6 +1369,34 @@ fn layout_edge(
     Ok(edge.detailed(detail))
 }
 
+pub(crate) fn descriptor_buffer_span(
+    capture: &Capture,
+    buffer: ObjectId,
+    offset: u64,
+    size: u64,
+) -> ResourceSpan {
+    let Some(Object::Buffer(record)) = capture.objects.get(buffer).map(|entry| &entry.object)
+    else {
+        return ResourceSpan::Whole;
+    };
+    if offset >= record.size {
+        return ResourceSpan::Bytes {
+            offset: record.size,
+            size: 0,
+        };
+    }
+    let available = record.size - offset;
+    let length = if size == 0 || size == u64::MAX {
+        available
+    } else {
+        size.min(available)
+    };
+    ResourceSpan::Bytes {
+        offset,
+        size: length,
+    }
+}
+
 pub(crate) fn buffer_span(
     capture: &Capture,
     buffer: ObjectId,
@@ -3635,6 +3663,8 @@ impl<'a> Walker<'a> {
                 self.open_with(EventKind::Pass, label, edges);
             }
             Command::EndRendering { .. } => {
+                let closing = self.subpass_close_edges(0);
+                self.extend_open_pass_close_edges(closing);
                 self.close(EventKind::Pass);
                 self.clear_pass();
             }
@@ -7894,62 +7924,19 @@ impl<'a> Walker<'a> {
         merge_edges(edges)
     }
 
-    fn attachment_load_edges(&self) -> Vec<ResourceEdge> {
-        self.load_edges_for_subpass(0)
-    }
-
-    fn attachment_store_edges(&self) -> Vec<ResourceEdge> {
-        self.store_edges_for_subpass(0)
-    }
-
     fn attachment_edges(&self) -> Vec<ResourceEdge> {
-        let mut edges = self.attachment_load_edges();
-        merge_edges_into(&mut edges, self.attachment_store_edges());
+        let mut edges = self.load_edges_for_subpass(0);
+        merge_edges_into(&mut edges, self.attachment_subpass_edges());
         for attachment in &self.attachments {
             if attachment.image.is_none() {
                 continue;
             }
-            let full = self.attachment_span(attachment);
-            let span = self.attachment_render_span(attachment);
-            let depth = attachment.usage.contains(AttachmentUsage::DEPTH_STENCIL);
-            let rate = attachment.usage.contains(AttachmentUsage::SHADING_RATE)
-                || attachment.usage.contains(AttachmentUsage::DENSITY_MAP);
-            if attachment.usage.contains(AttachmentUsage::INPUT) {
-                edges.push(
-                    ResourceEdge::read_span(attachment.image, span)
-                        .detailed(crate::access::INPUT_ATTACHMENT_READ_DETAIL),
-                );
-            }
-            if rate {
-                edges.push(
-                    ResourceEdge::read_span(attachment.image, full)
-                        .detailed(crate::access::SHADING_RATE_READ_DETAIL),
-                );
-            }
-            if depth && depth_read_only(attachment.layout) {
-                edges.push(
-                    ResourceEdge::read_span(attachment.image, span)
-                        .detailed(crate::access::DEPTH_STENCIL_READ_DETAIL),
-                );
-            }
-            if let Some(resolve) = attachment.resolve
-                && !resolve.is_none()
+            if attachment.usage.contains(AttachmentUsage::SHADING_RATE)
+                || attachment.usage.contains(AttachmentUsage::DENSITY_MAP)
             {
-                let read_detail = match depth {
-                    true => crate::access::DEPTH_STENCIL_READ_DETAIL,
-                    false => crate::access::COLOR_ATTACHMENT_READ_DETAIL,
-                };
-                let write_detail = match depth {
-                    true => crate::access::DEPTH_STENCIL_WRITE_DETAIL,
-                    false => crate::access::COLOR_ATTACHMENT_WRITE_DETAIL,
-                };
-                edges.push(ResourceEdge::read_span(attachment.image, span).detailed(read_detail));
                 edges.push(
-                    ResourceEdge::write_span(
-                        resolve,
-                        self.resolve_render_span(attachment, resolve),
-                    )
-                    .detailed(write_detail),
+                    ResourceEdge::read_span(attachment.image, self.attachment_span(attachment))
+                        .detailed(crate::access::SHADING_RATE_READ_DETAIL),
                 );
             }
         }
@@ -8017,6 +8004,24 @@ impl<'a> Walker<'a> {
             }
         }
         merge_edges(edges)
+    }
+
+    fn extend_open_pass_close_edges(&mut self, extra: Vec<ResourceEdge>) {
+        if extra.is_empty() {
+            return;
+        }
+        let Some((index, _)) = self
+            .stack
+            .iter()
+            .rev()
+            .find(|(_, kind)| *kind == EventKind::Pass)
+            .copied()
+        else {
+            return;
+        };
+        let mut edges = std::mem::take(&mut self.events[index].close_edges);
+        merge_edges_into(&mut edges, extra);
+        self.events[index].close_edges = edges;
     }
 
     fn extend_open_subpass_close_edges(&mut self, extra: Vec<ResourceEdge>) {
@@ -8408,7 +8413,7 @@ impl<'a> Walker<'a> {
                 )?;
                 (
                     *buffer,
-                    buffer_span(self.capture, *buffer, offset, Some(*size))?,
+                    descriptor_buffer_span(self.capture, *buffer, offset, *size),
                 )
             }
             DescriptorContent::Image { view, .. } => (
@@ -8426,7 +8431,7 @@ impl<'a> Walker<'a> {
                 ..
             } => (
                 *buffer,
-                buffer_span(self.capture, *buffer, *offset, Some(*size))?,
+                descriptor_buffer_span(self.capture, *buffer, *offset, *size),
             ),
             DescriptorContent::AccelerationStructure {
                 acceleration_structure,
@@ -8556,6 +8561,15 @@ impl<'a> Walker<'a> {
         {
             entries.push((depth.attachment, AttachmentUsage::DEPTH_STENCIL, None));
         }
+        if let Some(rate) = subpass.shading_rate
+            && rate.reference.attachment != u32::MAX
+        {
+            entries.push((
+                rate.reference.attachment,
+                AttachmentUsage::SHADING_RATE,
+                None,
+            ));
+        }
         let mut merged: Vec<(u32, AttachmentUsage, Option<u32>)> = Vec::new();
         for (index, usage, color_index) in entries {
             if (index as usize) >= views.len() {
@@ -8592,6 +8606,7 @@ impl<'a> Walker<'a> {
                     .chain(subpass.colors.iter())
                     .chain(subpass.depth_stencil.iter())
                     .chain(subpass.resolves.iter())
+                    .chain(subpass.shading_rate.iter().map(|rate| &rate.reference))
                     .find(|reference| reference.attachment == index)
                     .map(|reference| reference.layout);
                 let depth_resolve = subpass
@@ -8925,7 +8940,10 @@ pub(crate) fn pass_attachment_usage(
                 .any(|reference| reference.attachment == attachment)
             || subpass
                 .depth_stencil_resolve
-                .is_some_and(|resolve| resolve.reference.attachment == attachment);
+                .is_some_and(|resolve| resolve.reference.attachment == attachment)
+            || subpass
+                .shading_rate
+                .is_some_and(|rate| rate.reference.attachment == attachment);
         if uses {
             first = first.min(ordinal);
             last = last.max(ordinal);

@@ -244,5 +244,6 @@ pub(crate) fn binding_access(
         elements: std::collections::BTreeMap::new(),
         complete,
         atomics: false,
+        push_indexed: false,
     })
 }

@@ -172,5 +172,6 @@ pub(crate) fn access(module: &Module, function: &str) -> Option<AccessSet> {
         elements: std::collections::BTreeMap::new(),
         complete: !incomplete,
         atomics: false,
+        push_indexed: false,
     })
 }

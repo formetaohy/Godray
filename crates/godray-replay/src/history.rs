@@ -25,6 +25,10 @@ pub struct HistoryReport {
 
 const VARIANT_BUDGET: usize = 8;
 
+type Group = ((u32, u32, u32), Vec<usize>);
+type GroupValues = (Vec<Snapshot>, Option<ValidationReport>);
+type GroupResult = Result<GroupValues, Error>;
+
 pub fn history(capture: &Capture, args: Args) -> Result<HistoryReport, Error> {
     let model = godray_frame::Frame::build(capture, args.frame)?;
     let plan = godray_frame::history::plan(capture, &model, args.request, args.limit)?;
@@ -76,21 +80,30 @@ pub fn history(capture: &Capture, args: Args) -> Result<HistoryReport, Error> {
             .or_default()
             .push(position);
     }
-    for ((probe, event, depth), positions) in groups {
-        let writers: Vec<&Writer> = positions
+    let groups: Vec<Group> = groups.into_iter().collect();
+    let groups_count = groups.len();
+    let results: Vec<GroupResult> = if groups_count <= 1 {
+        groups
             .iter()
-            .map(|position| &plan.writers[*position])
-            .collect();
-        let afters = read_group(
-            capture,
-            &plan,
-            &writers,
-            probe,
-            event,
-            depth,
-            &options,
-            &mut validation,
-        )?;
+            .map(|((probe, event, depth), positions)| {
+                let writers: Vec<&Writer> = positions
+                    .iter()
+                    .map(|position| &plan.writers[*position])
+                    .collect();
+                read_group(capture, &plan, &writers, *probe, *event, *depth, &options)
+            })
+            .collect()
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .min(4)
+            .min(groups_count);
+        parallel_groups(capture, &plan, &groups, workers, &options)
+    };
+    for (((_, _, _), positions), result) in groups.iter().zip(results) {
+        let (afters, group_validation) = result?;
+        merge_validation(&mut validation, group_validation);
         for (position, after) in positions.iter().zip(afters) {
             observations[*position].after = after;
         }
@@ -236,8 +249,7 @@ fn read_group(
     event: u32,
     depth: u32,
     options: &Options,
-    validation: &mut Option<ValidationReport>,
-) -> Result<Vec<Snapshot>, Error> {
+) -> GroupResult {
     let mut probes: Vec<PixelProbe> = Vec::new();
     for writer in writers {
         for pixel in probe_pixels(plan, &writer.probes) {
@@ -273,11 +285,53 @@ fn read_group(
         },
         &probes,
     )?;
-    merge_validation(validation, read.validation);
     let values = read.value;
-    writers
+    let snapshots = writers
         .iter()
         .map(|writer| assemble(plan, writer, &probes, &values))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((snapshots, read.validation))
+}
+
+fn parallel_groups(
+    capture: &Capture,
+    plan: &Plan,
+    groups: &[Group],
+    workers: usize,
+    options: &Options,
+) -> Vec<GroupResult> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::OnceLock<GroupResult>> = (0..groups.len())
+        .map(|_| std::sync::OnceLock::new())
+        .collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if index >= groups.len() {
+                        break;
+                    }
+                    let ((probe, event, depth), positions) = &groups[index];
+                    let writers: Vec<&Writer> = positions
+                        .iter()
+                        .map(|position| &plan.writers[*position])
+                        .collect();
+                    let result =
+                        read_group(capture, plan, &writers, *probe, *event, *depth, options);
+                    slots[index]
+                        .set(result)
+                        .unwrap_or_else(|_| unreachable!("each history group is read once"));
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .expect("every history group worker records one result")
+        })
         .collect()
 }
 
