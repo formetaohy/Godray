@@ -547,7 +547,6 @@ fn parse_replay_output(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Outco
     let mut validation_active = false;
     let mut validation_errors = Vec::new();
     let mut validation_count = 0usize;
-    let mut validation_messages = Vec::new();
     for line in stdout_text.lines().chain(stderr_text.lines()) {
         if line.starts_with("validate active") {
             validation_active = true;
@@ -558,21 +557,19 @@ fn parse_replay_output(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Outco
             && message.starts_with("error")
         {
             validation_active = true;
-            validation_errors.push(message);
+            validation_errors.push(normalize_validation_message(&message));
         } else if let Some(count) = line.strip_prefix("validation errors ") {
             validation_active = true;
             validation_count = count.trim().parse().unwrap_or(0);
         } else if let Some(message) = line.strip_prefix("validation ") {
             validation_active = true;
-            validation_messages.push(message.to_owned());
+            if message.starts_with("error") {
+                validation_errors.push(normalize_validation_message(message));
+            }
         }
     }
-    if validation_count > 0 {
-        if validation_messages.is_empty() {
-            validation_errors.push(format!("validation errors {validation_count}"));
-        } else {
-            validation_errors.extend(validation_messages);
-        }
+    if validation_count > 0 && validation_errors.is_empty() {
+        validation_errors.push(format!("validation errors {validation_count}"));
     }
     let structural = failed && !crashed && code != Some(3) && validation_errors.is_empty();
     Outcome {
@@ -584,6 +581,33 @@ fn parse_replay_output(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Outco
         validation_errors,
         validation_missing,
     }
+}
+
+fn normalize_validation_message(message: &str) -> String {
+    let bytes = message.as_bytes();
+    let mut out = String::with_capacity(message.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'0'
+            && index + 2 < bytes.len()
+            && (bytes[index + 1] == b'x' || bytes[index + 1] == b'X')
+            && bytes[index + 2].is_ascii_hexdigit()
+        {
+            out.push_str("0x?");
+            index += 3;
+            while index < bytes.len() && bytes[index].is_ascii_hexdigit() {
+                index += 1;
+            }
+        } else {
+            let character = message[index..]
+                .chars()
+                .next()
+                .expect("validation message keeps character boundaries");
+            out.push(character);
+            index += character.len_utf8();
+        }
+    }
+    out
 }
 
 fn unquote(text: &str) -> Option<String> {

@@ -251,39 +251,6 @@ impl Relocation {
         }
     }
 
-    fn scan_all_addresses(
-        data: &mut [u8],
-        base_offset: u64,
-        addresses: &BTreeMap<u64, (u64, u64)>,
-    ) {
-        if addresses.is_empty() || data.len() < 8 {
-            return;
-        }
-        let mut low = u64::MAX;
-        let mut high = 0u64;
-        for (&base, &(size, _)) in addresses {
-            low = low.min(base);
-            high = high.max(base.saturating_add(size.max(1)));
-        }
-        let end = base_offset.saturating_add(data.len() as u64);
-        let mut absolute = base_offset.div_ceil(8).saturating_mul(8);
-        while absolute.saturating_add(8) <= end {
-            let relative = usize::try_from(absolute - base_offset).expect("scan offset");
-            let value = u64::from_le_bytes(
-                data[relative..relative + 8]
-                    .try_into()
-                    .expect("eight byte address slice"),
-            );
-            if value >= low
-                && value < high
-                && let Some(target) = lookup_address(addresses, value)
-            {
-                data[relative..relative + 8].copy_from_slice(&target.to_le_bytes());
-            }
-            absolute = absolute.saturating_add(8);
-        }
-    }
-
     fn patch_buffer(&self, resource: ObjectId, data: &mut [u8], inverse: bool) {
         let (addresses, identifiers) = if inverse {
             (&self.inverse_addresses, &self.inverse_identifiers)
@@ -300,7 +267,6 @@ impl Relocation {
         if let Some(ranges) = self.buffer_scan.get(&resource) {
             Self::scan_addresses(data, 0, ranges, positions, addresses);
         }
-        Self::scan_all_addresses(data, 0, addresses);
     }
 
     fn patch_host_write(
@@ -342,7 +308,6 @@ impl Relocation {
                 .collect();
             Self::scan_addresses(data, base_offset, &clipped, positions, &self.addresses);
         }
-        Self::scan_all_addresses(data, base_offset, &self.addresses);
         Ok(())
     }
 
@@ -11763,7 +11728,7 @@ impl ReplayGeometries {
     }
 }
 
-fn timestamp_query_ranges(frame_entry: &Frame) -> BTreeMap<ObjectId, Vec<(usize, usize)>> {
+fn query_result_ranges(frame_entry: &Frame) -> BTreeMap<ObjectId, Vec<(usize, usize)>> {
     let mut ranges: BTreeMap<ObjectId, Vec<(usize, usize)>> = BTreeMap::new();
     for command in frame_entry.commands() {
         let (query_type, query_count, destination, destination_offset) = match command {
@@ -11783,7 +11748,7 @@ fn timestamp_query_ranges(frame_entry: &Frame) -> BTreeMap<ObjectId, Vec<(usize,
             } => (*query_type, *query_count, *destination, *destination_offset),
             _ => continue,
         };
-        if query_type != md::query::QUERY_TYPE_TIMESTAMP || query_count == 0 {
+        if query_count == 0 {
             continue;
         }
         let Some(length) =
@@ -12525,6 +12490,7 @@ fn run_commands_until(
                 state.graphics.active_render_pass = None;
                 state.graphics.suspended_render_pass = None;
                 let partial = allowed < commands.len();
+                let mut open_queries: Vec<(ObjectId, u32, u32)> = Vec::new();
                 let mut profile_first: Option<u32> = None;
                 let mut profile_end = 0u32;
                 let mut counter_first: Option<u32> = None;
@@ -12625,6 +12591,29 @@ fn run_commands_until(
                     }
                     if !mesh_handled {
                         record_command(state, &list, command)?;
+                        match command {
+                            md::Command::BeginQuery {
+                                heap,
+                                query_type,
+                                index,
+                            } => open_queries.push((*heap, *query_type, *index)),
+                            md::Command::EndQuery {
+                                heap,
+                                query_type,
+                                index,
+                            } => {
+                                if let Some(position) = open_queries.iter().rposition(
+                                    |(open_heap, open_type, open_index)| {
+                                        open_heap == heap
+                                            && open_type == query_type
+                                            && open_index == index
+                                    },
+                                ) {
+                                    open_queries.remove(position);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     if let Some(query) = counter_query
                         && let Some(counters) = state
@@ -12728,6 +12717,14 @@ fn run_commands_until(
                         } else if let Some(pass) = suspended {
                             emit_suspended_pass_end(state, &list4, &pass)?;
                         }
+                    }
+                    for (heap_id, query_type, index) in open_queries.drain(..).rev() {
+                        let Some(heap) = state.query_heaps.get(&heap_id) else {
+                            return Err(Error::MissingQueryHeap {
+                                heap: heap_id.raw(),
+                            });
+                        };
+                        unsafe { list.EndQuery(heap, D3D12_QUERY_TYPE(query_type as i32), index) };
                     }
                 }
                 unsafe { list.Close() }.map_err(|error| {
@@ -13300,7 +13297,7 @@ pub fn replay(
             ..Default::default()
         };
         if options.compare {
-            let timestamp_ranges = timestamp_query_ranges(frame_ref);
+            let query_ranges = query_result_ranges(frame_ref);
             let mut excluded_bytes = 0u64;
             let mut excluded_spans = 0usize;
             let mut aliased_skipped = 0usize;
@@ -13330,7 +13327,7 @@ pub fn replay(
                 {
                     state.relocation.patch_buffer(id, &mut expected, false);
                 }
-                let ranges = timestamp_ranges.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+                let ranges = query_ranges.get(&id).map(Vec::as_slice).unwrap_or(&[]);
                 let compared = compare_excluding_details(actual_data, &expected, ranges);
                 excluded_bytes += compared.excluded_bytes;
                 excluded_spans += compared.excluded_spans;
@@ -13400,7 +13397,7 @@ pub fn replay(
             comparison.identical = comparison.proven && comparison.differing == 0;
             if excluded_spans > 0 {
                 state.warnings.push(format!(
-                    "ignored {excluded_spans} timestamp query result span(s) covering {excluded_bytes} byte(s) during content comparison"
+                    "ignored {excluded_spans} query result span(s) covering {excluded_bytes} byte(s) during content comparison"
                 ));
             }
             if aliased_skipped > 0 {

@@ -149,6 +149,7 @@ pub(crate) struct EventBuffers<'a> {
     position: usize,
     writes: &'a BufferWriteSpans,
     replayed: BTreeMap<ObjectId, Vec<u8>>,
+    allow_replay: bool,
 }
 
 impl<'a> EventBuffers<'a> {
@@ -166,7 +167,47 @@ impl<'a> EventBuffers<'a> {
             position,
             writes,
             replayed: BTreeMap::new(),
+            allow_replay: true,
         }
+    }
+
+    pub(crate) fn static_only(
+        capture: &'a dyn GeometryCapture,
+        frame: u32,
+        event: u32,
+        position: usize,
+        writes: &'a BufferWriteSpans,
+    ) -> Self {
+        Self {
+            capture,
+            frame,
+            event,
+            position,
+            writes,
+            replayed: BTreeMap::new(),
+            allow_replay: false,
+        }
+    }
+
+    fn content_for(&self, buffer: ObjectId) -> Option<&[u8]> {
+        if let Some(data) = self.replayed.get(&buffer) {
+            return Some(data);
+        }
+        if let Some(stage) = self.writes.content_stage(buffer, self.position)
+            && let Some(data) = self.capture.content(self.frame, buffer, stage)
+        {
+            return Some(data);
+        }
+        if self.allow_replay {
+            return None;
+        }
+        let start = self
+            .capture
+            .content(self.frame, buffer, ContentStage::Start)?;
+        let end = self
+            .capture
+            .content(self.frame, buffer, ContentStage::End)?;
+        (start == end).then_some(start)
     }
 
     pub(crate) fn ensure(&mut self, buffers: &[ObjectId]) -> Result<(), Error> {
@@ -175,18 +216,20 @@ impl<'a> EventBuffers<'a> {
             if self.replayed.contains_key(&buffer) || replayed.contains(&buffer) {
                 continue;
             }
-            if self
-                .writes
-                .content_stage(buffer, self.position)
-                .and_then(|stage| self.capture.content(self.frame, buffer, stage))
-                .is_some()
-            {
+            if self.content_for(buffer).is_some() {
                 continue;
             }
             replayed.push(buffer);
         }
         if replayed.is_empty() {
             return Ok(());
+        }
+        if !self.allow_replay {
+            return Err(Error::GeometryQuery(
+                crate::geometry::Error::MissingBufferContent {
+                    buffer: replayed[0],
+                },
+            ));
         }
         let readback = self
             .capture
@@ -203,14 +246,8 @@ impl<'a> EventBuffers<'a> {
     }
 
     pub(crate) fn data(&self, buffer: ObjectId) -> Result<&[u8], Error> {
-        if let Some(data) = self.replayed.get(&buffer) {
-            return Ok(data);
-        }
-        self.writes
-            .content_stage(buffer, self.position)
-            .and_then(|stage| self.capture.content(self.frame, buffer, stage))
-            .ok_or(Error::GeometryQuery(
-                crate::geometry::Error::MissingBufferContent { buffer },
-            ))
+        self.content_for(buffer).ok_or(Error::GeometryQuery(
+            crate::geometry::Error::MissingBufferContent { buffer },
+        ))
     }
 }

@@ -2780,18 +2780,18 @@ pub fn geometry_issues_with_query(
             state.apply(command);
             continue;
         }
-        let mut buffers = EventBuffers::new(capture, frame, event.id, position, &writes);
+        let mut buffers = EventBuffers::static_only(capture, frame, event.id, position, &writes);
         let Ok(input) = geometry_input(capture, event.id, command, &state, &mut buffers, cache)
         else {
             state.apply(command);
             continue;
         };
+        if let Some(issue) = empty_draw(event.id, &event.label, &input.draws) {
+            issues.push(issue);
+        }
         if buffers.ensure(&input.ranges()).is_err() {
             state.apply(command);
             continue;
-        }
-        if let Some(issue) = empty_draw(event.id, &event.label, &input.draws) {
-            issues.push(issue);
         }
         for sub in 0..input.draws.len() as u32 {
             let Ok(geometry) = input.decode_with(
