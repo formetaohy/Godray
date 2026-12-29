@@ -662,7 +662,7 @@ impl Scene {
         let realm_count = federation.realms.len();
         let external_plan = plan_external_memory(capture);
         let mut host_pointer_alignment = 1u64;
-        for realm in &federation.realms {
+        for (_, realm) in federation.active_realms() {
             if let Some(alignment) = realm.host_pointer_alignment {
                 host_pointer_alignment = host_pointer_lcm(host_pointer_alignment, alignment)?;
             }
@@ -901,8 +901,8 @@ impl Scene {
             scene.owners.insert(entry.id, owner);
         }
         scene.revalidate_external_plan(capture);
-        for (index, realm) in federation.realms.iter().enumerate() {
-            scene.create_dummies(realm, index)?;
+        for index in federation.active_indices() {
+            scene.create_dummies(federation.realm(index), index)?;
         }
         for entry in capture.objects.iter() {
             let context = federation.object_realm(capture, entry.id)?;
@@ -1291,7 +1291,8 @@ impl Scene {
         capture: &Capture,
         frame: u32,
     ) -> Result<(), Error> {
-        for (realm_index, realm) in federation.realms.iter().enumerate() {
+        for realm_index in federation.active_indices() {
+            let realm = federation.realm(realm_index);
             let mut handles = Vec::new();
             for entry in capture.objects.iter() {
                 let Object::QueryPool(pool) = &entry.object else {

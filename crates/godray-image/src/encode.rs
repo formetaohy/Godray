@@ -28,12 +28,50 @@ pub fn encode_png(width: u32, height: u32, rgba8: &[u8]) -> Result<Vec<u8>> {
     let mut encoder = png::Encoder::new(&mut bytes, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fastest);
     let mut writer = encoder.write_header().map_err(png_error)?;
     writer
         .write_image_data(&rgba8[..required])
         .map_err(png_error)?;
     writer.finish().map_err(png_error)?;
 
+    Ok(bytes)
+}
+
+pub fn encode_png_indexed(
+    width: u32,
+    height: u32,
+    palette: &[u8],
+    indices: &[u8],
+) -> Result<Vec<u8>> {
+    validate_extent(width, height)?;
+    if palette.is_empty() || !palette.len().is_multiple_of(4) || palette.len() > 256 * 4 {
+        return Err(Error::InvalidPalette(palette.len()));
+    }
+    let needed = u64::from(width).saturating_mul(u64::from(height));
+    let available = indices.len() as u64;
+    if available < needed {
+        return Err(Error::Truncated {
+            format: "INDEXED8",
+            width,
+            height,
+            pitch: width,
+            needed,
+            available,
+        });
+    }
+    let required = usize::try_from(needed).expect("required bytes fit the provided buffer");
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, width, height);
+    encoder.set_color(png::ColorType::Indexed);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_palette(palette);
+    encoder.set_compression(png::Compression::Fastest);
+    let mut writer = encoder.write_header().map_err(png_error)?;
+    writer
+        .write_image_data(&indices[..required])
+        .map_err(png_error)?;
+    writer.finish().map_err(png_error)?;
     Ok(bytes)
 }
 

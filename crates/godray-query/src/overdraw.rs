@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use godray_image::import::decode_png;
 use godray_image::{RgbaImage, encode_png};
-use godray_model::OverdrawCoverage;
+use godray_model::{OverdrawCoverage, OverdrawSamples};
 use serde::Serialize;
 
 use crate::adapter::format::quote;
@@ -380,42 +380,99 @@ pub struct OverdrawView {
     pub diagnostics: Vec<OverdrawDiagnostic>,
 }
 
+pub fn heatmap_color(count: u32, max: u32) -> [u8; 4] {
+    if count == 0 {
+        return [0, 0, 0, 255];
+    }
+    let t = (f64::from(count) / f64::from(max.max(1))).clamp(0.0, 1.0);
+    let hue = (1.0 - t) * 240.0;
+    let position = hue / 60.0;
+    let sector = position.floor() as u8;
+    let fraction = position - f64::from(sector);
+    let q = 1.0 - fraction;
+    let shade = fraction;
+    let (r, g, b) = match sector {
+        0 => (1.0, shade, 0.0),
+        1 => (q, 1.0, 0.0),
+        2 => (0.0, 1.0, shade),
+        3 => (0.0, q, 1.0),
+        4 => (shade, 0.0, 1.0),
+        _ => (1.0, 0.0, q),
+    };
+    [
+        (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        255,
+    ]
+}
+
+fn heatmap_palette(max: u32) -> Vec<u8> {
+    let mut palette = Vec::with_capacity((max as usize + 1) * 4);
+    for count in 0..=max {
+        palette.extend_from_slice(&heatmap_color(count, max));
+    }
+    palette
+}
+
 pub fn heatmap_rgba8(coverage: &OverdrawCoverage) -> Vec<u8> {
-    let scale = f64::from(coverage.max_overdraw().max(1));
+    let max = coverage.max_overdraw().max(1);
     let mut bytes = Vec::with_capacity(coverage.counts.len() * 4);
-    for count in &coverage.counts {
-        if *count == 0 {
-            bytes.extend_from_slice(&[0, 0, 0, 255]);
-            continue;
+    if max <= 4096 {
+        let palette = heatmap_palette(max);
+        for count in &coverage.counts {
+            let offset = (*count).min(max) as usize * 4;
+            bytes.extend_from_slice(&palette[offset..offset + 4]);
         }
-        let t = (f64::from(*count) / scale).clamp(0.0, 1.0);
-        let hue = (1.0 - t) * 240.0;
-        let position = hue / 60.0;
-        let sector = position.floor() as u8;
-        let fraction = position - f64::from(sector);
-        let p = 0.0;
-        let q = 1.0 - fraction;
-        let shade = fraction;
-        let (r, g, b) = match sector {
-            0 => (1.0, shade, p),
-            1 => (q, 1.0, p),
-            2 => (p, 1.0, shade),
-            3 => (p, q, 1.0),
-            4 => (shade, p, 1.0),
-            _ => (1.0, p, q),
-        };
-        bytes.extend_from_slice(&[
-            (r.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (g.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (b.clamp(0.0, 1.0) * 255.0).round() as u8,
-            255,
-        ]);
+    } else {
+        for count in &coverage.counts {
+            bytes.extend_from_slice(&heatmap_color(*count, max));
+        }
     }
     bytes
 }
 
 pub fn heatmap_png(coverage: &OverdrawCoverage) -> Result<Vec<u8>, godray_image::Error> {
-    encode_png(coverage.width, coverage.height, &heatmap_rgba8(coverage))
+    let max = coverage.max_overdraw();
+    if max <= 255 {
+        let palette = heatmap_palette(max);
+        let indices: Vec<u8> = coverage.counts.iter().map(|count| *count as u8).collect();
+        godray_image::encode_png_indexed(coverage.width, coverage.height, &palette, &indices)
+    } else {
+        godray_image::encode_png(coverage.width, coverage.height, &heatmap_rgba8(coverage))
+    }
+}
+
+pub fn heatmap_samples_png(samples: &OverdrawSamples) -> Result<Vec<u8>, godray_image::Error> {
+    match samples {
+        OverdrawSamples::Dense(coverage) => heatmap_png(coverage),
+        OverdrawSamples::Sparse(sparse) => {
+            let max = sparse
+                .counts
+                .iter()
+                .map(|(_, count)| *count)
+                .max()
+                .unwrap_or(0);
+            if max > 255 {
+                return heatmap_png(&sparse.to_coverage());
+            }
+            let pixels = u64::from(sparse.width).saturating_mul(u64::from(sparse.height));
+            let length =
+                usize::try_from(pixels).map_err(|_| godray_image::Error::ExtentTooLarge {
+                    width: sparse.width,
+                    height: sparse.height,
+                    depth: 1,
+                })?;
+            let mut indices = vec![0u8; length];
+            for (pixel, count) in &sparse.counts {
+                if let Some(slot) = indices.get_mut(*pixel as usize) {
+                    *slot = *count as u8;
+                }
+            }
+            let palette = heatmap_palette(max);
+            godray_image::encode_png_indexed(sparse.width, sparse.height, &palette, &indices)
+        }
+    }
 }
 
 pub fn decode_screenshot(bytes: &[u8]) -> Result<RgbaImage, godray_image::Error> {

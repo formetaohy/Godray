@@ -123,8 +123,8 @@ pub fn create_descriptors(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let realm_count = federation.realms.len();
-    let mut realm_pools: Vec<[Option<vk::DescriptorPool>; 2]> = Vec::new();
-    for realm in 0..realm_count {
+    let mut realm_pools: Vec<[Option<vk::DescriptorPool>; 2]> = vec![[None; 2]; realm_count];
+    for realm in federation.active_indices() {
         let context = federation.realm(realm);
         let mut pools = [None; 2];
         for update_after_bind in [false, true] {
@@ -174,7 +174,7 @@ pub fn create_descriptors(
             })?;
             pools[usize::from(update_after_bind)] = Some(pool);
         }
-        realm_pools.push(pools);
+        realm_pools[realm] = pools;
     }
     for (realm, pools) in realm_pools.iter().enumerate() {
         scene.descriptor_pools[realm] = pools.iter().flatten().copied().collect();

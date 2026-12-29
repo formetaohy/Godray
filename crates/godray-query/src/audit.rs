@@ -314,8 +314,12 @@ pub fn audit_report(frame: u32, input: AuditInput<'_>) -> AuditReport {
         ));
     }
     for issue in input.geometry {
+        let severity = match issue.code {
+            "empty-draw" | "degenerate-primitives" => AuditSeverity::Info,
+            _ => AuditSeverity::Warning,
+        };
         findings.push(AuditFinding::new(
-            AuditSeverity::Warning,
+            severity,
             "geometry",
             Some(issue.event),
             issue.code,

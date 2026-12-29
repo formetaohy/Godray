@@ -433,7 +433,27 @@ impl Realm {
             .queue_create_infos(&create_infos)
             .enabled_extension_names(&enabled_extension_pointers);
         create_info.p_next = head;
-        trace("creating device");
+        trace(&format!(
+            "creating device {device_index} extensions [{}] features [{}] queues [{}]",
+            profile.enabled_extensions().join(","),
+            profile
+                .feature_blocks()
+                .iter()
+                .map(|block| block.structure_type.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+            profile
+                .queues()
+                .iter()
+                .map(|queue| format!(
+                    "family={} count={} flags={:#x}",
+                    queue.index,
+                    queue.queue_count(),
+                    queue.flags
+                ))
+                .collect::<Vec<_>>()
+                .join(";")
+        ));
         let device =
             unsafe { instance.create_device(physical, &create_info, None) }.map_err(|source| {
                 Error::Vulkan {

@@ -221,6 +221,14 @@ pub(super) fn kept_content_keys(
                 kept.insert(key);
             }
             reuses.entry(key).or_default().push(reuse.source);
+        } else if chunk.id == ids::D3D_CONTENT_SPARSE {
+            let mut reader = godray_core::binary::Reader::new(&payload);
+            let candidate = reader.u32()?;
+            let stage = ContentStage::decode(&mut reader)?;
+            let resource = ObjectId::from_raw(reader.u32()?);
+            if candidate == frame && live.is_none_or(|live| live.contains(&resource)) {
+                kept.insert((candidate, resource, stage));
+            }
         } else if matches!(
             chunk.id,
             ids::D3D_CONTENT_BLOCKS

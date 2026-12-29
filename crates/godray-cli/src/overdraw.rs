@@ -274,7 +274,7 @@ impl<'a> Collector<'a> {
         };
         let stats = sample_stats(&coverage);
         if let Some(directory) = self.directory {
-            let png = godray_query::overdraw::heatmap_png(&sample_to_coverage(&coverage))?;
+            let png = godray_query::overdraw::heatmap_samples_png(&coverage)?;
             let path = directory.join(format!("event-{:04}.png", entry.event));
             crate::content::write_file(&path, &png, self.force)?;
             self.files += 1;

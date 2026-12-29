@@ -3209,6 +3209,7 @@ pub unsafe extern "system" fn create_swapchain(
     if swapchain.is_null() || create_info.is_null() {
         return result;
     }
+    state::mark_presenting_device(device);
     if !state::tables().capturing() {
         return result;
     }

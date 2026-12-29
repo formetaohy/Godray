@@ -387,6 +387,62 @@ struct MappedSubresource {
     standard_swizzle: Option<StandardSwizzle>,
 }
 
+const BUFFER_TILE_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone, Debug)]
+struct BufferTileMapping {
+    tiles: usize,
+    mapped: Vec<u64>,
+}
+
+impl BufferTileMapping {
+    fn new(size: u64) -> Self {
+        let tiles = usize::try_from(size.div_ceil(BUFFER_TILE_BYTES)).unwrap_or(0);
+        Self {
+            tiles,
+            mapped: vec![0; tiles.div_ceil(64)],
+        }
+    }
+
+    fn set(&mut self, tile: usize, mapped: bool) {
+        if tile >= self.tiles {
+            return;
+        }
+        let word = tile / 64;
+        let bit = 1u64 << (tile % 64);
+        if mapped {
+            self.mapped[word] |= bit;
+        } else {
+            self.mapped[word] &= !bit;
+        }
+    }
+
+    fn get(&self, tile: usize) -> bool {
+        tile < self.tiles && (self.mapped[tile / 64] & (1u64 << (tile % 64))) != 0
+    }
+
+    fn byte_ranges(&self, size: u64) -> Vec<(u64, u64)> {
+        let mut ranges = Vec::new();
+        let mut tile = 0usize;
+        while tile < self.tiles {
+            if !self.get(tile) {
+                tile += 1;
+                continue;
+            }
+            let start = tile;
+            while tile < self.tiles && self.get(tile) {
+                tile += 1;
+            }
+            let start_bytes = (start as u64).saturating_mul(BUFFER_TILE_BYTES);
+            let end_bytes = (tile as u64).saturating_mul(BUFFER_TILE_BYTES).min(size);
+            if start_bytes < end_bytes {
+                ranges.push((start_bytes, end_bytes));
+            }
+        }
+        ranges
+    }
+}
+
 struct LiveResource {
     id: ObjectId,
     desc: md::ResourceDesc,
@@ -398,6 +454,7 @@ struct LiveResource {
     resident: bool,
     protected: bool,
     mapped: BTreeMap<u32, MappedSubresource>,
+    tile_mapping: Option<BufferTileMapping>,
     _owned: ID3D12Resource,
 }
 
@@ -477,8 +534,8 @@ struct StartReadbackBatch {
     items: Vec<PendingReadback>,
 }
 
-const MAX_RESOURCE_CONTENT_BYTES: u64 = 256 << 20;
-const MAX_FRAME_CONTENT_BYTES: u64 = 2 << 30;
+const MAX_RESOURCE_CONTENT_BYTES: u64 = 512 << 20;
+const MAX_FRAME_CONTENT_BYTES: u64 = 4 << 30;
 
 struct ActiveFrame {
     frame: u32,
@@ -486,6 +543,7 @@ struct ActiveFrame {
     live: Vec<LiveSnapshot>,
     created: BTreeSet<u32>,
     start: BTreeMap<u32, Vec<u8>>,
+    start_sparse: BTreeMap<u32, Vec<md::SparseContentChunk>>,
     start_reused: BTreeMap<u32, ContentBaseline>,
     start_pending: BTreeSet<u32>,
     mapped_synced: BTreeSet<u32>,
@@ -663,6 +721,8 @@ struct Internal {
     fence: ID3D12Fence,
     event: Event,
     value: u64,
+    sync_fence: ID3D12Fence,
+    sync_value: u64,
     multisampler: Multisampler,
 }
 
@@ -8526,6 +8586,14 @@ unsafe fn register_resource(
             resident,
             protected,
             mapped: BTreeMap::new(),
+            tile_mapping: if model_desc.placement == md::ResourcePlacement::Reserved {
+                match model_desc.kind {
+                    md::ResourceKind::Buffer { size } => Some(BufferTileMapping::new(size)),
+                    md::ResourceKind::Texture(_) => None,
+                }
+            } else {
+                None
+            },
             _owned: owned,
         },
     );
@@ -15192,6 +15260,264 @@ fn tile_coordinate_from_windows(
     }
 }
 
+fn apply_tile_operation_state(guard: &mut State, operation: &md::TileMappingOperation) {
+    match operation {
+        md::TileMappingOperation::Update(update) => {
+            let Some(resource) = guard.resources.get_mut(&update.resource.raw()) else {
+                return;
+            };
+            if resource.desc.placement != md::ResourcePlacement::Reserved {
+                return;
+            }
+            if !resource.desc.is_buffer() {
+                return;
+            }
+            let Some(map) = resource.tile_mapping.as_mut() else {
+                return;
+            };
+            let total = map.tiles;
+            let mut tiles: Vec<usize> = Vec::new();
+            if update.whole_resource {
+                tiles.extend(0..total);
+            } else {
+                for region in &update.regions {
+                    let count = if region.size.use_box {
+                        (region.size.width as usize)
+                            .saturating_mul(region.size.height as usize)
+                            .saturating_mul(region.size.depth as usize)
+                    } else {
+                        region.size.num_tiles as usize
+                    };
+                    let start = region.start.x as usize;
+                    for index in 0..count {
+                        if start.saturating_add(index) < total {
+                            tiles.push(start + index);
+                        }
+                    }
+                }
+            }
+            let mut cursor = 0usize;
+            for range in &update.ranges {
+                let count = range.tile_count as usize;
+                let flag = range.flags & 0xF;
+                for _ in 0..count {
+                    let Some(&tile) = tiles.get(cursor) else {
+                        break;
+                    };
+                    cursor += 1;
+                    match flag {
+                        1 => map.set(tile, false),
+                        2 => {}
+                        4 => map.set(tile, true),
+                        _ => map.set(tile, update.heap.is_some()),
+                    }
+                }
+            }
+        }
+        md::TileMappingOperation::Copy(copy) => {
+            let count = if copy.region_size.use_box {
+                (copy.region_size.width as usize)
+                    .saturating_mul(copy.region_size.height as usize)
+                    .saturating_mul(copy.region_size.depth as usize)
+            } else {
+                copy.region_size.num_tiles as usize
+            };
+            let source_start = copy.source_coordinate.x as usize;
+            let destination_start = copy.destination_coordinate.x as usize;
+            let source_bits: Vec<bool> = guard
+                .resources
+                .get(&copy.source.raw())
+                .and_then(|resource| resource.tile_mapping.as_ref())
+                .map(|map| {
+                    (0..count)
+                        .map(|index| map.get(source_start.saturating_add(index)))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![false; count]);
+            if let Some(map) = guard
+                .resources
+                .get_mut(&copy.destination.raw())
+                .and_then(|resource| resource.tile_mapping.as_mut())
+            {
+                for (index, mapped) in source_bits.into_iter().enumerate() {
+                    map.set(destination_start.saturating_add(index), mapped);
+                }
+            }
+        }
+    }
+}
+
+struct ReservedBufferRead {
+    id: u32,
+    inner: usize,
+    device_inner: usize,
+    state: u32,
+    reads: Vec<(u64, u64)>,
+}
+
+struct PendingReservedRead {
+    id: u32,
+    readback: Option<ID3D12Resource>,
+    ranges: Vec<(u64, u64)>,
+}
+
+fn collect_reserved_buffer_reads(
+    guard: &State,
+    filter: Option<&BTreeSet<u32>>,
+) -> Vec<ReservedBufferRead> {
+    let mut reads = Vec::new();
+    let mut budget = 0u64;
+    for resource in guard.resources.values() {
+        if resource.desc.placement != md::ResourcePlacement::Reserved {
+            continue;
+        }
+        let md::ResourceKind::Buffer { size } = &resource.desc.kind else {
+            continue;
+        };
+        if let Some(filter) = filter
+            && !filter.contains(&resource.id.raw())
+        {
+            continue;
+        }
+        let Some(map) = resource.tile_mapping.as_ref() else {
+            continue;
+        };
+        let ranges = map.byte_ranges(*size);
+        let total: u64 = ranges.iter().map(|(start, end)| end - start).sum();
+        if total > MAX_RESOURCE_CONTENT_BYTES
+            || budget.saturating_add(total) > MAX_FRAME_CONTENT_BYTES
+        {
+            continue;
+        }
+        budget = budget.saturating_add(total);
+        reads.push(ReservedBufferRead {
+            id: resource.id.raw(),
+            inner: resource.inner,
+            device_inner: resource.device_inner,
+            state: resource.states.first().copied().unwrap_or(0),
+            reads: ranges,
+        });
+    }
+    reads
+}
+
+fn read_reserved_buffers(
+    guard: &mut State,
+    reads: &[ReservedBufferRead],
+) -> Result<BTreeMap<u32, Vec<md::SparseContentChunk>>, String> {
+    let mut results = BTreeMap::new();
+    let mut grouped: BTreeMap<usize, Vec<&ReservedBufferRead>> = BTreeMap::new();
+    for read in reads {
+        grouped.entry(read.device_inner).or_default().push(read);
+    }
+    for (device_inner, group) in grouped {
+        ensure_internal(guard, device_inner)?;
+        let device =
+            unsafe { ManuallyDrop::new(ID3D12Device::from_raw(device_inner as *mut c_void)) };
+        let allocator: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.map_err(
+                |error| format!("CreateCommandAllocator for reserved read failed: {error}"),
+            )?;
+        let list: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &allocator,
+                None::<&ID3D12PipelineState>,
+            )
+        }
+        .map_err(|error| format!("CreateCommandList for reserved read failed: {error}"))?;
+        let list_raw = Interface::as_raw(&list);
+        let mut needs_list = false;
+        let mut pending: Vec<PendingReservedRead> = Vec::new();
+        for read in group {
+            let total: u64 = read.reads.iter().map(|(start, end)| end - start).sum();
+            let readback = if total == 0 {
+                None
+            } else {
+                Some(create_buffer(
+                    &device,
+                    md::HeapType::Readback,
+                    total,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )?)
+            };
+            if let Some(readback) = &readback {
+                needs_list = true;
+                let readback_raw = Interface::as_raw(readback);
+                let source_raw = read.inner as *mut c_void;
+                let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+                if read.state != copy_source {
+                    let barrier = transition_barrier(source_raw, 0, read.state, copy_source);
+                    unsafe { list_barrier(list_raw, &barrier) };
+                }
+                let mut offset = 0u64;
+                for &(start, end) in &read.reads {
+                    let len = end - start;
+                    unsafe {
+                        list_copy_buffer(list_raw, readback_raw, offset, source_raw, start, len);
+                    }
+                    offset += len;
+                }
+                if read.state != copy_source {
+                    let barrier = transition_barrier(source_raw, 0, copy_source, read.state);
+                    unsafe { list_barrier(list_raw, &barrier) };
+                }
+            }
+            pending.push(PendingReservedRead {
+                id: read.id,
+                readback,
+                ranges: read.reads.clone(),
+            });
+        }
+        if let Err(error) = unsafe { list.Close() } {
+            return Err(format!("Close reserved readback list failed: {error}"));
+        }
+        if needs_list {
+            {
+                let internal = guard
+                    .internal
+                    .get(&device_inner)
+                    .ok_or_else(|| "internal capture state is missing".to_owned())?;
+                let queue_raw = Interface::as_raw(&internal.queue);
+                unsafe { execute_queue(queue_raw, &[list_raw]) };
+            }
+            let internal = guard
+                .internal
+                .get_mut(&device_inner)
+                .ok_or_else(|| "internal capture state is missing".to_owned())?;
+            wait_internal_idle(internal)?;
+        }
+        for PendingReservedRead {
+            id,
+            readback,
+            ranges,
+        } in pending
+        {
+            let mut chunks = Vec::new();
+            let total: u64 = ranges.iter().map(|(start, end)| end - start).sum();
+            if let Some(readback) = readback {
+                let mapped = unsafe { map_read(Interface::as_raw(&readback), total)? };
+                let mut cursor = 0usize;
+                for (start, end) in ranges {
+                    let len = usize::try_from(end - start)
+                        .map_err(|_| "reserved read range exceeds this host".to_owned())?;
+                    let slice = mapped
+                        .get(cursor..cursor + len)
+                        .ok_or_else(|| "reserved readback is truncated".to_owned())?;
+                    chunks.push(md::SparseContentChunk {
+                        offset: start,
+                        data: slice.to_vec(),
+                    });
+                    cursor += len;
+                }
+            }
+            results.insert(id, chunks);
+        }
+    }
+    Ok(results)
+}
+
 fn record_queue_tile_operation(
     guard: &mut State,
     queue: ObjectId,
@@ -15200,6 +15526,7 @@ fn record_queue_tile_operation(
     if guard.finished {
         return;
     }
+    apply_tile_operation_state(guard, &operation);
     if guard.mode == FrameMode::Present {
         guard.frame_submissions = guard.frame_submissions.saturating_add(1);
         let frame = guard.frames + 1;
@@ -15608,6 +15935,11 @@ unsafe fn execute_queue(queue: *mut c_void, lists: &[*mut c_void]) {
 unsafe fn queue_signal_raw(queue: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
     let vtable = unsafe { queue_vtable(queue) };
     unsafe { (vtable.Signal)(queue, fence, value) }
+}
+
+unsafe fn queue_wait_raw(queue: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
+    let vtable = unsafe { queue_vtable(queue) };
+    unsafe { (vtable.Wait)(queue, fence, value) }
 }
 
 unsafe fn fence_wait_event(fence: *mut c_void, value: u64, event: HANDLE) -> HRESULT {
@@ -16264,6 +16596,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         live,
         created: BTreeSet::new(),
         start: BTreeMap::new(),
+        start_sparse: BTreeMap::new(),
         start_reused: BTreeMap::new(),
         start_pending: BTreeSet::new(),
         mapped_synced: BTreeSet::new(),
@@ -16276,6 +16609,19 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         layouts,
         queries: query::QueryCapture::default(),
     });
+    let reserved_reads = collect_reserved_buffer_reads(guard, None);
+    if !reserved_reads.is_empty() {
+        let chunks = read_reserved_buffers(guard, &reserved_reads)?;
+        let bytes: u64 = chunks
+            .values()
+            .flat_map(|chunks| chunks.iter())
+            .map(|chunk| chunk.data.len() as u64)
+            .sum();
+        if let Some(active) = guard.active.as_mut() {
+            active.start_sparse = chunks;
+            active.snapshot_bytes = active.snapshot_bytes.saturating_add(bytes);
+        }
+    }
     let mut mapped_changed: BTreeSet<u32> = BTreeSet::new();
     let mut mapped_fallback: BTreeSet<ObjectId> = BTreeSet::new();
     {
@@ -16522,6 +16868,12 @@ fn collect_start_requests(
         let Some(snapshot) = active.live.iter().find(|candidate| candidate.id == id) else {
             continue;
         };
+        if active.start_sparse.contains_key(&id)
+            || (snapshot.desc.placement == md::ResourcePlacement::Reserved
+                && snapshot.desc.is_buffer())
+        {
+            continue;
+        }
         let size = estimated_resource_size(&snapshot.desc);
         if size > MAX_RESOURCE_CONTENT_BYTES || used.saturating_add(size) > MAX_FRAME_CONTENT_BYTES
         {
@@ -16585,6 +16937,9 @@ fn ensure_present_start(guard: &mut State, image: ObjectId) -> Result<(), String
             request.layouts = layouts.clone();
         }
     }
+    if request.desc.placement == md::ResourcePlacement::Reserved {
+        return Ok(());
+    }
     let read = read_live(guard, std::slice::from_ref(&request))?;
     if let Some(active) = guard.active.as_mut() {
         active.content_skipped.remove(&id);
@@ -16593,6 +16948,58 @@ fn ensure_present_start(guard: &mut State, image: ObjectId) -> Result<(), String
             .snapshot_bytes
             .saturating_add(estimated_resource_size(&request.desc));
         active.start.extend(read);
+    }
+    Ok(())
+}
+
+fn submit_readback_synced(
+    guard: &mut State,
+    device_inner: usize,
+    capture_queue_raw: usize,
+    batch: &StartReadbackBatch,
+) -> Result<(), String> {
+    ensure_internal(guard, device_inner)?;
+    let internal = guard
+        .internal
+        .get_mut(&device_inner)
+        .ok_or_else(|| "internal capture state is missing".to_owned())?;
+    internal.sync_value = internal
+        .sync_value
+        .checked_add(2)
+        .ok_or_else(|| "Direct3D 12 capture sync fence overflow".to_owned())?;
+    let before = internal.sync_value - 1;
+    let after = internal.sync_value;
+    let fence_raw = Interface::as_raw(&internal.sync_fence);
+    let signal = unsafe { queue_signal_raw(capture_queue_raw as *mut c_void, fence_raw, before) };
+    if signal.0 < 0 {
+        return Err(format!(
+            "capture queue Signal failed for readback ordering: 0x{:08x}",
+            signal.0
+        ));
+    }
+    let queue_raw = Interface::as_raw(&internal.queue);
+    let wait = unsafe { queue_wait_raw(queue_raw, fence_raw, before) };
+    if wait.0 < 0 {
+        return Err(format!(
+            "internal queue Wait failed for readback ordering: 0x{:08x}",
+            wait.0
+        ));
+    }
+    let list_raw = batch.list_raw();
+    unsafe { execute_queue(queue_raw, &[list_raw]) };
+    let signal = unsafe { queue_signal_raw(queue_raw, fence_raw, after) };
+    if signal.0 < 0 {
+        return Err(format!(
+            "internal queue Signal failed for readback ordering: 0x{:08x}",
+            signal.0
+        ));
+    }
+    let wait = unsafe { queue_wait_raw(capture_queue_raw as *mut c_void, fence_raw, after) };
+    if wait.0 < 0 {
+        return Err(format!(
+            "capture queue Wait failed for readback ordering: 0x{:08x}",
+            wait.0
+        ));
     }
     Ok(())
 }
@@ -16611,16 +17018,24 @@ fn ensure_start_resources_deferred(
     let mut batches = Vec::new();
     let mut capture_list = None;
     if !requests.is_empty() {
-        let (queue_device, list_type) = match guard.queues.get(&queue_id.raw()) {
-            Some(queue) => {
-                let list_type = match queue.queue_type {
+        let queue = guard.queues.get(&queue_id.raw()).map(|queue| {
+            (
+                queue.device_inner,
+                queue.queue_type,
+                Interface::as_raw(&queue.queue) as usize,
+            )
+        });
+        let (queue_device, list_type, queue_raw) = match queue {
+            Some((device_inner, queue_type, queue_raw)) => (
+                device_inner,
+                match queue_type {
                     0 => Some(D3D12_COMMAND_LIST_TYPE_DIRECT),
                     2 => Some(D3D12_COMMAND_LIST_TYPE_COMPUTE),
                     _ => None,
-                };
-                (queue.device_inner, list_type)
-            }
-            None => (guard.device_inner, None),
+                },
+                Some(queue_raw),
+            ),
+            None => (guard.device_inner, None, None),
         };
         let mut grouped: BTreeMap<usize, Vec<ReadRequest>> = BTreeMap::new();
         for request in requests {
@@ -16633,12 +17048,23 @@ fn ensure_start_resources_deferred(
             if device_inner == queue_device
                 && let Some(list_type) = list_type
             {
-                let (mut immediate, batch) =
-                    prepare_readbacks(guard, device_inner, list_type, &requests)?;
+                let (mut immediate, batch) = prepare_readbacks(
+                    guard,
+                    device_inner,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &requests,
+                )?;
                 results.append(&mut immediate);
                 if let Some(batch) = batch {
-                    capture_list = Some(batch.list_raw());
-                    batches.push(batch);
+                    if list_type == D3D12_COMMAND_LIST_TYPE_DIRECT {
+                        capture_list = Some(batch.list_raw());
+                        batches.push(batch);
+                    } else {
+                        let queue_raw = queue_raw
+                            .ok_or_else(|| "captured queue is missing for readback".to_owned())?;
+                        submit_readback_synced(guard, device_inner, queue_raw, &batch)?;
+                        batches.push(batch);
+                    }
                 }
             } else {
                 results.extend(read_live_device(guard, device_inner, &requests)?);
@@ -16720,6 +17146,7 @@ fn finish_frame(
         frame,
         live,
         mut start,
+        mut start_sparse,
         mut start_reused,
         pending_readbacks,
         writes,
@@ -16734,6 +17161,13 @@ fn finish_frame(
     for batch in pending_readbacks {
         start.extend(batch.resolve()?);
     }
+    let live_ids: BTreeSet<u32> = live.iter().map(|resource| resource.id).collect();
+    let end_reserved_reads = collect_reserved_buffer_reads(guard, Some(&live_ids));
+    let mut end_sparse = if end_reserved_reads.is_empty() {
+        BTreeMap::new()
+    } else {
+        read_reserved_buffers(guard, &end_reserved_reads)?
+    };
     queries.capture_mapped(&guard.resources);
     query::capture_query_heaps(guard, &mut queries)?;
     let query_results = queries.take_results();
@@ -16776,6 +17210,14 @@ fn finish_frame(
                 start_reused
                     .get(&resource.id)
                     .map(|baseline| baseline.bytes)
+            })
+            .or_else(|| {
+                start_sparse.get(&resource.id).map(|chunks| {
+                    chunks
+                        .iter()
+                        .map(|chunk| chunk.data.len() as u64)
+                        .sum::<u64>()
+                })
             });
         if let Some(bytes) = bytes {
             capture_stats.captured = capture_stats.captured.saturating_add(1);
@@ -16839,6 +17281,28 @@ fn finish_frame(
         let raw = resource.id;
         let id = ObjectId::from_raw(raw);
         let desc = &resource.desc;
+        if let Some(chunks) = start_sparse.remove(&raw)
+            && !chunks.is_empty()
+        {
+            guard.records.push(md::Record::SparseContent {
+                frame,
+                stage: ContentStage::Start,
+                resource: id,
+                total: desc.buffer_size().unwrap_or(0),
+                chunks,
+            });
+        }
+        if let Some(chunks) = end_sparse.remove(&raw)
+            && !chunks.is_empty()
+        {
+            guard.records.push(md::Record::SparseContent {
+                frame,
+                stage: ContentStage::End,
+                resource: id,
+                total: desc.buffer_size().unwrap_or(0),
+                chunks,
+            });
+        }
         let previous_baseline = guard.content_baselines.get(&raw).cloned();
         let generation = guard.content_generations.get(&raw).copied().unwrap_or(0);
         let start_actual_data = start.remove(&raw);
@@ -17097,6 +17561,8 @@ fn ensure_internal(guard: &mut State, device_inner: usize) -> Result<(), String>
         .map_err(|error| format!("Close internal command list failed: {error}"))?;
     let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
         .map_err(|error| format!("CreateFence failed: {error}"))?;
+    let sync_fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+        .map_err(|error| format!("CreateFence failed: {error}"))?;
     let multisampler = Multisampler::create(&device)?;
     guard.internal.insert(
         device_inner,
@@ -17107,6 +17573,8 @@ fn ensure_internal(guard: &mut State, device_inner: usize) -> Result<(), String>
             fence,
             event: Event::new()?,
             value: 0,
+            sync_fence,
+            sync_value: 0,
             multisampler,
         },
     );
@@ -17571,6 +18039,7 @@ fn prepare_readbacks(
         .multisampler;
     let enhanced = list.cast::<ID3D12GraphicsCommandList7>().ok();
     let mut pending_cursor = 0usize;
+    let mut trace: Vec<String> = Vec::new();
     for request in requests {
         if request.protected
             || request.desc.is_acceleration_structure_buffer()
@@ -17597,6 +18066,10 @@ fn prepare_readbacks(
                 .first()
                 .copied()
                 .unwrap_or(request.desc.initial_state);
+            trace.push(format!(
+                "buffer #{} size={} state={:#x}",
+                request.id, size, state
+            ));
             let request_raw = request.inner as *mut c_void;
             if state != D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32 {
                 let barrier = transition_barrier(
@@ -17739,6 +18212,13 @@ fn prepare_readbacks(
             pending_cursor += 1;
             let readback_raw = Interface::as_raw(readback);
             let request_raw = request.inner as *mut c_void;
+            trace.push(format!(
+                "texture #{} states={:?} layouts={:?} desc={}",
+                request.id,
+                request.states,
+                request.layouts,
+                describe(&request.desc)
+            ));
             for (index, layout) in layouts.iter().enumerate() {
                 let state = request
                     .states
@@ -17820,7 +18300,75 @@ fn prepare_readbacks(
             }
         }
     }
-    unsafe { list.Close() }.map_err(|error| format!("Close readback list failed: {error}"))?;
+    if let Err(error) = unsafe { list.Close() } {
+        let diagnostics = drain_d3d12_diagnostics(guard, None, None);
+        let mut detail = diagnostics
+            .iter()
+            .rev()
+            .take(8)
+            .map(|message| format!("[{}] {}", message.id, message.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if detail.is_empty() {
+            let inner = guard.device_inner as *mut c_void;
+            let raw = if inner.is_null() {
+                None
+            } else {
+                unsafe { raw_query_interface_object(inner, &ID3D12InfoQueue::IID) }
+            };
+            match raw {
+                Some(raw) => {
+                    let queue = unsafe { ID3D12InfoQueue::from_raw(raw) };
+                    let count = unsafe { queue.GetNumStoredMessages() };
+                    let mut list = Vec::new();
+                    for index in 0..count {
+                        let mut length = 0usize;
+                        let _ = unsafe { queue.GetMessage(index, None, &mut length) };
+                        if length == 0 {
+                            continue;
+                        }
+                        let mut buffer = vec![0u64; length.div_ceil(8)];
+                        let pointer = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                        if unsafe { queue.GetMessage(index, Some(pointer), &mut length) }.is_err() {
+                            continue;
+                        }
+                        let message = unsafe { &*pointer };
+                        if message.pDescription.is_null() || message.DescriptionByteLength == 0 {
+                            continue;
+                        }
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                message.pDescription,
+                                message.DescriptionByteLength,
+                            )
+                        };
+                        let end = bytes
+                            .iter()
+                            .position(|byte| *byte == 0)
+                            .unwrap_or(bytes.len());
+                        list.push(format!(
+                            "[{}] {}",
+                            message.ID.0,
+                            String::from_utf8_lossy(&bytes[..end])
+                        ));
+                    }
+                    detail = format!(
+                        "messages={count} {}",
+                        list.into_iter()
+                            .rev()
+                            .take(8)
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    );
+                }
+                None => detail = "no info queue".to_owned(),
+            }
+        }
+        return Err(format!(
+            "Close readback list failed: {error}: {detail}: ops {}",
+            trace.join(" | ")
+        ));
+    }
     Ok((
         results,
         Some(StartReadbackBatch {

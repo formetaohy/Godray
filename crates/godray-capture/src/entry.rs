@@ -12,11 +12,14 @@ use crate::ffi::{
 use crate::state::{self, DeviceData};
 
 pub fn initialize() {
-    godray_core::pin_current_module();
-    crate::abi::verify();
-    crate::clock::calibrate();
-    crate::finalize::register_exit();
-    drop(state::layer());
+    static INITIALIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INITIALIZED.get_or_init(|| {
+        godray_core::pin_current_module();
+        crate::abi::verify();
+        crate::clock::calibrate();
+        crate::finalize::register_exit();
+        drop(state::layer());
+    });
 }
 
 fn as_entry(pointer: *const ()) -> vk::PFN_vkVoidFunction {
@@ -1261,8 +1264,6 @@ pub unsafe extern "system" fn create_device(
         .iter()
         .map(|device| state::physical_device_index_shared(*device))
         .collect();
-    let set_device_loader_data =
-        unsafe { crate::ffi::find_device_loader_data_callback(next_pointer) };
     let extensions = crate::translate::device_extensions(unsafe { &*original_info });
     let features_chain = crate::feature::FeatureChain::read(unsafe { &*original_info });
     for &physical in &device_physical_devices {
@@ -1334,30 +1335,32 @@ pub unsafe extern "system" fn create_device(
             created,
         )
     });
+    let device_info = DeviceInfo {
+        physical_device: physical_device_index,
+        group_physical_devices,
+        api_version: device_api_version,
+        flags: unsafe { (*original_info).flags.as_raw() },
+        reserved_external_compute_queues,
+        enabled_extensions: extensions,
+        enabled_features: features_chain.blocks,
+        unknown_features: features_chain.unknown,
+        device_create: features_chain.device_create,
+        queue_families: families,
+    };
     state::register_device_shared(
         created,
         DeviceData {
             next: std::sync::Arc::clone(&next),
             instance,
             physical_device,
-            set_device_loader_data,
             features,
             ash,
             sync: std::sync::Arc::new(crate::timelines::DeviceSync::new(timeline_capable)),
             index: u32::MAX,
+            info: device_info.clone(),
+            has_swapchain: false,
         },
-        DeviceInfo {
-            physical_device: physical_device_index,
-            group_physical_devices,
-            api_version: device_api_version,
-            flags: unsafe { (*original_info).flags.as_raw() },
-            reserved_external_compute_queues,
-            enabled_extensions: extensions,
-            enabled_features: features_chain.blocks,
-            unknown_features: features_chain.unknown,
-            device_create: features_chain.device_create,
-            queue_families: families,
-        },
+        device_info,
     );
     state::attach_device(created, std::sync::Arc::clone(&next));
     register_device_queues(created, unsafe { &*original_info }, next);
@@ -1449,7 +1452,7 @@ pub unsafe extern "system" fn destroy_device(
             .map(|entry| entry.0)
     };
     let _stage = crate::order::stage_gate();
-    let flushed = {
+    let flushed = if state::device_destroy_flushes_capture(device) {
         let order = crate::order::submission_order();
         let job = state::layer().prepare_flush(queue);
         drop(order);
@@ -1460,6 +1463,8 @@ pub unsafe extern "system" fn destroy_device(
             }
             None => false,
         }
+    } else {
+        false
     };
     if flushed {
         state::complete_capture();

@@ -482,11 +482,18 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 state: state_override,
                 image_compare: image_compare_options,
             };
+            let active = godray_replay::used_devices(&data, frame.as_ref());
             let federation =
                 std::thread::scope(|scope| -> Result<godray_replay::Federation, Error> {
                     let plans_ref = &plans;
+                    let active_ref = &active;
                     let federation_thread = scope.spawn(|| {
-                        godray_replay::Federation::create_planned(plans_ref, validate, requirements)
+                        godray_replay::Federation::create_planned(
+                            plans_ref,
+                            validate,
+                            requirements,
+                            active_ref,
+                        )
                     });
                     let attach_result = if has_override_inputs {
                         Ok(())

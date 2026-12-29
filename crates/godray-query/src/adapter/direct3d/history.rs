@@ -1,4 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{HistoryRequest, HistoryTests, HistoryVariantResult};
 use godray_core::ObjectId;
@@ -19,6 +21,7 @@ use crate::adapter::selection::{AspectChoice, Selection};
 
 const D3D12_COMPARE_SHIFT: u32 = 1;
 const D3D12_CULL_SHIFT: u32 = 1;
+type ReplayContents = Result<BTreeMap<ObjectId, Vec<u8>>, String>;
 
 fn active_target(desc: &md::BlendDesc, slot: Option<u32>) -> Option<md::RenderTargetBlend> {
     let index = if desc.independent_blend_enable {
@@ -588,7 +591,86 @@ fn history_output(
                 })
         })
         .collect();
-    let replay = |event: u32, resources: &[ObjectId]| {
+    let mut replay_precomputed = BTreeMap::new();
+    {
+        let mut before_known = initial_snapshot.is_some();
+        let mut keys: BTreeSet<(u32, Vec<ObjectId>)> = BTreeSet::new();
+        for (entry, plan) in history.entries.iter().zip(plans.iter()) {
+            if !entry.carries_value || !plan.blockers.is_empty() {
+                continue;
+            }
+            let probes = if plan.probes.is_empty() {
+                vec![ProbeTarget { resource, aspect }]
+            } else {
+                plan.probes.clone()
+            };
+            let mut resources: Vec<ObjectId> = Vec::new();
+            for probe in &probes {
+                if !resources.contains(&probe.resource) {
+                    resources.push(probe.resource);
+                }
+            }
+            let event = entry.writer.event;
+            if !before_known {
+                keys.insert((event.saturating_sub(1), resources.clone()));
+                before_known = true;
+            }
+            keys.insert((event, resources));
+        }
+        if keys.len() > 1 {
+            let keys: Vec<(u32, Vec<ObjectId>)> = keys.into_iter().collect();
+            let slots: Vec<OnceLock<ReplayContents>> =
+                (0..keys.len()).map(|_| OnceLock::new()).collect();
+            let next = AtomicUsize::new(0);
+            let workers = std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(1)
+                .min(4)
+                .min(keys.len());
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            if index >= keys.len() {
+                                break;
+                            }
+                            let (event, resources) = &keys[index];
+                            let result = godray_direct3d::windows::replay(
+                                capture,
+                                frame,
+                                &godray_direct3d::windows::ReplayOptions {
+                                    compare: false,
+                                    validate: false,
+                                    boundary: Some(*event),
+                                    readback: resources.clone(),
+                                    variant: None,
+                                    state: Default::default(),
+                                    image_compare: None,
+                                },
+                            )
+                            .map(|outcome| outcome.readback)
+                            .map_err(|error| error.to_string());
+                            slots[index]
+                                .set(result)
+                                .unwrap_or_else(|_| unreachable!("history probe recorded once"));
+                        }
+                    });
+                }
+            });
+            for (key, slot) in keys.into_iter().zip(slots) {
+                if let Some(result) = slot.into_inner() {
+                    replay_precomputed.insert(key, result);
+                }
+            }
+        }
+    }
+    let replay = move |event: u32, resources: &[ObjectId]| {
+        if let Some(result) = replay_precomputed.remove(&(event, resources.to_vec())) {
+            return result.map_err(|message| {
+                Error::Direct3D(godray_direct3d::file::Error::Windows(message))
+            });
+        }
         let outcome = godray_direct3d::windows::replay(
             capture,
             frame,

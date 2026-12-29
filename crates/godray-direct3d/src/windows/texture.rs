@@ -64,7 +64,8 @@ pub fn texture_layouts(
                     .to_owned(),
             );
         }
-        let windows_desc = resource_to_windows2(desc);
+        let mut windows_desc = resource_to_windows2(desc);
+        windows_desc.flags &= !0x4;
         unsafe {
             agility::get_copyable_footprints2(
                 raw,
@@ -79,7 +80,15 @@ pub fn texture_layouts(
             );
         }
     } else {
-        let windows_desc = resource_to_windows(desc);
+        let mut windows_desc = resource_to_windows(desc);
+        windows_desc.Flags =
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS(windows_desc.Flags.0 & !0x4);
+        if let godray_model::direct3d::ResourceKind::Texture(texture) = &desc.kind
+            && let Some(format) = copy_format(desc, texture.format)
+        {
+            windows_desc.Format =
+                windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32);
+        }
         unsafe {
             device.GetCopyableFootprints(
                 &windows_desc,
@@ -106,6 +115,63 @@ pub fn texture_layouts(
         });
     }
     Ok((layouts, total))
+}
+
+fn copy_format(desc: &ResourceDesc, format: u32) -> Option<u32> {
+    if !matches!(
+        format,
+        1 | 5
+            | 9
+            | 15
+            | 19
+            | 23
+            | 27
+            | 33
+            | 39
+            | 44
+            | 48
+            | 53
+            | 60
+            | 70
+            | 73
+            | 76
+            | 79
+            | 82
+            | 90
+            | 92
+            | 94
+            | 97
+    ) {
+        return None;
+    }
+    if let Some(format) = desc.castable_formats.first().copied() {
+        return Some(format);
+    }
+    Some(match format {
+        1 => 2,
+        5 => 6,
+        9 => 10,
+        15 => 16,
+        19 => 20,
+        23 => 24,
+        27 => 28,
+        33 => 34,
+        39 => 41,
+        44 => 45,
+        48 => 49,
+        53 => 54,
+        60 => 61,
+        70 => 71,
+        73 => 74,
+        76 => 77,
+        79 => 80,
+        82 => 83,
+        90 => 87,
+        92 => 88,
+        94 => 95,
+        97 => 98,
+        _ => format,
+    })
 }
 
 pub fn canonical_size(layouts: &[TextureLayout]) -> Result<u64, String> {

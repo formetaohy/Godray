@@ -258,6 +258,12 @@ impl VideoPrestate {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SparseContentChunk {
+    pub offset: u64,
+    pub data: Vec<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Record {
     CaptureInfo(CaptureInfo),
@@ -321,6 +327,13 @@ pub enum Record {
         total: u64,
         data_len: u64,
         keys: Vec<[u8; 16]>,
+    },
+    SparseContent {
+        frame: u32,
+        stage: ContentStage,
+        resource: ObjectId,
+        total: u64,
+        chunks: Vec<SparseContentChunk>,
     },
     ContentReuse(crate::ContentReuse),
     ContentPartReuse(crate::ContentPartReuse),
@@ -477,6 +490,7 @@ impl Record {
             Self::ContentBlocks { .. } => ids::D3D_CONTENT_BLOCKS,
             Self::ContentPart { .. } => ids::D3D_CONTENT_PART,
             Self::ContentPartBlocks { .. } => ids::D3D_CONTENT_PART_BLOCKS,
+            Self::SparseContent { .. } => ids::D3D_CONTENT_SPARSE,
             Self::ContentReuse(_) => ids::CONTENT_REUSE,
             Self::ContentPartReuse(_) => ids::CONTENT_PART_REUSE,
             Self::ContentStats { .. } => ids::CONTENT_STATS,
@@ -534,7 +548,8 @@ impl Record {
             Self::Content { .. }
             | Self::ContentBlocks { .. }
             | Self::ContentPart { .. }
-            | Self::ContentPartBlocks { .. } => godray_format::Category::Texture,
+            | Self::ContentPartBlocks { .. }
+            | Self::SparseContent { .. } => godray_format::Category::Texture,
             _ => godray_format::Category::Metadata,
         }
     }
@@ -650,6 +665,24 @@ impl Record {
                 writer.u64(*total);
                 writer.u64(*data_len);
                 godray_format::content::encode_keys(&mut writer, *data_len, keys)?;
+            }
+            Self::SparseContent {
+                frame,
+                stage,
+                resource,
+                total,
+                chunks,
+            } => {
+                writer.u32(*frame);
+                stage.encode(&mut writer);
+                writer.u32(resource.raw());
+                writer.u64(*total);
+                writer.count(chunks.len())?;
+                for chunk in chunks {
+                    writer.u64(chunk.offset);
+                    writer.count(chunk.data.len())?;
+                    writer.bytes(&chunk.data);
+                }
             }
             Self::ContentReuse(reuse) => reuse.encode(&mut writer),
             Self::ContentPartReuse(reuse) => reuse.encode(&mut writer),
@@ -948,6 +981,27 @@ impl Record {
                 total,
                 data_len,
                 keys,
+            }
+        } else if id == ids::D3D_CONTENT_SPARSE {
+            let frame = reader.u32()?;
+            let stage = ContentStage::decode(&mut reader)?;
+            let resource = ObjectId::from_raw(reader.u32()?);
+            let total = reader.u64()?;
+            let count = reader.count()?;
+            let mut chunks = Vec::with_capacity(count.min(1 << 20));
+            for _ in 0..count {
+                let offset = reader.u64()?;
+                chunks.push(SparseContentChunk {
+                    offset,
+                    data: reader.bytes()?,
+                });
+            }
+            Self::SparseContent {
+                frame,
+                stage,
+                resource,
+                total,
+                chunks,
             }
         } else if id == ids::CONTENT_REUSE {
             Self::ContentReuse(crate::ContentReuse::decode(&mut reader)?)

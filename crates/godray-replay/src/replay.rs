@@ -707,7 +707,7 @@ fn execute_core_with(
     trace("create federation");
     let federation = match provided_federation {
         Some(federation) => federation,
-        None => crate::federation::Federation::create_with(
+        None => crate::federation::Federation::create_with_active(
             capture,
             options.validate,
             crate::device::Requirements {
@@ -718,6 +718,7 @@ fn execute_core_with(
                     && options.state.depth_test != Some(false),
                 rasterizer_discard: options.state.rasterizer_discard.is_some(),
             },
+            &crate::federation::used_devices(capture, model),
         )?,
     };
     trace("plan custom border colors");
@@ -828,7 +829,7 @@ fn execute_core_with(
             adopt_execution_graph_nodes(&mut scene, capture, &federation)?;
         }
     }
-    for (realm_index, realm) in federation.realms.iter().enumerate() {
+    for (realm_index, realm) in federation.active_realms() {
         let (upload_queue, upload_family) = realm.upload_queue(capture, frame)?;
         realm.one_shot(upload_queue, upload_family, |command_buffer| {
             scene.transition_dummy(&realm.device, command_buffer, realm_index);
@@ -895,11 +896,12 @@ fn execute_core_with(
         scene.reserve_scratch(federation.realm(realm), realm, size)?;
     }
     let profiler_count = federation.realms.len();
+    let recording_realm = federation.active_indices().next().unwrap_or(0);
     let mut replayer = Replayer {
         transfers,
         scene,
         federation,
-        recording_realm: 0,
+        recording_realm,
         warnings,
         capabilities,
 
@@ -10792,7 +10794,7 @@ impl Replayer {
                 "rebuilt {count} micromap(s) that the capture built before its frame"
             ));
         }
-        for realm in 0..self.federation.realms.len() {
+        for realm in self.federation.active_indices() {
             self.scene.scratch_release(realm);
         }
         Ok(())
@@ -10852,7 +10854,7 @@ impl Replayer {
                 chain_count
             ));
         }
-        for realm in 0..self.federation.realms.len() {
+        for realm in self.federation.active_indices() {
             self.scene.scratch_release(realm);
         }
         Ok(())
@@ -10868,8 +10870,9 @@ impl Replayer {
         profile_counters: bool,
     ) -> Result<(), Error> {
         if profile {
-            for (index, profiler) in self.profilers.iter_mut().enumerate() {
-                *profiler = Some(crate::profile::Profiler::new(
+            let active: Vec<usize> = self.federation.active_indices().collect();
+            for index in active {
+                self.profilers[index] = Some(crate::profile::Profiler::new(
                     self.federation.realm(index).timestamp_period,
                     profile_counters,
                 ));

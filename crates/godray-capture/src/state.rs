@@ -89,11 +89,12 @@ pub struct DeviceData {
     pub next: Arc<DeviceNext>,
     pub instance: InstanceNext,
     pub physical_device: vk::PhysicalDevice,
-    pub set_device_loader_data: Option<crate::ffi::SetDeviceLoaderData>,
     pub features: DeviceFeatures,
     pub ash: Arc<ash::Device>,
     pub sync: Arc<crate::timelines::DeviceSync>,
     pub index: u32,
+    pub info: DeviceInfo,
+    pub has_swapchain: bool,
 }
 
 pub struct QueueData {
@@ -2455,6 +2456,8 @@ impl Tables {
                         | Record::DescriptorSetSnapshot { .. }
                         | Record::DescriptorBufferSet { .. }
                         | Record::ImageLayout(_)
+                        | Record::Device(_)
+                        | Record::Queue(_)
                 ) {
                     return false;
                 }
@@ -2526,7 +2529,6 @@ impl Tables {
         self.overhead_gate_nanos.store(0, Relaxed);
         self.overhead_join_nanos.store(0, Relaxed);
         self.overhead_finalize_nanos.store(0, Relaxed);
-        self.queue_sequence.store(0, Relaxed);
     }
 
     pub fn clear_capture_messages(&self) {
@@ -2971,8 +2973,6 @@ fn record_is_setup(record: &Record) -> bool {
             | Record::Instance(_)
             | Record::PhysicalDevice(_)
             | Record::DriverState(_)
-            | Record::Device(_)
-            | Record::Queue(_)
     )
 }
 
@@ -4980,9 +4980,9 @@ impl Layer {
     }
 
     pub fn retain_recordings(&mut self) {
-        tables().recordings_write().retain(|_, entry| {
+        tables().recordings_write().retain(|id, entry| {
             let buffer = crate::state::lock_recording(entry);
-            !(buffer.superseded && !buffer.referenced)
+            !(buffer.superseded && !buffer.referenced && !self.references_recording(*id))
         });
     }
 
@@ -6035,6 +6035,129 @@ pub fn update_physical_device_shared(
     }
 }
 
+pub fn mark_presenting_device(device: vk::Device) {
+    let mut registry = tables().registry_write();
+    if let Some(data) = registry.devices.get_mut(&(device.as_raw() as usize)) {
+        data.has_swapchain = true;
+    }
+}
+
+pub fn device_destroy_flushes_capture(device: vk::Device) -> bool {
+    let registry = tables().registry_read();
+    let handle = device.as_raw() as usize;
+    let Some(data) = registry.devices.get(&handle) else {
+        return false;
+    };
+    data.has_swapchain
+        && registry
+            .devices
+            .iter()
+            .filter(|(raw, other)| **raw != handle && other.has_swapchain)
+            .count()
+            == 0
+}
+
+pub fn begin_capture_session() {
+    let tables = tables();
+    let (device_records, queue_records, device_remap) = {
+        let mut registry = tables.registry_write();
+        let mut devices: Vec<(u32, usize)> = registry
+            .devices
+            .iter()
+            .map(|(handle, data)| (data.index, *handle))
+            .collect();
+        devices.sort_unstable();
+        let mut device_remap = BTreeMap::new();
+        let mut device_records = Vec::with_capacity(devices.len());
+        for (position, (old, handle)) in devices.iter().enumerate() {
+            let index = position as u32;
+            device_remap.insert(*old, index);
+            let data = registry
+                .devices
+                .get_mut(handle)
+                .expect("registered device handle is present");
+            data.index = index;
+            device_records.push(data.info.clone());
+        }
+        registry.device_sequence = devices.len() as u32;
+        let mut queues: Vec<(u32, usize)> = registry
+            .queues
+            .iter()
+            .map(|(handle, data)| (data.info.id, *handle))
+            .collect();
+        queues.sort_unstable();
+        let mut queue_records = Vec::with_capacity(queues.len());
+        for (position, (_, handle)) in queues.iter().enumerate() {
+            let data = registry
+                .queues
+                .get_mut(handle)
+                .expect("registered queue handle is present");
+            data.info.id = position as u32;
+            data.info.device = device_remap[&data.info.device];
+            queue_records.push(data.info);
+        }
+        tables
+            .queue_sequence
+            .store(queues.len() as u32, std::sync::atomic::Ordering::Relaxed);
+        (device_records, queue_records, device_remap)
+    };
+    {
+        let mut pending = tables.pending_write();
+        for entry in pending.values_mut() {
+            if let Some(device) = entry.device.as_mut()
+                && let Some(remapped) = device_remap.get(device)
+            {
+                *device = *remapped;
+            }
+        }
+    }
+    {
+        let mut graph = tables
+            .object_graph
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for entry in graph.retired.values_mut() {
+            if let Some(device) = entry.device.as_mut()
+                && let Some(remapped) = device_remap.get(device)
+            {
+                *device = *remapped;
+            }
+        }
+    }
+    let drop_device_and_queue = |spool: &mut ChunkSpool| {
+        if spool.is_empty() {
+            return;
+        }
+        let Ok(filtered) = spool.filter(|id, payload| {
+            let Ok(record) = Record::decode(id, payload) else {
+                return true;
+            };
+            !matches!(record, Record::Device(_) | Record::Queue(_))
+        }) else {
+            return;
+        };
+        *spool = filtered;
+    };
+    for shard in &tables.object_spools {
+        let mut spool = shard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop_device_and_queue(&mut spool);
+    }
+    for shard in &tables.event_spools {
+        let mut spool = shard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop_device_and_queue(&mut spool);
+    }
+    for info in device_records {
+        tables.push_meta_record(Record::Device(info));
+    }
+    for info in queue_records {
+        tables.push_meta_record(Record::Queue(info));
+    }
+}
+
 pub fn register_device_shared(device: vk::Device, data: DeviceData, info: DeviceInfo) {
     {
         let mut registry = tables().registry_write();
@@ -7043,6 +7166,14 @@ pub fn take_relay_semaphores(device: usize) -> Vec<usize> {
 
 impl Layer {
     pub fn snapshot_recordings(&self) -> Result<ChunkSpool, godray_format::Error> {
+        crate::state::reference_recordings(
+            self.frame_recordings
+                .iter()
+                .chain(self.last_frame_recordings.iter())
+                .chain(self.submitted_recordings.iter())
+                .chain(self.last_submitted_recordings.iter())
+                .copied(),
+        );
         let target = tables().spool.clone();
         let mut spool = ChunkSpool::new(&target);
         let mut runs = Vec::new();

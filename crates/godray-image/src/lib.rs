@@ -26,7 +26,7 @@ pub use compare::{
     compare as compare_images, compare_image_slices,
 };
 pub use dds::encode_dds;
-pub use encode::{encode_exr, encode_png};
+pub use encode::{encode_exr, encode_png, encode_png_indexed};
 pub use error::{Error, Result};
 pub use format::{Channel, NumericClass, NumericKind, PixelFormat, Role};
 pub use import::{

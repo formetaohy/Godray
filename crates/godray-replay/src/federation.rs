@@ -1,8 +1,10 @@
+use std::collections::BTreeSet;
 use std::ffi::CStr;
+use std::sync::Arc;
 
 use ash::vk;
 use godray_core::ObjectId;
-use godray_frame::Capture;
+use godray_frame::{Capture, Frame, HOST_QUEUE};
 use godray_model::capability::CapabilityDiagnostic;
 
 use crate::device::{DevicePlan, Requirements};
@@ -12,7 +14,8 @@ use crate::realm::Realm;
 pub struct Federation {
     entry: ash::Entry,
     instance: ash::Instance,
-    pub realms: Vec<Realm>,
+    pub realms: Vec<Arc<Realm>>,
+    active: Vec<usize>,
     pub validation: Option<Validation>,
     pub capabilities: Vec<CapabilityDiagnostic>,
     pub warnings: Vec<String>,
@@ -107,25 +110,42 @@ impl Federation {
         validate: bool,
         requirements: Requirements,
     ) -> Result<Self, Error> {
+        let all = (0..capture.devices.len()).collect();
+        Self::create_with_active(capture, validate, requirements, &all)
+    }
+
+    pub fn create_with_active(
+        capture: &Capture,
+        validate: bool,
+        requirements: Requirements,
+        active: &BTreeSet<usize>,
+    ) -> Result<Self, Error> {
         if capture.devices.is_empty() {
             return Err(Error::NoDevice);
         }
         let plans: Vec<DevicePlan> = (0..capture.devices.len())
             .map(|index| DevicePlan::of(capture, index))
             .collect::<Result<_, Error>>()?;
-        Self::create_planned(&plans, validate, requirements)
+        Self::create_planned(&plans, validate, requirements, active)
     }
 
     pub fn create_planned(
         plans: &[DevicePlan],
         validate: bool,
         requirements: Requirements,
+        active: &BTreeSet<usize>,
     ) -> Result<Self, Error> {
         if plans.is_empty() {
             return Err(Error::NoDevice);
         }
+        let active: Vec<usize> = (0..plans.len())
+            .filter(|index| active.contains(index))
+            .collect();
+        if active.is_empty() {
+            return Err(Error::NoDevice);
+        }
         let mut warnings: Vec<String> = Vec::new();
-        let shared = plans[0].profile.clone();
+        let shared = plans[active[0]].profile.clone();
         let _instance_guard = instance_creation_lock();
         let entry =
             unsafe { ash::Entry::load() }.map_err(|error| Error::Loader(error.to_string()))?;
@@ -158,9 +178,14 @@ impl Federation {
         {
             instance_extension_names.push("VK_EXT_debug_utils".to_owned());
         }
-        let mut captured_with_driver_state: Vec<u32> = plans
+        let mut captured_with_driver_state: Vec<u32> = active
             .iter()
-            .flat_map(|plan| plan.driver_states.iter().map(|state| state.physical_device))
+            .flat_map(|index| {
+                plans[*index]
+                    .driver_states
+                    .iter()
+                    .map(|state| state.physical_device)
+            })
             .collect();
         captured_with_driver_state.sort_unstable();
         captured_with_driver_state.dedup();
@@ -271,13 +296,17 @@ impl Federation {
             None
         };
         let (physical_devices, choices) = crate::device::enumerate_physical_choices(&instance)?;
-        let groups = if plans.iter().any(|plan| plan.group_target_names.len() > 1) {
+        let active_plans: Vec<&DevicePlan> = active.iter().map(|index| &plans[*index]).collect();
+        let groups = if active_plans
+            .iter()
+            .any(|plan| plan.group_target_names.len() > 1)
+        {
             crate::device::enumerate_physical_groups(&instance, &physical_devices)?
         } else {
             Vec::new()
         };
         let targets: Vec<crate::device::DeviceTarget> =
-            plans.iter().map(|plan| plan.target()).collect();
+            active_plans.iter().map(|plan| plan.target()).collect();
         let assigned =
             crate::device::assign_device_groups(&targets, &choices, &groups, &mut warnings)?;
         if driver_state_extension
@@ -289,7 +318,7 @@ impl Federation {
                 usize,
                 Vec<(u32, &godray_model::vulkan::DriverState)>,
             > = std::collections::BTreeMap::new();
-            for (plan, assignment) in plans.iter().zip(assigned.iter()) {
+            for (plan, assignment) in active_plans.iter().zip(assigned.iter()) {
                 for (position, capture_physical) in plan.capture_physicals.iter().enumerate() {
                     let Some(replay_physical) = assignment.members.get(position).copied() else {
                         continue;
@@ -346,66 +375,57 @@ impl Federation {
                 }
             }
         }
-        let mut realms = Vec::with_capacity(plans.len());
-        let mut first_error: Option<Error> = None;
-        let results: Vec<Result<Realm, Error>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(plans.len());
-            let entry_ref = &entry;
-            let instance_ref = &instance;
-            for (index, plan) in plans.iter().enumerate() {
-                let assignment = &assigned[index];
-                let selected: Vec<vk::PhysicalDevice> = assignment
-                    .members
-                    .iter()
-                    .map(|position| physical_devices[*position])
-                    .collect();
-                let primary = assignment.primary;
-                handles.push(scope.spawn(move || {
-                    Realm::create_planned(
-                        entry_ref,
-                        instance_ref,
-                        plan,
-                        &selected,
-                        primary,
-                        requirements,
-                    )
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .expect("godray realm creation thread must not panic")
-                })
-                .collect()
-        });
-        for result in results {
+        let mut created: Vec<Option<Arc<Realm>>> = vec![None; plans.len()];
+        for (position, &index) in active.iter().enumerate() {
+            let plan = &plans[index];
+            let assignment = &assigned[position];
+            let selected: Vec<vk::PhysicalDevice> = assignment
+                .members
+                .iter()
+                .map(|position| physical_devices[*position])
+                .collect();
+            let result = Realm::create_planned(
+                &entry,
+                &instance,
+                plan,
+                &selected,
+                assignment.primary,
+                requirements,
+            );
             match result {
-                Ok(realm) => realms.push(realm),
+                Ok(realm) => created[index] = Some(Arc::new(realm)),
                 Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
+                    trace(&format!(
+                        "realm {} creation failed: {error}",
+                        plan.device_index
+                    ));
+                    drop(created);
+                    if let Some(validation) = validation.as_ref() {
+                        unsafe {
+                            validation
+                                .loader
+                                .destroy_debug_utils_messenger(validation.messenger, None);
+                            instance.destroy_instance(None);
+                        }
+                    } else {
+                        unsafe { instance.destroy_instance(None) };
                     }
+                    return Err(error);
                 }
             }
         }
-        if let Some(error) = first_error {
-            drop(realms);
-            if let Some(validation) = validation.as_ref() {
-                unsafe {
-                    validation
-                        .loader
-                        .destroy_debug_utils_messenger(validation.messenger, None);
-                    instance.destroy_instance(None);
-                }
-            } else {
-                unsafe { instance.destroy_instance(None) };
-            }
-            return Err(error);
-        }
+        let fallback = Arc::clone(
+            created[active[0]]
+                .as_ref()
+                .expect("first active realm was created"),
+        );
+        let realms: Vec<Arc<Realm>> = created
+            .into_iter()
+            .map(|realm| realm.unwrap_or_else(|| Arc::clone(&fallback)))
+            .collect();
         let mut capabilities = Vec::new();
-        for realm in &realms {
+        for &index in &active {
+            let realm = &realms[index];
             warnings.extend(realm.warnings.iter().cloned());
             capabilities.extend(realm.capabilities.iter().cloned());
         }
@@ -415,11 +435,26 @@ impl Federation {
             entry,
             instance,
             realms,
+            active,
             validation,
             capabilities,
             warnings,
             api_version: shared.instance_api_version().max(supported_api),
         })
+    }
+
+    pub fn active_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.active.iter().copied()
+    }
+
+    pub fn active_realms(&self) -> impl Iterator<Item = (usize, &Realm)> + '_ {
+        self.active
+            .iter()
+            .map(|&index| (index, self.realms[index].as_ref()))
+    }
+
+    pub fn is_active(&self, index: usize) -> bool {
+        self.active.binary_search(&index).is_ok()
     }
 
     pub fn instance(&self) -> &ash::Instance {
@@ -431,7 +466,7 @@ impl Federation {
     }
 
     pub fn realm(&self, index: usize) -> &Realm {
-        &self.realms[index]
+        self.realms[index].as_ref()
     }
 
     pub fn realm_of(&self, capture: &Capture, id: ObjectId) -> Result<usize, Error> {
@@ -439,7 +474,11 @@ impl Federation {
             .objects
             .get(id)
             .ok_or(Error::MissingObject(id.raw()))?;
-        validated_owner(id, entry.device, self.realms.len())
+        let index = validated_owner(id, entry.device, self.realms.len())?;
+        if !self.is_active(index) {
+            return Err(Error::MissingRealm(index as u32));
+        }
+        Ok(index)
     }
 
     pub fn object_realm<'a>(&'a self, capture: &Capture, id: ObjectId) -> Result<&'a Realm, Error> {
@@ -460,6 +499,9 @@ impl Federation {
                 realms: self.realms.len(),
             });
         }
+        if !self.is_active(index) {
+            return Err(Error::MissingRealm(device));
+        }
         Ok(index)
     }
 
@@ -468,23 +510,55 @@ impl Federation {
     }
 
     pub fn wait_idle(&self) -> Result<(), Error> {
-        for realm in &self.realms {
+        for (_, realm) in self.active_realms() {
             realm.wait_idle()?;
         }
         Ok(())
     }
 
     pub fn name(&self) -> String {
-        match self.realms.len() {
-            1 => self.realms[0].name.clone(),
+        match self.active.len() {
+            1 => self.realm(self.active[0]).name.clone(),
             _ => self
-                .realms
-                .iter()
-                .map(|realm| realm.name.as_str())
+                .active_realms()
+                .map(|(_, realm)| realm.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", "),
         }
     }
+}
+
+pub fn used_devices(capture: &Capture, frame: &Frame) -> BTreeSet<usize> {
+    let mut used = BTreeSet::new();
+    for entry in capture.objects.iter() {
+        if let Some(device) = entry.device {
+            used.insert(device as usize);
+        }
+    }
+    for event in &frame.events {
+        if event.queue == HOST_QUEUE {
+            continue;
+        }
+        if let Some(info) = capture.queues.get(&event.queue) {
+            used.insert(info.device as usize);
+        }
+    }
+    for &(device, _, _) in capture.combined_image_sampler_indices.keys() {
+        used.insert(device as usize);
+    }
+    for target in capture.internal_handles.keys() {
+        if let godray_model::vulkan::InternalHandleTarget::Device(index) = target {
+            used.insert(*index as usize);
+        }
+    }
+    for event in &capture.border_color_events {
+        used.insert(event.device as usize);
+    }
+    used.retain(|index| *index < capture.devices.len());
+    if used.is_empty() && !capture.devices.is_empty() {
+        used.insert(0);
+    }
+    used
 }
 
 impl Drop for Federation {

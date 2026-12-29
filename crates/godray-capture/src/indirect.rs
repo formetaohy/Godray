@@ -417,7 +417,6 @@ pub(crate) fn harness(device: usize, trigger: vk::Queue) -> Option<crate::readba
         queue,
         family,
         graphics: true,
-        set_device_loader_data: data.set_device_loader_data,
         features: data.features,
         ash: std::sync::Arc::clone(&data.ash),
         buffers: Vec::new(),

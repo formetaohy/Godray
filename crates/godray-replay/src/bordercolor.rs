@@ -34,7 +34,7 @@ pub fn explicit_border_color_indices(capture: &Capture) -> BTreeSet<u32> {
 
 pub fn plan_private(federation: &Federation, capture: &Capture) {
     let explicit = explicit_border_color_indices(capture);
-    for realm in &federation.realms {
+    for (_, realm) in federation.active_realms() {
         realm.plan_private_custom_border_colors(&explicit);
     }
 }
@@ -85,8 +85,10 @@ pub fn sync_to(
         sequence,
         federation.realms.len(),
     )?;
-    for (index, target) in targets.iter().enumerate() {
-        federation.realm(index).sync_custom_border_colors(target)?;
+    for index in federation.active_indices() {
+        federation
+            .realm(index)
+            .sync_custom_border_colors(&targets[index])?;
     }
     Ok(())
 }

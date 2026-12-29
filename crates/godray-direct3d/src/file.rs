@@ -452,6 +452,7 @@ pub struct Capture {
     pub descriptors: BTreeMap<(u32, md::DescriptorRef), md::Descriptor>,
     pub frames: BTreeMap<u32, Frame>,
     pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
+    pub sparse_contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<md::SparseContentChunk>>,
     pub content_reuses_start: BTreeSet<(u32, ObjectId)>,
     pub content_reuses: godray_model::ContentReuseMap,
     pub content_part_reuses: godray_model::ContentPartReuseMap,
@@ -534,6 +535,7 @@ impl Capture {
             descriptors: BTreeMap::new(),
             frames: BTreeMap::new(),
             contents: BTreeMap::new(),
+            sparse_contents: BTreeMap::new(),
             content_reuses_start: BTreeSet::new(),
             content_reuses: godray_model::ContentReuseMap::new(),
             content_part_reuses: BTreeMap::new(),
@@ -981,6 +983,45 @@ impl Capture {
                         data_len,
                         keys,
                     });
+                }
+                md::Record::SparseContent {
+                    frame,
+                    stage,
+                    resource,
+                    total,
+                    chunks,
+                } => {
+                    let size = capture.resources.get(&resource).map(|entry| {
+                        if let md::ResourceKind::Buffer { size } = entry.resource.kind {
+                            size
+                        } else {
+                            total
+                        }
+                    });
+                    if let Some(size) = size
+                        && size != total
+                    {
+                        return Err(Error::Windows(format!(
+                            "Direct3D 12 sparse content for resource {} has total {total}, expected {size}",
+                            resource.raw()
+                        )));
+                    }
+                    let mut end = 0u64;
+                    for chunk in &chunks {
+                        if chunk.offset < end
+                            || chunk.offset.checked_add(chunk.data.len() as u64) > Some(total)
+                        {
+                            return Err(Error::Windows(format!(
+                                "Direct3D 12 sparse content for resource {} has an invalid chunk at offset {}",
+                                resource.raw(),
+                                chunk.offset
+                            )));
+                        }
+                        end = chunk.offset + chunk.data.len() as u64;
+                    }
+                    capture
+                        .sparse_contents
+                        .insert((frame, resource, stage), chunks);
                 }
                 md::Record::ContentReuse(reuse) => {
                     if !capture.resources.contains_key(&reuse.resource) {
@@ -3408,6 +3449,17 @@ impl Capture {
         godray_model::resolve_content(&self.contents, &self.content_reuses, frame, resource, stage)
     }
 
+    pub fn sparse_content(
+        &self,
+        frame: u32,
+        resource: ObjectId,
+        stage: ContentStage,
+    ) -> Option<&[md::SparseContentChunk]> {
+        self.sparse_contents
+            .get(&(frame, resource, stage))
+            .map(Vec::as_slice)
+    }
+
     pub fn override_start_content(
         &mut self,
         frame: u32,
@@ -3823,6 +3875,7 @@ pub fn write_limited(
                 let payload = record.encode()?;
                 let spool = match record {
                     md::Record::ContentReuse(_) | md::Record::ContentPartReuse(_) => &mut contents,
+                    md::Record::SparseContent { .. } => &mut contents,
                     md::Record::Submission { .. } | md::Record::Present { .. } => &mut recordings,
                     md::Record::FrameBegin(_) | md::Record::FrameEnd(_) => &mut frames,
                     _ => &mut objects,

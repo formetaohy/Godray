@@ -308,6 +308,7 @@ impl Layer {
         tables().set_request(Some(request.clone()));
         self.request = Some(request);
         self.capture_id = Some(trigger.id);
+        crate::state::begin_capture_session();
         let mut baseline: HashSet<ObjectId> = tables().pending_read().keys().copied().collect();
         for state in tables()
             .descriptor_sets
@@ -1148,6 +1149,12 @@ impl Layer {
                 tables().referenced.insert(id);
             }
             self.frame_recordings = std::mem::take(&mut self.last_frame_recordings);
+            crate::state::reference_recordings(
+                self.frame_recordings
+                    .iter()
+                    .chain(self.last_submitted_recordings.iter())
+                    .copied(),
+            );
             let recordings = self.frame_recordings.clone();
             let resources = crate::scan::frame_resource_set(&recordings);
             self.frame.insert_all(resources);
@@ -1640,15 +1647,12 @@ impl Layer {
                         Arc::clone(&device_data.next),
                         device_data.instance,
                         device_data.physical_device,
-                        device_data.set_device_loader_data,
                         device_data.features,
                         Arc::clone(&device_data.ash),
                     )
                 })
             };
-            let Some((next, instance, physical_device, set_device_loader_data, features, ash)) =
-                snapshot_parts
-            else {
+            let Some((next, instance, physical_device, features, ash)) = snapshot_parts else {
                 continue;
             };
             let graphics = self.family_graphics(device_handle, family);
@@ -1661,7 +1665,6 @@ impl Layer {
                 queue,
                 family,
                 graphics,
-                set_device_loader_data,
                 features,
                 ash,
                 buffers,

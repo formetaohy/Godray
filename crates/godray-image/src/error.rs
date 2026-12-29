@@ -69,6 +69,8 @@ pub enum Error {
     InvalidTolerance { value: f64 },
     #[error("png: {0}")]
     Png(String),
+    #[error("PNG palette must hold 1..=256 RGBA colours, got {0} bytes")]
+    InvalidPalette(usize),
     #[error("exr: {0}")]
     Exr(String),
     #[error("image import: {0}")]

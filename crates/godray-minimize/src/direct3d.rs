@@ -303,6 +303,12 @@ impl Plan for Direct3DPlan {
                     stage,
                     resource,
                     ..
+                }
+                | md::Record::SparseContent {
+                    frame,
+                    stage,
+                    resource,
+                    ..
                 } => kept_content.contains(&(*frame, *resource, *stage)),
                 md::Record::ContentReuse(reuse) => {
                     kept_content.contains(&(reuse.frame, reuse.resource, reuse.stage))

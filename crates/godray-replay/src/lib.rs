@@ -47,7 +47,7 @@ pub mod video;
 
 pub use device::{DevicePlan, Requirements};
 pub use error::Error;
-pub use federation::Federation;
+pub use federation::{Federation, used_devices};
 pub use overrides::Overrides;
 pub use replay::{
     Boundary, BufferRange, BufferRead, Comparison, ImageReadback, Options, ProbeResult, Profile,

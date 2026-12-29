@@ -5014,10 +5014,75 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
         })
         .collect();
     upload_contents(state, &contents)?;
+    upload_sparse_start(state, capture, frame)?;
     if !state.acceleration_prestate_applied {
         state.acceleration_prestate_applied = true;
         apply_acceleration_prestate(state, capture)?;
     }
+    Ok(())
+}
+
+fn upload_sparse_start(
+    state: &mut ReplayState,
+    capture: &Capture,
+    frame: u32,
+) -> Result<(), Error> {
+    let ids: Vec<ObjectId> = state.resources.keys().copied().collect();
+    let entries: Vec<(ObjectId, &[md::SparseContentChunk])> = ids
+        .into_iter()
+        .filter_map(|id| {
+            let entry = state.resources.get(&id)?;
+            if entry.desc.placement != md::ResourcePlacement::Reserved || !entry.desc.is_buffer() {
+                return None;
+            }
+            let chunks = capture.sparse_content(frame, id, ContentStage::Start)?;
+            (!chunks.is_empty()).then_some((id, chunks))
+        })
+        .collect();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    state.internal.begin()?;
+    let list = state.internal.list.clone();
+    let mut keep = Vec::new();
+    for (id, chunks) in entries {
+        let entry = state.resources.get(&id).expect("replay resource exists");
+        let total: u64 = chunks.iter().map(|chunk| chunk.data.len() as u64).sum();
+        let staging = create_buffer(
+            &state.device,
+            md::HeapType::Upload,
+            total,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        )?;
+        let mut packed = Vec::with_capacity(total as usize);
+        for chunk in chunks {
+            packed.extend_from_slice(&chunk.data);
+        }
+        map_write(&staging, &packed)?;
+        let raw = Interface::as_raw(&entry.resource);
+        let current = entry.states.first().copied().unwrap_or(0);
+        let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
+        if current != copy_dest {
+            let barrier = transition_barrier(raw, 0, current, copy_dest, 0);
+            unsafe { list.ResourceBarrier(&[barrier]) };
+        }
+        let mut offset = 0u64;
+        for chunk in chunks {
+            let len = chunk.data.len() as u64;
+            unsafe {
+                list.CopyBufferRegion(&entry.resource, chunk.offset, &staging, offset, len);
+            }
+            offset += len;
+        }
+        if current != copy_dest {
+            let barrier = transition_barrier(raw, 0, copy_dest, current, 0);
+            unsafe { list.ResourceBarrier(&[barrier]) };
+        }
+        keep.push(staging);
+    }
+    state.internal.close()?;
+    state.internal.finish()?;
+    drop(keep);
     Ok(())
 }
 

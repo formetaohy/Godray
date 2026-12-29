@@ -86,6 +86,10 @@ pub enum Error {
     },
     #[error("replay holds no device owner for capture object {0}")]
     MissingOwner(ObjectId),
+    #[error(
+        "capture device {0} is not referenced by the replayed frame, so replay created no realm for it"
+    )]
+    MissingRealm(u32),
     #[error("no replay queue")]
     NoQueue,
     #[error("the capture contains no descriptor set snapshot for set {0}")]

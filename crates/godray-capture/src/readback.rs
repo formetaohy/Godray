@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ffi::c_void;
 use std::sync::Arc;
 
 use ash::vk::{self, Handle};
@@ -108,7 +107,6 @@ pub struct Snapshot {
     pub queue: vk::Queue,
     pub family: u32,
     pub graphics: bool,
-    pub set_device_loader_data: Option<crate::ffi::SetDeviceLoaderData>,
     pub features: DeviceFeatures,
     pub buffers: Vec<BufferRequest>,
     pub images: Vec<ImageRequest>,
@@ -2905,9 +2903,7 @@ impl Snapshot {
         for conversion in std::mem::take(&mut slot.pending_conversions) {
             unsafe { device.destroy_sampler_ycbcr_conversion(conversion, None) };
         }
-        if !self.adopt_dispatch(command_buffer, warnings) {
-            return None;
-        }
+        Self::adopt_dispatch(self.device, command_buffer);
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         if unsafe { device.begin_command_buffer(command_buffer, &begin) }.is_err() {
@@ -3786,29 +3782,10 @@ impl Snapshot {
         };
     }
 
-    fn adopt_dispatch(
-        &self,
-        command_buffer: vk::CommandBuffer,
-        warnings: &mut Vec<String>,
-    ) -> bool {
-        let object = command_buffer.as_raw() as *mut c_void;
-        match self.set_device_loader_data {
-            Some(callback) => {
-                let result = unsafe { callback(self.device, object) };
-                if result != vk::Result::SUCCESS {
-                    warnings.push(format!(
-                        "content snapshot could not attach loader dispatch to its command buffer: {result:?}"
-                    ));
-                    return false;
-                }
-                true
-            }
-            None => {
-                let dispatch = unsafe { *(self.device.as_raw() as *const usize) };
-                unsafe { *(object as *mut usize) = dispatch };
-                true
-            }
-        }
+    fn adopt_dispatch(device: vk::Device, command_buffer: vk::CommandBuffer) {
+        let dispatch = unsafe { *(device.as_raw() as *const usize) };
+        let object = command_buffer.as_raw() as *mut usize;
+        unsafe { *object = dispatch };
     }
 
     fn host_written_content(
@@ -4590,16 +4567,12 @@ impl Snapshot {
             }
         };
         let mut failed = false;
-        if !self.adopt_dispatch(command_buffer, warnings) {
+        Snapshot::adopt_dispatch(self.device, command_buffer);
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        if unsafe { device.begin_command_buffer(command_buffer, &begin) }.is_err() {
+            warnings.push("indirect readback command buffer could not be recorded".to_owned());
             failed = true;
-        }
-        if !failed {
-            let begin = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            if unsafe { device.begin_command_buffer(command_buffer, &begin) }.is_err() {
-                warnings.push("indirect readback command buffer could not be recorded".to_owned());
-                failed = true;
-            }
         }
         if !failed {
             Snapshot::record_availability(device, command_buffer);

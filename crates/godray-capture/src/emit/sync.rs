@@ -489,6 +489,7 @@ pub fn reset_query_pool(
         put_object(writer, pool);
         writer.u32(first);
         writer.u32(count);
+        state.use_resource(pool);
         reset_queries(state, pool, first, count);
     });
 }
@@ -511,6 +512,7 @@ pub fn begin_query(
         writer.u32(query);
         writer.u32(flags);
         writer.u32(index);
+        state.use_resource(pool);
         note_query(state, pool, [query]);
     });
 }
@@ -530,6 +532,7 @@ pub fn end_query(
         put_object(writer, pool);
         writer.u32(query);
         writer.u32(index);
+        state.use_resource(pool);
         note_query(state, pool, [query]);
     });
 }
@@ -551,6 +554,7 @@ pub fn write_timestamp(
         put_object(writer, pool);
         writer.u32(query);
         writer.u8(u8::from(sync2));
+        state.use_resource(pool);
         note_query(state, pool, [query]);
     });
 }
@@ -588,6 +592,7 @@ pub fn copy_query_pool_results(
                 offset.saturating_add(bytes),
             ));
         }
+        state.use_resource(pool);
         state.use_resource(buffer);
     });
 }
@@ -623,6 +628,7 @@ pub fn copy_query_pool_results_memory(
             destination.offset,
             destination.offset.saturating_add(bytes),
         ));
+        state.use_resource(pool);
         state.use_resource(buffer);
     });
 }
