@@ -2,23 +2,21 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$script:totalSteps = 7
-$script:currentStep = 0
+$script:interactive = -not [Console]::IsOutputRedirected
 $script:progressWidth = 0
 
-function Write-Step {
-    param([string]$Message)
-    $script:currentStep++
-    Write-Host "[$script:currentStep/$script:totalSteps] $Message"
-}
-
-function Write-Detail {
-    param([string]$Message)
-    Write-Host "      $Message"
+function Write-Row {
+    param([string]$Label, [string]$Value)
+    Write-Host '  ' -NoNewline
+    Write-Host ($Label.PadRight(8)) -ForegroundColor Gray -NoNewline
+    Write-Host "  $Value"
 }
 
 function Format-Size {
     param([long]$Bytes)
+    if ($Bytes -ge 1GB) {
+        return '{0:0.0} GB' -f ($Bytes / 1GB)
+    }
     if ($Bytes -ge 1MB) {
         return '{0:0.0} MB' -f ($Bytes / 1MB)
     }
@@ -28,34 +26,40 @@ function Format-Size {
     return "$Bytes B"
 }
 
-function Write-ProgressLine {
-    param([string]$Line)
-    $padding = ''
-    if ($script:progressWidth -gt $Line.Length) {
-        $padding = ' ' * ($script:progressWidth - $Line.Length)
+function Format-Path {
+    param([string]$Path)
+    $homePath = $env:USERPROFILE
+    if ($homePath -and $Path.StartsWith($homePath, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return '~' + $Path.Substring($homePath.Length)
     }
-    $script:progressWidth = $Line.Length
-    [Console]::Write("`r$Line$padding")
+    return $Path
 }
 
 function Write-DownloadProgress {
-    param([long]$Received, [long]$Total, [double]$Seconds)
+    param([long]$Received, [long]$Total)
+    $width = 24
     if ($Total -gt 0) {
-        $width = 28
         $fraction = [Math]::Min(1.0, $Received / [double]$Total)
         $filled = [int][Math]::Floor($width * $fraction)
         $bar = ('#' * $filled) + ('-' * ($width - $filled))
         $percent = [int][Math]::Floor($fraction * 100)
-        $line = '      [{0}] {1,3}%  {2} / {3}' -f $bar, $percent, (Format-Size $Received), (Format-Size $Total)
+        if ($Received -ge $Total) {
+            $size = Format-Size $Total
+        }
+        else {
+            $size = '{0} / {1}' -f (Format-Size $Received), (Format-Size $Total)
+        }
+        $line = "            [$bar] {0,3}%  $size" -f $percent
     }
     else {
-        $line = '      {0} downloaded' -f (Format-Size $Received)
+        $line = '            {0} downloaded' -f (Format-Size $Received)
     }
-    if ($Seconds -gt 0) {
-        $speed = [long]($Received / $Seconds)
-        $line += '  {0}/s' -f (Format-Size $speed)
+    $padding = ''
+    if ($script:progressWidth -gt $line.Length) {
+        $padding = ' ' * ($script:progressWidth - $line.Length)
     }
-    Write-ProgressLine $line
+    $script:progressWidth = $line.Length
+    [Console]::Write("`r$line$padding")
 }
 
 function Get-RemoteFile {
@@ -77,23 +81,22 @@ function Get-RemoteFile {
                 $received = [long]0
                 $watch = [System.Diagnostics.Stopwatch]::StartNew()
                 $lastUpdate = [long]-1000
-                $interactive = $ShowProgress -and -not [Console]::IsOutputRedirected
+                $active = $ShowProgress -and $script:interactive
                 while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
                     $file.Write($buffer, 0, $read)
                     $received += $read
-                    if ($interactive -and $watch.ElapsedMilliseconds - $lastUpdate -ge 100) {
-                        Write-DownloadProgress $received $total $watch.Elapsed.TotalSeconds
+                    if ($active -and $watch.ElapsedMilliseconds - $lastUpdate -ge 100) {
+                        Write-DownloadProgress $received $total
                         $lastUpdate = $watch.ElapsedMilliseconds
                     }
                 }
                 $watch.Stop()
-                $seconds = $watch.Elapsed.TotalSeconds
-                if ($interactive) {
-                    Write-DownloadProgress $received $total $seconds
+                if ($active) {
+                    Write-DownloadProgress $received $total
                     [Console]::WriteLine()
                     $script:progressWidth = 0
                 }
-                return [pscustomobject]@{ Bytes = $received; Seconds = $seconds }
+                return $received
             }
             finally {
                 $file.Dispose()
@@ -112,13 +115,11 @@ function Get-RemoteFile {
     }
 }
 
-Write-Step 'detecting platform'
 if (-not [Environment]::Is64BitOperatingSystem) {
     throw 'godray requires 64-bit Windows'
 }
-Write-Detail 'windows-x64'
+Write-Row 'platform' 'windows-x64'
 
-Write-Step 'resolving latest release'
 $response = Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/formetaohy/Godray/releases/latest' -Headers @{ 'User-Agent' = 'godray-install' }
 $final = $null
 if ($response.BaseResponse.ResponseUri) {
@@ -132,7 +133,7 @@ if (-not $final -or $final -notmatch '/tag/([^/]+)$') {
 }
 $tag = $Matches[1]
 $version = $tag -replace '^v', ''
-Write-Detail $tag
+Write-Row 'release' $tag
 
 $archive = "godray-$version-windows-x64.tar.gz"
 $base = "https://github.com/formetaohy/Godray/releases/download/$tag"
@@ -143,13 +144,16 @@ try {
     $archivePath = Join-Path $temporary $archive
     $sumsPath = Join-Path $temporary 'SHA256SUMS'
 
-    Write-Step "downloading $archive"
-    $download = Get-RemoteFile -Uri "$base/$archive" -Destination $archivePath -ShowProgress
-    Write-Detail ("downloaded {0} in {1:0.0}s" -f (Format-Size $download.Bytes), $download.Seconds)
+    if ($script:interactive) {
+        Write-Row 'download' $archive
+        $null = Get-RemoteFile -Uri "$base/$archive" -Destination $archivePath -ShowProgress
+    }
+    else {
+        $bytes = Get-RemoteFile -Uri "$base/$archive" -Destination $archivePath
+        Write-Row 'download' ('{0} ({1})' -f $archive, (Format-Size $bytes))
+    }
 
-    Write-Step 'verifying checksum'
     Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sumsPath
-
     $line = Get-Content $sumsPath | Where-Object { $_ -match ('\s+\*?' + [regex]::Escape($archive) + '\s*$') } | Select-Object -First 1
     if (-not $line) {
         throw "checksum missing for $archive"
@@ -159,9 +163,8 @@ try {
     if ($expected -ne $actual) {
         throw "checksum mismatch for $archive"
     }
-    Write-Detail 'sha256 verified'
+    Write-Row 'checksum' 'sha256 verified'
 
-    Write-Step 'extracting archive'
     $unpack = Join-Path $temporary 'unpack'
     New-Item -ItemType Directory -Force $unpack | Out-Null
     & tar.exe -xzf $archivePath -C $unpack
@@ -170,7 +173,6 @@ try {
     }
 
     $installDir = Join-Path $env:LOCALAPPDATA 'Godray'
-    Write-Step "installing to $installDir"
     New-Item -ItemType Directory -Force $installDir | Out-Null
     $files = @('godray.exe', 'godray_capture.dll', 'godray_direct3d.dll', 'godray_metal.dll')
     foreach ($file in $files) {
@@ -195,8 +197,8 @@ try {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $d3d12Destination
         Copy-Item -Recurse -Force $d3d12Source $d3d12Destination
     }
+    Write-Row 'install' (Format-Path $installDir)
 
-    Write-Step 'configuring PATH'
     $normalized = $installDir.TrimEnd('\')
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $entries = @()
@@ -213,10 +215,10 @@ try {
     if (-not $present) {
         $entries += $installDir
         [Environment]::SetEnvironmentVariable('Path', ($entries -join ';'), 'User')
-        Write-Detail "added $installDir to user PATH"
+        Write-Row 'path' 'added to user PATH'
     }
     else {
-        Write-Detail "user PATH already includes $installDir"
+        Write-Row 'path' 'already on PATH'
     }
     $processPresent = $false
     foreach ($entry in ($env:Path -split ';')) {
@@ -228,8 +230,9 @@ try {
     if (-not $processPresent) {
         $env:Path = "$installDir;$env:Path"
     }
-    Write-Host "installed godray $version to $installDir"
-    Write-Host "run 'godray help' to get started"
+
+    Write-Host ''
+    Write-Host ("  godray $version installed; run 'godray help' to get started") -ForegroundColor Green
 }
 finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $temporary
