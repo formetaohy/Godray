@@ -2,12 +2,32 @@
 set -eu
 
 repository=formetaohy/Godray
+total_steps=7
+current_step=0
 
 fail() {
   printf 'godray: %s\n' "$1" >&2
   exit 1
 }
 
+step() {
+  current_step=$((current_step + 1))
+  printf '[%s/%s] %s\n' "$current_step" "$total_steps" "$1"
+}
+
+detail() {
+  printf '      %s\n' "$1"
+}
+
+format_size() {
+  awk -v bytes="$1" 'BEGIN {
+    if (bytes >= 1048576) printf "%.1f MB", bytes / 1048576
+    else if (bytes >= 1024) printf "%.1f KB", bytes / 1024
+    else printf "%d B", bytes
+  }'
+}
+
+step 'detecting platform'
 os=$(uname -s)
 case "$os" in
   Linux)
@@ -26,8 +46,10 @@ case "$os" in
     fail "Linux or macOS is required"
     ;;
 esac
+detail "$platform"
 
-release=$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${repository}/releases/latest") || fail "cannot resolve latest release"
+step 'resolving latest release'
+release=$(curl -fsSIL -o /dev/null -w '%{url_effective}' "https://github.com/${repository}/releases/latest") || fail "cannot resolve latest release"
 case "$release" in
   */tag/*) ;;
   *) fail "cannot resolve latest release" ;;
@@ -35,6 +57,7 @@ esac
 tag=${release##*/}
 version=${tag#v}
 [ -n "$version" ] || fail "cannot resolve latest release"
+detail "$tag"
 
 base="https://github.com/${repository}/releases/download/${tag}"
 archive="godray-${version}-${platform}.tar.gz"
@@ -42,7 +65,17 @@ tmp=$(mktemp -d)
 update_dir=""
 trap 'rm -rf "$tmp" ${update_dir:+"$update_dir"}' EXIT HUP INT TERM
 
-curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}" || fail "cannot download ${archive}"
+step "downloading ${archive}"
+if [ -t 2 ]; then
+  stats=$(curl -fLS --progress-bar -w '%{size_download} %{time_total}' "${base}/${archive}" -o "${tmp}/${archive}") || fail "cannot download ${archive}"
+else
+  stats=$(curl -fsSL -w '%{size_download} %{time_total}' "${base}/${archive}" -o "${tmp}/${archive}") || fail "cannot download ${archive}"
+fi
+bytes=${stats%% *}
+seconds=${stats##* }
+detail "downloaded $(format_size "$bytes") in $(printf '%.1f' "$seconds")s"
+
+step 'verifying checksum'
 curl -fsSL "${base}/SHA256SUMS" -o "${tmp}/SHA256SUMS" || fail "cannot download SHA256SUMS"
 
 expected=$(awk -v name="${archive}" '{ file = $2; sub(/^\*/, "", file); if (file == name) { print $1 } }' "${tmp}/SHA256SUMS")
@@ -53,14 +86,19 @@ else
   actual=$(shasum -a 256 "${tmp}/${archive}" | awk '{ print $1 }')
 fi
 [ "$expected" = "$actual" ] || fail "checksum mismatch for ${archive}"
+detail 'sha256 verified'
 
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
 install_dir="${data_dir}/godray"
 bin_dir="${HOME}/.local/bin"
-mkdir -p "$install_dir" "$bin_dir"
+
+step 'extracting archive'
+mkdir -p "$install_dir"
 update_dir="${install_dir}/.update.$$"
 mkdir -p "$update_dir"
 tar -xzf "${tmp}/${archive}" -C "$update_dir"
+
+step "installing to ${install_dir}"
 for file in $files; do
   rm -f "${install_dir}/${file}.old"
   mv -f "${update_dir}/${file}" "${install_dir}/${file}"
@@ -70,12 +108,17 @@ rm -rf "${install_dir}/android"
 mv -f "${update_dir}/android" "${install_dir}/android"
 rmdir "$update_dir"
 update_dir=""
+
+step 'configuring PATH'
+mkdir -p "$bin_dir"
 wrapper="${bin_dir}/godray"
 rm -f "$wrapper"
 printf '#!/bin/sh\nexec "%s" "$@"\n' "${install_dir}/godray" > "$wrapper"
 chmod 755 "$wrapper"
 case ":${PATH}:" in
-  *":${bin_dir}:"*) ;;
+  *":${bin_dir}:"*)
+    detail "PATH already includes ${bin_dir}"
+    ;;
   *)
     shell_name=$(basename "${SHELL:-sh}")
     case "$shell_name" in
@@ -92,10 +135,15 @@ case ":${PATH}:" in
     else
       line="export PATH=\"\$HOME/.local/bin:\$PATH\""
     fi
-    if ! grep -Fqs '.local/bin' "$profile" 2>/dev/null; then
+    if grep -Fqs '.local/bin' "$profile" 2>/dev/null; then
+      detail "PATH entry already present in ${profile}"
+    else
       printf '\n%s\n' "$line" >> "$profile"
+      detail "added ${bin_dir} to PATH in ${profile}"
     fi
-    printf 'Open a new terminal or run: source %s\n' "$profile"
+    detail "open a new terminal or run: source ${profile}"
     ;;
 esac
+
 printf 'installed godray %s at %s\n' "$version" "${install_dir}/godray"
+printf "run 'godray help' to get started\n"
