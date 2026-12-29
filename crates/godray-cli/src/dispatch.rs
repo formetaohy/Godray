@@ -907,6 +907,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             no_validate,
             ..
         } => {
+            let api = godray_format::RawFile::open(&capture)?.api;
             let plan = godray_minimize::load_plan(&capture, frame).map_err(Error::Minimize)?;
             let kind = if oracle.is_empty() {
                 replay_minimize_oracle(property.into(), !no_validate, frame)?
@@ -915,7 +916,8 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 let program = arguments.remove(0);
                 godray_minimize::OracleKind::Shell { program, arguments }
             };
-            let mut tester = godray_minimize::ProcessOracle::new(kind);
+            let mut tester = godray_minimize::ProcessOracle::new(kind)
+                .with_replay_batch_parallel(api != godray_core::GraphicsApi::Vulkan);
             let outcome = godray_minimize::minimize_limited(
                 plan.as_ref(),
                 &capture,

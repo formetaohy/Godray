@@ -222,11 +222,40 @@ pub fn shaders_view(capture: &Capture) -> godray_query::view::ShadersView {
 pub fn vulkan_shader_disassembly(
     capture: &Capture,
 ) -> Result<Vec<godray_query::adapter::ShaderText>, crate::Error> {
-    let mut shaders = Vec::new();
+    enum Source {
+        Shader {
+            id: godray_core::ObjectId,
+            words: Vec<u32>,
+        },
+        ShaderObject {
+            id: godray_core::ObjectId,
+            words: Vec<u32>,
+            stage: Option<godray_shader::ShaderStage>,
+        },
+    }
+    let mut sources = Vec::new();
     for entry in capture.objects.iter() {
         match &entry.object {
-            Object::Shader(shader) => {
-                let reflection = Reflection::parse(&shader.code).ok();
+            Object::Shader(shader) => sources.push(Source::Shader {
+                id: entry.id,
+                words: shader.code.clone(),
+            }),
+            Object::ShaderObject(object) => {
+                if let Some(words) = godray_query::adapter::vulkan::shader_object_words(object) {
+                    sources.push(Source::ShaderObject {
+                        id: entry.id,
+                        words,
+                        stage: godray_shader::ShaderStage::from_vulkan_flag(object.stage),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    let disassemble = |source: &Source| -> Result<godray_query::adapter::ShaderText, crate::Error> {
+        match source {
+            Source::Shader { id, words } => {
+                let reflection = Reflection::parse(words).ok();
                 let stages: Vec<godray_shader::ShaderStage> = reflection
                     .as_ref()
                     .map(|reflection| {
@@ -250,37 +279,57 @@ pub fn vulkan_shader_disassembly(
                     .filter(|stage| !stage.is_empty())
                     .unwrap_or_else(|| "-".to_owned());
                 let disassembly =
-                    Disassembly::parse(&shader.code).map_err(|source| crate::Error::Shader {
-                        id: entry.id.raw(),
+                    Disassembly::parse(words).map_err(|source| crate::Error::Shader {
+                        id: id.raw(),
                         source,
                     })?;
-                shaders.push(godray_query::adapter::ShaderText {
-                    label: format!("shader:{}", entry.id.raw()),
+                Ok(godray_query::adapter::ShaderText {
+                    label: format!("shader:{}", id.raw()),
                     stage,
                     stages,
                     text: disassembly.text(),
-                });
+                })
             }
-            Object::ShaderObject(object) => {
-                if let Some(words) = godray_query::adapter::vulkan::shader_object_words(object) {
-                    let stage = godray_shader::ShaderStage::from_vulkan_flag(object.stage);
-                    let disassembly =
-                        Disassembly::parse(&words).map_err(|source| crate::Error::Shader {
-                            id: entry.id.raw(),
-                            source,
-                        })?;
-                    shaders.push(godray_query::adapter::ShaderText {
-                        label: format!("shaderObject:{}", entry.id.raw()),
-                        stage: stage
-                            .map(|stage| stage.name().replace(' ', "_"))
-                            .unwrap_or_else(|| "-".to_owned()),
-                        stages: stage.into_iter().collect(),
-                        text: disassembly.text(),
-                    });
-                }
+            Source::ShaderObject { id, words, stage } => {
+                let disassembly =
+                    Disassembly::parse(words).map_err(|source| crate::Error::Shader {
+                        id: id.raw(),
+                        source,
+                    })?;
+                Ok(godray_query::adapter::ShaderText {
+                    label: format!("shaderObject:{}", id.raw()),
+                    stage: (*stage)
+                        .map(|stage| stage.name().replace(' ', "_"))
+                        .unwrap_or_else(|| "-".to_owned()),
+                    stages: (*stage).into_iter().collect(),
+                    text: disassembly.text(),
+                })
             }
-            _ => {}
         }
+    };
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(sources.len().max(1));
+    let chunk = sources.len().div_ceil(workers.max(1)).max(1);
+    let mut shaders = Vec::with_capacity(sources.len());
+    let results: Vec<Result<godray_query::adapter::ShaderText, crate::Error>> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = sources
+                .chunks(chunk)
+                .map(|chunk| {
+                    scope.spawn(move || chunk.iter().map(&disassemble).collect::<Vec<_>>())
+                })
+                .collect();
+            let mut collected = Vec::with_capacity(sources.len());
+            for handle in handles {
+                collected.extend(handle.join().expect("shader disassembly worker panics"));
+            }
+            collected
+        });
+    for result in results {
+        shaders.push(result?);
     }
     Ok(shaders)
 }

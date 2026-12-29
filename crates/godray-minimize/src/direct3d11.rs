@@ -171,7 +171,7 @@ impl Plan for Direct3D11Plan {
                 }
                 let keep = match &record {
                     md::Record::TileOperation { frame, .. } => *frame < self.frame,
-                    md::Record::ContentStats { frame, .. } => *frame == self.frame,
+                    md::Record::ContentStats { .. } => false,
                     md::Record::Commands { .. }
                     | md::Record::Present { .. }
                     | md::Record::Content { .. }
@@ -222,7 +222,6 @@ impl Plan for Direct3D11Plan {
                 md::Record::ContentPartReuse(reuse) => {
                     kept_content.contains(&(reuse.frame, reuse.resource, reuse.stage))
                 }
-                md::Record::ContentStats { frame, .. } => *frame == self.frame,
                 _ => true,
             };
             if !keep {

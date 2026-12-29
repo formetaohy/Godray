@@ -98,6 +98,9 @@ fn copy_verbatim(
         return Ok(());
     };
     for chunk in source.scan(section)? {
+        if kind == SectionKind::Objects && chunk.id == ids::CONTENT_STATS {
+            continue;
+        }
         let bytes = source.read_range(chunk.offset, chunk.end() - chunk.offset)?;
         spool.append_verbatim(&chunk, &bytes)?;
     }

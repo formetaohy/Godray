@@ -17,6 +17,7 @@ pub struct Direct3DPlan {
     roots: Vec<u32>,
     units: Vec<Unit>,
     structural: BTreeSet<ObjectId>,
+    group_structural: BTreeMap<u32, BTreeSet<ObjectId>>,
     all_resources: BTreeSet<ObjectId>,
     action_positions: BTreeMap<u32, Vec<usize>>,
     group_sizes: BTreeMap<u32, usize>,
@@ -40,6 +41,7 @@ pub fn load(path: &Path, frame: Option<u32>) -> Result<Direct3DPlan, Error> {
     let mut roots = Vec::new();
     let mut units = Vec::new();
     let mut structural = BTreeSet::new();
+    let mut group_structural: BTreeMap<u32, BTreeSet<ObjectId>> = BTreeMap::new();
     let mut action_positions: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     let mut group_sizes = BTreeMap::new();
     let mut event_index = 0usize;
@@ -55,6 +57,7 @@ pub fn load(path: &Path, frame: Option<u32>) -> Result<Direct3DPlan, Error> {
         })?;
         roots.push(group);
         group_sizes.insert(group, commands.len());
+        let group_resources = group_structural.entry(group).or_default();
         for command_index in 0..commands.len() {
             let event = query.events.get(event_index).ok_or(Error::Model(
                 godray_model::Error::UnknownTag {
@@ -74,7 +77,7 @@ pub fn load(path: &Path, frame: Option<u32>) -> Result<Direct3DPlan, Error> {
                 });
                 ordinal.push(command_index);
             } else {
-                structural.extend(event.accesses.iter().map(|entry| entry.resource));
+                group_resources.extend(event.accesses.iter().map(|entry| entry.resource));
             }
         }
     }
@@ -115,12 +118,16 @@ pub fn load(path: &Path, frame: Option<u32>) -> Result<Direct3DPlan, Error> {
         structural.insert(present.image);
     }
     structural.retain(|resource| !resource.is_none());
+    for resources in group_structural.values_mut() {
+        resources.retain(|resource| !resource.is_none());
+    }
     let all_resources = capture.resources.keys().copied().collect();
     Ok(Direct3DPlan {
         frame: selected,
         roots,
         units,
         structural,
+        group_structural,
         all_resources,
         action_positions,
         group_sizes,
@@ -186,12 +193,25 @@ impl Plan for Direct3DPlan {
     }
 
     fn live_resources(&self, selection: &Selection) -> BTreeSet<ObjectId> {
-        backend::live_resources(
-            &self.structural,
-            &self.all_resources,
-            &self.units,
-            selection,
-        )
+        let mut live = self.structural.clone();
+        for root in &selection.roots {
+            if let Some(resources) = self.group_structural.get(root) {
+                live.extend(resources.iter().copied());
+            }
+        }
+        for unit in &self.units {
+            if !selection.actions.contains(&unit.key) {
+                continue;
+            }
+            match (&unit.reads, &unit.writes) {
+                (Some(reads), Some(writes)) => {
+                    live.extend(reads.iter().copied());
+                    live.extend(writes.iter().copied());
+                }
+                _ => return self.all_resources.clone(),
+            }
+        }
+        live
     }
 
     fn rewrite(
@@ -258,12 +278,12 @@ impl Plan for Direct3DPlan {
                     | md::Record::FenceValue { frame, .. }
                     | md::Record::TileMapping { frame, .. }
                     | md::Record::ResourceState { frame, .. }
-                    | md::Record::ResourceLayout { frame, .. }
-                    | md::Record::ContentStats { frame, .. } => *frame == self.frame,
+                    | md::Record::ResourceLayout { frame, .. } => *frame == self.frame,
                     md::Record::Submission { .. }
                     | md::Record::Present { .. }
                     | md::Record::Content { .. }
                     | md::Record::ContentPart { .. }
+                    | md::Record::ContentStats { .. }
                     | md::Record::FrameBegin(_)
                     | md::Record::FrameEnd(_) => false,
                     _ => true,
@@ -316,7 +336,6 @@ impl Plan for Direct3DPlan {
                 md::Record::ContentPartReuse(reuse) => {
                     kept_content.contains(&(reuse.frame, reuse.resource, reuse.stage))
                 }
-                md::Record::ContentStats { frame, .. } => *frame == self.frame,
                 _ => true,
             };
             if !keep {

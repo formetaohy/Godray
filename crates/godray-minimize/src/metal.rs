@@ -188,9 +188,7 @@ impl Plan for MetalPlan {
                     let payload = record.encode()?;
                     return Ok(Some((record.chunk_id(), record.category(), payload)));
                 }
-                if let md::Record::ContentStats { frame, .. } = &record
-                    && *frame != self.frame
-                {
+                if let md::Record::ContentStats { .. } = &record {
                     return Ok(None);
                 }
                 let payload = record.encode()?;
@@ -232,7 +230,6 @@ impl Plan for MetalPlan {
                 md::Record::ContentPartReuse(reuse) => {
                     kept_content.contains(&(reuse.frame, reuse.resource, reuse.stage))
                 }
-                md::Record::ContentStats { frame, .. } => *frame == self.frame,
                 _ => true,
             };
             if !keep {
