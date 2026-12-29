@@ -201,6 +201,9 @@ pub fn constants_text(constants: &Constants) -> String {
             let _ = write!(out, " access={}", access.name());
         }
         out.push('\n');
+        if binding.access == Some(crate::BindingAccess::Unused) {
+            continue;
+        }
         let (Some(bytes), Some(layout)) = (&binding.bytes, &binding.layout) else {
             continue;
         };

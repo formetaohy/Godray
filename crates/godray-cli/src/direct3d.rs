@@ -1305,7 +1305,7 @@ pub(crate) fn dispatch(
                     &data,
                     shader.as_deref(),
                     &debug.pdb_dir,
-                    *limit,
+                    Some(*limit),
                 )
                 .map_err(|error| Error::ResourceKind(error.to_string()))?,
             ))

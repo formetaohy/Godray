@@ -868,8 +868,12 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         } => {
             let entry = session.load(&capture)?;
             let data = entry.borrow();
-            godray_query::adapter::vulkan::vulkan_reflection_text(&data, shader.as_deref(), limit)
-                .map_err(|error| Error::ResourceKind(error.to_string()))?
+            godray_query::adapter::vulkan::vulkan_reflection_text(
+                &data,
+                shader.as_deref(),
+                Some(limit),
+            )
+            .map_err(|error| Error::ResourceKind(error.to_string()))?
         }
         Command::Validate { capture, .. } => {
             let data = Capture::load_verified(&capture)?;

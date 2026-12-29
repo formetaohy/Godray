@@ -51,13 +51,69 @@ pub(crate) fn module_access(
     }
 }
 
+fn used_shader_labels(capture: &Capture) -> std::collections::BTreeSet<String> {
+    let mut used = std::collections::BTreeSet::new();
+    let mut mark = |module: ObjectId| {
+        used.insert(format!("shader:{}", module.raw()));
+        used.insert(format!("shaderObject:{}", module.raw()));
+    };
+    for entry in capture.objects.iter() {
+        match &entry.object {
+            Object::GraphicsPipeline(pipeline) => {
+                for stage in &pipeline.stages {
+                    mark(stage.module);
+                }
+            }
+            Object::ComputePipeline(pipeline) => mark(pipeline.stage.module),
+            Object::ExecutionGraphPipeline(pipeline) => {
+                for stage in &pipeline.stages {
+                    mark(stage.module);
+                }
+            }
+            Object::RayTracingPipeline(pipeline) => {
+                for stage in &pipeline.stages {
+                    mark(stage.module);
+                }
+            }
+            Object::IndirectExecutionSet(set) => {
+                for module in &set.shaders {
+                    mark(*module);
+                }
+            }
+            _ => {}
+        }
+    }
+    used
+}
+
 pub fn reflection_text(
     capture: &Capture,
     filter: Option<&str>,
     limit: Option<usize>,
 ) -> Result<String, crate::listing::UnknownKind> {
-    let shaders = crate::reflection::filtered(reflection(capture), filter)?;
-    Ok(crate::reflection::reflection_text(&shaders, limit))
+    if filter.is_some() {
+        let shaders = crate::reflection::filtered(reflection(capture), filter)?;
+        return Ok(crate::reflection::reflection_text(&shaders, limit));
+    }
+    let total = capture
+        .objects
+        .iter()
+        .filter(|entry| matches!(entry.object, Object::Shader(_) | Object::ShaderObject(_)))
+        .count();
+    let used = used_shader_labels(capture);
+    let shaders = reflection_where(capture, |label| {
+        used.contains(label) || label.starts_with("shaderObject:")
+    });
+    let used_count = shaders.len();
+    let mut text = crate::reflection::reflection_text(&shaders, limit);
+    let header = format!("shaders {used_count}\n");
+    if let Some(rest) = text.strip_prefix(&header) {
+        text = format!(
+            "shaders {used_count} used={used_count} unused={}\n{rest}",
+            total - used_count
+        );
+    }
+    Ok(text)
 }
 
 pub(crate) fn entry_bindings<'a>(
@@ -294,37 +350,41 @@ pub(crate) fn convert_reflection(
     }
 }
 
-pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
+fn reflection_where(capture: &Capture, include: impl Fn(&str) -> bool) -> Vec<ShaderReflection> {
     let mut shaders = Vec::new();
     for entry in capture.objects.iter() {
-        let (label, words, result) = match &entry.object {
+        let label = match &entry.object {
+            Object::Shader(_) => format!("shader:{}", entry.id.raw()),
+            Object::ShaderObject(_) => format!("shaderObject:{}", entry.id.raw()),
+            _ => continue,
+        };
+        if !include(&label) {
+            continue;
+        }
+        let (words, result) = match &entry.object {
             Object::Shader(shader) => (
-                format!("shader:{}", entry.id.raw()),
                 (!shader.code.is_empty()).then(|| shader.code.clone()),
                 Reflection::parse(&shader.code),
             ),
-            Object::ShaderObject(object) => {
-                let label = format!("shaderObject:{}", entry.id.raw());
-                match words_of_object(object) {
-                    Some(words) => (label, Some(words.clone()), Reflection::parse(&words)),
-                    None => {
-                        shaders.push(ShaderReflection {
-                            label,
-                            stage: None,
-                            shader_model: None,
-                            entries: Vec::new(),
-                            bindings: Vec::new(),
-                            heap_bindings: Vec::new(),
-                            push_constants: Vec::new(),
-                            types: Vec::new(),
-                            features: Vec::new(),
-                            constant_data: Vec::new(),
-                            issue: Some("shader object code is not SPIR-V".to_owned()),
-                        });
-                        continue;
-                    }
+            Object::ShaderObject(object) => match words_of_object(object) {
+                Some(words) => (Some(words.clone()), Reflection::parse(&words)),
+                None => {
+                    shaders.push(ShaderReflection {
+                        label,
+                        stage: None,
+                        shader_model: None,
+                        entries: Vec::new(),
+                        bindings: Vec::new(),
+                        heap_bindings: Vec::new(),
+                        push_constants: Vec::new(),
+                        types: Vec::new(),
+                        features: Vec::new(),
+                        constant_data: Vec::new(),
+                        issue: Some("shader object code is not SPIR-V".to_owned()),
+                    });
+                    continue;
                 }
-            }
+            },
             _ => continue,
         };
         match result {
@@ -348,4 +408,8 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
         }
     }
     shaders
+}
+
+pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
+    reflection_where(capture, |_| true)
 }

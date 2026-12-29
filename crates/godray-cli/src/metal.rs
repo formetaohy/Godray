@@ -624,8 +624,12 @@ pub(crate) fn dispatch(
             }
             let data = session.metal(capture)?;
             Ok(Some(
-                godray_query::adapter::metal::reflection_text(&data, shader.as_deref(), *limit)
-                    .map_err(|error| Error::ResourceKind(error.to_string()))?,
+                godray_query::adapter::metal::reflection_text(
+                    &data,
+                    shader.as_deref(),
+                    Some(*limit),
+                )
+                .map_err(|error| Error::ResourceKind(error.to_string()))?,
             ))
         }
         Command::Constants {

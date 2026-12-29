@@ -1528,9 +1528,10 @@ pub(crate) enum Command {
         shader: Option<String>,
         #[arg(
             long,
-            help = "Keep at most this many shaders; the summary still reports the full count"
+            default_value_t = 64,
+            help = "Keep at most this many shaders; defaults to 64 and the summary still reports the full count"
         )]
-        limit: Option<usize>,
+        limit: usize,
         #[command(flatten)]
         debug: ShaderDebugArgs,
     },

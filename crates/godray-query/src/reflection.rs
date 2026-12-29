@@ -196,237 +196,246 @@ pub fn filtered(
         .collect())
 }
 
+fn write_header(out: &mut String, shader: &ShaderReflection) {
+    let _ = write!(out, "shader {}", shader.label);
+    if let Some(stage) = &shader.stage {
+        let _ = write!(out, " stage={}", quote(stage));
+    }
+    out.push('\n');
+}
+
+fn append_shader_body(out: &mut String, shader: &ShaderReflection, label: &str) {
+    if let Some(issue) = &shader.issue {
+        let _ = writeln!(out, "issue {label} {}", quote(issue));
+        return;
+    }
+    if let Some(version) = &shader.shader_model {
+        let _ = writeln!(out, "shaderModel {label} version={}", quote(version));
+    }
+    for entry in &shader.entries {
+        let _ = write!(
+            out,
+            "entry {label} stage={} name={}",
+            quote(&entry.stage),
+            quote(&entry.name)
+        );
+        if let Some(workgroup) = entry.workgroup {
+            let _ = write!(
+                out,
+                " workgroup={}x{}x{}",
+                workgroup[0], workgroup[1], workgroup[2]
+            );
+        }
+        if let Some(limit) = entry.group_shared_limit {
+            let _ = write!(out, " groupSharedLimit={limit}");
+        }
+        if let Some(bytes) = entry.group_shared_bytes {
+            let _ = write!(out, " groupSharedBytes={bytes}");
+        }
+        out.push('\n');
+        for (direction, columns) in [("input", &entry.inputs), ("output", &entry.outputs)] {
+            for column in columns {
+                let _ = write!(
+                    out,
+                    "io {label} stage={} entry={} dir={} name={}",
+                    quote(&entry.stage),
+                    quote(&entry.name),
+                    direction,
+                    quote(&column.name)
+                );
+                if let Some(location) = column.location {
+                    let _ = write!(out, " location={location}");
+                }
+                if let Some(semantic) = &column.semantic {
+                    let _ = write!(out, " semantic={}", quote(semantic));
+                }
+                if let Some(component) = column.component {
+                    let _ = write!(out, " component={component}");
+                }
+                let _ = write!(
+                    out,
+                    " type={} components={}",
+                    quote(&column.format),
+                    column.components
+                );
+                if let Some(builtin) = &column.builtin {
+                    let _ = write!(out, " builtin={}", quote(builtin));
+                }
+                if let Some(array) = column.array {
+                    let _ = write!(out, " array={array}");
+                }
+                if column.patch {
+                    out.push_str(" patch=1");
+                }
+                if column.per_primitive {
+                    out.push_str(" perPrimitive=1");
+                }
+                if column.flat {
+                    out.push_str(" flat=1");
+                }
+                if column.no_perspective {
+                    out.push_str(" noPerspective=1");
+                }
+                if column.centroid {
+                    out.push_str(" centroid=1");
+                }
+                if column.sample {
+                    out.push_str(" sample=1");
+                }
+                out.push('\n');
+            }
+        }
+    }
+    for binding in &shader.bindings {
+        let _ = write!(
+            out,
+            "binding {label} kind={} set={} binding={} array={} name={}",
+            quote(&binding.kind),
+            binding.set,
+            binding.binding,
+            quote(&binding.array),
+            quote(&binding.name)
+        );
+        if let Some(size) = binding.size {
+            let _ = write!(out, " size={size}");
+        }
+        out.push('\n');
+        if let Some(layout) = &binding.layout {
+            let selector = format!("binding={}:{}", binding.set, binding.binding);
+            append_layout(out, label, &selector, layout);
+        }
+    }
+    for binding in &shader.heap_bindings {
+        let _ = write!(
+            out,
+            "heap {label} heap={} kind={} name={}",
+            quote(&binding.heap),
+            quote(&binding.kind),
+            quote(&binding.name)
+        );
+        if let Some(index) = binding.index {
+            let _ = write!(out, " index={index}");
+        }
+        if binding.dynamic {
+            out.push_str(" dynamic=1");
+        }
+        if let Some(size) = binding.size {
+            let _ = write!(out, " size={size}");
+        }
+        out.push('\n');
+        if let Some(layout) = &binding.layout {
+            let selector = match binding.index {
+                Some(index) => format!("heap={}:{index}", binding.heap),
+                None => format!("heap={}:{}", binding.heap, quote(&binding.name)),
+            };
+            append_layout(out, label, &selector, layout);
+        }
+    }
+    for block in &shader.push_constants {
+        let _ = writeln!(
+            out,
+            "pushConstant {label} variable={} name={} size={} bank={} memberOffset={}",
+            block.variable,
+            quote(&block.name),
+            block.size,
+            block.bank,
+            block.member_offset
+        );
+        if let Some(layout) = &block.layout {
+            let selector = format!("pushConstant={}", block.variable);
+            append_layout(out, label, &selector, layout);
+        }
+    }
+    for ty in &shader.types {
+        let _ = write!(
+            out,
+            "type {label} kind={} component={} componentBits={} packed={}",
+            quote(&ty.kind),
+            quote(&ty.component),
+            ty.component_bits,
+            u8::from(ty.packed)
+        );
+        if let Some(components) = ty.components {
+            let _ = write!(out, " components={components}");
+        }
+        if ty.dynamic {
+            out.push_str(" dynamic=1");
+        }
+        if ty.id_count {
+            out.push_str(" idCount=1");
+        }
+        if let Some(rows) = ty.rows {
+            let _ = write!(out, " rows={rows}");
+        }
+        if let Some(columns) = ty.columns {
+            let _ = write!(out, " columns={columns}");
+        }
+        if let Some(shape) = &ty.shape {
+            let _ = write!(
+                out,
+                " shape={}",
+                shape
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join("x")
+            );
+        }
+        if let Some(scope) = &ty.scope {
+            let _ = write!(out, " scope={}", quote(scope));
+        }
+        if let Some(usage) = &ty.usage {
+            let _ = write!(out, " usage={}", quote(usage));
+        }
+        if let Some(bytes) = ty.bytes {
+            let _ = write!(out, " bytes={bytes}");
+        }
+        out.push('\n');
+    }
+    for feature in &shader.features {
+        let _ = writeln!(out, "feature {label} name={}", quote(feature));
+    }
+    for constant in &shader.constant_data {
+        let _ = write!(
+            out,
+            "constantData {label} id={} elementBits={} elements={} utf8={}",
+            constant.id,
+            constant.element_bits,
+            constant.elements,
+            u8::from(constant.utf8)
+        );
+        if constant.specialization {
+            out.push_str(" specialization=1");
+        }
+        if let Some(name) = &constant.name {
+            let _ = write!(out, " name={}", quote(name));
+        }
+        if let Some(text) = &constant.text {
+            let _ = write!(out, " text={}", quote(text));
+        }
+        out.push('\n');
+    }
+}
+
 pub fn reflection_text(shaders: &[ShaderReflection], limit: Option<usize>) -> String {
     let shown = limit.map_or(shaders.len(), |limit| limit.min(shaders.len()));
     let mut out = format!("shaders {}\n", shaders.len());
+    let mut seen = std::collections::BTreeMap::new();
     for shader in &shaders[..shown] {
-        let _ = write!(out, "shader {}", shader.label);
-        if let Some(stage) = &shader.stage {
-            let _ = write!(out, " stage={}", quote(stage));
-        }
-        out.push('\n');
-        if let Some(issue) = &shader.issue {
-            let _ = writeln!(out, "issue {} {}", shader.label, quote(issue));
-            continue;
-        }
-        if let Some(version) = &shader.shader_model {
-            let _ = writeln!(
-                out,
-                "shaderModel {} version={}",
-                shader.label,
-                quote(version)
-            );
-        }
-        for entry in &shader.entries {
-            let _ = write!(
-                out,
-                "entry {} stage={} name={}",
-                shader.label,
-                quote(&entry.stage),
-                quote(&entry.name)
-            );
-            if let Some(workgroup) = entry.workgroup {
-                let _ = write!(
-                    out,
-                    " workgroup={}x{}x{}",
-                    workgroup[0], workgroup[1], workgroup[2]
-                );
-            }
-            if let Some(limit) = entry.group_shared_limit {
-                let _ = write!(out, " groupSharedLimit={limit}");
-            }
-            if let Some(bytes) = entry.group_shared_bytes {
-                let _ = write!(out, " groupSharedBytes={bytes}");
-            }
-            out.push('\n');
-            for (direction, columns) in [("input", &entry.inputs), ("output", &entry.outputs)] {
-                for column in columns {
-                    let _ = write!(
-                        out,
-                        "io {} stage={} entry={} dir={} name={}",
-                        shader.label,
-                        quote(&entry.stage),
-                        quote(&entry.name),
-                        direction,
-                        quote(&column.name)
-                    );
-                    if let Some(location) = column.location {
-                        let _ = write!(out, " location={location}");
-                    }
-                    if let Some(semantic) = &column.semantic {
-                        let _ = write!(out, " semantic={}", quote(semantic));
-                    }
-                    if let Some(component) = column.component {
-                        let _ = write!(out, " component={component}");
-                    }
-                    let _ = write!(
-                        out,
-                        " type={} components={}",
-                        quote(&column.format),
-                        column.components
-                    );
-                    if let Some(builtin) = &column.builtin {
-                        let _ = write!(out, " builtin={}", quote(builtin));
-                    }
-                    if let Some(array) = column.array {
-                        let _ = write!(out, " array={array}");
-                    }
-                    if column.patch {
-                        out.push_str(" patch=1");
-                    }
-                    if column.per_primitive {
-                        out.push_str(" perPrimitive=1");
-                    }
-                    if column.flat {
-                        out.push_str(" flat=1");
-                    }
-                    if column.no_perspective {
-                        out.push_str(" noPerspective=1");
-                    }
-                    if column.centroid {
-                        out.push_str(" centroid=1");
-                    }
-                    if column.sample {
-                        out.push_str(" sample=1");
-                    }
-                    out.push('\n');
+        if shader.issue.is_none() {
+            let mut canonical = String::new();
+            append_shader_body(&mut canonical, shader, "");
+            if let Some(first) = seen.get(&canonical) {
+                write_header(&mut out, shader);
+                if let Some(line) = out.rfind('\n') {
+                    out.replace_range(line.., &format!(" same={first}\n"));
+                    continue;
                 }
             }
+            seen.insert(canonical, shader.label.clone());
         }
-        for binding in &shader.bindings {
-            let _ = write!(
-                out,
-                "binding {} kind={} set={} binding={} array={} name={}",
-                shader.label,
-                quote(&binding.kind),
-                binding.set,
-                binding.binding,
-                quote(&binding.array),
-                quote(&binding.name)
-            );
-            if let Some(size) = binding.size {
-                let _ = write!(out, " size={size}");
-            }
-            out.push('\n');
-            if let Some(layout) = &binding.layout {
-                let selector = format!("binding={}:{}", binding.set, binding.binding);
-                append_layout(&mut out, &shader.label, &selector, layout);
-            }
-        }
-        for binding in &shader.heap_bindings {
-            let _ = write!(
-                out,
-                "heap {} heap={} kind={} name={}",
-                shader.label,
-                quote(&binding.heap),
-                quote(&binding.kind),
-                quote(&binding.name)
-            );
-            if let Some(index) = binding.index {
-                let _ = write!(out, " index={index}");
-            }
-            if binding.dynamic {
-                out.push_str(" dynamic=1");
-            }
-            if let Some(size) = binding.size {
-                let _ = write!(out, " size={size}");
-            }
-            out.push('\n');
-            if let Some(layout) = &binding.layout {
-                let selector = match binding.index {
-                    Some(index) => format!("heap={}:{index}", binding.heap),
-                    None => format!("heap={}:{}", binding.heap, quote(&binding.name)),
-                };
-                append_layout(&mut out, &shader.label, &selector, layout);
-            }
-        }
-        for block in &shader.push_constants {
-            let _ = writeln!(
-                out,
-                "pushConstant {} variable={} name={} size={} bank={} memberOffset={}",
-                shader.label,
-                block.variable,
-                quote(&block.name),
-                block.size,
-                block.bank,
-                block.member_offset
-            );
-            if let Some(layout) = &block.layout {
-                let selector = format!("pushConstant={}", block.variable);
-                append_layout(&mut out, &shader.label, &selector, layout);
-            }
-        }
-        for ty in &shader.types {
-            let _ = write!(
-                out,
-                "type {} kind={} component={} componentBits={} packed={}",
-                shader.label,
-                quote(&ty.kind),
-                quote(&ty.component),
-                ty.component_bits,
-                u8::from(ty.packed)
-            );
-            if let Some(components) = ty.components {
-                let _ = write!(out, " components={components}");
-            }
-            if ty.dynamic {
-                out.push_str(" dynamic=1");
-            }
-            if ty.id_count {
-                out.push_str(" idCount=1");
-            }
-            if let Some(rows) = ty.rows {
-                let _ = write!(out, " rows={rows}");
-            }
-            if let Some(columns) = ty.columns {
-                let _ = write!(out, " columns={columns}");
-            }
-            if let Some(shape) = &ty.shape {
-                let _ = write!(
-                    out,
-                    " shape={}",
-                    shape
-                        .iter()
-                        .map(u32::to_string)
-                        .collect::<Vec<_>>()
-                        .join("x")
-                );
-            }
-            if let Some(scope) = &ty.scope {
-                let _ = write!(out, " scope={}", quote(scope));
-            }
-            if let Some(usage) = &ty.usage {
-                let _ = write!(out, " usage={}", quote(usage));
-            }
-            if let Some(bytes) = ty.bytes {
-                let _ = write!(out, " bytes={bytes}");
-            }
-            out.push('\n');
-        }
-        for feature in &shader.features {
-            let _ = writeln!(out, "feature {} name={}", shader.label, quote(feature));
-        }
-        for constant in &shader.constant_data {
-            let _ = write!(
-                out,
-                "constantData {} id={} elementBits={} elements={} utf8={}",
-                shader.label,
-                constant.id,
-                constant.element_bits,
-                constant.elements,
-                u8::from(constant.utf8)
-            );
-            if constant.specialization {
-                out.push_str(" specialization=1");
-            }
-            if let Some(name) = &constant.name {
-                let _ = write!(out, " name={}", quote(name));
-            }
-            if let Some(text) = &constant.text {
-                let _ = write!(out, " text={}", quote(text));
-            }
-            out.push('\n');
-        }
+        write_header(&mut out, shader);
+        append_shader_body(&mut out, shader, &shader.label);
     }
     if shown < shaders.len() {
         let _ = writeln!(out, "more {}", shaders.len() - shown);
