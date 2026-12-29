@@ -184,6 +184,11 @@ pub fn plan(
     })
 }
 
+pub struct TraceOutcome {
+    pub trace: Trace,
+    pub validation: Option<crate::ValidationReport>,
+}
+
 pub fn trace(
     capture: &Capture,
     frame: u32,
@@ -191,32 +196,25 @@ pub fn trace(
     scope: impl Into<TraceScope>,
     validate: bool,
     capacity: u32,
-) -> Result<Trace, Error> {
+) -> Result<TraceOutcome, Error> {
     let plan = plan(capture, frame, event, scope, capacity)?;
-    if validate {
-        let report = crate::validation::validate_frame(capture, frame, None);
-        if report.errors > 0 {
-            return Err(Error::Metal(format!(
-                "Metal replay raised {} validation error(s):\n{}",
-                report.errors,
-                report.messages.join("\n")
-            )));
-        }
-    }
-    let bytes = execute(capture, frame, &plan, validate)?;
+    let (bytes, validation) = execute(capture, frame, &plan, validate)?;
     let (records, truncated) = shader_trace::decode_records(&plan.points, &bytes, plan.capacity)
         .map_err(|error| Error::Metal(format!("Metal shader trace decoding: {error}")))?;
-    Ok(Trace {
-        pipeline: plan.pipeline,
-        shader: plan.shader,
-        shader_object: false,
-        stage: plan.stage,
-        group: None,
-        scope: plan.scope,
-        points: plan.points,
-        records,
-        capacity: plan.capacity,
-        truncated,
+    Ok(TraceOutcome {
+        trace: Trace {
+            pipeline: plan.pipeline,
+            shader: plan.shader,
+            shader_object: false,
+            stage: plan.stage,
+            group: None,
+            scope: plan.scope,
+            points: plan.points,
+            records,
+            capacity: plan.capacity,
+            truncated,
+        },
+        validation,
     })
 }
 
@@ -225,9 +223,9 @@ fn execute(
     capture: &Capture,
     frame: u32,
     plan: &TracePlan,
-    _validate: bool,
-) -> Result<Vec<u8>, Error> {
-    crate::runtime::shader_trace(capture, frame, plan)
+    validate: bool,
+) -> Result<(Vec<u8>, Option<crate::ValidationReport>), Error> {
+    crate::runtime::shader_trace(capture, frame, plan, validate)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -236,7 +234,7 @@ fn execute(
     _frame: u32,
     _plan: &TracePlan,
     _validate: bool,
-) -> Result<Vec<u8>, Error> {
+) -> Result<(Vec<u8>, Option<crate::ValidationReport>), Error> {
     Err(Error::Metal(
         "Metal shader trace is only available on macOS".to_owned(),
     ))

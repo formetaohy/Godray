@@ -1823,6 +1823,46 @@ pub(crate) enum Command {
 impl Arguments {}
 
 impl Command {
+    pub(crate) fn validation_capture(&self) -> Option<&PathBuf> {
+        match self {
+            Self::Content {
+                capture, validate, ..
+            }
+            | Self::Stats {
+                capture, validate, ..
+            }
+            | Self::Texel {
+                capture, validate, ..
+            }
+            | Self::Replay {
+                capture, validate, ..
+            }
+            | Self::Profile {
+                capture, validate, ..
+            }
+            | Self::Overdraw {
+                capture, validate, ..
+            }
+            | Self::Geometry {
+                capture, validate, ..
+            }
+            | Self::History {
+                capture, validate, ..
+            }
+            | Self::Trace {
+                capture, validate, ..
+            }
+            | Self::Messages {
+                capture, validate, ..
+            }
+            | Self::Instrumentation {
+                capture, validate, ..
+            } => (*validate).then_some(capture),
+            Self::Buffer(arguments) => arguments.validate.then_some(&arguments.capture),
+            _ => None,
+        }
+    }
+
     pub(crate) fn frame(&self) -> Option<u32> {
         match self {
             Self::Summary { frame, .. }

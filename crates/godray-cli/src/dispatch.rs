@@ -51,6 +51,11 @@ fn replay_minimize_oracle(
 }
 
 pub(crate) fn execute(command: Command, session: &mut session::Session) -> Result<String, Error> {
+    if let Some(capture) = command.validation_capture()
+        && crate::capture_api(capture)? == godray_core::GraphicsApi::Metal
+    {
+        godray_metal::prepare_validation()?;
+    }
     if let Some(text) = annotations::dispatch(&command, session)? {
         return Ok(text);
     }

@@ -16,20 +16,20 @@ fn metal_error(message: impl Into<String>) -> Error {
     Error::Metal(FileError::Metal(message.into()))
 }
 
-fn metal_validate(
-    capture: &Capture,
-    frame: u32,
-    boundary: Option<u32>,
-) -> Result<godray_metal::ValidationReport, Error> {
-    let report = godray_metal::validation::validate_frame(capture, frame, boundary);
-    if report.errors > 0 {
-        return Err(Error::MetalValidation {
-            count: report.errors,
-            messages: report.messages.join("\n"),
-        }
-        .with_output(godray_metal::validation::validation_text(&report)));
+pub(crate) fn require_clean_validation(
+    report: Option<&godray_metal::ValidationReport>,
+) -> Result<(), Error> {
+    let Some(report) = report else {
+        return Ok(());
+    };
+    if report.errors == 0 {
+        return Ok(());
     }
-    Ok(report)
+    Err(Error::MetalValidation {
+        count: report.errors,
+        messages: report.messages.join("\n"),
+    }
+    .with_output(godray_metal::validation_text(report)))
 }
 
 fn metal_trace_stage(
@@ -216,12 +216,10 @@ pub(crate) fn dispatch(
                     crate::replay_target::ensure_local(capture)?;
                     metal_check_resource_content(&data, resource)?;
                     metal_check_event(&data, capture, index, *event)?;
-                    if *validate {
-                        metal_validate(&data, index, Some(*event))?;
-                    }
                     replayed =
                         godray_metal::event_content(&data, index, *event, resource, *validate)?;
-                    replayed.as_slice()
+                    require_clean_validation(replayed.validation.as_ref())?;
+                    replayed.data.as_slice()
                 }
                 None => {
                     metal_check_resource_content(&data, resource)?;
@@ -285,12 +283,10 @@ pub(crate) fn dispatch(
                     crate::replay_target::ensure_local(capture)?;
                     metal_check_resource_content(&data, resource)?;
                     metal_check_event(&data, capture, index, *event)?;
-                    if *validate {
-                        metal_validate(&data, index, Some(*event))?;
-                    }
                     replayed =
                         godray_metal::event_content(&data, index, *event, resource, *validate)?;
-                    replayed.as_slice()
+                    require_clean_validation(replayed.validation.as_ref())?;
+                    replayed.data.as_slice()
                 }
                 None => {
                     metal_check_resource_content(&data, resource)?;
@@ -845,11 +841,6 @@ pub(crate) fn dispatch(
                             event: *event,
                         });
                     }
-                    let validation = if *validate {
-                        Some(metal_validate(&data, index, None)?)
-                    } else {
-                        None
-                    };
                     let report = godray_metal::instrumentation::instrument(
                         &data,
                         index,
@@ -857,18 +848,26 @@ pub(crate) fn dispatch(
                         trace_stage,
                         *validate,
                     )?;
-
+                    let mut validation = report.validation.clone();
+                    require_clean_validation(validation.as_ref())?;
                     let mut text = godray_query::adapter::metal::shader_instrumentation_text(
                         index, *event, &report,
                     );
                     if let Some(selection) = selection {
-                        let trace = godray_metal::trace::trace(
+                        let outcome = godray_metal::trace::trace(
                             &data, index, *event, selection, *validate, *records,
                         )?;
-                        text.push_str(&crate::report::shader_trace(&trace));
+                        if let Some(next) = outcome.validation {
+                            match validation.as_mut() {
+                                Some(report) => report.merge(&next),
+                                None => validation = Some(next),
+                            }
+                        }
+                        require_clean_validation(validation.as_ref())?;
+                        text.push_str(&crate::report::shader_trace(&outcome.trace));
                     }
                     if let Some(validation) = validation {
-                        text.push_str(&godray_metal::validation::validation_text(&validation));
+                        text.push_str(&godray_metal::validation_text(&validation));
                     }
                     Ok(Some(text))
                 }
@@ -993,13 +992,11 @@ pub(crate) fn dispatch(
                     event: *event,
                 });
             }
-            let validation = if *validate {
-                Some(metal_validate(&data, index, None)?)
-            } else {
-                None
-            };
-            let trace =
+            let outcome =
                 godray_metal::trace::trace(&data, index, *event, scope, *validate, *records)?;
+            let validation = outcome.validation;
+            require_clean_validation(validation.as_ref())?;
+            let trace = outcome.trace;
             let view = godray_query::view::ShaderTraceView::from_trace(&trace)
                 .with_validation(validation.as_ref().map(|validation| {
                     godray_query::view::ValidationView {
@@ -1015,7 +1012,7 @@ pub(crate) fn dispatch(
 
             let mut text = crate::report::shader_trace_filtered(&trace, &filters);
             if let Some(validation) = validation {
-                text.push_str(&godray_metal::validation::validation_text(&validation));
+                text.push_str(&godray_metal::validation_text(&validation));
             }
             Ok(Some(text))
         }
@@ -1099,13 +1096,9 @@ pub(crate) fn dispatch(
             }
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
-            let validation = if *validate {
-                Some(metal_validate(&data, index, None)?)
-            } else {
-                None
-            };
             let messages =
                 godray_metal::message::collect(&data, index, *event, stage, *validate, *limit)?;
+            require_clean_validation(messages.validation.as_ref())?;
 
             let mut text = crate::report::messages_text(
                 messages.event,
@@ -1115,8 +1108,8 @@ pub(crate) fn dispatch(
                 messages.capacity,
                 messages.truncated,
             );
-            if let Some(validation) = validation {
-                text.push_str(&godray_metal::validation::validation_text(&validation));
+            if let Some(validation) = &messages.validation {
+                text.push_str(&godray_metal::validation_text(validation));
             }
             Ok(Some(text))
         }

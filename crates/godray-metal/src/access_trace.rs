@@ -220,16 +220,6 @@ pub fn dynamic_access(
     if !shader_event(command) {
         return Ok(DynamicAccess::default());
     }
-    if validate {
-        let report = crate::validation::validate_frame(capture, frame, None);
-        if report.errors > 0 {
-            return Err(metal(format!(
-                "Metal replay raised {} validation error(s):\n{}",
-                report.errors,
-                report.messages.join("\n")
-            )));
-        }
-    }
     let (_, stages) = event_stages(capture, frame, event, None, "Metal shader access trace")?;
     let mut result = DynamicAccess::default();
     for stage in stages {
@@ -246,7 +236,16 @@ pub fn dynamic_access(
             }
             PlanOutcome::Instrumented(plan) => plan,
         };
-        let bytes = execute(capture, frame, &plan, validate)?;
+        let (bytes, validation) = execute(capture, frame, &plan, validate)?;
+        if let Some(validation) = validation
+            && validation.errors > 0
+        {
+            return Err(metal(format!(
+                "Metal replay raised {} validation error(s):\n{}",
+                validation.errors,
+                validation.messages.join("\n")
+            )));
+        }
         let decoded = decode_records(&bytes, capacity)
             .map_err(|error| metal(format!("Metal shader access trace decoding: {error}")))?;
         result.total = result.total.saturating_add(decoded.total);
@@ -310,9 +309,9 @@ fn execute(
     capture: &Capture,
     frame: u32,
     plan: &AccessPlan,
-    _validate: bool,
-) -> Result<Vec<u8>, Error> {
-    crate::runtime::shader_access_trace(capture, frame, plan)
+    validate: bool,
+) -> Result<(Vec<u8>, Option<crate::ValidationReport>), Error> {
+    crate::runtime::shader_access_trace(capture, frame, plan, validate)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -321,7 +320,7 @@ fn execute(
     _frame: u32,
     _plan: &AccessPlan,
     _validate: bool,
-) -> Result<Vec<u8>, Error> {
+) -> Result<(Vec<u8>, Option<crate::ValidationReport>), Error> {
     Err(metal(
         "Metal shader access trace is only available on macOS",
     ))

@@ -90,14 +90,14 @@ impl GeometryCapture for godray_metal::file::Capture {
         }
         let mut contents = BTreeMap::new();
         for &buffer in buffers {
-            let data = godray_metal::event_content(self, frame, event - 1, buffer, false).map_err(
-                |error| {
+            let data = godray_metal::event_content(self, frame, event - 1, buffer, false)
+                .map_err(|error| {
                     Error::UnsupportedQuery(format!(
                         "Metal buffer {} before event {event} replay failed: {error}",
                         buffer.raw()
                     ))
-                },
-            )?;
+                })?
+                .data;
             contents.insert(buffer, data);
         }
         Ok(contents)

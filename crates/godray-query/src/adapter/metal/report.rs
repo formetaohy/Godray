@@ -2208,6 +2208,9 @@ fn history_output(
     dynamic: bool,
     json: bool,
 ) -> Result<String, Error> {
+    if validate {
+        godray_metal::prepare_validation()?;
+    }
     let resource = match id {
         Some(id) => ObjectId::from_raw(id),
         None => capture
@@ -2278,7 +2281,7 @@ fn history_output(
     let replay = |event: u32, resources: &[ObjectId]| {
         let mut contents = BTreeMap::new();
         for &probe in resources {
-            let data = godray_metal::event_content(capture, frame, event, probe, false)?;
+            let data = godray_metal::event_content(capture, frame, event, probe, false)?.data;
             contents.insert(probe, data);
         }
         Ok(contents)
@@ -2335,35 +2338,71 @@ fn history_output(
         crate::adapter::query_report::history_text(&history)
     };
     if validate {
-        let output = godray_metal::replay(
-            capture,
-            frame,
-            &godray_metal::ReplayOptions {
-                compare: false,
-                validate: true,
-                boundary: None,
-                target: None,
-                state: Default::default(),
-                image_compare: None,
-            },
-        )?;
-        if let Some(validation) = output.comparison.validation {
-            if !json {
-                use std::fmt::Write as _;
-                let _ = writeln!(out, "validation errors {}", validation.errors);
-                for message in &validation.messages {
-                    let _ = writeln!(out, "validation {message}");
-                }
-            }
-            if validation.errors > 0 {
-                return Err(Error::MetalValidation {
-                    count: validation.errors,
-                    messages: validation.messages.join("\n"),
-                });
-            }
+        let validation = validate_metal_frame(capture, frame)?;
+        if !json {
+            out.push_str(&godray_metal::validation_text(&validation));
+        }
+        if validation.errors > 0 {
+            return Err(Error::MetalValidation {
+                count: validation.errors,
+                messages: validation.messages.join("\n"),
+            });
         }
     }
     Ok(out)
+}
+
+fn validate_metal_frame(
+    capture: &Capture,
+    frame: u32,
+) -> Result<godray_metal::ValidationReport, Error> {
+    let output = godray_metal::replay(
+        capture,
+        frame,
+        &godray_metal::ReplayOptions {
+            compare: false,
+            validate: true,
+            boundary: None,
+            target: None,
+            state: Default::default(),
+            image_compare: None,
+        },
+    )?;
+    output
+        .comparison
+        .validation
+        .ok_or_else(|| metal_error("Metal replay returned no validation report"))
+}
+
+fn finish_metal_geometry(
+    json: bool,
+    mut text: String,
+    view: impl FnOnce() -> crate::view::GeometryView,
+    validation: Option<godray_metal::ValidationReport>,
+) -> Result<String, Error> {
+    if let Some(validation) = &validation {
+        text.push_str(&godray_metal::validation_text(validation));
+    }
+    let output = if json {
+        let view = view().with_validation(validation.as_ref().map(|validation| {
+            crate::view::ValidationView {
+                errors: validation.errors,
+                messages: validation.messages.clone(),
+            }
+        }));
+        crate::serde_support::json(&view)?
+    } else {
+        text
+    };
+    if let Some(validation) = validation
+        && validation.errors > 0
+    {
+        return Err(Error::MetalValidation {
+            count: validation.errors,
+            messages: validation.messages.join("\n"),
+        });
+    }
+    Ok(output)
 }
 
 pub fn sample_pixel(
@@ -3008,23 +3047,33 @@ fn geometry_output(
     validate: bool,
     json: bool,
 ) -> Result<String, Error> {
+    if validate {
+        godray_metal::prepare_validation()?;
+    }
     if cage && out.is_none() {
         return Err(metal_error(
             "control cage inspection requires --out; pass an OBJ export destination",
         ));
     }
     let stages = geometry_stages(capture, frame, event);
+    let validation = if validate {
+        Some(validate_metal_frame(capture, frame)?)
+    } else {
+        None
+    };
     if let Some(out) = out {
         let (text, export) =
             export_obj_text(capture, frame, event, instance, out, force, cage, stage)?;
-        if json {
-            let view = crate::view::GeometryView::export(event, export).with_stages(stages);
-            return Ok(crate::serde_support::json(&view)?);
-        }
-        return Ok(format!(
+        let text = format!(
             "{text}{}",
             crate::adapter::query_report::geometry_stages_text(&stages)
-        ));
+        );
+        return finish_metal_geometry(
+            json,
+            text,
+            move || crate::view::GeometryView::export(event, export).with_stages(stages),
+            validation,
+        );
     }
     if tessellation_event(capture, frame, event) {
         use std::fmt::Write as _;
@@ -3056,31 +3105,30 @@ fn geometry_output(
             );
         }
         text.push_str(&crate::adapter::query_report::geometry_stages_text(&stages));
-        if json {
-            let columns = vertex_columns
-                .iter()
-                .map(crate::view::GeometryColumnView::from_vertex)
-                .collect();
-            let view = crate::view::GeometryView::tessellation(
-                event,
-                patches.len(),
-                records.len(),
-                columns,
-            )
-            .with_stages(stages);
-            return Ok(crate::serde_support::json(&view)?);
-        }
-        return Ok(text);
+        return finish_metal_geometry(
+            json,
+            text,
+            move || {
+                let columns = vertex_columns
+                    .iter()
+                    .map(crate::view::GeometryColumnView::from_vertex)
+                    .collect();
+                crate::view::GeometryView::tessellation(
+                    event,
+                    patches.len(),
+                    records.len(),
+                    columns,
+                )
+                .with_stages(stages)
+            },
+            validation,
+        );
     }
     if meshstage_event(capture, frame, event) {
         let (mut text, view) =
             crate::adapter::metal::meshgeom::meshstage_meshlets_report(capture, frame, event)?;
         text.push_str(&crate::adapter::query_report::geometry_stages_text(&stages));
-        let view = view.with_stages(stages);
-        if json {
-            return Ok(crate::serde_support::json(&view)?);
-        }
-        return Ok(text);
+        return finish_metal_geometry(json, text, move || view.with_stages(stages), validation);
     }
     let query = query_frame(capture, frame);
     let (state, command) = metal_state(capture, frame, event)?;
@@ -3099,7 +3147,7 @@ fn geometry_output(
         first,
         count,
     };
-    let (mut text, mut view) = match sub {
+    let (mut text, view) = match sub {
         Some(_) => {
             let geometry = input.decode_with(|id| buffers.data(id).ok(), selection)?;
             (
@@ -3140,57 +3188,7 @@ fn geometry_output(
         }
     };
     text.push_str(&crate::adapter::query_report::geometry_stages_text(&stages));
-    view = view.with_stages(stages);
-    let mut metal_validation = None;
-    if validate {
-        let output = godray_metal::replay(
-            capture,
-            frame,
-            &godray_metal::ReplayOptions {
-                compare: false,
-                validate: true,
-                boundary: None,
-                target: None,
-                state: Default::default(),
-                image_compare: None,
-            },
-        )?;
-        if let Some(validation) = output.comparison.validation {
-            use std::fmt::Write as _;
-            let _ = writeln!(text, "validation errors {}", validation.errors);
-            for message in &validation.messages {
-                let _ = writeln!(text, "validation {message}");
-            }
-            metal_validation = Some(validation);
-        }
-    }
-    if json {
-        let view = view.with_validation(metal_validation.as_ref().map(|validation| {
-            crate::view::ValidationView {
-                errors: validation.errors,
-                messages: validation.messages.clone(),
-            }
-        }));
-        let output = crate::serde_support::json(&view)?;
-        if let Some(validation) = &metal_validation
-            && validation.errors > 0
-        {
-            return Err(Error::MetalValidation {
-                count: validation.errors,
-                messages: validation.messages.join("\n"),
-            });
-        }
-        return Ok(output);
-    }
-    if let Some(validation) = &metal_validation
-        && validation.errors > 0
-    {
-        return Err(Error::MetalValidation {
-            count: validation.errors,
-            messages: validation.messages.join("\n"),
-        });
-    }
-    Ok(text)
+    finish_metal_geometry(json, text, move || view.with_stages(stages), validation)
 }
 
 pub fn geometry_json(

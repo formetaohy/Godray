@@ -488,7 +488,7 @@ pub fn constants_report_with_dynamic(
                 continue;
             }
             match godray_metal::event_content(capture, frame, event - 1, resource, false) {
-                Ok(data) => Some(data),
+                Ok(content) => Some(content.data),
                 Err(error) => {
                     if bindings[binding_index].issue.is_none() {
                         bindings[binding_index].issue =

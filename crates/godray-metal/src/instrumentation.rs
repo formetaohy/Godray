@@ -29,6 +29,7 @@ pub struct InstrumentationReport {
     pub stage: TraceStage,
     pub layout: Plan,
     pub counters: Counters,
+    pub validation: Option<crate::ValidationReport>,
 }
 
 fn instrument_bitcode(
@@ -423,103 +424,98 @@ pub fn overdraw_batch(
         }
     }
     planned.sort_by_key(|entry| entry.event);
-    let validation_error = if validate && !planned.is_empty() {
-        let report = crate::validation::validate_frame(capture, frame, None);
-        (report.errors > 0).then(|| {
-            format!(
-                "Metal replay raised {} validation error(s):\n{}",
-                report.errors,
-                report.messages.join("\n")
-            )
-        })
-    } else {
-        None
-    };
-    if let Some(message) = validation_error {
-        for entry in &planned {
-            results[entry.request_index] = Some(Err(message.clone()));
-        }
-    } else {
-        let capacity = godray_shader::overdraw::log_capacity();
-        let total_bytes = match godray_shader::overdraw::log_buffer_bytes(capacity) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let message = format!("Metal overdraw log buffer: {error}");
-                for entry in &planned {
-                    results[entry.request_index] = Some(Err(message.clone()));
-                }
-                0
+    let capacity = godray_shader::overdraw::log_capacity();
+    let total_bytes = match godray_shader::overdraw::log_buffer_bytes(capacity) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let message = format!("Metal overdraw log buffer: {error}");
+            for entry in &planned {
+                results[entry.request_index] = Some(Err(message.clone()));
             }
-        };
-        if !planned.is_empty() && total_bytes > 0 {
-            let dimensions: Vec<(u32, u32)> = planned
-                .iter()
-                .map(|entry| (entry.width, entry.height))
-                .collect();
-            let mut pending = godray_model::plan_overdraw_log_batches(&dimensions);
-            pending.reverse();
-            while let Some(chunk) = pending.pop() {
-                let mut entries = Vec::with_capacity(chunk.len());
-                for &index in &chunk {
-                    let entry = &planned[index];
-                    entries.push((
-                        entry.request_index,
-                        entry.width,
-                        entry.height,
-                        entry.tag,
-                        OverdrawBatchPlan {
-                            event: entry.event,
-                            pipeline: entry.plan.pipeline,
-                            shader: entry.plan.shader,
-                            width: entry.width,
-                            height: entry.height,
-                            tag: entry.tag,
-                            instrumented: entry.plan.instrumented.clone(),
-                            buffer_index: entry.plan.buffer_index,
-                        },
-                    ));
-                }
-                let plans: Vec<OverdrawBatchPlan> =
-                    entries.iter().map(|entry| entry.4.clone()).collect();
-                match execute_overdraw_batch(capture, frame, &plans, total_bytes) {
-                    Ok(bytes) => {
-                        let log_events: Vec<godray_model::OverdrawLogEvent> = entries
-                            .iter()
-                            .map(|entry| godray_model::OverdrawLogEvent {
-                                tag: entry.3,
-                                width: entry.1,
-                                height: entry.2,
-                            })
-                            .collect();
-                        match godray_model::decode_overdraw_log(&bytes, capacity, &log_events) {
-                            Ok(decoded) => {
-                                for (entry, samples) in entries.iter().zip(decoded) {
-                                    results[entry.0] = Some(Ok(samples));
-                                }
-                            }
-                            Err(error) if error == godray_model::OVERDRAW_LOG_OVERFLOW_MESSAGE => {
-                                if chunk.len() == 1 {
-                                    let message = format!("Metal overdraw decoding: {error}");
-                                    results[entries[0].0] = Some(Err(message));
-                                } else {
-                                    let middle = chunk.len() / 2;
-                                    pending.push(chunk[middle..].to_vec());
-                                    pending.push(chunk[..middle].to_vec());
-                                }
-                            }
-                            Err(error) => {
-                                let message = format!("Metal overdraw decoding: {error}");
-                                for entry in &entries {
-                                    results[entry.0] = Some(Err(message.clone()));
-                                }
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        let message = error.to_string();
+            0
+        }
+    };
+    if !planned.is_empty() && total_bytes > 0 {
+        let dimensions: Vec<(u32, u32)> = planned
+            .iter()
+            .map(|entry| (entry.width, entry.height))
+            .collect();
+        let mut pending = godray_model::plan_overdraw_log_batches(&dimensions);
+        pending.reverse();
+        while let Some(chunk) = pending.pop() {
+            let mut entries = Vec::with_capacity(chunk.len());
+            for &index in &chunk {
+                let entry = &planned[index];
+                entries.push((
+                    entry.request_index,
+                    entry.width,
+                    entry.height,
+                    entry.tag,
+                    OverdrawBatchPlan {
+                        event: entry.event,
+                        pipeline: entry.plan.pipeline,
+                        shader: entry.plan.shader,
+                        width: entry.width,
+                        height: entry.height,
+                        tag: entry.tag,
+                        instrumented: entry.plan.instrumented.clone(),
+                        buffer_index: entry.plan.buffer_index,
+                    },
+                ));
+            }
+            let plans: Vec<OverdrawBatchPlan> =
+                entries.iter().map(|entry| entry.4.clone()).collect();
+            match execute_overdraw_batch(capture, frame, &plans, total_bytes, validate) {
+                Ok((bytes, validation)) => {
+                    if let Some(validation) = validation
+                        && validation.errors > 0
+                    {
+                        let message = format!(
+                            "Metal replay raised {} validation error(s):\n{}",
+                            validation.errors,
+                            validation.messages.join("\n")
+                        );
                         for entry in &entries {
                             results[entry.0] = Some(Err(message.clone()));
                         }
+                        continue;
+                    }
+                    let log_events: Vec<godray_model::OverdrawLogEvent> = entries
+                        .iter()
+                        .map(|entry| godray_model::OverdrawLogEvent {
+                            tag: entry.3,
+                            width: entry.1,
+                            height: entry.2,
+                        })
+                        .collect();
+                    match godray_model::decode_overdraw_log(&bytes, capacity, &log_events) {
+                        Ok(decoded) => {
+                            for (entry, samples) in entries.iter().zip(decoded) {
+                                results[entry.0] = Some(Ok(samples));
+                            }
+                        }
+                        Err(error) if error == godray_model::OVERDRAW_LOG_OVERFLOW_MESSAGE => {
+                            if chunk.len() == 1 {
+                                let message = format!("Metal overdraw decoding: {error}");
+                                results[entries[0].0] = Some(Err(message));
+                            } else {
+                                let middle = chunk.len() / 2;
+                                pending.push(chunk[middle..].to_vec());
+                                pending.push(chunk[..middle].to_vec());
+                            }
+                        }
+                        Err(error) => {
+                            let message = format!("Metal overdraw decoding: {error}");
+                            for entry in &entries {
+                                results[entry.0] = Some(Err(message.clone()));
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    for entry in &entries {
+                        results[entry.0] = Some(Err(message.clone()));
                     }
                 }
             }
@@ -550,8 +546,9 @@ fn execute_overdraw_batch(
     frame: u32,
     plans: &[OverdrawBatchPlan],
     total_bytes: u64,
-) -> Result<Vec<u8>, Error> {
-    crate::runtime::shader_instrumentation_batch(capture, frame, plans, total_bytes)
+    validate: bool,
+) -> Result<(Vec<u8>, Option<crate::ValidationReport>), Error> {
+    crate::runtime::shader_instrumentation_batch(capture, frame, plans, total_bytes, validate)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -560,7 +557,8 @@ fn execute_overdraw_batch(
     _frame: u32,
     _plans: &[OverdrawBatchPlan],
     _total_bytes: u64,
-) -> Result<Vec<u8>, Error> {
+    _validate: bool,
+) -> Result<(Vec<u8>, Option<crate::ValidationReport>), Error> {
     Err(Error::Metal(
         "Metal shader instrumentation is only available on macOS".to_owned(),
     ))
@@ -575,16 +573,6 @@ fn overdraw_single(
     validate: bool,
 ) -> Result<godray_model::OverdrawSamples, Error> {
     let plan = plan_overdraw(capture, frame, event, width, height)?;
-    if validate {
-        let report = crate::validation::validate_frame(capture, frame, None);
-        if report.errors > 0 {
-            return Err(Error::Metal(format!(
-                "Metal replay raised {} validation error(s):\n{}",
-                report.errors,
-                report.messages.join("\n")
-            )));
-        }
-    }
     let capacity = godray_shader::overdraw::log_capacity();
     let total_bytes = godray_shader::overdraw::log_buffer_bytes(capacity)
         .map_err(|error| Error::Metal(format!("Metal overdraw log buffer: {error}")))?;
@@ -598,7 +586,17 @@ fn overdraw_single(
         instrumented: plan.instrumented,
         buffer_index: plan.buffer_index,
     }];
-    let bytes = execute_overdraw_batch(capture, frame, &batch, total_bytes)?;
+    let (bytes, validation) =
+        execute_overdraw_batch(capture, frame, &batch, total_bytes, validate)?;
+    if let Some(validation) = validation
+        && validation.errors > 0
+    {
+        return Err(Error::Metal(format!(
+            "Metal replay raised {} validation error(s):\n{}",
+            validation.errors,
+            validation.messages.join("\n")
+        )));
+    }
     let events = [godray_model::OverdrawLogEvent {
         tag: 0,
         width,
@@ -631,17 +629,7 @@ pub fn instrument(
     validate: bool,
 ) -> Result<InstrumentationReport, Error> {
     let plan = plan(capture, frame, event, stage)?;
-    if validate {
-        let report = crate::validation::validate_frame(capture, frame, None);
-        if report.errors > 0 {
-            return Err(Error::Metal(format!(
-                "Metal replay raised {} validation error(s):\n{}",
-                report.errors,
-                report.messages.join("\n")
-            )));
-        }
-    }
-    let bytes = execute(capture, frame, &plan, validate)?;
+    let (bytes, validation) = execute(capture, frame, &plan, validate)?;
     let counters = godray_shader::counts::decode(&plan.layout, &bytes)
         .map_err(|error| Error::Metal(format!("Metal shader instrumentation decoding: {error}")))?;
     Ok(InstrumentationReport {
@@ -650,6 +638,7 @@ pub fn instrument(
         stage: plan.stage,
         layout: plan.layout,
         counters,
+        validation,
     })
 }
 
@@ -658,9 +647,9 @@ fn execute(
     capture: &Capture,
     frame: u32,
     plan: &InstrumentationPlan,
-    _validate: bool,
-) -> Result<Vec<u8>, Error> {
-    crate::runtime::shader_instrumentation(capture, frame, plan)
+    validate: bool,
+) -> Result<(Vec<u8>, Option<crate::ValidationReport>), Error> {
+    crate::runtime::shader_instrumentation(capture, frame, plan, validate)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -669,7 +658,7 @@ fn execute(
     _frame: u32,
     _plan: &InstrumentationPlan,
     _validate: bool,
-) -> Result<Vec<u8>, Error> {
+) -> Result<(Vec<u8>, Option<crate::ValidationReport>), Error> {
     Err(Error::Metal(
         "Metal shader instrumentation is only available on macOS".to_owned(),
     ))

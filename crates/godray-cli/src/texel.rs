@@ -353,30 +353,22 @@ fn metal(
                 event: event_id,
             });
         }
-        let boundary = match stage {
-            ContentStage::Start => event_id.saturating_sub(1),
-            ContentStage::End => event_id,
-        };
-        if validate {
-            let report = godray_metal::validation::validate_frame(&data, index, Some(boundary));
-            if report.errors > 0 {
-                return Err(Error::MetalValidation {
-                    count: report.errors,
-                    messages: report.messages.join("\n"),
-                }
-                .with_output(godray_metal::validation::validation_text(&report)));
-            }
-        }
         bytes = match stage {
             ContentStage::Start if event_id == 1 => data
                 .content(index, resource, ContentStage::Start)
                 .ok_or(Error::MissingContent(resource.raw(), ContentStage::Start))?
                 .to_vec(),
             ContentStage::Start => {
-                godray_metal::event_content(&data, index, event_id - 1, resource, false)?
+                let replayed =
+                    godray_metal::event_content(&data, index, event_id - 1, resource, validate)?;
+                crate::metal::require_clean_validation(replayed.validation.as_ref())?;
+                replayed.data
             }
             ContentStage::End => {
-                godray_metal::event_content(&data, index, event_id, resource, false)?
+                let replayed =
+                    godray_metal::event_content(&data, index, event_id, resource, validate)?;
+                crate::metal::require_clean_validation(replayed.validation.as_ref())?;
+                replayed.data
             }
         };
         bytes.as_slice()

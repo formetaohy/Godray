@@ -450,20 +450,6 @@ fn metal(parameters: &Parameters<'_>, session: &mut Session) -> Result<String, E
                 event: event_id,
             });
         }
-        let boundary = match parameters.stage {
-            ContentStage::Start => event_id.saturating_sub(1),
-            ContentStage::End => event_id,
-        };
-        if parameters.validate {
-            let report = godray_metal::validation::validate_frame(&data, index, Some(boundary));
-            if report.errors > 0 {
-                return Err(Error::MetalValidation {
-                    count: report.errors,
-                    messages: report.messages.join("\n"),
-                }
-                .with_output(godray_metal::validation::validation_text(&report)));
-            }
-        }
         match parameters.stage {
             ContentStage::Start if event_id == 1 => data
                 .content(index, resource, ContentStage::Start)
@@ -473,10 +459,26 @@ fn metal(parameters: &Parameters<'_>, session: &mut Session) -> Result<String, E
                 ))?
                 .to_vec(),
             ContentStage::Start => {
-                godray_metal::event_content(&data, index, event_id - 1, resource, false)?
+                let replayed = godray_metal::event_content(
+                    &data,
+                    index,
+                    event_id - 1,
+                    resource,
+                    parameters.validate,
+                )?;
+                crate::metal::require_clean_validation(replayed.validation.as_ref())?;
+                replayed.data
             }
             ContentStage::End => {
-                godray_metal::event_content(&data, index, event_id, resource, false)?
+                let replayed = godray_metal::event_content(
+                    &data,
+                    index,
+                    event_id,
+                    resource,
+                    parameters.validate,
+                )?;
+                crate::metal::require_clean_validation(replayed.validation.as_ref())?;
+                replayed.data
             }
         }
     } else {

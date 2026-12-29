@@ -100,7 +100,10 @@ use godray_model::profile::{
 
 use crate::file;
 use crate::layout;
-use crate::{Comparison, Profile, ProfilePhase, ReplayImage, ReplayOptions, ReplayOutput};
+use crate::{
+    Comparison, EventContent, Profile, ProfilePhase, ReplayImage, ReplayOptions, ReplayOutput,
+    ValidationReport,
+};
 
 const ALIGNMENT: u64 = 256;
 
@@ -1386,30 +1389,25 @@ fn finish_profiler(
         {
             counters.push(CounterValue::named("gpu timestamp ticks", ticks));
         }
-        match (
+        if let (Some(kind), Some(start), Some(end)) = (
             slot.kind,
             read_statistic(slot.start),
             read_statistic(slot.end),
         ) {
-            (Some(kind), Some(start), Some(end)) => {
-                let mut values = [0u64; 8];
-                let mut valid = true;
-                for (field, value) in values.iter_mut().enumerate() {
-                    let (begin, finish) = (start[field], end[field]);
-                    if begin == MTLCounterErrorValue
-                        || finish == MTLCounterErrorValue
-                        || finish < begin
-                    {
-                        valid = false;
-                        break;
-                    }
-                    *value = finish - begin;
+            let mut values = [0u64; 8];
+            let mut valid = true;
+            for (field, value) in values.iter_mut().enumerate() {
+                let (begin, finish) = (start[field], end[field]);
+                if begin == MTLCounterErrorValue || finish == MTLCounterErrorValue || finish < begin
+                {
+                    valid = false;
+                    break;
                 }
-                if valid {
-                    counters.extend(metal_statistics(&values, kind));
-                }
+                *value = finish - begin;
             }
-            _ => {}
+            if valid {
+                counters.extend(metal_statistics(&values, kind));
+            }
         }
         if !slot.pass
             && let (Some(start), Some(end)) = (
@@ -1853,6 +1851,7 @@ impl Replay {
     ) -> Result<Self, file::Error> {
         let device = MTLCreateSystemDefaultDevice()
             .ok_or_else(|| metal("no Metal device is available for replay"))?;
+        super::validation::note_device_created();
         let queue = device
             .newCommandQueue()
             .ok_or_else(|| metal("Metal device could not create a command queue"))?;
@@ -12237,7 +12236,7 @@ pub fn event_content(
     event: u32,
     resource: ObjectId,
     validate: bool,
-) -> Result<Vec<u8>, file::Error> {
+) -> Result<EventContent, file::Error> {
     if capture
         .event_edits
         .keys()
@@ -12258,21 +12257,14 @@ pub fn event_content(
             frame_data.commands.len()
         )));
     }
-    if validate {
-        let report = crate::validation::validate_frame(capture, frame, Some(event));
-        if report.errors > 0 {
-            return Err(metal(format!(
-                "Metal replay raised {} validation error(s):\n{}",
-                report.errors,
-                report.messages.join("\n")
-            )));
-        }
-    }
-    let replay = Replay::create(capture, frame)?;
-    replay.upload(capture, frame)?;
-    replay.apply_indirect_commands(capture, frame)?;
-    replay.execute(capture, frame, &frame_data.commands, Some(event))?;
-    replay.read_resource(capture, resource).map_err(metal)
+    let (data, validation) = super::validation::run(validate, || {
+        let replay = Replay::create(capture, frame)?;
+        replay.upload(capture, frame)?;
+        replay.apply_indirect_commands(capture, frame)?;
+        replay.execute(capture, frame, &frame_data.commands, Some(event))?;
+        replay.read_resource(capture, resource).map_err(metal)
+    })?;
+    Ok(EventContent { data, validation })
 }
 
 fn negotiate_replay_capabilities(
@@ -12334,155 +12326,133 @@ pub fn replay(
         .frames
         .get(&frame)
         .ok_or(file::Error::MissingFrame { frame })?;
-    let validation = options
-        .validate
-        .then(|| crate::validation::validate_frame(capture, frame, options.boundary));
-    if let Some(report) = &validation
-        && report.errors > 0
-    {
-        return Ok(ReplayOutput {
-            comparison: Comparison {
-                resources: 0,
-                bytes: 0,
-                differing: 0,
-                tolerated: 0,
-                differing_resources: Vec::new(),
-                differences: Vec::new(),
-                images: Vec::new(),
-                identical: false,
-                proven: false,
-                validation: Some(report.clone()),
-                warnings: capture.warnings.clone(),
-                capabilities: Vec::new(),
-            },
-            image: None,
-            target: options.target.or_else(|| capture.presented_image(frame)),
-        });
-    }
-    let replay = Replay::create_with_state(capture, frame, &options.state)?;
-    let capabilities =
-        negotiate_replay_capabilities(&replay.device, capture, &frame_data.commands)?;
-    replay.upload(capture, frame)?;
-    replay.apply_indirect_commands(capture, frame)?;
-    replay.execute(capture, frame, &frame_data.commands, options.boundary)?;
-    let mut comparison = Comparison {
-        resources: 0,
-        bytes: 0,
-        differing: 0,
-        tolerated: 0,
-        differing_resources: Vec::new(),
-        differences: Vec::new(),
-        images: Vec::new(),
-        identical: true,
-        proven: false,
-        validation: None,
-        warnings: capture.warnings.clone(),
-        capabilities: Vec::new(),
-    };
-    if options.compare && options.boundary.is_none() {
-        for resource in capture.content_end_resources(frame) {
-            let Some(expected) = capture.content(frame, resource, ContentStage::End) else {
-                continue;
-            };
-            let actual = replay.read_resource(capture, resource).map_err(metal)?;
-            let mut differing = 0u64;
-            let mut max_difference = 0u8;
-            let mut first_difference = None;
-            let common = actual.len().min(expected.len());
-            for index in 0..common {
-                let left = actual[index];
-                let right = expected[index];
-                if left != right {
-                    differing += 1;
-                    max_difference = max_difference.max(left.abs_diff(right));
-                    if first_difference.is_none() {
-                        first_difference = Some(index as u64);
-                    }
-                }
-            }
-            let extra = actual.len().abs_diff(expected.len()) as u64;
-            if extra > 0 && first_difference.is_none() {
-                first_difference = Some(common as u64);
-            }
-            differing += extra;
-            comparison.resources += 1;
-            comparison.bytes += expected.len() as u64;
-            let mut tolerance: Option<godray_image::ImageTolerance> = None;
-            if let Some(image_options) = options.image_compare
-                && let Some(entry) = capture.resources.get(&resource)
-                && matches!(entry.resource.kind, md::ResourceKind::Texture(_))
-            {
-                match (
-                    crate::slices::image_slices(&entry.resource, expected),
-                    crate::slices::image_slices(&entry.resource, &actual),
-                ) {
-                    (Ok(left), Ok(right)) => {
-                        match godray_image::compare_resource_slices(
-                            resource.raw(),
-                            expected,
-                            &actual,
-                            &left,
-                            &right,
-                            image_options,
-                        ) {
-                            Ok(result) => tolerance = Some(result),
-                            Err(error) => comparison.warnings.push(format!(
-                                "resource #{} image comparison skipped: {error}",
-                                resource.raw()
-                            )),
+    let (mut output, validation) = super::validation::run(options.validate, || {
+        let replay = Replay::create_with_state(capture, frame, &options.state)?;
+        let capabilities =
+            negotiate_replay_capabilities(&replay.device, capture, &frame_data.commands)?;
+        replay.upload(capture, frame)?;
+        replay.apply_indirect_commands(capture, frame)?;
+        replay.execute(capture, frame, &frame_data.commands, options.boundary)?;
+        let mut comparison = Comparison {
+            resources: 0,
+            bytes: 0,
+            differing: 0,
+            tolerated: 0,
+            differing_resources: Vec::new(),
+            differences: Vec::new(),
+            images: Vec::new(),
+            identical: true,
+            proven: false,
+            validation: None,
+            warnings: capture.warnings.clone(),
+            capabilities: Vec::new(),
+        };
+        if options.compare && options.boundary.is_none() {
+            for resource in capture.content_end_resources(frame) {
+                let Some(expected) = capture.content(frame, resource, ContentStage::End) else {
+                    continue;
+                };
+                let actual = replay.read_resource(capture, resource).map_err(metal)?;
+                let mut differing = 0u64;
+                let mut max_difference = 0u8;
+                let mut first_difference = None;
+                let common = actual.len().min(expected.len());
+                for index in 0..common {
+                    let left = actual[index];
+                    let right = expected[index];
+                    if left != right {
+                        differing += 1;
+                        max_difference = max_difference.max(left.abs_diff(right));
+                        if first_difference.is_none() {
+                            first_difference = Some(index as u64);
                         }
                     }
-                    (Err(error), _) | (_, Err(error)) => comparison.warnings.push(format!(
-                        "resource #{} image comparison skipped: {error}",
-                        resource.raw()
-                    )),
+                }
+                let extra = actual.len().abs_diff(expected.len()) as u64;
+                if extra > 0 && first_difference.is_none() {
+                    first_difference = Some(common as u64);
+                }
+                differing += extra;
+                comparison.resources += 1;
+                comparison.bytes += expected.len() as u64;
+                let mut tolerance: Option<godray_image::ImageTolerance> = None;
+                if let Some(image_options) = options.image_compare
+                    && let Some(entry) = capture.resources.get(&resource)
+                    && matches!(entry.resource.kind, md::ResourceKind::Texture(_))
+                {
+                    match (
+                        crate::slices::image_slices(&entry.resource, expected),
+                        crate::slices::image_slices(&entry.resource, &actual),
+                    ) {
+                        (Ok(left), Ok(right)) => {
+                            match godray_image::compare_resource_slices(
+                                resource.raw(),
+                                expected,
+                                &actual,
+                                &left,
+                                &right,
+                                image_options,
+                            ) {
+                                Ok(result) => tolerance = Some(result),
+                                Err(error) => comparison.warnings.push(format!(
+                                    "resource #{} image comparison skipped: {error}",
+                                    resource.raw()
+                                )),
+                            }
+                        }
+                        (Err(error), _) | (_, Err(error)) => comparison.warnings.push(format!(
+                            "resource #{} image comparison skipped: {error}",
+                            resource.raw()
+                        )),
+                    }
+                }
+                let raw = godray_image::ByteDifference {
+                    differing,
+                    max_difference,
+                    first_difference,
+                };
+                let settled = tolerance.as_ref().map_or(
+                    godray_image::ToleranceApply {
+                        unresolved: raw,
+                        tolerated: 0,
+                    },
+                    |image| image.settle(expected, &actual, raw),
+                );
+                if let Some(result) = &tolerance {
+                    comparison.images.extend(result.images.iter().cloned());
+                }
+                comparison.tolerated += settled.tolerated;
+                if differing > 0 {
+                    comparison.differing += differing;
+                    if settled.unresolved.differing > 0 {
+                        comparison.differing_resources.push(resource.raw());
+                        comparison.differences.push(crate::ComparisonDifference {
+                            resource: resource.raw(),
+                            differing: settled.unresolved.differing,
+                            compared: common as u64,
+                            max_difference: settled.unresolved.max_difference,
+                            first_difference: settled.unresolved.first_difference.unwrap_or(0),
+                        });
+                    }
                 }
             }
-            let raw = godray_image::ByteDifference {
-                differing,
-                max_difference,
-                first_difference,
-            };
-            let settled = tolerance.as_ref().map_or(
-                godray_image::ToleranceApply {
-                    unresolved: raw,
-                    tolerated: 0,
-                },
-                |image| image.settle(expected, &actual, raw),
-            );
-            if let Some(result) = &tolerance {
-                comparison.images.extend(result.images.iter().cloned());
-            }
-            comparison.tolerated += settled.tolerated;
-            if differing > 0 {
-                comparison.differing += differing;
-                if settled.unresolved.differing > 0 {
-                    comparison.differing_resources.push(resource.raw());
-                    comparison.differences.push(crate::ComparisonDifference {
-                        resource: resource.raw(),
-                        differing: settled.unresolved.differing,
-                        compared: common as u64,
-                        max_difference: settled.unresolved.max_difference,
-                        first_difference: settled.unresolved.first_difference.unwrap_or(0),
-                    });
-                }
-            }
+            comparison.proven = comparison.resources > 0 && comparison.bytes > 0;
+            comparison.identical = comparison.proven && comparison.differing == 0;
         }
-        comparison.proven = comparison.resources > 0 && comparison.bytes > 0;
-        comparison.identical = comparison.proven && comparison.differing == 0;
-    }
-    comparison.validation = validation;
-    comparison.capabilities = capabilities;
-    let image_target = options.target.or_else(|| capture.presented_image(frame));
-    let image = match image_target {
-        Some(id) => replay.read_image(capture, id).map_err(metal)?,
-        None => None,
-    };
-    Ok(ReplayOutput {
-        comparison,
-        image,
-        target: image_target,
-    })
+        comparison.capabilities = capabilities;
+        let image_target = options.target.or_else(|| capture.presented_image(frame));
+        let image = match image_target {
+            Some(id) => replay.read_image(capture, id).map_err(metal)?,
+            None => None,
+        };
+        Ok(ReplayOutput {
+            comparison,
+            image,
+            target: image_target,
+        })
+    })?;
+    output.comparison.validation = validation;
+    Ok(output)
 }
 
 pub fn mesh_capture(
@@ -12511,30 +12481,9 @@ pub fn mesh_capture(
         } => Some(*indirect_buffer),
         _ => None,
     };
-    let mut first: Option<Replay> = None;
-    if indirect_source.is_some() || matches!(command, md::Command::DrawIndexedPrimitives(_)) {
-        let replay = Replay::create(capture, frame)?;
-        replay.upload(capture, frame)?;
-        replay.apply_indirect_commands(capture, frame)?;
-        if event > 1 {
-            replay.execute(capture, frame, &frame_data.commands, Some(event - 1))?;
-        }
-        first = Some(replay);
-    }
-    let indirect_content = match indirect_source {
-        Some(buffer) => Some(
-            first
-                .as_ref()
-                .expect("indirect argument buffer has a pre-event replay")
-                .read_resource(capture, buffer)
-                .map_err(metal)?,
-        ),
-        None => None,
-    };
-    let scan = crate::mesh::scan_draw(capture, frame, event, indirect_content.as_deref())?;
-    let mut index_bytes = Vec::new();
-    if scan.indexed {
-        if first.is_none() {
+    let (extraction, _) = super::validation::run(false, || {
+        let mut first: Option<Replay> = None;
+        if indirect_source.is_some() || matches!(command, md::Command::DrawIndexedPrimitives(_)) {
             let replay = Replay::create(capture, frame)?;
             replay.upload(capture, frame)?;
             replay.apply_indirect_commands(capture, frame)?;
@@ -12543,73 +12492,98 @@ pub fn mesh_capture(
             }
             first = Some(replay);
         }
-        let first = first
-            .as_ref()
-            .expect("indexed mesh capture has a pre-event replay");
-        let (buffer, offset, _) = scan.index_buffer.ok_or_else(|| {
-            metal(format!(
-                "Metal mesh capture of indexed event {event} has no bound index buffer"
-            ))
-        })?;
-        let content = first.read_resource(capture, buffer).map_err(metal)?;
-        let resource = capture.resource(buffer)?;
-        let md::ResourceKind::Buffer(desc) = &resource.resource.kind else {
-            return Err(metal(format!(
-                "Metal mesh capture index buffer {} is not a buffer",
-                buffer.raw()
-            )));
+        let indirect_content = match indirect_source {
+            Some(buffer) => Some(
+                first
+                    .as_ref()
+                    .expect("indirect argument buffer has a pre-event replay")
+                    .read_resource(capture, buffer)
+                    .map_err(metal)?,
+            ),
+            None => None,
         };
-        let width = if scan
-            .index_buffer
-            .map(|(_, _, index_type)| index_type)
-            .unwrap_or(0)
-            == 0
-        {
-            2u64
-        } else {
-            4u64
-        };
-        let offset = offset
-            .checked_add(u64::from(scan.index_start).saturating_mul(width))
-            .ok_or_else(|| metal("Metal mesh capture index buffer offset overflows"))?;
-        let needed = u64::from(scan.vertex_count).saturating_mul(width);
-        let start = usize::try_from(offset)
-            .map_err(|_| metal("Metal mesh capture index buffer offset does not fit this host"))?;
-        let end = start
-            .saturating_add(usize::try_from(needed).unwrap_or(usize::MAX))
-            .min(content.len())
-            .min(
-                usize::try_from(desc.length.saturating_sub(offset))
-                    .unwrap_or(usize::MAX)
-                    .saturating_add(start),
-            );
-        if start >= end {
-            return Err(metal(format!(
-                "Metal mesh capture index buffer {} reads past its {} bytes",
-                buffer.raw(),
-                content.len()
-            )));
+        let scan = crate::mesh::scan_draw(capture, frame, event, indirect_content.as_deref())?;
+        let mut index_bytes = Vec::new();
+        if scan.indexed {
+            if first.is_none() {
+                let replay = Replay::create(capture, frame)?;
+                replay.upload(capture, frame)?;
+                replay.apply_indirect_commands(capture, frame)?;
+                if event > 1 {
+                    replay.execute(capture, frame, &frame_data.commands, Some(event - 1))?;
+                }
+                first = Some(replay);
+            }
+            let first = first
+                .as_ref()
+                .expect("indexed mesh capture has a pre-event replay");
+            let (buffer, offset, _) = scan.index_buffer.ok_or_else(|| {
+                metal(format!(
+                    "Metal mesh capture of indexed event {event} has no bound index buffer"
+                ))
+            })?;
+            let content = first.read_resource(capture, buffer).map_err(metal)?;
+            let resource = capture.resource(buffer)?;
+            let md::ResourceKind::Buffer(desc) = &resource.resource.kind else {
+                return Err(metal(format!(
+                    "Metal mesh capture index buffer {} is not a buffer",
+                    buffer.raw()
+                )));
+            };
+            let width = if scan
+                .index_buffer
+                .map(|(_, _, index_type)| index_type)
+                .unwrap_or(0)
+                == 0
+            {
+                2u64
+            } else {
+                4u64
+            };
+            let offset = offset
+                .checked_add(u64::from(scan.index_start).saturating_mul(width))
+                .ok_or_else(|| metal("Metal mesh capture index buffer offset overflows"))?;
+            let needed = u64::from(scan.vertex_count).saturating_mul(width);
+            let start = usize::try_from(offset).map_err(|_| {
+                metal("Metal mesh capture index buffer offset does not fit this host")
+            })?;
+            let end = start
+                .saturating_add(usize::try_from(needed).unwrap_or(usize::MAX))
+                .min(content.len())
+                .min(
+                    usize::try_from(desc.length.saturating_sub(offset))
+                        .unwrap_or(usize::MAX)
+                        .saturating_add(start),
+                );
+            if start >= end {
+                return Err(metal(format!(
+                    "Metal mesh capture index buffer {} reads past its {} bytes",
+                    buffer.raw(),
+                    content.len()
+                )));
+            }
+            index_bytes = content[start..end].to_vec();
         }
-        index_bytes = content[start..end].to_vec();
-    }
-    let plan = crate::mesh::plan_mesh_capture(capture, frame, event, &scan, &index_bytes)?;
-    let replay = Replay::create(capture, frame)?;
-    replay.prepare_mesh_mirror(capture, &plan)?;
-    replay.upload(capture, frame)?;
-    replay.apply_indirect_commands(capture, frame)?;
-    replay.execute(capture, frame, &frame_data.commands, Some(event))?;
-    let length = usize::try_from(plan.buffer_bytes)
-        .map_err(|_| metal("Metal mesh capture buffer size exceeds addressable memory"))?;
-    let bytes = {
-        let mirror = replay.mesh_mirror.borrow();
-        let state = mirror
-            .as_ref()
-            .ok_or_else(|| metal("Metal mesh capture buffer was not prepared"))?;
-        let _keepalive = (&state.library, &state.function, &state.render_pipeline);
-        read_buffer_content(&replay.device, &replay.queue, &state.buffer, 0, length)
-            .map_err(metal)?
-    };
-    Ok(crate::mesh::MeshExtraction { plan, bytes })
+        let plan = crate::mesh::plan_mesh_capture(capture, frame, event, &scan, &index_bytes)?;
+        let replay = Replay::create(capture, frame)?;
+        replay.prepare_mesh_mirror(capture, &plan)?;
+        replay.upload(capture, frame)?;
+        replay.apply_indirect_commands(capture, frame)?;
+        replay.execute(capture, frame, &frame_data.commands, Some(event))?;
+        let length = usize::try_from(plan.buffer_bytes)
+            .map_err(|_| metal("Metal mesh capture buffer size exceeds addressable memory"))?;
+        let bytes = {
+            let mirror = replay.mesh_mirror.borrow();
+            let state = mirror
+                .as_ref()
+                .ok_or_else(|| metal("Metal mesh capture buffer was not prepared"))?;
+            let _keepalive = (&state.library, &state.function, &state.render_pipeline);
+            read_buffer_content(&replay.device, &replay.queue, &state.buffer, 0, length)
+                .map_err(metal)?
+        };
+        Ok(crate::mesh::MeshExtraction { plan, bytes })
+    })?;
+    Ok(extraction)
 }
 
 pub fn meshstage_capture(
@@ -12624,46 +12598,50 @@ pub fn meshstage_capture(
         .ok_or(file::Error::MissingFrame { frame })?;
     let scan = crate::meshstage::scan_mesh_draw(capture, frame, event)?;
     let plan = crate::meshstage::plan_meshstage_capture(capture, event, &scan)?;
-    let replay = Replay::create(capture, frame)?;
-    replay.prepare_meshstage_mirror(capture, &plan)?;
-    replay.upload(capture, frame)?;
-    replay.apply_indirect_commands(capture, frame)?;
-    replay.execute(capture, frame, &frame_data.commands, Some(event))?;
-    let mesh_length = usize::try_from(plan.mesh_buffer_bytes)
-        .map_err(|_| metal("Metal mesh shader capture buffer size exceeds addressable memory"))?;
-    let (mesh_bytes, object_bytes) = {
-        let mirror = replay.meshstage_mirror.borrow();
-        let state = mirror
-            .as_ref()
-            .ok_or_else(|| metal("Metal mesh shader capture buffer was not prepared"))?;
-        let _keepalive = (&state.library, &state.mesh_function, &state.render_pipeline);
-        let mesh_bytes = read_buffer_content(
-            &replay.device,
-            &replay.queue,
-            &state.mesh_buffer,
-            0,
-            mesh_length,
-        )
-        .map_err(metal)?;
-        let object_bytes = match state.object_buffer.as_ref() {
-            Some(buffer) => {
-                let object_length = usize::try_from(plan.object_buffer_bytes).map_err(|_| {
-                    metal("Metal object mirror capture buffer size exceeds addressable memory")
-                })?;
-                read_buffer_content(&replay.device, &replay.queue, buffer, 0, object_length)
-                    .map_err(metal)?
-            }
-            None => Vec::new(),
+    let (extraction, _) = super::validation::run(false, || {
+        let replay = Replay::create(capture, frame)?;
+        replay.prepare_meshstage_mirror(capture, &plan)?;
+        replay.upload(capture, frame)?;
+        replay.apply_indirect_commands(capture, frame)?;
+        replay.execute(capture, frame, &frame_data.commands, Some(event))?;
+        let mesh_length = usize::try_from(plan.mesh_buffer_bytes).map_err(|_| {
+            metal("Metal mesh shader capture buffer size exceeds addressable memory")
+        })?;
+        let (mesh_bytes, object_bytes) = {
+            let mirror = replay.meshstage_mirror.borrow();
+            let state = mirror
+                .as_ref()
+                .ok_or_else(|| metal("Metal mesh shader capture buffer was not prepared"))?;
+            let _keepalive = (&state.library, &state.mesh_function, &state.render_pipeline);
+            let mesh_bytes = read_buffer_content(
+                &replay.device,
+                &replay.queue,
+                &state.mesh_buffer,
+                0,
+                mesh_length,
+            )
+            .map_err(metal)?;
+            let object_bytes = match state.object_buffer.as_ref() {
+                Some(buffer) => {
+                    let object_length = usize::try_from(plan.object_buffer_bytes).map_err(|_| {
+                        metal("Metal object mirror capture buffer size exceeds addressable memory")
+                    })?;
+                    read_buffer_content(&replay.device, &replay.queue, buffer, 0, object_length)
+                        .map_err(metal)?
+                }
+                None => Vec::new(),
+            };
+            (mesh_bytes, object_bytes)
         };
-        (mesh_bytes, object_bytes)
-    };
-    Ok(crate::meshstage::MeshStageExtraction {
-        meshlets: plan.meshlet_slots,
-        object_groups: plan.object_group_slots,
-        plan,
-        mesh_bytes,
-        object_bytes,
-    })
+        Ok(crate::meshstage::MeshStageExtraction {
+            meshlets: plan.meshlet_slots,
+            object_groups: plan.object_group_slots,
+            plan,
+            mesh_bytes,
+            object_bytes,
+        })
+    })?;
+    Ok(extraction)
 }
 
 pub fn tess_capture(
@@ -12677,148 +12655,163 @@ pub fn tess_capture(
         .get(&frame)
         .ok_or(file::Error::MissingFrame { frame })?;
     let plan = crate::tess::plan_tess_capture(capture, frame, event)?;
-    let replay = Replay::create(capture, frame)?;
-    replay.prepare_tess_mirror(capture, &plan)?;
-    replay.upload(capture, frame)?;
-    replay.apply_indirect_commands(capture, frame)?;
-    replay.execute(capture, frame, &frame_data.commands, Some(event))?;
-    let length = usize::try_from(plan.buffer_bytes)
-        .map_err(|_| metal("Metal tessellation capture buffer size exceeds addressable memory"))?;
-    let bytes = {
-        let mirror = replay.mesh_mirror.borrow();
-        let state = mirror
-            .as_ref()
-            .ok_or_else(|| metal("Metal tessellation capture buffer was not prepared"))?;
-        let _keepalive = (&state.library, &state.function, &state.render_pipeline);
-        read_buffer_content(&replay.device, &replay.queue, &state.buffer, 0, length)
-            .map_err(metal)?
-    };
-    Ok(crate::tess::TessExtraction { plan, bytes })
+    let (extraction, _) = super::validation::run(false, || {
+        let replay = Replay::create(capture, frame)?;
+        replay.prepare_tess_mirror(capture, &plan)?;
+        replay.upload(capture, frame)?;
+        replay.apply_indirect_commands(capture, frame)?;
+        replay.execute(capture, frame, &frame_data.commands, Some(event))?;
+        let length = usize::try_from(plan.buffer_bytes).map_err(|_| {
+            metal("Metal tessellation capture buffer size exceeds addressable memory")
+        })?;
+        let bytes = {
+            let mirror = replay.mesh_mirror.borrow();
+            let state = mirror
+                .as_ref()
+                .ok_or_else(|| metal("Metal tessellation capture buffer was not prepared"))?;
+            let _keepalive = (&state.library, &state.function, &state.render_pipeline);
+            read_buffer_content(&replay.device, &replay.queue, &state.buffer, 0, length)
+                .map_err(metal)?
+        };
+        Ok(crate::tess::TessExtraction {
+            plan: plan.clone(),
+            bytes,
+        })
+    })?;
+    Ok(extraction)
 }
 
 pub fn shader_trace(
     capture: &file::Capture,
     frame: u32,
     plan: &crate::trace::TracePlan,
-) -> Result<Vec<u8>, file::Error> {
+    validate: bool,
+) -> Result<(Vec<u8>, Option<ValidationReport>), file::Error> {
     capture.check_replayable(frame)?;
     let frame_data = capture
         .frames
         .get(&frame)
         .ok_or(file::Error::MissingFrame { frame })?;
-    let replay = Replay::create(capture, frame)?;
-    replay.prepare_trace(capture, plan)?;
-    replay.upload(capture, frame)?;
-    replay.apply_indirect_commands(capture, frame)?;
-    replay.execute(capture, frame, &frame_data.commands, Some(plan.event))?;
-    let probe = replay.probe.borrow();
-    let state = probe
-        .as_ref()
-        .ok_or_else(|| metal("Metal shader trace buffer was not prepared"))?;
-    let _keepalive = (&state.library, &state.function);
-    let pointer = state.buffer.contents().as_ptr() as *const u8;
-    if pointer.is_null() {
-        return Err(metal(
-            "Metal shader trace output buffer has no CPU contents",
-        ));
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(pointer, state.buffer_length) }.to_vec();
-    Ok(bytes)
+    super::validation::run(validate, || {
+        let replay = Replay::create(capture, frame)?;
+        replay.prepare_trace(capture, plan)?;
+        replay.upload(capture, frame)?;
+        replay.apply_indirect_commands(capture, frame)?;
+        replay.execute(capture, frame, &frame_data.commands, Some(plan.event))?;
+        let probe = replay.probe.borrow();
+        let state = probe
+            .as_ref()
+            .ok_or_else(|| metal("Metal shader trace buffer was not prepared"))?;
+        let _keepalive = (&state.library, &state.function);
+        let pointer = state.buffer.contents().as_ptr() as *const u8;
+        if pointer.is_null() {
+            return Err(metal(
+                "Metal shader trace output buffer has no CPU contents",
+            ));
+        }
+        Ok(unsafe { std::slice::from_raw_parts(pointer, state.buffer_length) }.to_vec())
+    })
 }
 
 pub fn shader_messages(
     capture: &file::Capture,
     frame: u32,
     plan: &crate::message::StagePlan,
-) -> Result<Vec<u8>, file::Error> {
+    validate: bool,
+) -> Result<(Vec<u8>, Option<ValidationReport>), file::Error> {
     capture.check_replayable(frame)?;
     let frame_data = capture
         .frames
         .get(&frame)
         .ok_or(file::Error::MissingFrame { frame })?;
-    let replay = Replay::create_with_logging(
-        capture,
-        frame,
-        true,
-        &godray_model::StateOverride::default(),
-    )?;
-    replay.prepare_messages(capture, plan)?;
-    replay.upload(capture, frame)?;
-    replay.apply_indirect_commands(capture, frame)?;
-    replay.execute(capture, frame, &frame_data.commands, Some(plan.event))?;
-    let probe = replay.probe.borrow();
-    let state = probe
-        .as_ref()
-        .ok_or_else(|| metal("Metal shader messages buffer was not prepared"))?;
-    let _keepalive = (&state.library, &state.function);
-    let pointer = state.buffer.contents().as_ptr() as *const u8;
-    if pointer.is_null() {
-        return Err(metal(
-            "Metal shader messages output buffer has no CPU contents",
-        ));
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(pointer, state.buffer_length) }.to_vec();
-    Ok(bytes)
+    super::validation::run(validate, || {
+        let replay = Replay::create_with_logging(
+            capture,
+            frame,
+            true,
+            &godray_model::StateOverride::default(),
+        )?;
+        replay.prepare_messages(capture, plan)?;
+        replay.upload(capture, frame)?;
+        replay.apply_indirect_commands(capture, frame)?;
+        replay.execute(capture, frame, &frame_data.commands, Some(plan.event))?;
+        let probe = replay.probe.borrow();
+        let state = probe
+            .as_ref()
+            .ok_or_else(|| metal("Metal shader messages buffer was not prepared"))?;
+        let _keepalive = (&state.library, &state.function);
+        let pointer = state.buffer.contents().as_ptr() as *const u8;
+        if pointer.is_null() {
+            return Err(metal(
+                "Metal shader messages output buffer has no CPU contents",
+            ));
+        }
+        Ok(unsafe { std::slice::from_raw_parts(pointer, state.buffer_length) }.to_vec())
+    })
 }
 
 pub fn shader_access_trace(
     capture: &file::Capture,
     frame: u32,
     plan: &crate::access_trace::AccessPlan,
-) -> Result<Vec<u8>, file::Error> {
+    validate: bool,
+) -> Result<(Vec<u8>, Option<ValidationReport>), file::Error> {
     capture.check_replayable(frame)?;
     let frame_data = capture
         .frames
         .get(&frame)
         .ok_or(file::Error::MissingFrame { frame })?;
-    let replay = Replay::create(capture, frame)?;
-    replay.prepare_access_trace(capture, plan)?;
-    replay.upload(capture, frame)?;
-    replay.apply_indirect_commands(capture, frame)?;
-    replay.execute(capture, frame, &frame_data.commands, Some(plan.event))?;
-    let probe = replay.probe.borrow();
-    let state = probe
-        .as_ref()
-        .ok_or_else(|| metal("Metal shader access trace buffer was not prepared"))?;
-    let _keepalive = (&state.library, &state.function);
-    let pointer = state.buffer.contents().as_ptr() as *const u8;
-    if pointer.is_null() {
-        return Err(metal(
-            "Metal shader access trace output buffer has no CPU contents",
-        ));
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(pointer, state.buffer_length) }.to_vec();
-    Ok(bytes)
+    super::validation::run(validate, || {
+        let replay = Replay::create(capture, frame)?;
+        replay.prepare_access_trace(capture, plan)?;
+        replay.upload(capture, frame)?;
+        replay.apply_indirect_commands(capture, frame)?;
+        replay.execute(capture, frame, &frame_data.commands, Some(plan.event))?;
+        let probe = replay.probe.borrow();
+        let state = probe
+            .as_ref()
+            .ok_or_else(|| metal("Metal shader access trace buffer was not prepared"))?;
+        let _keepalive = (&state.library, &state.function);
+        let pointer = state.buffer.contents().as_ptr() as *const u8;
+        if pointer.is_null() {
+            return Err(metal(
+                "Metal shader access trace output buffer has no CPU contents",
+            ));
+        }
+        Ok(unsafe { std::slice::from_raw_parts(pointer, state.buffer_length) }.to_vec())
+    })
 }
 
 pub fn shader_instrumentation(
     capture: &file::Capture,
     frame: u32,
     plan: &crate::instrumentation::InstrumentationPlan,
-) -> Result<Vec<u8>, file::Error> {
+    validate: bool,
+) -> Result<(Vec<u8>, Option<ValidationReport>), file::Error> {
     capture.check_replayable(frame)?;
     let frame_data = capture
         .frames
         .get(&frame)
         .ok_or(file::Error::MissingFrame { frame })?;
-    let replay = Replay::create(capture, frame)?;
-    replay.prepare_instrumentation(capture, plan)?;
-    replay.upload(capture, frame)?;
-    replay.apply_indirect_commands(capture, frame)?;
-    replay.execute(capture, frame, &frame_data.commands, Some(plan.event))?;
-    let probe = replay.probe.borrow();
-    let state = probe
-        .as_ref()
-        .ok_or_else(|| metal("Metal shader instrumentation buffer was not prepared"))?;
-    let _keepalive = (&state.library, &state.function);
-    let pointer = state.buffer.contents().as_ptr() as *const u8;
-    if pointer.is_null() {
-        return Err(metal(
-            "Metal shader instrumentation output buffer has no CPU contents",
-        ));
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(pointer, state.buffer_length) }.to_vec();
-    Ok(bytes)
+    super::validation::run(validate, || {
+        let replay = Replay::create(capture, frame)?;
+        replay.prepare_instrumentation(capture, plan)?;
+        replay.upload(capture, frame)?;
+        replay.apply_indirect_commands(capture, frame)?;
+        replay.execute(capture, frame, &frame_data.commands, Some(plan.event))?;
+        let probe = replay.probe.borrow();
+        let state = probe
+            .as_ref()
+            .ok_or_else(|| metal("Metal shader instrumentation buffer was not prepared"))?;
+        let _keepalive = (&state.library, &state.function);
+        let pointer = state.buffer.contents().as_ptr() as *const u8;
+        if pointer.is_null() {
+            return Err(metal(
+                "Metal shader instrumentation output buffer has no CPU contents",
+            ));
+        }
+        Ok(unsafe { std::slice::from_raw_parts(pointer, state.buffer_length) }.to_vec())
+    })
 }
 
 pub fn shader_instrumentation_batch(
@@ -12826,58 +12819,60 @@ pub fn shader_instrumentation_batch(
     frame: u32,
     plans: &[crate::instrumentation::OverdrawBatchPlan],
     total_bytes: u64,
-) -> Result<Vec<u8>, file::Error> {
+    validate: bool,
+) -> Result<(Vec<u8>, Option<ValidationReport>), file::Error> {
     capture.check_replayable(frame)?;
     let frame_data = capture
         .frames
         .get(&frame)
         .ok_or(file::Error::MissingFrame { frame })?;
-    let replay = Replay::create(capture, frame)?;
-    replay.prepare_overdraw_batch(capture, plans, total_bytes)?;
-    replay.upload(capture, frame)?;
-    replay.apply_indirect_commands(capture, frame)?;
-    let max_event = plans
-        .iter()
-        .map(|plan| plan.event)
-        .max()
-        .ok_or_else(|| metal("Metal overdraw batch is empty"))?;
-    replay.execute(capture, frame, &frame_data.commands, Some(max_event))?;
-    let probes = replay.batch_probes.borrow();
-    let state = probes
-        .first()
-        .ok_or_else(|| metal("Metal overdraw batch buffer was not prepared"))?;
-    let _keepalive = (&state.library, &state.function);
-    let pointer = state.buffer.contents().as_ptr() as *const u8;
-    if pointer.is_null() {
-        return Err(metal(
-            "Metal overdraw batch output buffer has no CPU contents",
-        ));
-    }
-    let header_bytes = usize::try_from(godray_shader::overdraw::LOG_HEADER_BYTES)
-        .map_err(|_| metal("Metal overdraw log header size does not fit this host"))?;
-    if state.buffer_length < header_bytes {
-        return Err(metal(
-            "Metal overdraw log buffer is shorter than its header",
-        ));
-    }
-    let header = unsafe { std::slice::from_raw_parts(pointer, header_bytes) };
-    let count = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
-    let capacity = godray_shader::overdraw::log_capacity();
-    if count == 0 || count > capacity {
-        return Ok(header.to_vec());
-    }
-    let record_bytes = usize::try_from(godray_shader::overdraw::LOG_RECORD_BYTES)
-        .map_err(|_| metal("Metal overdraw log record size does not fit this host"))?;
-    let length = header_bytes
-        .checked_add(
-            (count as usize)
-                .checked_mul(record_bytes)
-                .ok_or_else(|| metal("Metal overdraw log length overflows"))?,
-        )
-        .filter(|length| *length <= state.buffer_length)
-        .ok_or_else(|| metal("Metal overdraw log output is truncated"))?;
-    let bytes = unsafe { std::slice::from_raw_parts(pointer, length) }.to_vec();
-    Ok(bytes)
+    super::validation::run(validate, || {
+        let replay = Replay::create(capture, frame)?;
+        replay.prepare_overdraw_batch(capture, plans, total_bytes)?;
+        replay.upload(capture, frame)?;
+        replay.apply_indirect_commands(capture, frame)?;
+        let max_event = plans
+            .iter()
+            .map(|plan| plan.event)
+            .max()
+            .ok_or_else(|| metal("Metal overdraw batch is empty"))?;
+        replay.execute(capture, frame, &frame_data.commands, Some(max_event))?;
+        let probes = replay.batch_probes.borrow();
+        let state = probes
+            .first()
+            .ok_or_else(|| metal("Metal overdraw batch buffer was not prepared"))?;
+        let _keepalive = (&state.library, &state.function);
+        let pointer = state.buffer.contents().as_ptr() as *const u8;
+        if pointer.is_null() {
+            return Err(metal(
+                "Metal overdraw batch output buffer has no CPU contents",
+            ));
+        }
+        let header_bytes = usize::try_from(godray_shader::overdraw::LOG_HEADER_BYTES)
+            .map_err(|_| metal("Metal overdraw log header size does not fit this host"))?;
+        if state.buffer_length < header_bytes {
+            return Err(metal(
+                "Metal overdraw log buffer is shorter than its header",
+            ));
+        }
+        let header = unsafe { std::slice::from_raw_parts(pointer, header_bytes) };
+        let count = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        let capacity = godray_shader::overdraw::log_capacity();
+        if count == 0 || count > capacity {
+            return Ok(header.to_vec());
+        }
+        let record_bytes = usize::try_from(godray_shader::overdraw::LOG_RECORD_BYTES)
+            .map_err(|_| metal("Metal overdraw log record size does not fit this host"))?;
+        let length = header_bytes
+            .checked_add(
+                (count as usize)
+                    .checked_mul(record_bytes)
+                    .ok_or_else(|| metal("Metal overdraw log length overflows"))?,
+            )
+            .filter(|length| *length <= state.buffer_length)
+            .ok_or_else(|| metal("Metal overdraw log output is truncated"))?;
+        Ok(unsafe { std::slice::from_raw_parts(pointer, length) }.to_vec())
+    })
 }
 
 pub fn profile(
@@ -12891,91 +12886,80 @@ pub fn profile(
         .frames
         .get(&frame)
         .ok_or(file::Error::MissingFrame { frame })?;
-    let validation = validate.then(|| crate::validation::validate_frame(capture, frame, None));
-    if let Some(report) = &validation
-        && report.errors > 0
-    {
-        return Ok(Profile {
+    let (mut profile, validation) = super::validation::run(validate, || {
+        let total = Instant::now();
+        let phase = Instant::now();
+        let replay = Replay::create(capture, frame)?;
+        let create_nanos = phase.elapsed().as_nanos() as u64;
+        let phase = Instant::now();
+        replay.upload(capture, frame)?;
+        let upload_nanos = phase.elapsed().as_nanos() as u64;
+        let phase = Instant::now();
+        replay.apply_indirect_commands(capture, frame)?;
+        let indirect_nanos = phase.elapsed().as_nanos() as u64;
+        let mut negotiation = CapabilityNegotiation::new();
+        let profiler = plan_profiler(
+            &replay.device,
+            &frame_data.commands,
+            counters,
+            &mut negotiation,
+        )?;
+        let calibration = profiler
+            .as_ref()
+            .map(|_| calibrate_gpu_clock(&replay.device))
+            .transpose()?;
+        let phase = Instant::now();
+        replay.execute_with_profiler(
+            capture,
             frame,
-            phases: Vec::new(),
+            &frame_data.commands,
+            None,
+            profiler.as_ref(),
+        )?;
+        let samples = match (&profiler, calibration) {
+            (Some(profiler), Some(nanos_per_tick)) => {
+                Some(finish_profiler(profiler, nanos_per_tick)?)
+            }
+            _ => None,
+        };
+        let replay_nanos = phase.elapsed().as_nanos() as u64;
+        let total_nanos = total.elapsed().as_nanos() as u64;
+        let diagnostics = negotiation
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.message.clone())
+            .collect();
+        let capabilities = negotiation.into_diagnostics();
+        Ok(Profile {
+            frame,
+            phases: vec![
+                ProfilePhase {
+                    name: "create",
+                    nanos: create_nanos,
+                },
+                ProfilePhase {
+                    name: "upload",
+                    nanos: upload_nanos,
+                },
+                ProfilePhase {
+                    name: "indirect",
+                    nanos: indirect_nanos,
+                },
+                ProfilePhase {
+                    name: "replay",
+                    nanos: replay_nanos,
+                },
+            ],
             commands: frame_data.commands.len(),
             resources: capture.resources.len(),
             submissions: 1,
-            total_nanos: 0,
-            validation: validation.clone(),
-            samples: None,
-            diagnostics: Vec::new(),
-            capabilities: Vec::new(),
-        });
-    }
-    let total = Instant::now();
-    let phase = Instant::now();
-    let replay = Replay::create(capture, frame)?;
-    let create_nanos = phase.elapsed().as_nanos() as u64;
-    let phase = Instant::now();
-    replay.upload(capture, frame)?;
-    let upload_nanos = phase.elapsed().as_nanos() as u64;
-    let phase = Instant::now();
-    replay.apply_indirect_commands(capture, frame)?;
-    let indirect_nanos = phase.elapsed().as_nanos() as u64;
-    let mut negotiation = CapabilityNegotiation::new();
-    let profiler = plan_profiler(
-        &replay.device,
-        &frame_data.commands,
-        counters,
-        &mut negotiation,
-    )?;
-    let calibration = profiler
-        .as_ref()
-        .map(|_| calibrate_gpu_clock(&replay.device))
-        .transpose()?;
-    let phase = Instant::now();
-    replay.execute_with_profiler(
-        capture,
-        frame,
-        &frame_data.commands,
-        None,
-        profiler.as_ref(),
-    )?;
-    let samples = match (&profiler, calibration) {
-        (Some(profiler), Some(nanos_per_tick)) => Some(finish_profiler(profiler, nanos_per_tick)?),
-        _ => None,
-    };
-    let replay_nanos = phase.elapsed().as_nanos() as u64;
-    let total_nanos = total.elapsed().as_nanos() as u64;
-    let diagnostics = negotiation
-        .diagnostics()
-        .iter()
-        .map(|diagnostic| diagnostic.message.clone())
-        .collect();
-    let capabilities = negotiation.into_diagnostics();
-    Ok(Profile {
-        frame,
-        phases: vec![
-            ProfilePhase {
-                name: "create",
-                nanos: create_nanos,
-            },
-            ProfilePhase {
-                name: "upload",
-                nanos: upload_nanos,
-            },
-            ProfilePhase {
-                name: "indirect",
-                nanos: indirect_nanos,
-            },
-            ProfilePhase {
-                name: "replay",
-                nanos: replay_nanos,
-            },
-        ],
-        commands: frame_data.commands.len(),
-        resources: capture.resources.len(),
-        submissions: 1,
-        total_nanos,
-        validation,
-        samples,
-        diagnostics,
-        capabilities,
-    })
+            total_nanos,
+            validation: None,
+            samples,
+            diagnostics,
+            capabilities,
+        })
+    })?;
+    profile.validation = validation;
+    Ok(profile)
 }

@@ -16,6 +16,7 @@ pub struct Report {
     pub records: Vec<Message>,
     pub capacity: u32,
     pub truncated: bool,
+    pub validation: Option<crate::ValidationReport>,
 }
 
 pub struct StagePlan {
@@ -165,25 +166,22 @@ pub fn collect(
         )));
     }
     let (pipeline, stages) = event_stages(capture, frame, event, stage, "Metal shader messages")?;
-    if validate {
-        let report = crate::validation::validate_frame(capture, frame, None);
-        if report.errors > 0 {
-            return Err(metal(format!(
-                "Metal replay raised {} validation error(s):\n{}",
-                report.errors,
-                report.messages.join("\n")
-            )));
-        }
-    }
     let mut sites = Vec::new();
     let mut records = Vec::new();
     let mut truncated = false;
+    let mut validation: Option<crate::ValidationReport> = None;
     for stage in stages {
         let plan = plan(capture, frame, event, stage, sites.len() as u32, capacity)?;
         if plan.sites.is_empty() {
             continue;
         }
-        let bytes = execute(capture, frame, &plan, validate)?;
+        let (bytes, stage_validation) = execute(capture, frame, &plan, validate)?;
+        if let Some(stage_validation) = stage_validation {
+            match validation.as_mut() {
+                Some(report) => report.merge(&stage_validation),
+                None => validation = Some(stage_validation),
+            }
+        }
         let (stage_records, stage_truncated) = decode_records(&plan.sites, &bytes, capacity)
             .map_err(|error| metal(format!("Metal shader message decoding: {error}")))?;
         sites.extend(plan.sites);
@@ -197,6 +195,7 @@ pub fn collect(
         records,
         capacity,
         truncated,
+        validation,
     })
 }
 
@@ -205,9 +204,9 @@ fn execute(
     capture: &Capture,
     frame: u32,
     plan: &StagePlan,
-    _validate: bool,
-) -> Result<Vec<u8>, Error> {
-    crate::runtime::shader_messages(capture, frame, plan)
+    validate: bool,
+) -> Result<(Vec<u8>, Option<crate::ValidationReport>), Error> {
+    crate::runtime::shader_messages(capture, frame, plan, validate)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -216,7 +215,7 @@ fn execute(
     _frame: u32,
     _plan: &StagePlan,
     _validate: bool,
-) -> Result<Vec<u8>, Error> {
+) -> Result<(Vec<u8>, Option<crate::ValidationReport>), Error> {
     Err(Error::Metal(
         "Metal shader messages are only available on macOS".to_owned(),
     ))

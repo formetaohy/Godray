@@ -19,8 +19,20 @@ pub mod tess;
 pub mod trace;
 pub mod validation;
 
+pub use validation::{ValidationReport, validation_text};
+
 #[cfg(target_os = "macos")]
 mod runtime;
+
+#[cfg(not(target_os = "macos"))]
+pub fn prepare_validation() -> Result<(), file::Error> {
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn prepare_validation() -> Result<(), file::Error> {
+    runtime::prepare_validation()
+}
 
 pub const LIBRARY_ENV: &str = "GODRAY_METAL_LIBRARY";
 pub const INSERT_LIBRARIES_ENV: &str = "DYLD_INSERT_LIBRARIES";
@@ -91,7 +103,10 @@ pub fn apply_injection_environment(
     }
     if validation {
         command.env("MTL_DEBUG_LAYER", "1");
+        command.env("MTL_DEBUG_LAYER_ERROR_MODE", "nslog");
+        command.env("MTL_DEBUG_LAYER_WARNING_MODE", "nslog");
         command.env("MTL_SHADER_VALIDATION", "1");
+        command.env("MTL_SHADER_VALIDATION_REPORT_TO_STDERR", "1");
     }
     Ok(())
 }
@@ -112,9 +127,9 @@ impl InstrumentedShader {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct ValidationReport {
-    pub messages: Vec<String>,
-    pub errors: usize,
+pub struct EventContent {
+    pub data: Vec<u8>,
+    pub validation: Option<ValidationReport>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -275,7 +290,7 @@ pub fn event_content(
     event: u32,
     resource: ObjectId,
     validate: bool,
-) -> Result<Vec<u8>, file::Error> {
+) -> Result<EventContent, file::Error> {
     runtime::event_content(capture, frame, event, resource, validate)
 }
 
@@ -286,7 +301,7 @@ pub fn event_content(
     _event: u32,
     _resource: ObjectId,
     _validate: bool,
-) -> Result<Vec<u8>, file::Error> {
+) -> Result<EventContent, file::Error> {
     Err(file::Error::Metal(
         "Metal replay is only available on macOS".to_owned(),
     ))
