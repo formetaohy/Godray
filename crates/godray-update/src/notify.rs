@@ -23,7 +23,7 @@ pub fn notification() -> Option<String> {
     if cfg!(debug_assertions) || disabled() {
         return None;
     }
-    let path = state_path()?;
+    let path = state_file()?;
     let current = Version::parse(env!("CARGO_PKG_VERSION")).ok()?;
     let agent = ureq::AgentBuilder::new()
         .user_agent(&format!("godray/{}", env!("CARGO_PKG_VERSION")))
@@ -103,7 +103,7 @@ fn environment_set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|value| !value.is_empty())
 }
 
-fn state_path() -> Option<PathBuf> {
+pub fn state_file() -> Option<PathBuf> {
     if let Some(value) = std::env::var_os(STATE_ENV).filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(value));
     }

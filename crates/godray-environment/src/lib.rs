@@ -85,12 +85,7 @@ pub enum Error {
     Encode(String),
 }
 
-pub fn directory() -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os(DIRECTORY_ENV)
-        && !value.is_empty()
-    {
-        return Some(PathBuf::from(value));
-    }
+pub fn root_directory() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         if let Some(value) = std::env::var_os("LOCALAPPDATA")
@@ -98,14 +93,13 @@ pub fn directory() -> Option<PathBuf> {
         {
             let mut path = PathBuf::from(value);
             path.push("Godray");
-            path.push("env");
             return Some(path);
         }
         if let Some(value) = std::env::var_os("USERPROFILE")
             && !value.is_empty()
         {
             let mut path = PathBuf::from(value);
-            for part in ["AppData", "Local", "Godray", "env"] {
+            for part in ["AppData", "Local", "Godray"] {
                 path.push(part);
             }
             return Some(path);
@@ -119,20 +113,28 @@ pub fn directory() -> Option<PathBuf> {
         {
             let mut path = PathBuf::from(value);
             path.push("godray");
-            path.push("env");
             return Some(path);
         }
         if let Some(value) = std::env::var_os("HOME")
             && !value.is_empty()
         {
             let mut path = PathBuf::from(value);
-            for part in [".local", "share", "godray", "env"] {
+            for part in [".local", "share", "godray"] {
                 path.push(part);
             }
             return Some(path);
         }
         None
     }
+}
+
+pub fn directory() -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os(DIRECTORY_ENV)
+        && !value.is_empty()
+    {
+        return Some(PathBuf::from(value));
+    }
+    root_directory().map(|path| path.join("env"))
 }
 
 pub fn required_directory() -> Result<PathBuf, Error> {

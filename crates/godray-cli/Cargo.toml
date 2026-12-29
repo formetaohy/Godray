@@ -27,6 +27,7 @@ godray-minimize = { workspace = true }
 godray-provision = { workspace = true }
 godray-query = { workspace = true }
 godray-update = { workspace = true }
+godray-uninstall = { workspace = true }
 object = { workspace = true }
 pdb = { workspace = true }
 semver = { workspace = true }

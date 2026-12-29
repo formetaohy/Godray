@@ -990,6 +990,13 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         Command::Relay => unreachable!("relay serves its protocol before execute"),
         Command::Init { component } => init::run(component.as_deref())?,
         Command::Update => godray_update::run()?,
+        Command::Uninstall { dry_run, yes } => {
+            godray_uninstall::run(godray_uninstall::Options { dry_run, yes })?
+        }
+        Command::UninstallCleanup { directory, parent } => {
+            godray_uninstall::cleanup(&directory, parent)?;
+            String::new()
+        }
     };
     Ok(output)
 }

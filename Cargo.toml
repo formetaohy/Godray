@@ -54,6 +54,7 @@ godray-provision = { version = "0.3.1", path = "crates/godray-provision" }
 godray-query = { version = "0.3.1", path = "crates/godray-query" }
 godray-replay = { version = "0.3.1", path = "crates/godray-replay" }
 godray-shader = { version = "0.3.1", path = "crates/godray-shader" }
+godray-uninstall = { version = "0.3.1", path = "crates/godray-uninstall" }
 godray-update = { version = "0.3.1", path = "crates/godray-update" }
 
 [profile.dev.package.godray-cli]

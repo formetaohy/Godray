@@ -1802,6 +1802,20 @@ pub(crate) enum Command {
     },
     #[command(about = "Update godray to the latest release")]
     Update,
+    #[command(about = "Uninstall godray installed by the install script")]
+    Uninstall {
+        #[arg(long, help = "Print what would be removed without removing anything")]
+        dry_run: bool,
+        #[arg(short = 'y', long, help = "Skip the confirmation prompt")]
+        yes: bool,
+    },
+    #[command(hide = true)]
+    UninstallCleanup {
+        #[arg(long)]
+        directory: PathBuf,
+        #[arg(long)]
+        parent: u32,
+    },
     #[command(hide = true)]
     Relay,
 }

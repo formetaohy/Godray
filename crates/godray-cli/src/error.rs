@@ -246,6 +246,8 @@ pub enum Error {
     Provision(#[from] godray_provision::Error),
     #[error("{0}")]
     Update(#[from] godray_update::Error),
+    #[error("{0}")]
+    Uninstall(#[from] godray_uninstall::Error),
     #[error("{source}")]
     Reported {
         output: String,

@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 mod notify;
-pub use notify::notification;
+pub use notify::{notification, state_file};
 
 const RELEASE_LATEST: &str = "https://github.com/formetaohy/Godray/releases/latest";
 const RELEASE_DOWNLOAD: &str = "https://github.com/formetaohy/Godray/releases/download";

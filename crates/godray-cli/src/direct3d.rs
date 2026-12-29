@@ -1355,6 +1355,8 @@ pub(crate) fn dispatch(
         | Command::Frames { .. }
         | Command::Passes { .. }
         | Command::Update
+        | Command::Uninstall { .. }
+        | Command::UninstallCleanup { .. }
         | Command::Flow { .. }
         | Command::Buffer(_)
         | Command::Diagnostics { .. }

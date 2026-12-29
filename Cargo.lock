@@ -1049,6 +1049,7 @@ dependencies = [
  "godray-query",
  "godray-replay",
  "godray-shader",
+ "godray-uninstall",
  "godray-update",
  "libc",
  "object",
@@ -1257,6 +1258,16 @@ dependencies = [
  "rspirv",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "godray-uninstall"
+version = "0.3.1"
+dependencies = [
+ "godray-environment",
+ "godray-update",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

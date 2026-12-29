@@ -137,7 +137,10 @@ pub fn run() -> Result<(), Error> {
         print!("{output}");
         return Ok(());
     }
-    let notify = !matches!(&arguments.command, Command::Update);
+    let notify = !matches!(
+        &arguments.command,
+        Command::Update | Command::Uninstall { .. } | Command::UninstallCleanup { .. }
+    );
     let mut session = session::Session::default();
     let (result, notes) = capture_notes(|| dispatch::execute(arguments.command, &mut session));
     if !notes.is_empty() {
