@@ -541,6 +541,7 @@ pub(crate) struct BufferArgs {
     name = "godray",
     bin_name = "godray",
     version,
+    disable_help_subcommand = true,
     about = "Frame capture and inspection for Vulkan, Direct3D 12, Direct3D 11 and Metal"
 )]
 pub struct Arguments {
