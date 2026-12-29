@@ -50,6 +50,7 @@ use crate::windows::write;
 
 const CAPTURE_ACTIVE_ENV: &str = "GODRAY_CAPTURE";
 const ALL_SUBRESOURCES: u32 = u32::MAX;
+type GpuAddressScore = (u64, bool, std::cmp::Reverse<u64>);
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static FAILURE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -459,6 +460,7 @@ struct LiveResource {
 }
 
 struct LiveHeap {
+    inner: usize,
     desc: md::HeapDesc,
     protected_session: Option<ObjectId>,
 }
@@ -532,6 +534,68 @@ struct StartReadbackBatch {
     _allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     items: Vec<PendingReadback>,
+    residency: Vec<(usize, usize)>,
+}
+
+impl Drop for StartReadbackBatch {
+    fn drop(&mut self) {
+        evict_pageables(&self.residency);
+    }
+}
+
+fn res_pageable(guard: &State, request: &ReadRequest) -> Option<usize> {
+    match request.desc.placement {
+        md::ResourcePlacement::Committed => Some(request.inner),
+        md::ResourcePlacement::Placed { heap, .. } => {
+            guard.heaps.get(&heap.raw()).map(|entry| entry.inner)
+        }
+        md::ResourcePlacement::Reserved => None,
+    }
+}
+
+fn make_resident_pageable(device_inner: usize, pageable: usize) -> windows::core::HRESULT {
+    let device = device_inner as *mut c_void;
+    let pointer = pageable as *mut c_void;
+    unsafe {
+        let vtable = device_vtable(device);
+        (vtable.MakeResident)(device, 1, &pointer)
+    }
+}
+
+fn evict_pageables(entries: &[(usize, usize)]) {
+    for &(device_inner, pageable) in entries {
+        let device = device_inner as *mut c_void;
+        let pointer = pageable as *mut c_void;
+        unsafe {
+            let vtable = device_vtable(device);
+            let _ = (vtable.Evict)(device, 1, &pointer);
+        }
+    }
+}
+
+fn boost_readback_residency(
+    guard: &mut State,
+    request: &ReadRequest,
+    description: String,
+    residency: &mut Vec<(usize, usize)>,
+) -> bool {
+    let Some(pageable) = res_pageable(guard, request) else {
+        guard.records.push(md::Record::Warning(format!(
+            "resource #{} ({description}) was captured without content: placement has no resident pageable",
+            request.id
+        )));
+        return false;
+    };
+    let result = make_resident_pageable(request.device_inner, pageable);
+    if result.0 < 0 {
+        guard.records.push(md::Record::Warning(format!(
+            "resource #{} ({description}) was captured without content: MakeResident failed: {:#x}",
+            request.id, result.0
+        )));
+        return false;
+    }
+    residency.push((request.device_inner, pageable));
+    true
 }
 
 const MAX_RESOURCE_CONTENT_BYTES: u64 = 512 << 20;
@@ -774,6 +838,8 @@ struct State {
     gpu_buffer_generation: u64,
     gpu_buffer_cache: [Cell<Option<GpuBufferCache>>; GPU_BUFFER_CACHE_SLOTS],
     gpu_buffer_cache_next: Cell<usize>,
+    alias_clock: u64,
+    alias_activations: BTreeMap<u32, u64>,
     root_signatures: BTreeMap<u32, usize>,
     root_signature_blobs: BTreeMap<u32, Vec<u8>>,
     command_signatures: BTreeMap<u32, md::CommandSignature>,
@@ -990,6 +1056,7 @@ impl State {
                 }
             }
         }
+        let mut best: Option<(GpuAddressScore, ObjectId, u64)> = None;
         for resource in self.resources.values() {
             let md::ResourceKind::Buffer { size } = &resource.desc.kind else {
                 continue;
@@ -1003,9 +1070,21 @@ impl State {
             } else {
                 offset < *size
             };
-            if in_range {
-                return Ok((resource.id, offset));
+            if !in_range {
+                continue;
             }
+            let activation = self
+                .alias_activations
+                .get(&resource.id.raw())
+                .copied()
+                .unwrap_or(0);
+            let score = (activation, offset == 0, std::cmp::Reverse(offset));
+            if best.is_none_or(|(best_score, _, _)| score > best_score) {
+                best = Some((score, resource.id, offset));
+            }
+        }
+        if let Some((_, id, offset)) = best {
+            return Ok((id, offset));
         }
         foreign_mark();
         Err(format!(
@@ -1177,6 +1256,8 @@ pub extern "system" fn godray_direct3d_attach() -> u32 {
         gpu_buffer_generation: 0,
         gpu_buffer_cache: std::array::from_fn(|_| Cell::new(None)),
         gpu_buffer_cache_next: Cell::new(0),
+        alias_clock: 0,
+        alias_activations: BTreeMap::new(),
         root_signatures: BTreeMap::new(),
         root_signature_blobs: BTreeMap::new(),
         command_signatures: BTreeMap::new(),
@@ -2690,6 +2771,9 @@ fn finish_for_fault(guard: &mut State) -> Option<PendingWrite> {
     }
     if let Some(active) = guard.active.take() {
         let frame = active.frame;
+        for message in drain_d3d12_diagnostics(guard, Some(frame), None) {
+            guard.records.push(md::Record::Diagnostic(message));
+        }
         let has_submission = guard.records.iter().any(|record| {
             matches!(
                 record,
@@ -2881,6 +2965,8 @@ fn clear_capture_state(guard: &mut State) {
     guard.resources.clear();
     guard.gpu_buffers.clear();
     guard.gpu_interval_overlap = false;
+    guard.alias_clock = 0;
+    guard.alias_activations.clear();
     guard.root_signature_blobs.clear();
     guard.descriptor_heaps.clear();
     guard.invalidate_descriptor_caches();
@@ -3693,6 +3779,7 @@ unsafe extern "system" fn proxy_compatibility_create_shared_heap(
         guard.heaps.insert(
             id,
             LiveHeap {
+                inner: raw as usize,
                 desc: model_desc,
                 protected_session: None,
             },
@@ -6614,6 +6701,7 @@ unsafe fn adopt_shared_handle(
         guard.heaps.insert(
             id,
             LiveHeap {
+                inner: raw as usize,
                 desc: model_desc,
                 protected_session: None,
             },
@@ -6752,6 +6840,7 @@ unsafe fn finish_existing_heap(raw: *mut c_void) -> *mut c_void {
     guard.heaps.insert(
         id,
         LiveHeap {
+            inner: raw as usize,
             desc: model_desc,
             protected_session: None,
         },
@@ -9416,6 +9505,7 @@ unsafe extern "system" fn device_create_heap(
     guard.heaps.insert(
         id,
         LiveHeap {
+            inner: raw as usize,
             desc: model_desc,
             protected_session: None,
         },
@@ -9805,6 +9895,7 @@ unsafe fn finish_heap(
     guard.heaps.insert(
         id,
         LiveHeap {
+            inner: raw as usize,
             desc: model_desc,
             protected_session,
         },
@@ -11480,6 +11571,17 @@ unsafe extern "system" fn command_list_resource_barrier(
         }
         if guard.finished {
             return;
+        }
+        for barrier in &model_barriers {
+            if let md::ResourceBarrier::Aliasing { before, after } = barrier {
+                let state_ref = &mut *guard;
+                apply_aliasing_barrier(
+                    &mut state_ref.alias_clock,
+                    &mut state_ref.alias_activations,
+                    *before,
+                    *after,
+                );
+            }
         }
         if recording {
             guard.capture_stack_if_needed()
@@ -14963,6 +15065,12 @@ unsafe extern "system" fn queue_execute_command_lists(
                 .filter(|(_, access)| access.reads())
                 .map(|(resource, _)| *resource),
         );
+        let state_ref = &mut *guard;
+        apply_aliasing_commands(
+            &mut state_ref.alias_clock,
+            &mut state_ref.alias_activations,
+            &commands,
+        );
         if let State {
             active, resources, ..
         } = &mut *guard
@@ -15800,6 +15908,33 @@ fn apply_command_barriers(
     }
 }
 
+fn apply_aliasing_barrier(
+    clock: &mut u64,
+    activations: &mut BTreeMap<u32, u64>,
+    before: Option<ObjectId>,
+    after: Option<ObjectId>,
+) {
+    if let Some(before) = before {
+        activations.remove(&before.raw());
+    }
+    if let Some(after) = after {
+        *clock = clock.wrapping_add(1);
+        activations.insert(after.raw(), *clock);
+    }
+}
+
+fn apply_aliasing_commands(
+    clock: &mut u64,
+    activations: &mut BTreeMap<u32, u64>,
+    commands: &[md::Command],
+) {
+    for command in commands {
+        if let md::Command::Barrier(md::ResourceBarrier::Aliasing { before, after }) = command {
+            apply_aliasing_barrier(clock, activations, *before, *after);
+        }
+    }
+}
+
 fn apply_barrier_states(
     states: &mut BTreeMap<u32, Vec<u32>>,
     layouts: &mut BTreeMap<u32, Vec<Option<u32>>>,
@@ -15865,6 +16000,11 @@ fn apply_barrier_states(
 }
 
 fn apply_states(guard: &mut State, commands: &[md::Command]) {
+    apply_aliasing_commands(
+        &mut guard.alias_clock,
+        &mut guard.alias_activations,
+        commands,
+    );
     for command in commands {
         match command {
             md::Command::Barrier(md::ResourceBarrier::Transition { resource, .. }) => {
@@ -16229,6 +16369,12 @@ fn record_present_submission(guard: &mut State, submission: md::Submission, stac
     }
     let execute = matches!(submission, md::Submission::Execute { .. });
     if let md::Submission::Execute { commands, .. } = &submission {
+        let state_ref = &mut *guard;
+        apply_aliasing_commands(
+            &mut state_ref.alias_clock,
+            &mut state_ref.alias_activations,
+            commands,
+        );
         if let State {
             active, resources, ..
         } = &mut *guard
@@ -16443,9 +16589,41 @@ fn emit_acceleration_prestate(guard: &mut State) {
         return;
     }
     let commands = std::mem::take(&mut guard.acceleration_prestate);
-    let mut kept = Vec::with_capacity(commands.len());
+    let mut latest: BTreeMap<(ObjectId, u64), usize> = BTreeMap::new();
+    for (index, command) in commands.iter().enumerate() {
+        match command {
+            md::Command::BuildRaytracingAccelerationStructure { build } => {
+                latest.insert(
+                    (build.destination.resource, build.destination.offset),
+                    index,
+                );
+            }
+            md::Command::CopyRaytracingAccelerationStructure { copy } => {
+                latest.insert((copy.destination.resource, copy.destination.offset), index);
+            }
+            _ => {}
+        }
+    }
+    let latest: BTreeSet<usize> = latest.into_values().collect();
+    let mut kept = Vec::new();
     let mut dropped = 0usize;
-    for command in commands {
+    for (index, mut command) in commands.into_iter().enumerate() {
+        if !latest.contains(&index) {
+            continue;
+        }
+        if let md::Command::BuildRaytracingAccelerationStructure { build } = &mut command {
+            if build.source == Some(build.destination) {
+                build.source = None;
+                match &mut build.inputs {
+                    md::AccelerationStructureInputs::TopLevel { flags, .. }
+                    | md::AccelerationStructureInputs::BottomLevel { flags, .. }
+                    | md::AccelerationStructureInputs::OpacityMicromapArray { flags, .. } => {
+                        *flags &= !32;
+                    }
+                }
+            }
+            build.scratch = None;
+        }
         let mut references = md::CommandReferences::default();
         md::collect_command_references(&command, &mut references);
         let live = references
@@ -16468,40 +16646,6 @@ fn emit_acceleration_prestate(guard: &mut State) {
             "Direct3D 12 acceleration structure prestate dropped {dropped} command(s) that reference resources not alive in the captured frame"
         )));
     }
-    let mut latest = BTreeMap::new();
-    for (index, command) in kept.iter().enumerate() {
-        match command {
-            md::Command::BuildRaytracingAccelerationStructure { build }
-                if build.source.is_none() =>
-            {
-                latest.insert(
-                    (build.destination.resource, build.destination.offset),
-                    index,
-                );
-            }
-            md::Command::CopyRaytracingAccelerationStructure { copy } => {
-                latest.insert((copy.destination.resource, copy.destination.offset), index);
-            }
-            _ => {}
-        }
-    }
-    let kept: Vec<md::Command> = kept
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, command)| match &command {
-            md::Command::BuildRaytracingAccelerationStructure { build }
-                if build.source.is_none() =>
-            {
-                (latest[&(build.destination.resource, build.destination.offset)] == index)
-                    .then_some(command)
-            }
-            md::Command::CopyRaytracingAccelerationStructure { copy } => {
-                (latest[&(copy.destination.resource, copy.destination.offset)] == index)
-                    .then_some(command)
-            }
-            _ => Some(command),
-        })
-        .collect();
     if !kept.is_empty() {
         guard
             .records
@@ -16509,7 +16653,6 @@ fn emit_acceleration_prestate(guard: &mut State) {
     }
     guard.acceleration_prestate = kept;
 }
-
 fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     ensure_internal(guard, guard.device_inner)?;
     wait_all_queues_idle(guard)?;
@@ -17010,6 +17153,7 @@ fn ensure_start_resources_deferred(
     resources: &BTreeSet<ObjectId>,
 ) -> Result<Option<*mut c_void>, String> {
     let (requests, reused) = collect_start_requests(guard, resources);
+
     if requests.is_empty() && reused.is_empty() {
         return Ok(None);
     }
@@ -17189,6 +17333,7 @@ fn finish_frame(
         })
         .collect();
     let mut end = read_live(guard, &end_requests)?;
+
     let externally_written: Vec<u32> = reads
         .iter()
         .copied()
@@ -17618,6 +17763,7 @@ fn capture_query_event(guard: &mut State) -> Result<HANDLE, String> {
 
 fn wait_all_queues_idle(guard: &mut State) -> Result<(), String> {
     let event = capture_query_event(guard)?;
+
     for queue in guard.queues.values_mut() {
         queue.wait_value += 1;
         let value = queue.wait_value;
@@ -17883,6 +18029,7 @@ fn prepare_readbacks(
     let mut results = BTreeMap::new();
     let mut pending = Vec::new();
     let mut skipped = BTreeSet::new();
+    let mut residency: Vec<(usize, usize)> = Vec::new();
     let mut needs_list = false;
     let describe = |desc: &md::ResourceDesc| match &desc.kind {
         md::ResourceKind::Texture(texture) => format!(
@@ -17920,6 +18067,10 @@ fn prepare_readbacks(
                 results.insert(request.id, Vec::new());
                 continue;
             }
+            if !boost_readback_residency(guard, request, describe(&request.desc), &mut residency) {
+                skipped.insert(request.id);
+                continue;
+            }
             let readback = match create_buffer(
                 &device,
                 md::HeapType::Readback,
@@ -17944,6 +18095,10 @@ fn prepare_readbacks(
             });
             needs_list = true;
         } else if request.desc.sample_count() > 1 {
+            if !boost_readback_residency(guard, request, describe(&request.desc), &mut residency) {
+                skipped.insert(request.id);
+                continue;
+            }
             let prepared = (|| -> Result<PendingReadback, String> {
                 let plan = multisample::plan(&request.desc)?;
                 let total = plan.layout.total_bytes;
@@ -17997,6 +18152,11 @@ fn prepare_readbacks(
                     continue;
                 }
             };
+            if !boost_readback_residency(guard, request, describe(&request.desc), &mut residency) {
+                skipped.insert(request.id);
+                continue;
+            }
+
             let readback = match create_buffer(
                 &device,
                 md::HeapType::Readback,
@@ -18024,6 +18184,7 @@ fn prepare_readbacks(
         }
     }
     if !needs_list {
+        evict_pageables(&residency);
         return Ok((results, None));
     }
     let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(list_type) }
@@ -18375,6 +18536,7 @@ fn prepare_readbacks(
             _allocator: allocator,
             list,
             items: pending,
+            residency,
         }),
     ))
 }
@@ -18384,13 +18546,9 @@ impl StartReadbackBatch {
         Interface::as_raw(&self.list)
     }
 
-    fn resolve(self) -> Result<BTreeMap<u32, Vec<u8>>, String> {
-        let StartReadbackBatch {
-            _allocator,
-            list,
-            items,
-        } = self;
+    fn resolve(mut self) -> Result<BTreeMap<u32, Vec<u8>>, String> {
         let mut results = BTreeMap::new();
+        let items = std::mem::take(&mut self.items);
         for item in items {
             match item {
                 PendingReadback::Buffer { id, readback, size } => {
@@ -18416,8 +18574,7 @@ impl StartReadbackBatch {
                 }
             }
         }
-        drop(list);
-        drop(_allocator);
+        drop(self);
         Ok(results)
     }
 }

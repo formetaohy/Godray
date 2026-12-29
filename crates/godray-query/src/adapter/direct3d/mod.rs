@@ -24,7 +24,10 @@ pub mod sync;
 pub mod view;
 
 pub use crate::adapter::direct3d::fault::debug_message_line;
-pub use acceleration::{acceleration_json, acceleration_text, overlap_text};
+pub use acceleration::{
+    acceleration_json, acceleration_text, acceleration_text_with_buffers, overlap_text,
+    overlap_text_with_buffers,
+};
 pub use cache::Cache;
 pub use capability::capability_risks;
 pub use constants::{constants_report, constants_report_with_dynamic, constants_text};

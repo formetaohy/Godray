@@ -8467,6 +8467,32 @@ impl<'a> Walker<'a> {
             }
         };
         if !resource.is_none() {
+            if let Some(mask) = reflected.and_then(|use_| use_.write_layers)
+                && let ResourceSpan::Subresource(range) = span
+                && range.layer_count > 0
+            {
+                let mut emitted = false;
+                for layer in 0..64u32 {
+                    if mask & (1u64 << layer) == 0 || layer >= range.layer_count {
+                        continue;
+                    }
+                    let mut single = range;
+                    single.base_array_layer += layer;
+                    single.layer_count = 1;
+                    edges.push(
+                        ResourceEdge::accessed_span(
+                            resource,
+                            access,
+                            ResourceSpan::subresource(single),
+                        )
+                        .detailed(detail),
+                    );
+                    emitted = true;
+                }
+                if emitted {
+                    return Ok(());
+                }
+            }
             edges.push(ResourceEdge::accessed_span(resource, access, span).detailed(detail));
         }
         Ok(())

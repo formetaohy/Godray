@@ -625,7 +625,7 @@ fn history_output(
             let workers = std::thread::available_parallelism()
                 .map(|count| count.get())
                 .unwrap_or(1)
-                .min(4)
+                .min(8)
                 .min(keys.len());
             std::thread::scope(|scope| {
                 for _ in 0..workers {
@@ -706,7 +706,6 @@ fn history_output(
             .notes
             .push(format!("replay probe unavailable: {error}"));
     }
-    let mut tested = 0usize;
     let candidates: Vec<usize> = history
         .entries
         .iter()
@@ -720,8 +719,10 @@ fn history_output(
         })
         .map(|(index, _)| index)
         .collect();
+    let mut selected: Vec<(usize, Vec<history::VariantKind>)> = Vec::new();
+    let mut budget_hit = false;
     for index in candidates {
-        let entry = history.entries[index].clone();
+        let entry = &history.entries[index];
         let variants = history::candidate_variants(
             entry.tests.as_ref(),
             plans.get(index).and_then(|plan| plan.color_slot),
@@ -729,60 +730,126 @@ fn history_output(
         if variants.is_empty() {
             continue;
         }
-        if tested >= history::variant_budget() {
-            history.notes.push(format!(
-                "pixel history stopped testing pipeline variants after {} unchanged draw writers, so the rest stay unclassified",
-                history::variant_budget()
-            ));
+        if selected.len() >= history::variant_budget() {
+            budget_hit = true;
             break;
         }
-        let mut results = Vec::new();
-        let mut failed = None;
-        for kind in variants {
-            let outcome = match godray_direct3d::windows::replay(
-                capture,
-                frame,
-                &godray_direct3d::windows::ReplayOptions {
-                    compare: false,
-                    validate: false,
-                    boundary: Some(entry.writer.event),
-                    readback: vec![resource],
-                    variant: Some(godray_direct3d::windows::ReplayVariant {
-                        event: entry.writer.event,
-                        kind: kind.replay_kind(),
-                    }),
-                    state: Default::default(),
-                    image_compare: None,
-                },
-            ) {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    failed = Some(error);
+        selected.push((index, variants));
+    }
+    if budget_hit {
+        history.notes.push(format!(
+            "pixel history stopped testing pipeline variants after {} unchanged draw writers, so the rest stay unclassified",
+            history::variant_budget()
+        ));
+    }
+    let targets: Vec<(u32, Vec<history::VariantKind>, crate::HistorySnapshot)> = selected
+        .iter()
+        .map(|(index, variants)| {
+            let entry = &history.entries[*index];
+            (entry.writer.event, variants.clone(), entry.after.clone())
+        })
+        .collect();
+    let mut offsets = Vec::with_capacity(targets.len() + 1);
+    offsets.push(0usize);
+    for (_, variants, _) in &targets {
+        offsets.push(offsets[offsets.len() - 1] + variants.len());
+    }
+    let tasks: Vec<(usize, history::VariantKind)> = targets
+        .iter()
+        .enumerate()
+        .flat_map(|(group, (_, variants, _))| {
+            variants.iter().copied().map(move |kind| (group, kind))
+        })
+        .collect();
+    if !tasks.is_empty() {
+        let slots: Vec<OnceLock<Result<bool, String>>> =
+            (0..tasks.len()).map(|_| OnceLock::new()).collect();
+        let next = AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(tasks.len());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let task = next.fetch_add(1, Ordering::Relaxed);
+                        if task >= tasks.len() {
+                            break;
+                        }
+                        let (group, kind) = tasks[task];
+                        let (event, _, after) = &targets[group];
+                        let result = godray_direct3d::windows::replay(
+                            capture,
+                            frame,
+                            &godray_direct3d::windows::ReplayOptions {
+                                compare: false,
+                                validate: false,
+                                boundary: Some(*event),
+                                readback: vec![resource],
+                                variant: Some(godray_direct3d::windows::ReplayVariant {
+                                    event: *event,
+                                    kind: kind.replay_kind(),
+                                }),
+                                state: Default::default(),
+                                image_compare: None,
+                            },
+                        )
+                        .map(|outcome| {
+                            outcome
+                                .readback
+                                .get(&resource)
+                                .and_then(|data| {
+                                    pixel_readings(capture, resource, data, selection, x, y)
+                                        .ok()
+                                        .map(history::snapshot_from_readings)
+                                })
+                                .is_some_and(|snapshot| history::variant_changed(after, &snapshot))
+                        })
+                        .map_err(|error| error.to_string());
+                        slots[task]
+                            .set(result)
+                            .unwrap_or_else(|_| unreachable!("variant replay recorded once"));
+                    }
+                });
+            }
+        });
+        let results: Vec<Result<bool, String>> = slots
+            .into_iter()
+            .map(|slot| {
+                slot.into_inner()
+                    .unwrap_or_else(|| unreachable!("variant replay slot filled"))
+            })
+            .collect();
+        for (group, (index, _)) in selected.iter().enumerate() {
+            let range = offsets[group]..offsets[group + 1];
+            let mut failure = None;
+            for result in &results[range.clone()] {
+                if let Err(error) = result {
+                    failure = Some(error.clone());
                     break;
                 }
-            };
-            let wrote = outcome
-                .readback
-                .get(&resource)
-                .and_then(|data| {
-                    pixel_readings(capture, resource, data, selection, x, y)
-                        .ok()
-                        .map(history::snapshot_from_readings)
+            }
+            if let Some(error) = failure {
+                history
+                    .notes
+                    .push(format!("variant replay unavailable: {error}"));
+                break;
+            }
+            let variants: Vec<HistoryVariantResult> = targets[group]
+                .1
+                .iter()
+                .zip(results[range].iter())
+                .map(|(kind, wrote)| HistoryVariantResult {
+                    name: kind.name(),
+                    wrote: *wrote
+                        .as_ref()
+                        .unwrap_or_else(|_| unreachable!("checked above")),
                 })
-                .is_some_and(|snapshot| history::variant_changed(&entry.after, &snapshot));
-            results.push(HistoryVariantResult {
-                name: kind.name(),
-                wrote,
-            });
+                .collect();
+            history::apply_variant_result(&mut history.entries[*index], variants);
         }
-        if let Some(error) = failed {
-            history
-                .notes
-                .push(format!("variant replay unavailable: {error}"));
-            break;
-        }
-        history::apply_variant_result(&mut history.entries[index], results);
-        tested = tested.saturating_add(1);
     }
     if dynamic {
         for writer in &mut history.writers {

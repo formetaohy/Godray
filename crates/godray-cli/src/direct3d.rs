@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use godray_core::{GraphicsApi, ObjectId};
 use godray_direct3d::file::{self, Capture, Error as FileError};
 use godray_format::Verification;
@@ -1136,14 +1138,18 @@ pub(crate) fn dispatch(
             }
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(godray_query::adapter::direct3d::acceleration_text(
-                &data,
-                index,
-                *event,
-                *resource,
-                out.as_deref(),
-                *force,
-            )?))
+            let buffers = rtas_replay_buffers(capture, &data, index)?;
+            Ok(Some(
+                godray_query::adapter::direct3d::acceleration_text_with_buffers(
+                    &data,
+                    index,
+                    &buffers,
+                    *event,
+                    *resource,
+                    out.as_deref(),
+                    *force,
+                )?,
+            ))
         }
         Command::Overlap {
             capture,
@@ -1157,9 +1163,12 @@ pub(crate) fn dispatch(
             }
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(godray_query::adapter::direct3d::overlap_text(
-                &data, index, *event, *resource, *limit,
-            )?))
+            let buffers = rtas_replay_buffers(capture, &data, index)?;
+            Ok(Some(
+                godray_query::adapter::direct3d::overlap_text_with_buffers(
+                    &data, index, &buffers, *event, *resource, *limit,
+                )?,
+            ))
         }
         Command::Sbt {
             capture,
@@ -1607,4 +1616,116 @@ fn resources_text(
         );
     }
     resources.text(kind, limit).map_err(Error::ResourceKind)
+}
+
+fn collect_triangle_buffers(triangles: &md::TrianglesGeometry, out: &mut BTreeSet<ObjectId>) {
+    if let Some(address) = triangles.transform {
+        out.insert(address.resource);
+    }
+    if let Some(address) = triangles.index_buffer {
+        out.insert(address.resource);
+    }
+    if let Some(buffer) = triangles.vertex_buffer {
+        out.insert(buffer.address.resource);
+    }
+}
+
+fn collect_rtas_build_buffers(
+    build: &md::AccelerationStructureBuild,
+    out: &mut BTreeSet<ObjectId>,
+) {
+    match &build.inputs {
+        md::AccelerationStructureInputs::TopLevel { instance_descs, .. } => {
+            if let Some(address) = instance_descs {
+                out.insert(address.resource);
+            }
+        }
+        md::AccelerationStructureInputs::BottomLevel { geometries, .. } => {
+            for geometry in geometries {
+                match geometry {
+                    md::AccelerationStructureGeometry::Triangles { triangles, .. } => {
+                        collect_triangle_buffers(triangles, out);
+                    }
+                    md::AccelerationStructureGeometry::Aabbs { aabbs, .. } => {
+                        if let Some(buffer) = aabbs.aabbs {
+                            out.insert(buffer.address.resource);
+                        }
+                    }
+                    md::AccelerationStructureGeometry::OmmTriangles {
+                        triangles, linkage, ..
+                    } => {
+                        collect_triangle_buffers(triangles, out);
+                        if let Some(buffer) = linkage.index_buffer {
+                            out.insert(buffer.address.resource);
+                        }
+                        if let Some(address) = linkage.array {
+                            out.insert(address.resource);
+                        }
+                    }
+                }
+            }
+        }
+        md::AccelerationStructureInputs::OpacityMicromapArray {
+            input_buffer,
+            per_omm_descs,
+            ..
+        } => {
+            if let Some(address) = input_buffer {
+                out.insert(address.resource);
+            }
+            if let Some(buffer) = per_omm_descs {
+                out.insert(buffer.address.resource);
+            }
+        }
+    }
+}
+
+fn rtas_replay_buffers(
+    capture_path: &std::path::Path,
+    data: &Capture,
+    frame: u32,
+) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
+    let Some(entry) = data.frames.get(&frame) else {
+        return Ok(BTreeMap::new());
+    };
+    let mut groups: BTreeMap<u32, BTreeSet<ObjectId>> = BTreeMap::new();
+    for (index, command) in entry.commands().enumerate() {
+        let md::Command::BuildRaytracingAccelerationStructure { build } = command else {
+            continue;
+        };
+        let mut ids = BTreeSet::new();
+        collect_rtas_build_buffers(build, &mut ids);
+        for id in ids {
+            if data.resources.get(&id).is_some_and(|entry| {
+                matches!(
+                    entry.resource.placement,
+                    md::ResourcePlacement::Placed { .. }
+                )
+            }) {
+                groups.entry(index as u32).or_default().insert(id);
+            }
+        }
+    }
+    if groups.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    crate::replay_target::ensure_local(capture_path)?;
+    let mut buffers = BTreeMap::new();
+    for (boundary, ids) in groups {
+        let outcome = godray_direct3d::windows::replay(
+            data,
+            frame,
+            &godray_direct3d::windows::ReplayOptions {
+                compare: false,
+                validate: false,
+                boundary: Some(boundary),
+                readback: ids.into_iter().collect(),
+                variant: None,
+                state: Default::default(),
+                image_compare: None,
+            },
+        )?;
+        buffers.extend(outcome.readback);
+    }
+    Ok(buffers)
 }

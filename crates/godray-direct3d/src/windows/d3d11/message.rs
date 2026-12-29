@@ -9,7 +9,7 @@ use super::query::flush_context;
 use super::replay::{Scene, SceneProbe, is_draw_command, windows_error};
 use super::shader::{
     create_instrumented_shader, create_probe_buffer, read_probe_buffer,
-    resolve_on_demand_stage_shader,
+    resolve_on_demand_stage_shader, scan_bound_shader,
 };
 
 fn is_dispatch_command(command: &md::Command) -> bool {
@@ -17,6 +17,53 @@ fn is_dispatch_command(command: &md::Command) -> bool {
         command,
         md::Command::Dispatch { .. } | md::Command::DispatchIndirect { .. }
     )
+}
+
+fn event_pipeline(
+    capture: &crate::d3d11::Capture,
+    frame: u32,
+    event: u32,
+) -> Result<ObjectId, Error> {
+    let frame_entry = capture.check_replayable(frame)?;
+    if event == 0 {
+        return Err(windows_error(
+            "Direct3D 11 shader messages event ids start at 1",
+        ));
+    }
+    let index = usize::try_from(event - 1)
+        .ok()
+        .filter(|index| *index < frame_entry.commands.len())
+        .ok_or_else(|| windows_error(format!("Direct3D 11 frame {frame} has no event {event}")))?;
+    let command = &frame_entry.commands[index];
+    let purpose = "Direct3D 11 shader messages";
+    let mut pipeline = None;
+    if is_dispatch_command(command) {
+        scan_bound_shader(
+            capture,
+            &frame_entry.commands[..index],
+            md::ShaderStage::Compute,
+            purpose,
+            &mut pipeline,
+        )?;
+    } else {
+        scan_bound_shader(
+            capture,
+            &frame_entry.commands[..index],
+            md::ShaderStage::Vertex,
+            purpose,
+            &mut pipeline,
+        )?;
+        if pipeline.is_none() {
+            scan_bound_shader(
+                capture,
+                &frame_entry.commands[..index],
+                md::ShaderStage::Compute,
+                purpose,
+                &mut pipeline,
+            )?;
+        }
+    }
+    Ok(pipeline.unwrap_or(ObjectId::NONE))
 }
 
 fn stages_for_event(
@@ -69,6 +116,7 @@ pub fn messages(
         Some(stage) => vec![stage],
         None => stages_for_event(capture, frame, event)?,
     };
+    let pipeline = event_pipeline(capture, frame, event)?;
     let mut sites = Vec::new();
     let mut records = Vec::new();
     let mut truncated = false;
@@ -163,7 +211,7 @@ pub fn messages(
     }
     Ok(ShaderMessages {
         event,
-        pipeline: ObjectId::NONE,
+        pipeline,
         sites,
         records,
         capacity,

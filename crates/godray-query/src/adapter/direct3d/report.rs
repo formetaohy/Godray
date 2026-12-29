@@ -2830,6 +2830,7 @@ fn d3d12_index_format(code: u32, event: u32) -> Result<crate::geometry::IndexFor
 
 fn resolve_d3d12_buffer_address(capture: &Capture, address: u64) -> Result<(ObjectId, u64), Error> {
     if address != 0 {
+        let mut best: Option<((bool, std::cmp::Reverse<u64>), ObjectId, u64)> = None;
         for (&resource, &base) in &capture.buffer_addresses {
             if base == 0 || address < base {
                 continue;
@@ -2840,12 +2841,22 @@ fn resolve_d3d12_buffer_address(capture: &Capture, address: u64) -> Result<(Obje
             let Some(size) = entry.resource.buffer_size() else {
                 continue;
             };
-            let Some(end) = base.checked_add(size) else {
-                continue;
+            let offset = address - base;
+            let in_range = if size == 0 {
+                offset == 0
+            } else {
+                offset < size
             };
-            if address < end {
-                return Ok((resource, address - base));
+            if !in_range {
+                continue;
             }
+            let score = (offset == 0, std::cmp::Reverse(offset));
+            if best.is_none_or(|(best_score, _, _)| score > best_score) {
+                best = Some((score, resource, offset));
+            }
+        }
+        if let Some((_, resource, offset)) = best {
+            return Ok((resource, offset));
         }
     }
     Err(d3d_error(format!(

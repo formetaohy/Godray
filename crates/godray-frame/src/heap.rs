@@ -298,6 +298,23 @@ fn binding_use(
     Some(BindingUse::of(kind, mode))
 }
 
+fn binding_write_layers(access: Option<&AccessSet>, binding: &Binding) -> Option<Option<u64>> {
+    let access = access?;
+    let class = binding_class(binding.kind)?;
+    access.write_layers(class, binding.group, binding.binding)
+}
+
+fn merge_write_layers(
+    current: Option<Option<u64>>,
+    incoming: Option<Option<u64>>,
+) -> Option<Option<u64>> {
+    match (current, incoming) {
+        (None, value) | (value, None) => value,
+        (Some(Some(left)), Some(Some(right))) => Some(Some(left | right)),
+        _ => Some(None),
+    }
+}
+
 fn element_role(
     access: Option<&AccessSet>,
     binding: &Binding,
@@ -344,6 +361,7 @@ impl ElementUse {
 pub(crate) struct ReflectedUse {
     pub(crate) usage: BindingUse,
     pub(crate) stages: u64,
+    pub(crate) write_layers: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -351,6 +369,7 @@ pub(crate) struct ReflectedBinding {
     pub(crate) usage: BindingUse,
     pub(crate) stages: u64,
     elements: Option<ElementUse>,
+    write_layers: Option<Option<u64>>,
 }
 
 impl ReflectedBinding {
@@ -369,6 +388,7 @@ impl ReflectedBinding {
         Some(ReflectedUse {
             usage: self.usage_for(array_index)?,
             stages: self.stages,
+            write_layers: self.write_layers.flatten(),
         })
     }
 }
@@ -788,11 +808,18 @@ impl HeapModel {
                         access.element_accesses(class, binding.group, binding.binding)?;
                     Some(ElementUse::new(binding.kind, binding.write_mode, elements))
                 });
+                let write_layers = if binding.array == ArrayShape::Scalar {
+                    binding_write_layers(access.as_deref(), &binding)
+                } else {
+                    None
+                };
                 bindings
                     .entry((binding.group, binding.binding))
                     .and_modify(|existing| {
                         existing.usage = existing.usage.merge(usage);
                         existing.stages |= stage_bits;
+                        existing.write_layers =
+                            merge_write_layers(existing.write_layers, write_layers);
                         existing.elements = match (existing.elements.take(), &elements) {
                             (Some(mut current), Some(incoming)) => {
                                 current.merge(incoming).then_some(current)
@@ -805,6 +832,7 @@ impl HeapModel {
                         usage,
                         stages: stage_bits,
                         elements,
+                        write_layers,
                     });
             }
         }

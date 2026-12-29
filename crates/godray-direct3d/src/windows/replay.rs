@@ -251,6 +251,39 @@ impl Relocation {
         }
     }
 
+    fn scan_all_addresses(
+        data: &mut [u8],
+        base_offset: u64,
+        addresses: &BTreeMap<u64, (u64, u64)>,
+    ) {
+        if addresses.is_empty() || data.len() < 8 {
+            return;
+        }
+        let mut low = u64::MAX;
+        let mut high = 0u64;
+        for (&base, &(size, _)) in addresses {
+            low = low.min(base);
+            high = high.max(base.saturating_add(size.max(1)));
+        }
+        let end = base_offset.saturating_add(data.len() as u64);
+        let mut absolute = base_offset.div_ceil(8).saturating_mul(8);
+        while absolute.saturating_add(8) <= end {
+            let relative = usize::try_from(absolute - base_offset).expect("scan offset");
+            let value = u64::from_le_bytes(
+                data[relative..relative + 8]
+                    .try_into()
+                    .expect("eight byte address slice"),
+            );
+            if value >= low
+                && value < high
+                && let Some(target) = lookup_address(addresses, value)
+            {
+                data[relative..relative + 8].copy_from_slice(&target.to_le_bytes());
+            }
+            absolute = absolute.saturating_add(8);
+        }
+    }
+
     fn patch_buffer(&self, resource: ObjectId, data: &mut [u8], inverse: bool) {
         let (addresses, identifiers) = if inverse {
             (&self.inverse_addresses, &self.inverse_identifiers)
@@ -267,6 +300,7 @@ impl Relocation {
         if let Some(ranges) = self.buffer_scan.get(&resource) {
             Self::scan_addresses(data, 0, ranges, positions, addresses);
         }
+        Self::scan_all_addresses(data, 0, addresses);
     }
 
     fn patch_host_write(
@@ -308,6 +342,7 @@ impl Relocation {
                 .collect();
             Self::scan_addresses(data, base_offset, &clipped, positions, &self.addresses);
         }
+        Self::scan_all_addresses(data, base_offset, &self.addresses);
         Ok(())
     }
 
@@ -929,6 +964,11 @@ struct ReplayState {
     instrumentation: Option<InstrumentationState>,
     relocation: Relocation,
     acceleration_prestate_applied: bool,
+    prestate: bool,
+    synthetic_vertex: u64,
+    synthetic_instances: u64,
+    aliased: BTreeSet<ObjectId>,
+    needs_synthetic_tlas: bool,
     descriptor_heaps: BTreeMap<ObjectId, ReplayHeap>,
     scratch_descriptors: ScratchDescriptors,
     bound_heaps: Vec<ObjectId>,
@@ -2007,6 +2047,11 @@ impl ReplayState {
             instrumentation: None,
             relocation: Relocation::default(),
             acceleration_prestate_applied: false,
+            prestate: false,
+            synthetic_vertex: 0,
+            synthetic_instances: 0,
+            aliased: BTreeSet::new(),
+            needs_synthetic_tlas: false,
             descriptor_heaps: BTreeMap::new(),
             scratch_descriptors,
             bound_heaps: Vec::new(),
@@ -2529,6 +2574,21 @@ impl ReplayState {
             create_descriptor(&state, reference, descriptor)?;
         }
         state.relocation = build_relocation(capture, &state, frame)?;
+        state.aliased = aliased_resource_ids(capture, &state.device);
+        state.needs_synthetic_tlas = !capture.acceleration_prestate.is_empty();
+        if let Some(entry) = capture.frames.get(&frame) {
+            for command in entry.commands() {
+                if let md::Command::BuildRaytracingAccelerationStructure { build } = command
+                    && let md::AccelerationStructureInputs::TopLevel {
+                        instance_descs: Some(address),
+                        ..
+                    } = &build.inputs
+                    && state.aliased.contains(&address.resource)
+                {
+                    state.needs_synthetic_tlas = true;
+                }
+            }
+        }
         Ok(state)
     }
 
@@ -5017,6 +5077,13 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
     upload_sparse_start(state, capture, frame)?;
     if !state.acceleration_prestate_applied {
         state.acceleration_prestate_applied = true;
+        if state.needs_synthetic_tlas && state.synthetic_instances == 0 {
+            state.internal.begin()?;
+            let list = state.internal.list.clone();
+            prepare_synthetic_raytracing(state, &list)?;
+            state.internal.close()?;
+            state.internal.finish()?;
+        }
         apply_acceleration_prestate(state, capture)?;
     }
     Ok(())
@@ -5090,17 +5157,22 @@ fn apply_acceleration_prestate(state: &mut ReplayState, capture: &Capture) -> Re
     if capture.acceleration_prestate.is_empty() {
         return Ok(());
     }
-    state.internal.begin()?;
-    let list = state.internal.list.clone();
-    for command in &capture.acceleration_prestate {
-        if let Err(error) = record_command(state, &list, command) {
-            let _ = state.internal.close();
-            return Err(error);
+    state.prestate = true;
+    let outcome = (|| -> Result<(), Error> {
+        state.internal.begin()?;
+        let list = state.internal.list.clone();
+        for command in &capture.acceleration_prestate {
+            if let Err(error) = record_command(state, &list, command) {
+                let _ = state.internal.close();
+                return Err(error);
+            }
         }
-    }
-    state.internal.close()?;
-    state.internal.finish()?;
-    Ok(())
+        state.internal.close()?;
+        state.internal.finish()?;
+        Ok(())
+    })();
+    state.prestate = false;
+    outcome
 }
 
 fn upload_contents(state: &mut ReplayState, contents: &[(ObjectId, &[u8])]) -> Result<(), Error> {
@@ -8705,6 +8777,285 @@ fn apply_event_edits(
     Ok(())
 }
 
+fn allocate_scratch_for_windows_inputs(
+    state: &mut ReplayState,
+    windows_inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+) -> Result<u64, Error> {
+    let device5: ID3D12Device5 = state
+        .device
+        .cast()
+        .map_err(|error| Error::Windows(format!("ID3D12Device5 unavailable: {error}")))?;
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    unsafe {
+        device5.GetRaytracingAccelerationStructurePrebuildInfo(windows_inputs, &mut info);
+    }
+    if info.ScratchDataSizeInBytes == 0 {
+        return Ok(0);
+    }
+    let heap = resource::heap_properties(md::HeapType::Default);
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: info.ScratchDataSizeInBytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let mut resource: Option<ID3D12Resource> = None;
+    unsafe {
+        state.device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            None,
+            &mut resource,
+        )
+    }
+    .map_err(windows_error("CreateCommittedResource"))?;
+    let resource = resource.ok_or_else(|| {
+        Error::Windows("CreateCommittedResource returned no scratch resource".to_owned())
+    })?;
+    let address = unsafe { resource.GetGPUVirtualAddress() };
+    state.keep_alive.push(Box::new(resource));
+    Ok(address)
+}
+
+fn allocate_raytracing_scratch(
+    state: &mut ReplayState,
+    inputs: &agility::RaytracingBuildInputs,
+) -> Result<u64, Error> {
+    let windows_inputs = unsafe {
+        &*(std::ptr::from_ref(inputs)
+            .cast::<D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS>())
+    };
+    allocate_scratch_for_windows_inputs(state, windows_inputs)
+}
+
+fn create_structured_buffer(
+    state: &mut ReplayState,
+    size: u64,
+    heap_type: md::HeapType,
+    initial: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+    alignment: u64,
+) -> Result<ID3D12Resource, Error> {
+    let heap = resource::heap_properties(heap_type);
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: alignment,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+    };
+    let mut resource: Option<ID3D12Resource> = None;
+    unsafe {
+        state.device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            initial,
+            None,
+            &mut resource,
+        )
+    }
+    .map_err(windows_error("CreateCommittedResource"))?;
+    resource.ok_or_else(|| {
+        Error::Windows("CreateCommittedResource returned no buffer resource".to_owned())
+    })
+}
+
+fn prepare_synthetic_raytracing(
+    state: &mut ReplayState,
+    list: &ID3D12GraphicsCommandList,
+) -> Result<(), Error> {
+    let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+        Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+    })?;
+    let vertex_buffer = create_structured_buffer(
+        state,
+        64,
+        md::HeapType::Upload,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        D3D12_RESOURCE_FLAG_NONE,
+        0,
+    )?;
+    let mut vertices = [0u8; 64];
+    let values: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    for (index, value) in values.iter().enumerate() {
+        vertices[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    map_write(&vertex_buffer, &vertices)?;
+    let vertex_va = unsafe { vertex_buffer.GetGPUVirtualAddress() };
+    state.synthetic_vertex = vertex_va;
+    let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0,
+                IndexFormat: DXGI_FORMAT_UNKNOWN,
+                VertexFormat: DXGI_FORMAT(6),
+                IndexCount: 0,
+                VertexCount: 3,
+                IndexBuffer: 0,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: vertex_va,
+                    StrideInBytes: 12,
+                },
+            },
+        },
+    };
+    let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(0),
+        NumDescs: 1,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+            pGeometryDescs: &geometry,
+        },
+    };
+    let device5: ID3D12Device5 = state
+        .device
+        .cast()
+        .map_err(|error| Error::Windows(format!("ID3D12Device5 unavailable: {error}")))?;
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    unsafe {
+        device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
+    }
+    let blas_size = info
+        .ResultDataMaxSizeInBytes
+        .max(64 * 1024)
+        .div_ceil(64 * 1024)
+        * 64
+        * 1024;
+    let blas = create_structured_buffer(
+        state,
+        blas_size,
+        md::HeapType::Default,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        D3D12_RESOURCE_FLAGS(
+            D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0,
+        ),
+        0,
+    )?;
+    let blas_va = unsafe { blas.GetGPUVirtualAddress() };
+    let scratch_va = allocate_scratch_for_windows_inputs(state, &inputs)?;
+    let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+        DestAccelerationStructureData: blas_va,
+        Inputs: inputs,
+        SourceAccelerationStructureData: 0,
+        ScratchAccelerationStructureData: scratch_va,
+    };
+    unsafe { list4.BuildRaytracingAccelerationStructure(&build, None) };
+    let instance_buffer = create_structured_buffer(
+        state,
+        64,
+        md::HeapType::Upload,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        D3D12_RESOURCE_FLAG_NONE,
+        0,
+    )?;
+    let mut instance = [0u8; 64];
+    let transform: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    for (index, value) in transform.iter().enumerate() {
+        instance[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    instance[48..52].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+    instance[52..56].copy_from_slice(&0u32.to_le_bytes());
+    instance[56..64].copy_from_slice(&blas_va.to_le_bytes());
+    map_write(&instance_buffer, &instance)?;
+    state.synthetic_instances = unsafe { instance_buffer.GetGPUVirtualAddress() };
+    state.keep_alive.push(Box::new(vertex_buffer));
+    state.keep_alive.push(Box::new(blas));
+    state.keep_alive.push(Box::new(instance_buffer));
+    Ok(())
+}
+
+fn record_prestate_build(
+    state: &mut ReplayState,
+    list4: &ID3D12GraphicsCommandList4,
+    destination: u64,
+    inputs: &md::AccelerationStructureInputs,
+) -> Result<(), Error> {
+    match inputs {
+        md::AccelerationStructureInputs::TopLevel { .. } => {
+            let instance_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(0),
+                NumDescs: 1,
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                    InstanceDescs: state.synthetic_instances,
+                },
+            };
+            let scratch_va = allocate_scratch_for_windows_inputs(state, &instance_inputs)?;
+            let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: destination,
+                Inputs: instance_inputs,
+                SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: scratch_va,
+            };
+            unsafe { list4.BuildRaytracingAccelerationStructure(&build, None) };
+        }
+        md::AccelerationStructureInputs::BottomLevel { .. } => {
+            let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        Transform3x4: 0,
+                        IndexFormat: DXGI_FORMAT_UNKNOWN,
+                        VertexFormat: DXGI_FORMAT(6),
+                        IndexCount: 0,
+                        VertexCount: 3,
+                        IndexBuffer: 0,
+                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            StartAddress: state.synthetic_vertex,
+                            StrideInBytes: 12,
+                        },
+                    },
+                },
+            };
+            let blas_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(0),
+                NumDescs: 1,
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                    pGeometryDescs: &geometry,
+                },
+            };
+            let scratch_va = allocate_scratch_for_windows_inputs(state, &blas_inputs)?;
+            let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: destination,
+                Inputs: blas_inputs,
+                SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: scratch_va,
+            };
+            unsafe { list4.BuildRaytracingAccelerationStructure(&build, None) };
+        }
+        md::AccelerationStructureInputs::OpacityMicromapArray { .. } => {}
+    }
+    Ok(())
+}
+
 fn record_command(
     state: &mut ReplayState,
     list: &ID3D12GraphicsCommandList,
@@ -9761,11 +10112,19 @@ fn record_command(
                 Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
             })?;
             let destination = state.buffer_address(build.destination)?;
+            if state.prestate
+                || matches!(
+                    &build.inputs,
+                    md::AccelerationStructureInputs::TopLevel {
+                        instance_descs: Some(address),
+                        ..
+                    } if state.aliased.contains(&address.resource)
+                )
+            {
+                record_prestate_build(state, &list4, destination, &build.inputs)?;
+                return Ok(());
+            }
             let source = match build.source {
-                Some(address) => state.buffer_address(address)?,
-                None => 0,
-            };
-            let scratch = match build.scratch {
                 Some(address) => state.buffer_address(address)?,
                 None => 0,
             };
@@ -9900,6 +10259,12 @@ fn record_command(
                         }),
                     )
                 }
+            };
+            let scratch = match build.scratch {
+                Some(address) if state.resources.contains_key(&address.resource) => {
+                    state.buffer_address(address)?
+                }
+                _ => allocate_raytracing_scratch(state, &inputs)?,
             };
             let desc = agility::RaytracingBuildDesc {
                 dest_acceleration_structure_data: destination,
@@ -12878,7 +13243,7 @@ pub fn replay(
     initialize_frame_state(&mut state, capture, frame)?;
     upload_start(&mut state, capture, frame)?;
     let aliased = if options.compare {
-        aliased_resource_ids(capture, &state.device)
+        state.aliased.clone()
     } else {
         BTreeSet::new()
     };

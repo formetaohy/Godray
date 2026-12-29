@@ -534,6 +534,7 @@ pub(crate) fn dispatch(
         }
     }
     let (report, single_coverage) = collector.finish(index)?;
+    let mut text = report.text();
     if let Some(out) = out {
         let Some(coverage) = single_coverage.as_ref() else {
             return Err(Error::Overdraw(
@@ -549,8 +550,8 @@ pub(crate) fn dispatch(
             godray_query::overdraw::heatmap_png(coverage)?
         };
         crate::content::write_file(out, &png, *force)?;
-        crate::note(format!(
-            "wrote {} {} png bytes={}",
+        text.push_str(&format!(
+            "wrote {} {} png bytes={}\n",
             out.display(),
             if screenshot.is_some() {
                 "comparison"
@@ -560,7 +561,7 @@ pub(crate) fn dispatch(
             png.len()
         ));
     }
-    Ok(Some(report.text()))
+    Ok(Some(text))
 }
 
 fn target_size(

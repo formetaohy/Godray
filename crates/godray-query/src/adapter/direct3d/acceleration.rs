@@ -25,10 +25,14 @@ const DXGI_FORMAT_UNKNOWN: u32 = 0;
 struct FrameContents<'a> {
     capture: &'a Capture,
     frame: u32,
+    buffers: &'a BTreeMap<ObjectId, Vec<u8>>,
 }
 
 impl Contents for FrameContents<'_> {
     fn buffer(&self, buffer: ObjectId) -> Option<&[u8]> {
+        if let Some(data) = self.buffers.get(&buffer) {
+            return Some(data);
+        }
         self.capture
             .content(self.frame, buffer, ContentStage::End)
             .or_else(|| {
@@ -981,7 +985,11 @@ fn partitioned_tlas_structure_input(
     }))
 }
 
-fn scene_input(capture: &Capture, frame: u32) -> Result<Input, Error> {
+fn scene_input(
+    capture: &Capture,
+    frame: u32,
+    buffers: &BTreeMap<ObjectId, Vec<u8>>,
+) -> Result<Input, Error> {
     let mut input = Input {
         frame,
         ..Input::default()
@@ -1001,7 +1009,11 @@ fn scene_input(capture: &Capture, frame: u32) -> Result<Input, Error> {
     let Some(entry) = capture.frames.get(&frame) else {
         return Ok(input);
     };
-    let contents = FrameContents { capture, frame };
+    let contents = FrameContents {
+        capture,
+        frame,
+        buffers,
+    };
     let mut latest: BTreeMap<StructureKey, StructureInput> = BTreeMap::new();
     let mut templates: BTreeMap<StructureKey, D3dClusterTemplateInfo> = BTreeMap::new();
     let mut structures: BTreeMap<StructureKey, Vec<StructureInput>> = BTreeMap::new();
@@ -1063,10 +1075,35 @@ fn scene_input(capture: &Capture, frame: u32) -> Result<Input, Error> {
     Ok(input)
 }
 
-pub fn scene(capture: &Capture, frame: u32) -> Result<Scene, Error> {
-    let input = scene_input(capture, frame)?;
-    let contents = FrameContents { capture, frame };
+pub fn scene_with_buffers(
+    capture: &Capture,
+    frame: u32,
+    buffers: &BTreeMap<ObjectId, Vec<u8>>,
+) -> Result<Scene, Error> {
+    let input = scene_input(capture, frame, buffers)?;
+    let contents = FrameContents {
+        capture,
+        frame,
+        buffers,
+    };
     Ok(input.decode(&contents)?)
+}
+
+pub fn scene(capture: &Capture, frame: u32) -> Result<Scene, Error> {
+    scene_with_buffers(capture, frame, &BTreeMap::new())
+}
+
+pub fn acceleration_text_with_buffers(
+    capture: &Capture,
+    frame: u32,
+    buffers: &BTreeMap<ObjectId, Vec<u8>>,
+    event: Option<u32>,
+    id: Option<u32>,
+    out: Option<&Path>,
+    force: bool,
+) -> Result<String, Error> {
+    let scene = scene_with_buffers(capture, frame, buffers)?;
+    crate::adapter::acceleration::finish(&scene, Selection { event, id }, out, force)
 }
 
 pub fn acceleration_text(
@@ -1077,8 +1114,7 @@ pub fn acceleration_text(
     out: Option<&Path>,
     force: bool,
 ) -> Result<String, Error> {
-    let scene = scene(capture, frame)?;
-    crate::adapter::acceleration::finish(&scene, Selection { event, id }, out, force)
+    acceleration_text_with_buffers(capture, frame, &BTreeMap::new(), event, id, out, force)
 }
 
 pub fn acceleration_json(
@@ -1093,6 +1129,20 @@ pub fn acceleration_json(
     crate::adapter::acceleration::finish_json(&scene, Selection { event, id }, out, force)
 }
 
+pub fn overlap_text_with_buffers(
+    capture: &Capture,
+    frame: u32,
+    buffers: &BTreeMap<ObjectId, Vec<u8>>,
+    event: Option<u32>,
+    resource: Option<u32>,
+    limit: usize,
+) -> Result<String, Error> {
+    let scene = scene_with_buffers(capture, frame, buffers)?;
+    Ok(crate::overlap::text(&crate::overlap::analyze(
+        &scene, event, resource, limit,
+    )))
+}
+
 pub fn overlap_text(
     capture: &Capture,
     frame: u32,
@@ -1100,8 +1150,5 @@ pub fn overlap_text(
     resource: Option<u32>,
     limit: usize,
 ) -> Result<String, Error> {
-    let scene = scene(capture, frame)?;
-    Ok(crate::overlap::text(&crate::overlap::analyze(
-        &scene, event, resource, limit,
-    )))
+    overlap_text_with_buffers(capture, frame, &BTreeMap::new(), event, resource, limit)
 }

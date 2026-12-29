@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rspirv::dr::{Instruction, Operand};
 use rspirv::spirv::{Decoration, Dim, Op, StorageClass};
@@ -108,6 +108,7 @@ pub struct AccessSet {
     pub writes: BTreeSet<Binding>,
     pub read_ranges: BTreeSet<BindingSpan>,
     pub write_ranges: BTreeSet<BindingSpan>,
+    pub write_layers: BTreeMap<Binding, Option<u64>>,
     pub heap_reads: BTreeSet<HeapIndex>,
     pub heap_writes: BTreeSet<HeapIndex>,
     pub elements: std::collections::BTreeMap<Binding, ElementAccess>,
@@ -139,6 +140,7 @@ impl AccessSet {
             writes,
             read_ranges: BTreeSet::new(),
             write_ranges: BTreeSet::new(),
+            write_layers: BTreeMap::new(),
             heap_reads: BTreeSet::new(),
             heap_writes: BTreeSet::new(),
             elements: std::collections::BTreeMap::new(),
@@ -239,6 +241,23 @@ impl AccessSet {
 
     pub fn push_write_range(&mut self, range: BindingSpan) {
         self.write_ranges.insert(range);
+    }
+
+    pub fn write_layers(
+        &self,
+        class: BindingClass,
+        space: u32,
+        binding: u32,
+    ) -> Option<Option<u64>> {
+        if !self.writes_binding(class, space, binding)? {
+            return None;
+        }
+        Some(
+            self.write_layers
+                .get(&Binding::new(class, space, binding))
+                .copied()
+                .flatten(),
+        )
     }
 
     pub fn heap_access(&self, heap: HeapKind, index: Option<u32>) -> Option<BindingAccess> {
@@ -908,7 +927,7 @@ pub fn spirv_specialized_with_push(
     let (push_values, push_derived) =
         push_constant_values(&module, &types, &decorations, &constants, push);
     let mut constants = constants;
-    constants.extend(push_values);
+    constants.extend(push_values.iter().map(|(&id, &value)| (id, value)));
     let mut variables: HashMap<u32, Binding> = HashMap::new();
     let mut array_variables: HashMap<u32, bool> = HashMap::new();
     for variable in types
@@ -1325,18 +1344,384 @@ pub fn spirv_specialized_with_push(
             incomplete = true;
         }
     }
+    let mut layer_scalars = scalars;
+    for (&id, &value) in &push_values {
+        layer_scalars.insert(id, Scalar::U32(value));
+    }
+    let (write_layers, layer_push) = image_write_layers(
+        &instructions,
+        &types,
+        &decorations,
+        &overrides,
+        &variables,
+        &origins,
+        &mut layer_scalars,
+        !push_derived.is_empty(),
+    );
     Some(AccessSet {
         reads,
         writes,
         read_ranges: BTreeSet::new(),
         write_ranges: BTreeSet::new(),
+        write_layers,
         heap_reads: BTreeSet::new(),
         heap_writes: BTreeSet::new(),
         elements,
         complete: !incomplete,
         atomics,
-        push_indexed,
+        push_indexed: push_indexed || layer_push,
     })
+}
+
+fn literal_operand(operands: &[Operand], index: usize) -> Option<u32> {
+    match operands.get(index)? {
+        Operand::LiteralBit32(value) => Some(*value),
+        Operand::LiteralBit64(value) => u32::try_from(*value).ok(),
+        _ => None,
+    }
+}
+
+fn vector_count(types: &TypeIndex, type_id: u32) -> usize {
+    match types.node(type_id) {
+        Some(TypeNode::Vector { count, .. }) => *count as usize,
+        _ => 1,
+    }
+}
+
+fn operand_vector(
+    id: u32,
+    vectors: &HashMap<u32, Vec<Option<u32>>>,
+    scalars: &HashMap<u32, Scalar>,
+    result_types: &HashMap<u32, u32>,
+    types: &TypeIndex,
+) -> Vec<Option<u32>> {
+    if let Some(vector) = vectors.get(&id) {
+        return vector.clone();
+    }
+    if let Some(scalar) = scalars.get(&id) {
+        return vec![scalar.bits().map(|bits| bits as u32)];
+    }
+    let count = result_types
+        .get(&id)
+        .map(|type_id| vector_count(types, *type_id))
+        .unwrap_or(1)
+        .max(1);
+    vec![None; count]
+}
+
+fn merge_vector(target: &mut Vec<Option<u32>>, incoming: &[Option<u32>]) {
+    let length = target.len().max(incoming.len());
+    target.resize(length, None);
+    for (index, slot) in target.iter_mut().enumerate() {
+        let left = *slot;
+        let right = incoming.get(index).copied().flatten();
+        *slot = match (left, right) {
+            (Some(a), Some(b)) if a == b => Some(a),
+            _ => None,
+        };
+    }
+}
+
+fn vector_binary(opcode: Op, left: &[Option<u32>], right: &[Option<u32>]) -> Vec<Option<u32>> {
+    let length = left.len().max(right.len());
+    (0..length)
+        .map(|index| {
+            let a = left.get(index).copied().flatten()?;
+            let b = right.get(index).copied().flatten()?;
+            Some(match opcode {
+                Op::IAdd => a.wrapping_add(b),
+                Op::ISub => a.wrapping_sub(b),
+                Op::IMul => a.wrapping_mul(b),
+                Op::BitwiseAnd => a & b,
+                Op::BitwiseOr => a | b,
+                Op::BitwiseXor => a ^ b,
+                Op::ShiftLeftLogical => a.wrapping_shl(b & 31),
+                Op::ShiftRightLogical => a.wrapping_shr(b & 31),
+                _ => return None,
+            })
+        })
+        .collect()
+}
+
+fn image_write_layers(
+    instructions: &[&Instruction],
+    types: &TypeIndex,
+    decorations: &DecorationIndex,
+    overrides: &HashMap<u32, u64>,
+    variables: &HashMap<u32, Binding>,
+    origins: &HashMap<u32, BTreeSet<Origin>>,
+    scalars: &mut HashMap<u32, Scalar>,
+    push_used: bool,
+) -> (BTreeMap<Binding, Option<u64>>, bool) {
+    let mut result_types: HashMap<u32, u32> = HashMap::new();
+    let mut roots: HashMap<u32, u32> = HashMap::new();
+    for instruction in instructions {
+        let Some(result) = instruction.result_id else {
+            continue;
+        };
+        if let Some(result_type) = instruction.result_type {
+            result_types.insert(result, result_type);
+        }
+        if instruction.class.opcode == Op::Variable {
+            roots.insert(result, result);
+        }
+    }
+    let mut vectors: HashMap<u32, Vec<Option<u32>>> = HashMap::new();
+    let mut vector_memory: HashMap<u32, Vec<Option<u32>>> = HashMap::new();
+    for _ in 0..12 {
+        let mut changed = false;
+        for instruction in instructions {
+            let opcode = instruction.class.opcode;
+            let operands = instruction.operands.as_slice();
+            let result = instruction.result_id;
+            let result_type = instruction.result_type;
+            match opcode {
+                Op::AccessChain
+                | Op::InBoundsAccessChain
+                | Op::PtrAccessChain
+                | Op::InBoundsPtrAccessChain => {
+                    if let (Some(result), Some(base)) = (result, operands.first().and_then(id_ref))
+                        && let Some(&root) = roots.get(&base)
+                        && roots.insert(result, root) != Some(root)
+                    {
+                        changed = true;
+                    }
+                }
+                Op::CopyObject | Op::Bitcast => {
+                    if let (Some(result), Some(source)) =
+                        (result, operands.first().and_then(id_ref))
+                    {
+                        if let Some(&root) = roots.get(&source)
+                            && roots.insert(result, root) != Some(root)
+                        {
+                            changed = true;
+                        }
+                        if let Some(vector) = vectors.get(&source).cloned() {
+                            if let Some(current) = vectors.get_mut(&result) {
+                                let before = current.clone();
+                                merge_vector(current, &vector);
+                                changed |= *current != before;
+                            } else {
+                                vectors.insert(result, vector);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                Op::CompositeConstruct | Op::ConstantComposite => {
+                    if let (Some(result), Some(result_type)) = (result, result_type)
+                        && matches!(types.node(result_type), Some(TypeNode::Vector { .. }))
+                    {
+                        let count = vector_count(types, result_type);
+                        let mut components = Vec::new();
+                        for operand in operands {
+                            if let Some(id) = id_ref(operand) {
+                                components.extend(operand_vector(
+                                    id,
+                                    &vectors,
+                                    scalars,
+                                    &result_types,
+                                    types,
+                                ));
+                            }
+                        }
+                        components.resize(count, None);
+                        components.truncate(count);
+                        if vectors.get(&result) != Some(&components) {
+                            vectors.insert(result, components);
+                            changed = true;
+                        }
+                    }
+                }
+                Op::CompositeExtract => {
+                    if let (Some(result), Some(composite), Some(index)) = (
+                        result,
+                        operands.first().and_then(id_ref),
+                        literal_operand(operands, 1),
+                    ) && let Some(component) = vectors
+                        .get(&composite)
+                        .and_then(|vector| vector.get(index as usize).copied())
+                        .flatten()
+                        && let Some(result_type) = result_type
+                        && let Some(scalar) = scalar_of(types, result_type, u64::from(component))
+                        && scalars.get(&result) != Some(&scalar)
+                    {
+                        scalars.insert(result, scalar);
+                        changed = true;
+                    }
+                }
+                Op::VectorShuffle => {
+                    if let (Some(result), Some(result_type)) = (result, result_type)
+                        && matches!(types.node(result_type), Some(TypeNode::Vector { .. }))
+                    {
+                        let count = vector_count(types, result_type);
+                        let mut merged = operands
+                            .first()
+                            .and_then(id_ref)
+                            .map(|id| operand_vector(id, &vectors, scalars, &result_types, types))
+                            .unwrap_or_default();
+                        merged.extend(
+                            operands
+                                .get(1)
+                                .and_then(id_ref)
+                                .map(|id| {
+                                    operand_vector(id, &vectors, scalars, &result_types, types)
+                                })
+                                .unwrap_or_default(),
+                        );
+                        let mut components = Vec::with_capacity(count);
+                        for position in 0..count {
+                            components.push(
+                                literal_operand(operands, 2 + position)
+                                    .and_then(|index| merged.get(index as usize).copied())
+                                    .flatten(),
+                            );
+                        }
+                        if vectors.get(&result) != Some(&components) {
+                            vectors.insert(result, components);
+                            changed = true;
+                        }
+                    }
+                }
+                Op::IAdd
+                | Op::ISub
+                | Op::IMul
+                | Op::BitwiseAnd
+                | Op::BitwiseOr
+                | Op::BitwiseXor
+                | Op::ShiftLeftLogical
+                | Op::ShiftRightLogical => {
+                    if let (Some(result), Some(result_type)) = (result, result_type)
+                        && matches!(types.node(result_type), Some(TypeNode::Vector { .. }))
+                    {
+                        let left = operands
+                            .first()
+                            .and_then(id_ref)
+                            .map(|id| operand_vector(id, &vectors, scalars, &result_types, types))
+                            .unwrap_or_default();
+                        let right = operands
+                            .get(1)
+                            .and_then(id_ref)
+                            .map(|id| operand_vector(id, &vectors, scalars, &result_types, types))
+                            .unwrap_or_default();
+                        let components = vector_binary(opcode, &left, &right);
+                        if vectors.get(&result) != Some(&components) {
+                            vectors.insert(result, components);
+                            changed = true;
+                        }
+                    }
+                }
+                Op::Load => {
+                    if let (Some(result), Some(result_type)) = (result, result_type)
+                        && let Some(pointer) = operands.first().and_then(id_ref)
+                        && let Some(&root) = roots.get(&pointer)
+                        && matches!(types.node(result_type), Some(TypeNode::Vector { .. }))
+                        && let Some(memory) = vector_memory.get(&root).cloned()
+                    {
+                        if let Some(current) = vectors.get_mut(&result) {
+                            let before = current.clone();
+                            merge_vector(current, &memory);
+                            changed |= *current != before;
+                        } else {
+                            vectors.insert(result, memory);
+                            changed = true;
+                        }
+                    }
+                }
+                Op::Store => {
+                    if let (Some(pointer), Some(value)) = (
+                        operands.first().and_then(id_ref),
+                        operands.get(1).and_then(id_ref),
+                    ) && let Some(&root) = roots.get(&pointer)
+                        && let Some(vector) = vectors.get(&value).cloned()
+                    {
+                        if let Some(memory) = vector_memory.get_mut(&root) {
+                            let before = memory.clone();
+                            merge_vector(memory, &vector);
+                            changed |= *memory != before;
+                        } else {
+                            vector_memory.insert(root, vector);
+                            changed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let (Some(result), Some(result_type)) = (result, result_type)
+                && matches!(
+                    types.node(result_type),
+                    Some(TypeNode::Int { .. } | TypeNode::Bool)
+                )
+                && let Some(value) =
+                    evaluate_instruction(instruction, types, decorations, overrides, scalars)
+                && scalars.get(&result) != Some(&value)
+            {
+                scalars.insert(result, value);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut layers: BTreeMap<Binding, Option<u64>> = BTreeMap::new();
+    let mut has_array_write = false;
+    for instruction in instructions {
+        if instruction.class.opcode != Op::ImageWrite {
+            continue;
+        }
+        let operands = instruction.operands.as_slice();
+        let Some(image) = operands.first().and_then(id_ref) else {
+            continue;
+        };
+        let Some(coordinate) = operands.get(1).and_then(id_ref) else {
+            continue;
+        };
+        let Some(entries) = origins.get(&image) else {
+            continue;
+        };
+        for origin in entries {
+            let Some(binding) = variables.get(&origin.variable).copied() else {
+                continue;
+            };
+            let Some(pointee) = types.variable_pointee(origin.variable) else {
+                continue;
+            };
+            let Some(node) = peel_array(types, pointee).and_then(|ty| types.node(ty)) else {
+                continue;
+            };
+            let TypeNode::Image { dim, arrayed, .. } = node else {
+                continue;
+            };
+            if !*arrayed {
+                continue;
+            }
+            has_array_write = true;
+            let coordinate_index = match dim {
+                Dim::Dim1D => Some(1),
+                Dim::Dim2D | Dim::DimCube => Some(2),
+                _ => None,
+            };
+            let layer = coordinate_index.and_then(|index| {
+                vectors
+                    .get(&coordinate)
+                    .and_then(|vector| vector.get(index).copied())
+                    .flatten()
+                    .filter(|value| *value < 64)
+                    .map(|value| 1u64 << value)
+            });
+            if let Some(existing) = layers.get_mut(&binding) {
+                match (existing.as_mut(), layer) {
+                    (Some(mask), Some(bit)) => *mask |= bit,
+                    (_, None) => *existing = None,
+                    _ => {}
+                }
+            } else {
+                layers.insert(binding, layer);
+            }
+        }
+    }
+    (layers, has_array_write && push_used)
 }
 
 fn module_uses_atomics(module: &rspirv::dr::Module) -> bool {
