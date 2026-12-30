@@ -5235,7 +5235,7 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
             state.internal.close()?;
             state.internal.finish()?;
         }
-        apply_acceleration_prestate(state, capture)?;
+        apply_acceleration_prestate(state, capture, frame)?;
     }
     Ok(())
 }
@@ -5304,8 +5304,36 @@ fn upload_sparse_start(
     Ok(())
 }
 
-fn apply_acceleration_prestate(state: &mut ReplayState, capture: &Capture) -> Result<(), Error> {
+fn apply_acceleration_prestate(
+    state: &mut ReplayState,
+    capture: &Capture,
+    frame: u32,
+) -> Result<(), Error> {
     if capture.acceleration_prestate.is_empty() {
+        return Ok(());
+    }
+    let restored: BTreeSet<(ObjectId, u64)> = capture
+        .acceleration_contents
+        .get(&frame)
+        .into_iter()
+        .flatten()
+        .map(|entry| (entry.resource, entry.offset))
+        .collect();
+    let destination = |command: &md::Command| match command {
+        md::Command::BuildRaytracingAccelerationStructure { build } => {
+            Some((build.destination.resource, build.destination.offset))
+        }
+        md::Command::CopyRaytracingAccelerationStructure { copy } => {
+            Some((copy.destination.resource, copy.destination.offset))
+        }
+        _ => None,
+    };
+    if !capture
+        .acceleration_prestate
+        .iter()
+        .filter_map(destination)
+        .any(|key| !restored.contains(&key))
+    {
         return Ok(());
     }
     state.prestate = true;
@@ -5313,6 +5341,9 @@ fn apply_acceleration_prestate(state: &mut ReplayState, capture: &Capture) -> Re
         state.internal.begin()?;
         let list = state.internal.list.clone();
         for command in &capture.acceleration_prestate {
+            if destination(command).is_some_and(|key| restored.contains(&key)) {
+                continue;
+            }
             if let Err(error) = record_command(state, &list, command) {
                 let _ = state.internal.close();
                 return Err(error);

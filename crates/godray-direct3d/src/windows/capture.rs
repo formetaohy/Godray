@@ -835,7 +835,6 @@ struct State {
     records: Vec<md::Record>,
     video_prestate_journal: VideoPrestateJournal,
     acceleration_prestate: Vec<md::Command>,
-    acceleration_restore: Vec<(ObjectId, u64)>,
     resources: BTreeMap<u32, LiveResource>,
     gpu_buffers: BTreeMap<u64, Vec<GpuBufferEntry>>,
     gpu_interval_overlap: bool,
@@ -1254,7 +1253,6 @@ pub extern "system" fn godray_direct3d_attach() -> u32 {
             MAX_VIDEO_PRESTATE_BYTES,
         ),
         acceleration_prestate: Vec::new(),
-        acceleration_restore: Vec::new(),
         resources: BTreeMap::new(),
         gpu_buffers: BTreeMap::new(),
         gpu_interval_overlap: false,
@@ -2984,7 +2982,6 @@ fn clear_capture_state(guard: &mut State) {
     guard.content_generations.clear();
     guard.content_baselines.clear();
     guard.acceleration_prestate.clear();
-    guard.acceleration_restore.clear();
     guard.dxgi.swapchains.clear();
     guard.internal.clear();
 }
@@ -16592,9 +16589,9 @@ fn compact_records(guard: &mut State) {
     });
 }
 
-fn emit_acceleration_prestate(guard: &mut State) {
+fn emit_acceleration_prestate(guard: &mut State) -> Result<(), String> {
     if guard.acceleration_prestate.is_empty() {
-        return;
+        return Ok(());
     }
     let commands = std::mem::take(&mut guard.acceleration_prestate);
     let mut latest: BTreeMap<(ObjectId, u64), usize> = BTreeMap::new();
@@ -16612,6 +16609,8 @@ fn emit_acceleration_prestate(guard: &mut State) {
             _ => {}
         }
     }
+    let targets: Vec<(ObjectId, u64)> = latest.keys().copied().collect();
+    let contents = serialize_acceleration_restores(guard, &targets)?;
     let mut producers: BTreeMap<ObjectId, usize> = BTreeMap::new();
     for (&(resource, _), &index) in &latest {
         producers
@@ -16672,24 +16671,6 @@ fn emit_acceleration_prestate(guard: &mut State) {
             kept.push(command);
         } else {
             dropped += 1;
-            match &command {
-                md::Command::BuildRaytracingAccelerationStructure { build }
-                    if !matches!(
-                        build.inputs,
-                        md::AccelerationStructureInputs::TopLevel { .. }
-                    ) =>
-                {
-                    guard
-                        .acceleration_restore
-                        .push((build.destination.resource, build.destination.offset));
-                }
-                md::Command::CopyRaytracingAccelerationStructure { copy } => {
-                    guard
-                        .acceleration_restore
-                        .push((copy.destination.resource, copy.destination.offset));
-                }
-                _ => {}
-            }
         }
     }
     if dropped != 0 {
@@ -16697,12 +16678,19 @@ fn emit_acceleration_prestate(guard: &mut State) {
             "Direct3D 12 acceleration structure prestate dropped {dropped} command(s) that reference resources not alive in the captured frame; their surviving structures are restored from serialized content"
         )));
     }
+    if !contents.is_empty() {
+        guard.records.push(md::Record::AccelerationContent {
+            frame: guard.settings.first,
+            entries: contents,
+        });
+    }
     if !kept.is_empty() {
         guard
             .records
             .push(md::Record::AccelerationPrestate(kept.clone()));
     }
     guard.acceleration_prestate = kept;
+    Ok(())
 }
 const MAX_ACCELERATION_CONTENT_BYTES: u64 = 256 << 20;
 
@@ -16753,10 +16741,11 @@ fn create_flagged_buffer(
 
 fn serialize_acceleration_restores(
     guard: &mut State,
+    targets: &[(ObjectId, u64)],
 ) -> Result<Vec<md::AccelerationContent>, String> {
     let mut seen = BTreeSet::new();
     let mut grouped: BTreeMap<usize, Vec<(ObjectId, u64, u64)>> = BTreeMap::new();
-    for &(resource, offset) in &guard.acceleration_restore {
+    for &(resource, offset) in targets {
         if !seen.insert((resource, offset)) {
             continue;
         }
@@ -16786,7 +16775,7 @@ fn serialize_acceleration_restores(
         ensure_internal(guard, device_inner)?;
         let device =
             unsafe { ManuallyDrop::new(ID3D12Device::from_raw(device_inner as *mut c_void)) };
-        let info_size = (targets.len() as u64 * 16).div_ceil(256).max(256);
+        let info_size = (targets.len() as u64 * 16).div_ceil(256) * 256;
         let info = create_flagged_buffer(
             &device,
             md::HeapType::Default,
@@ -16975,7 +16964,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     let _ = drain_d3d12_diagnostics(guard, None, None);
     if frame == guard.settings.first {
         compact_records(guard);
-        emit_acceleration_prestate(guard);
+        emit_acceleration_prestate(guard)?;
     }
     let live: Vec<LiveSnapshot> = guard
         .resources
@@ -17067,13 +17056,6 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         layouts,
         queries: query::QueryCapture::default(),
     });
-    let acceleration_contents = serialize_acceleration_restores(guard)?;
-    if !acceleration_contents.is_empty() {
-        guard.records.push(md::Record::AccelerationContent {
-            frame,
-            entries: acceleration_contents,
-        });
-    }
     let reserved_reads = collect_reserved_buffer_reads(guard, None);
     if !reserved_reads.is_empty() {
         let chunks = read_reserved_buffers(guard, &reserved_reads)?;
