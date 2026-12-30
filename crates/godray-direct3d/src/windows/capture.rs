@@ -15036,7 +15036,8 @@ unsafe extern "system" fn queue_execute_command_lists(
         );
         record_pending_diagnostics(&mut guard, frame, &pending_diagnostics);
         apply_descriptor_copies(&mut guard.descriptor_heaps, &commands);
-        let referenced = submission_references(&mut guard, &commands);
+        let mut referenced = submission_references(&mut guard, &commands);
+        add_sbt_referenced_resources(&mut guard, &commands, &mut referenced);
         let mut start_ids: BTreeSet<ObjectId> = referenced.keys().copied().collect();
         start_ids.extend(acceleration_prestate_references(
             &guard.acceleration_prestate,
@@ -15159,7 +15160,8 @@ unsafe extern "system" fn queue_execute_command_lists(
     apply_descriptor_copies(&mut guard.descriptor_heaps, &commands);
     let mut capture_list = None;
     if guard.active.is_some() {
-        let referenced = submission_references(&mut guard, &commands);
+        let mut referenced = submission_references(&mut guard, &commands);
+        add_sbt_referenced_resources(&mut guard, &commands, &mut referenced);
         let mut start_ids: BTreeSet<ObjectId> = referenced.keys().copied().collect();
         start_ids.extend(acceleration_prestate_references(
             &guard.acceleration_prestate,
@@ -16604,12 +16606,37 @@ fn emit_acceleration_prestate(guard: &mut State) {
             _ => {}
         }
     }
+    let mut producers: BTreeMap<ObjectId, usize> = BTreeMap::new();
+    for (&(resource, _), &index) in &latest {
+        producers
+            .entry(resource)
+            .and_modify(|current| *current = (*current).max(index))
+            .or_insert(index);
+    }
     let latest: BTreeSet<usize> = latest.into_values().collect();
     let mut kept = Vec::new();
     let mut dropped = 0usize;
     for (index, mut command) in commands.into_iter().enumerate() {
+        let barrier = matches!(
+            command,
+            md::Command::Barrier(_) | md::Command::EnhancedBarriers { .. }
+        );
         if !latest.contains(&index) {
-            continue;
+            if !barrier {
+                continue;
+            }
+            let mut references = md::CommandReferences::default();
+            md::collect_command_references(&command, &mut references);
+            let visible = references.into_references().into_iter().any(|reference| {
+                matches!(
+                    reference,
+                    md::CommandReference::Resource(resource)
+                        if producers.get(&resource).is_some_and(|producer| *producer < index)
+                )
+            });
+            if !visible {
+                continue;
+            }
         }
         if let md::Command::BuildRaytracingAccelerationStructure { build } = &mut command {
             if build.source == Some(build.destination) {
@@ -16828,6 +16855,233 @@ fn ensure_pipeline_access(guard: &mut State, commands: &[md::Command]) {
         let access =
             find_pipeline_record(&guard.records, raw).and_then(references::pipeline_access);
         guard.pipeline_access.insert(raw, access);
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct BufferScore {
+    activation: u64,
+    at_base: bool,
+    reverse_offset: std::cmp::Reverse<u64>,
+}
+
+fn lookup_sbt_buffer(guard: &State, address: u64) -> Option<ObjectId> {
+    if address == 0 {
+        return None;
+    }
+    if let Some((&base, entries)) = guard.gpu_buffers.range(..=address).next_back() {
+        let offset = address - base;
+        let mut matched = None;
+        for entry in entries {
+            let in_range = if entry.size == 0 {
+                offset == 0
+            } else {
+                offset < entry.size
+            };
+            if in_range && matched.is_none_or(|id: u32| entry.id < id) {
+                matched = Some(entry.id);
+            }
+        }
+        if let Some(id) = matched {
+            return Some(ObjectId::from_raw(id));
+        }
+    }
+    let mut best: Option<(BufferScore, ObjectId)> = None;
+    for resource in guard.resources.values() {
+        let md::ResourceKind::Buffer { size } = &resource.desc.kind else {
+            continue;
+        };
+        if resource.gpu_base == 0 || address < resource.gpu_base {
+            continue;
+        }
+        let offset = address - resource.gpu_base;
+        let in_range = if *size == 0 {
+            offset == 0
+        } else {
+            offset < *size
+        };
+        if !in_range {
+            continue;
+        }
+        let activation = guard
+            .alias_activations
+            .get(&resource.id.raw())
+            .copied()
+            .unwrap_or(0);
+        let score = BufferScore {
+            activation,
+            at_base: offset == 0,
+            reverse_offset: std::cmp::Reverse(offset),
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score > *best_score)
+        {
+            best = Some((score, resource.id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+fn mark_referenced_resource(
+    referenced: &mut BTreeMap<ObjectId, godray_model::ResourceAccess>,
+    resource: Option<ObjectId>,
+) {
+    let Some(resource) = resource else {
+        return;
+    };
+    if resource.is_none() {
+        return;
+    }
+    referenced
+        .entry(resource)
+        .and_modify(|access| *access = access.combine(godray_model::ResourceAccess::Read))
+        .or_insert(godray_model::ResourceAccess::Read);
+}
+
+fn mark_descriptor_resources(
+    descriptor: &md::Descriptor,
+    referenced: &mut BTreeMap<ObjectId, godray_model::ResourceAccess>,
+) {
+    match descriptor {
+        md::Descriptor::ConstantBufferView { buffer, .. } => {
+            mark_referenced_resource(referenced, *buffer)
+        }
+        md::Descriptor::ShaderResourceView { resource, desc } => {
+            mark_referenced_resource(referenced, *resource);
+            if let Some(md::SrvDimension::AccelerationStructure {
+                location: Some(location),
+            }) = desc.as_ref().map(|desc| &desc.dimension)
+            {
+                mark_referenced_resource(referenced, Some(location.resource));
+            }
+        }
+        md::Descriptor::UnorderedAccessView {
+            resource,
+            counter_resource,
+            ..
+        } => {
+            mark_referenced_resource(referenced, *resource);
+            mark_referenced_resource(referenced, *counter_resource);
+        }
+        md::Descriptor::RenderTargetView { resource, .. }
+        | md::Descriptor::DepthStencilView { resource, .. } => {
+            mark_referenced_resource(referenced, *resource)
+        }
+        md::Descriptor::Sampler(_) => {}
+        md::Descriptor::SamplerFeedbackUnorderedAccessView { resource, feedback } => {
+            mark_referenced_resource(referenced, *resource);
+            mark_referenced_resource(referenced, *feedback);
+        }
+    }
+}
+
+fn lookup_sbt_heap(guard: &State, value: u64) -> Option<&LiveDescriptorHeap> {
+    if value == 0 {
+        return None;
+    }
+    for heap in guard.descriptor_heaps.iter() {
+        if heap.gpu_start == 0 || heap.increment == 0 || value < heap.gpu_start {
+            continue;
+        }
+        let delta = value - heap.gpu_start;
+        let increment = u64::from(heap.increment);
+        if !delta.is_multiple_of(increment) {
+            continue;
+        }
+        if delta / increment < u64::from(heap.desc.num_descriptors) {
+            return Some(heap);
+        }
+    }
+    None
+}
+
+fn add_sbt_referenced_resources(
+    guard: &mut State,
+    commands: &[md::Command],
+    referenced: &mut BTreeMap<ObjectId, godray_model::ResourceAccess>,
+) {
+    let mut tables: Vec<(ObjectId, u64, u64, u64)> = Vec::new();
+    for command in commands {
+        let md::Command::DispatchRays { desc } = command else {
+            continue;
+        };
+        if let Some(range) = desc.ray_generation
+            && range.size > 32
+        {
+            tables.push((range.address.resource, range.address.offset, range.size, 0));
+        }
+        for table in [desc.miss, desc.hit_group, desc.callable]
+            .into_iter()
+            .flatten()
+        {
+            if table.size > 32 {
+                tables.push((
+                    table.address.resource,
+                    table.address.offset,
+                    table.size,
+                    table.stride,
+                ));
+            }
+        }
+    }
+    if tables.is_empty() {
+        return;
+    }
+    let mut contents: BTreeMap<ObjectId, Option<Vec<u8>>> = BTreeMap::new();
+    for (resource, offset, size, stride) in tables {
+        contents.entry(resource).or_insert_with(|| {
+            let live = guard.resources.get(&resource.raw())?;
+            let total = live.desc.buffer_size()?;
+            if total > 64 * 1024 * 1024 {
+                return None;
+            }
+            let device_inner = live.device_inner;
+            let inner = live.inner;
+            let device = guard.device_refs.get(&device_inner)?.clone();
+            if ensure_internal(guard, device_inner).is_err() {
+                return None;
+            }
+            read_upload_range(guard, &device, device_inner, inner, 0, total).ok()
+        });
+        let Some(Some(content)) = contents.get(&resource) else {
+            continue;
+        };
+        let mut visit = |start: u64, end: u64| {
+            let Some(bytes) = content.as_slice().get(..) else {
+                return;
+            };
+            let mut position = start.div_ceil(8).saturating_mul(8);
+            while position.saturating_add(8) <= end {
+                let Some(relative) = usize::try_from(position).ok() else {
+                    break;
+                };
+                let Some(slice) = bytes.get(relative..relative + 8) else {
+                    break;
+                };
+                let value = u64::from_le_bytes(slice.try_into().expect("eight byte value"));
+                if let Some(target) = lookup_sbt_buffer(guard, value) {
+                    mark_referenced_resource(referenced, Some(target));
+                } else if let Some(heap) = lookup_sbt_heap(guard, value) {
+                    for (_, descriptor) in heap.descriptors.iter() {
+                        mark_descriptor_resources(descriptor, referenced);
+                    }
+                }
+                position = position.saturating_add(8);
+            }
+        };
+        if stride == 0 {
+            visit(offset.saturating_add(32), offset.saturating_add(size));
+        } else if let Some(count) = size.checked_div(stride) {
+            for index in 0..count {
+                let base = offset.saturating_add(index.saturating_mul(stride));
+                let remaining = size.saturating_sub(index.saturating_mul(stride));
+                let record_end = base.saturating_add(stride.min(remaining));
+                if record_end > base.saturating_add(32) {
+                    visit(base.saturating_add(32), record_end);
+                }
+            }
+        }
     }
 }
 

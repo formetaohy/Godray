@@ -1017,6 +1017,36 @@ fn scene_input(
     let mut latest: BTreeMap<StructureKey, StructureInput> = BTreeMap::new();
     let mut templates: BTreeMap<StructureKey, D3dClusterTemplateInfo> = BTreeMap::new();
     let mut structures: BTreeMap<StructureKey, Vec<StructureInput>> = BTreeMap::new();
+    let mut frame_keys: std::collections::BTreeSet<StructureKey> =
+        std::collections::BTreeSet::new();
+    for command in entry.commands() {
+        if let md::Command::BuildRaytracingAccelerationStructure { build } = command {
+            frame_keys.insert(StructureKey {
+                id: build.destination.resource,
+                offset: build.destination.offset,
+            });
+        }
+    }
+    for command in capture.acceleration_prestate.iter() {
+        let md::Command::BuildRaytracingAccelerationStructure { build } = command else {
+            continue;
+        };
+        let key = StructureKey {
+            id: build.destination.resource,
+            offset: build.destination.offset,
+        };
+        if let Some(base) = capture.buffer_addresses.get(&key.id)
+            && let Some(address) = base.checked_add(key.offset)
+        {
+            input.references.insert(address, key);
+        }
+        if frame_keys.contains(&key) {
+            continue;
+        }
+        let structure = structure_input(0, key, build)?;
+        latest.insert(key, structure.clone());
+        structures.entry(key).or_default().push(structure);
+    }
     for (index, command) in entry.commands().enumerate() {
         let event = u32::try_from(index + 1)
             .map_err(|_| Error::AccelerationQuery(AccelerationError::OffsetOverflow))?;

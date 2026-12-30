@@ -73,10 +73,57 @@ type BufferPatchMap = BTreeMap<ObjectId, BTreeSet<u64>>;
 type BufferScanMap = BTreeMap<ObjectId, BTreeSet<(u64, u64)>>;
 type HostWritePatchMap = BTreeMap<(usize, ObjectId), Vec<(u64, Vec<u8>)>>;
 
+#[derive(Clone, Copy)]
+struct DescriptorHeapRelocation {
+    captured_start: u64,
+    captured_increment: u32,
+    count: u32,
+    replay_start: u64,
+    replay_increment: u32,
+}
+
+fn relocate_descriptor_handle(
+    value: u64,
+    heaps: &[DescriptorHeapRelocation],
+    inverse: bool,
+) -> Option<u64> {
+    heaps.iter().find_map(|heap| {
+        let (source_start, source_increment, target_start, target_increment) = if inverse {
+            (
+                heap.replay_start,
+                heap.replay_increment,
+                heap.captured_start,
+                heap.captured_increment,
+            )
+        } else {
+            (
+                heap.captured_start,
+                heap.captured_increment,
+                heap.replay_start,
+                heap.replay_increment,
+            )
+        };
+        if source_increment == 0 || value < source_start {
+            return None;
+        }
+        let delta = value - source_start;
+        let increment = u64::from(source_increment);
+        if !delta.is_multiple_of(increment) {
+            return None;
+        }
+        let index = delta / increment;
+        if index > u64::from(heap.count) {
+            return None;
+        }
+        Some(target_start + index * u64::from(target_increment))
+    })
+}
+
 #[derive(Default)]
 struct Relocation {
     addresses: BTreeMap<u64, (u64, u64)>,
     inverse_addresses: BTreeMap<u64, (u64, u64)>,
+    descriptor_heaps: Vec<DescriptorHeapRelocation>,
     identifiers: BTreeMap<[u8; 32], [u8; 32]>,
     inverse_identifiers: BTreeMap<[u8; 32], [u8; 32]>,
     buffer_patches: BTreeMap<ObjectId, Vec<u64>>,
@@ -223,8 +270,10 @@ impl Relocation {
         ranges: &[(u64, u64)],
         skipped: Option<&[u64]>,
         addresses: &BTreeMap<u64, (u64, u64)>,
+        heaps: &[DescriptorHeapRelocation],
+        inverse: bool,
     ) {
-        if addresses.is_empty() || data.len() < 8 {
+        if (addresses.is_empty() && heaps.is_empty()) || data.len() < 8 {
             return;
         }
         let data_end = base_offset.saturating_add(data.len() as u64);
@@ -242,7 +291,9 @@ impl Relocation {
                             .try_into()
                             .expect("eight byte address slice"),
                     );
-                    if let Some(target) = lookup_address(addresses, value) {
+                    let target = lookup_address(addresses, value)
+                        .or_else(|| relocate_descriptor_handle(value, heaps, inverse));
+                    if let Some(target) = target {
                         data[relative..relative + 8].copy_from_slice(&target.to_le_bytes());
                     }
                 }
@@ -265,7 +316,15 @@ impl Relocation {
             }
         }
         if let Some(ranges) = self.buffer_scan.get(&resource) {
-            Self::scan_addresses(data, 0, ranges, positions, addresses);
+            Self::scan_addresses(
+                data,
+                0,
+                ranges,
+                positions,
+                addresses,
+                &self.descriptor_heaps,
+                inverse,
+            );
         }
     }
 
@@ -306,7 +365,15 @@ impl Relocation {
                     (start < end).then_some((start, end))
                 })
                 .collect();
-            Self::scan_addresses(data, base_offset, &clipped, positions, &self.addresses);
+            Self::scan_addresses(
+                data,
+                base_offset,
+                &clipped,
+                positions,
+                &self.addresses,
+                &self.descriptor_heaps,
+                false,
+            );
         }
         Ok(())
     }
@@ -2819,7 +2886,7 @@ fn frame_resource_ids(capture: &Capture, frame: u32) -> BTreeSet<ObjectId> {
         resources.insert(present.image);
     }
     let descriptors = capture.descriptors_for_frame(frame);
-    for command in entry.commands() {
+    for command in entry.commands().chain(capture.acceleration_prestate.iter()) {
         let mut references = md::CommandReferences::default();
         md::collect_command_references(command, &mut references);
         for reference in references.into_references() {
@@ -2871,9 +2938,6 @@ fn build_relocation(
         if captured_base == 0 || entry.gpu_base == 0 {
             continue;
         }
-        if entry.desc.heap.is_cpu_accessible() {
-            continue;
-        }
         if let Some(&previous) = captured_owners.get(&captured_base) {
             let previous_entry = capture.resources.get(&previous).expect("previous resource");
             let entry_capture = capture.resources.get(&resource).expect("resource");
@@ -2920,6 +2984,25 @@ fn build_relocation(
     for ((state_object, kind, name), captured) in &capture.state_object_identifiers {
         let replay = replay_identifier(state, *state_object, *kind, name)?;
         relocation.insert_identifier(captured, &replay)?;
+    }
+    for (&id, heap) in &capture.descriptor_heaps {
+        let Some(replay) = state.descriptor_heaps.get(&id) else {
+            continue;
+        };
+        if heap.gpu_start == 0
+            || heap.increment == 0
+            || replay.gpu_start.ptr == 0
+            || replay.increment == 0
+        {
+            continue;
+        }
+        relocation.descriptor_heaps.push(DescriptorHeapRelocation {
+            captured_start: heap.gpu_start,
+            captured_increment: heap.increment,
+            count: heap.num_descriptors,
+            replay_start: replay.gpu_start.ptr,
+            replay_increment: replay.increment,
+        });
     }
     Ok(relocation)
 }
@@ -8953,6 +9036,56 @@ fn prepare_synthetic_raytracing(
     Ok(())
 }
 
+fn buffer_address_present(state: &ReplayState, address: Option<md::BufferAddress>) -> bool {
+    address.is_none_or(|address| state.resources.contains_key(&address.resource))
+}
+
+fn prestate_build_available(state: &ReplayState, inputs: &md::AccelerationStructureInputs) -> bool {
+    match inputs {
+        md::AccelerationStructureInputs::TopLevel { instance_descs, .. } => instance_descs
+            .is_none_or(|address| {
+                state.resources.contains_key(&address.resource)
+                    && !state.aliased.contains(&address.resource)
+            }),
+        md::AccelerationStructureInputs::BottomLevel { geometries, .. } => {
+            geometries.iter().all(|geometry| match geometry {
+                md::AccelerationStructureGeometry::Triangles { triangles, .. } => {
+                    buffer_address_present(state, triangles.transform)
+                        && buffer_address_present(state, triangles.index_buffer)
+                        && triangles.vertex_buffer.is_none_or(|buffer| {
+                            state.resources.contains_key(&buffer.address.resource)
+                        })
+                }
+                md::AccelerationStructureGeometry::Aabbs { aabbs, .. } => aabbs
+                    .aabbs
+                    .is_none_or(|buffer| state.resources.contains_key(&buffer.address.resource)),
+                md::AccelerationStructureGeometry::OmmTriangles {
+                    triangles, linkage, ..
+                } => {
+                    buffer_address_present(state, triangles.transform)
+                        && buffer_address_present(state, triangles.index_buffer)
+                        && triangles.vertex_buffer.is_none_or(|buffer| {
+                            state.resources.contains_key(&buffer.address.resource)
+                        })
+                        && linkage.index_buffer.is_none_or(|buffer| {
+                            state.resources.contains_key(&buffer.address.resource)
+                        })
+                        && buffer_address_present(state, linkage.array)
+                }
+            })
+        }
+        md::AccelerationStructureInputs::OpacityMicromapArray {
+            input_buffer,
+            per_omm_descs,
+            ..
+        } => {
+            buffer_address_present(state, *input_buffer)
+                && per_omm_descs
+                    .is_none_or(|buffer| state.resources.contains_key(&buffer.address.resource))
+        }
+    }
+}
+
 fn record_prestate_build(
     state: &mut ReplayState,
     list4: &ID3D12GraphicsCommandList4,
@@ -10077,15 +10210,18 @@ fn record_command(
                 Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
             })?;
             let destination = state.buffer_address(build.destination)?;
-            if state.prestate
-                || matches!(
+            let synthetic = if state.prestate {
+                !prestate_build_available(state, &build.inputs)
+            } else {
+                matches!(
                     &build.inputs,
                     md::AccelerationStructureInputs::TopLevel {
                         instance_descs: Some(address),
                         ..
                     } if state.aliased.contains(&address.resource)
                 )
-            {
+            };
+            if synthetic {
                 record_prestate_build(state, &list4, destination, &build.inputs)?;
                 return Ok(());
             }
