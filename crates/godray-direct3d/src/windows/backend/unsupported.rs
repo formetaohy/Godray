@@ -12,8 +12,8 @@ use godray_shader::trace::{Invocation, Trace, TraceScope, TraceStage};
 
 use super::super::{
     D3D11ShaderInstrumentationReport, InstrumentationReport, MeshCapture, PixelProbeEvent,
-    PixelProbeOutcome, Profile, ReplayOptions, ReplayOutcome, ShaderInstrumentationReport,
-    ShaderMessages,
+    PixelProbeOutcome, Profile, ReplayOptions, ReplayOutcome, ReplayReadbacks,
+    ShaderInstrumentationReport, ShaderMessages,
 };
 use crate::d3d11::Capture as D3d11Capture;
 use crate::file::{Capture, Error};
@@ -124,6 +124,16 @@ impl Runtime for Backend {
         _frame: u32,
         _options: &ReplayOptions,
     ) -> Result<ReplayOutcome, Error> {
+        Err(unavailable(
+            "Direct3D 12 replay is only available on Windows",
+        ))
+    }
+
+    fn replay_history_probes(
+        _capture: &Capture,
+        _frame: u32,
+        _probes: &[(u32, Vec<ObjectId>)],
+    ) -> Result<Option<ReplayReadbacks>, Error> {
         Err(unavailable(
             "Direct3D 12 replay is only available on Windows",
         ))

@@ -6771,6 +6771,7 @@ pub fn replay(
                             differing: settled.unresolved.differing,
                             compared: common as u64,
                             max_difference: settled.unresolved.max_difference,
+                            within_atomic_tolerance: false,
                             first_difference: settled.unresolved.first_difference.unwrap_or(0),
                         });
                     }

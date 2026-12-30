@@ -579,6 +579,7 @@ pub(crate) fn dispatch(
                 let mut direct_resources = Vec::new();
                 let mut derived_resources = Vec::new();
                 let presented = data.presented_image(index).map(ObjectId::raw);
+                let frame_derived = !derived.is_empty();
                 outcome.comparison.differences.retain(|difference| {
                     let resource = ObjectId::from_raw(difference.resource);
                     if atomic.contains(&resource) {
@@ -586,13 +587,14 @@ pub(crate) fn dispatch(
                         direct_resources.push(resource);
                         return false;
                     }
-                    if derived.contains(&resource) {
+                    if derived.contains(&resource)
+                        || (Some(difference.resource) == presented && frame_derived)
+                    {
                         if protected.contains(&resource) {
                             if image.is_none()
                                 && boundary.is_none()
                                 && Some(difference.resource) == presented
-                                && difference.max_difference <= 16
-                                && difference.differing.saturating_mul(100) <= difference.compared
+                                && difference.within_atomic_tolerance
                             {
                                 tolerated_derived += difference.differing;
                             }
@@ -601,6 +603,14 @@ pub(crate) fn dispatch(
                         excluded_derived += difference.differing;
                         derived_resources.push(resource);
                         return false;
+                    }
+                    if frame_derived
+                        && image.is_none()
+                        && boundary.is_none()
+                        && difference.within_atomic_tolerance
+                    {
+                        tolerated_derived += difference.differing;
+                        return true;
                     }
                     true
                 });
@@ -615,7 +625,7 @@ pub(crate) fn dispatch(
                         .tolerated
                         .saturating_add(tolerated_derived);
                     outcome.comparison.warnings.push(format!(
-                        "tolerated {tolerated_derived} differing byte(s) in the presented image because it depends on data written using atomic operations whose ordering can change between capture and replay, and the difference stays within 16 levels and 1% of compared bytes"
+                        "tolerated {tolerated_derived} differing byte(s) in resources depending on data written using atomic operations whose ordering can change between capture and replay, within 16 levels or 1/255 relative error and 1% of compared bytes"
                     ));
                 }
                 if !unordered.is_empty() {

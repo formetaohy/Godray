@@ -12,8 +12,8 @@ use godray_shader::trace::{Invocation, Trace, TraceScope, TraceStage};
 
 use super::super::{
     D3D11ShaderInstrumentationReport, InstrumentationReport, MeshCapture, PixelProbeEvent,
-    PixelProbeOutcome, Profile, ReplayOptions, ReplayOutcome, ShaderInstrumentationReport,
-    ShaderMessages,
+    PixelProbeOutcome, Profile, ReplayOptions, ReplayOutcome, ReplayReadbacks,
+    ShaderInstrumentationReport, ShaderMessages,
 };
 use crate::d3d11::Capture as D3d11Capture;
 use crate::file::{Capture, Error};
@@ -107,6 +107,14 @@ impl Runtime for Backend {
         options: &ReplayOptions,
     ) -> Result<ReplayOutcome, Error> {
         crate::windows::replay::replay(capture, frame, options)
+    }
+
+    fn replay_history_probes(
+        capture: &Capture,
+        frame: u32,
+        probes: &[(u32, Vec<ObjectId>)],
+    ) -> Result<Option<ReplayReadbacks>, Error> {
+        crate::windows::replay::replay_history_probes(capture, frame, probes)
     }
 
     fn profile_d3d11(

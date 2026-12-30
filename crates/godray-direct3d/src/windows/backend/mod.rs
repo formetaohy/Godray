@@ -15,8 +15,8 @@ use crate::file::{Capture, Error};
 
 use super::{
     D3D11ShaderInstrumentationReport, InstrumentationReport, MeshCapture, PixelProbeEvent,
-    PixelProbeOutcome, Profile, ReplayOptions, ReplayOutcome, ShaderInstrumentationReport,
-    ShaderMessages,
+    PixelProbeOutcome, Profile, ReplayOptions, ReplayOutcome, ReplayReadbacks,
+    ShaderInstrumentationReport, ShaderMessages,
 };
 
 pub trait Runtime {
@@ -83,6 +83,12 @@ pub trait Runtime {
         frame: u32,
         options: &ReplayOptions,
     ) -> Result<ReplayOutcome, Error>;
+
+    fn replay_history_probes(
+        capture: &Capture,
+        frame: u32,
+        probes: &[(u32, Vec<ObjectId>)],
+    ) -> Result<Option<ReplayReadbacks>, Error>;
 
     fn profile_d3d11(
         capture: &D3d11Capture,

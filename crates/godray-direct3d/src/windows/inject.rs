@@ -1,12 +1,19 @@
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, WAIT_OBJECT_0};
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
+};
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
 };
@@ -14,15 +21,18 @@ use windows::Win32::System::ProcessStatus::{
     EnumProcessModulesEx, GetModuleBaseNameW, LIST_MODULES_ALL,
 };
 use windows::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateRemoteThread, GetExitCodeThread, OpenThread, ResumeThread,
-    THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME, WaitForSingleObject,
+    CREATE_SUSPENDED, CreateRemoteThread, GetCurrentProcessId, GetExitCodeThread, OpenProcess,
+    OpenThread, PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION,
+    PROCESS_VM_READ, PROCESS_VM_WRITE, ResumeThread, THREAD_QUERY_INFORMATION,
+    THREAD_SUSPEND_RESUME, WaitForSingleObject,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 use crate::file::Error;
 
 const ATTACH_EXPORT: &[u8] = b"godray_direct3d_attach";
 const INFINITE_WAIT: u32 = 30_000;
+const CHILD_WATCH_INTERVAL: Duration = Duration::from_millis(15);
 
 pub fn spawn_captured(command: &mut Command, library: &Path) -> Result<Child, Error> {
     use std::os::windows::process::CommandExt;
@@ -41,42 +51,7 @@ fn inject_and_resume(child: &Child, library: &Path) -> Result<(), Error> {
     let process_handle = process_handle(child);
     let primary = find_primary_thread(process)?;
     let result = (|| {
-        let library_wide = wide(library.as_os_str());
-        let remote_library = remote_alloc(process_handle, library_wide.len() * 2)?;
-        let cleanup = RemoteAllocation {
-            process: process_handle,
-            pointer: remote_library,
-        };
-        let write = unsafe {
-            WriteProcessMemory(
-                process_handle,
-                remote_library.cast(),
-                library_wide.as_ptr().cast(),
-                library_wide.len() * 2,
-                None,
-            )
-        };
-        if let Err(error) = write {
-            return Err(Error::Windows(format!(
-                "cannot write the Direct3D 12 capture library path into process {process}: {error}"
-            )));
-        }
-        let load_library = load_library_address()?;
-        let loader = run_remote(process_handle, load_library, remote_library as usize)?;
-        let _ = unsafe { CloseHandle(loader) };
-        let module = find_module(process_handle, library)?;
-        let rva = export_rva(library, ATTACH_EXPORT)?;
-        let attach = run_remote(process_handle, module.wrapping_add(rva), 0)?;
-        let mut attach_code = 0u32;
-        let exit = unsafe { GetExitCodeThread(attach, &mut attach_code) };
-        let _ = unsafe { CloseHandle(attach) };
-        exit.map_err(|error| Error::Windows(format!("GetExitCodeThread failed: {error}")))?;
-        if attach_code != 0 {
-            return Err(Error::Windows(format!(
-                "Direct3D 12 capture attachment failed in process {process}"
-            )));
-        }
-        drop(cleanup);
+        inject_process(process_handle, process, library)?;
         let resumed = unsafe { ResumeThread(primary) };
         if resumed == u32::MAX {
             return Err(Error::Windows(
@@ -87,6 +62,117 @@ fn inject_and_resume(child: &Child, library: &Path) -> Result<(), Error> {
     })();
     let _ = unsafe { CloseHandle(primary) };
     result
+}
+
+fn inject_process(process_handle: HANDLE, process: u32, library: &Path) -> Result<(), Error> {
+    let library_wide = wide(library.as_os_str());
+    let remote_library = remote_alloc(process_handle, library_wide.len() * 2)?;
+    let cleanup = RemoteAllocation {
+        process: process_handle,
+        pointer: remote_library,
+    };
+    let write = unsafe {
+        WriteProcessMemory(
+            process_handle,
+            remote_library.cast(),
+            library_wide.as_ptr().cast(),
+            library_wide.len() * 2,
+            None,
+        )
+    };
+    if let Err(error) = write {
+        return Err(Error::Windows(format!(
+            "cannot write the Direct3D 12 capture library path into process {process}: {error}"
+        )));
+    }
+    let load_library = load_library_address()?;
+    let loader = run_remote(process_handle, load_library, remote_library as usize)?;
+    let _ = unsafe { CloseHandle(loader) };
+    let module = find_module(process_handle, library)?;
+    let rva = export_rva(library, ATTACH_EXPORT)?;
+    let attach = run_remote(process_handle, module.wrapping_add(rva), 0)?;
+    let mut attach_code = 0u32;
+    let exit = unsafe { GetExitCodeThread(attach, &mut attach_code) };
+    let _ = unsafe { CloseHandle(attach) };
+    exit.map_err(|error| Error::Windows(format!("GetExitCodeThread failed: {error}")))?;
+    if attach_code != 0 {
+        return Err(Error::Windows(format!(
+            "Direct3D 12 capture attachment failed in process {process}"
+        )));
+    }
+    drop(cleanup);
+    Ok(())
+}
+
+fn inject_running(process: u32, library: &Path) -> Result<(), Error> {
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_CREATE_THREAD
+                | PROCESS_VM_OPERATION
+                | PROCESS_VM_WRITE
+                | PROCESS_VM_READ
+                | PROCESS_QUERY_INFORMATION,
+            false,
+            process,
+        )
+    }
+    .map_err(|error| Error::Windows(format!("OpenProcess({process}) failed: {error}")))?;
+    let result = inject_process(handle, process, library);
+    let _ = unsafe { CloseHandle(handle) };
+    result
+}
+
+fn current_module_path() -> Result<PathBuf, Error> {
+    let mut module = HMODULE::default();
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(inject_process as *const u16),
+            &mut module,
+        )
+    }
+    .map_err(|error| Error::Windows(format!("GetModuleHandleExW failed: {error}")))?;
+    let mut buffer = vec![0u16; 32768];
+    let length = unsafe { GetModuleFileNameW(Some(module), &mut buffer) } as usize;
+    if length == 0 {
+        return Err(Error::Windows(
+            "GetModuleFileNameW returned no capture library path".to_owned(),
+        ));
+    }
+    buffer.truncate(length);
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer)))
+}
+
+pub(crate) fn spawn_child_watcher() {
+    let Ok(library) = current_module_path() else {
+        return;
+    };
+    let parent = unsafe { GetCurrentProcessId() };
+    let _ = std::thread::Builder::new()
+        .name("godray-child-capture".to_owned())
+        .spawn(move || {
+            let mut attempted = BTreeSet::new();
+            loop {
+                if let Ok(snapshot) = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+                    let mut entry = unsafe { std::mem::zeroed::<PROCESSENTRY32W>() };
+                    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+                    let mut okay = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+                    while okay {
+                        let pid = entry.th32ProcessID;
+                        if entry.th32ParentProcessID == parent
+                            && pid != 0
+                            && pid != parent
+                            && attempted.insert(pid)
+                        {
+                            let _ = inject_running(pid, &library);
+                        }
+                        okay = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+                    }
+                    let _ = unsafe { CloseHandle(snapshot) };
+                }
+                std::thread::sleep(CHILD_WATCH_INTERVAL);
+            }
+        });
 }
 
 struct RemoteAllocation {

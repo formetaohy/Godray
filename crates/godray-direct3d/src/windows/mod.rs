@@ -164,6 +164,14 @@ pub fn replay(
     backend::Backend::replay(capture, frame, options)
 }
 
+pub fn replay_history_probes(
+    capture: &crate::file::Capture,
+    frame: u32,
+    probes: &[(u32, Vec<godray_core::ObjectId>)],
+) -> Result<Option<ReplayReadbacks>, crate::file::Error> {
+    backend::Backend::replay_history_probes(capture, frame, probes)
+}
+
 pub fn profile_d3d11(
     capture: &crate::d3d11::Capture,
     frame: u32,

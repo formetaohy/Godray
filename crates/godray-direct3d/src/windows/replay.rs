@@ -32,7 +32,7 @@ use crate::windows::trace as d3d_trace;
 use crate::windows::translate::{pipeline, resource, signature, state_object, view};
 use crate::windows::{
     Comparison, ComparisonDifference, InstrumentationEvent, InstrumentationReport, OverdrawRequest,
-    Profile, ProfilePhase, ReplayOptions, ReplayOutcome, ReplayVariantKind,
+    Profile, ProfilePhase, ReplayOptions, ReplayOutcome, ReplayReadbacks, ReplayVariantKind,
     ShaderInstrumentationReport, ValidationReport,
 };
 
@@ -1006,6 +1006,7 @@ struct ReplayState {
     bound_heaps: Vec<ObjectId>,
     memory_heaps: BTreeMap<ObjectId, ID3D12Heap>,
     query_heaps: BTreeMap<ObjectId, ID3D12QueryHeap>,
+    open_queries: Vec<(ObjectId, u32, u32)>,
     command_signatures: BTreeMap<ObjectId, ID3D12CommandSignature>,
     meta_commands: BTreeMap<ObjectId, ID3D12MetaCommand>,
     shader_cache_sessions: BTreeMap<ObjectId, ID3D12ShaderCacheSession>,
@@ -2089,6 +2090,7 @@ impl ReplayState {
             bound_heaps: Vec::new(),
             memory_heaps: BTreeMap::new(),
             query_heaps: BTreeMap::new(),
+            open_queries: Vec::new(),
             command_signatures: BTreeMap::new(),
             meta_commands: BTreeMap::new(),
             shader_cache_sessions: BTreeMap::new(),
@@ -3504,6 +3506,31 @@ fn declare_buffer_patches(
                             &mut scans,
                         )?;
                     }
+                }
+            }
+            md::Command::SetGraphicsRootBufferView {
+                kind:
+                    md::RootBufferViewKind::ShaderResource | md::RootBufferViewKind::UnorderedAccess,
+                resource,
+                ..
+            }
+            | md::Command::SetComputeRootBufferView {
+                kind:
+                    md::RootBufferViewKind::ShaderResource | md::RootBufferViewKind::UnorderedAccess,
+                resource,
+                ..
+            } => {
+                let Some(entry) = capture.resources.get(resource) else {
+                    continue;
+                };
+                if !entry.resource.heap.is_cpu_accessible() {
+                    continue;
+                }
+                let Some(size) = entry.resource.buffer_size() else {
+                    continue;
+                };
+                if size > 0 {
+                    add_buffer_scan(&mut scans, *resource, 0, size);
                 }
             }
             md::Command::SetProgram {
@@ -6358,6 +6385,36 @@ fn restore_graphics_state(
             Error::Windows(format!("ID3D12GraphicsCommandList1 unavailable: {error}"))
         })?;
         unsafe { list1.OMSetDepthBounds(bounds[0], bounds[1]) };
+    }
+    Ok(())
+}
+
+fn restore_command_list_state(
+    state: &mut ReplayState,
+    list: &ID3D12GraphicsCommandList,
+) -> Result<(), Error> {
+    if !state.bound_heaps.is_empty() {
+        let mut values: Vec<Option<ID3D12DescriptorHeap>> =
+            Vec::with_capacity(state.bound_heaps.len());
+        for heap in &state.bound_heaps {
+            let entry = state
+                .descriptor_heaps
+                .get(heap)
+                .ok_or(Error::MissingDescriptorHeap { heap: heap.raw() })?;
+            values.push(Some(entry.heap.clone()));
+        }
+        unsafe { list.SetDescriptorHeaps(&values) };
+    }
+    restore_graphics_state(state, list)?;
+    if let Some(program) = state.graphics.program.clone() {
+        apply_set_program(state, list, &program)?;
+    }
+    if let Some(id) = state.compute.root_signature {
+        let root = state.roots.get(&id).ok_or(Error::MissingRootSignature {
+            root_signature: id.raw(),
+        })?;
+        unsafe { list.SetComputeRootSignature(root) };
+        apply_compute_root_arguments(state, list, &state.compute.root_arguments);
     }
     Ok(())
 }
@@ -12665,10 +12722,26 @@ fn run_commands_until(
     stop_after: Option<u32>,
     variant: Option<crate::windows::ReplayVariant>,
 ) -> Result<(), Error> {
+    run_commands_range(state, capture, frame, frame_entry, 0, stop_after, variant)
+}
+
+fn run_commands_range(
+    state: &mut ReplayState,
+    capture: &Capture,
+    frame: u32,
+    frame_entry: &Frame,
+    from_event: u32,
+    stop_after: Option<u32>,
+    variant: Option<crate::windows::ReplayVariant>,
+) -> Result<(), Error> {
     let mut event = 0u32;
     for (submission_index, submission) in frame_entry.submissions.iter().enumerate() {
         if stop_after.is_some_and(|limit| event >= limit) {
             break;
+        }
+        let execute = matches!(submission, md::Submission::Execute { .. });
+        if !execute && event < from_event {
+            continue;
         }
         match submission {
             md::Submission::HostWrite {
@@ -12706,17 +12779,26 @@ fn run_commands_until(
                 if commands.is_empty() {
                     continue;
                 }
-                let allowed = match stop_after {
-                    Some(limit) => usize::try_from(limit - event)
+                let base_event = event;
+                let start = usize::try_from(from_event.saturating_sub(base_event))
+                    .unwrap_or(usize::MAX)
+                    .min(commands.len());
+                let end = match stop_after {
+                    Some(limit) => usize::try_from(limit.saturating_sub(base_event))
                         .unwrap_or(usize::MAX)
                         .min(commands.len()),
                     None => commands.len(),
                 };
-                if allowed == 0 {
-                    break;
+                if start >= end {
+                    event = base_event
+                        .saturating_add(u32::try_from(commands.len()).unwrap_or(u32::MAX));
+                    continue;
                 }
+                let continuing = base_event < from_event;
+                let slice = &commands[start..end];
+                event = base_event.saturating_add(u32::try_from(start).unwrap_or(u32::MAX));
                 let mut references = md::CommandReferences::default();
-                for command in commands.iter().take(allowed) {
+                for command in slice {
                     md::collect_command_references(command, &mut references);
                 }
                 for (reference, _) in references.into_accesses() {
@@ -12746,7 +12828,7 @@ fn run_commands_until(
                         list_type,
                         Interface::as_raw(&allocator),
                     )?;
-                    for command in commands.iter().take(allowed) {
+                    for command in slice {
                         event += 1;
                         if capture
                             .event_edits
@@ -12789,16 +12871,30 @@ fn run_commands_until(
                 }
                 .map_err(windows_error("CreateCommandList"))?;
                 apply_initial_state_override(state, &list)?;
+                if continuing {
+                    restore_command_list_state(state, &list)?;
+                    for (heap_id, query_type, index) in state.open_queries.clone() {
+                        let heap =
+                            state
+                                .query_heaps
+                                .get(&heap_id)
+                                .ok_or(Error::MissingQueryHeap {
+                                    heap: heap_id.raw(),
+                                })?;
+                        unsafe {
+                            list.BeginQuery(heap, D3D12_QUERY_TYPE(query_type as i32), index)
+                        };
+                    }
+                }
                 state.graphics.in_render_pass = false;
                 state.graphics.active_render_pass = None;
                 state.graphics.suspended_render_pass = None;
-                let partial = allowed < commands.len();
-                let mut open_queries: Vec<(ObjectId, u32, u32)> = Vec::new();
+                let partial = end < commands.len();
                 let mut profile_first: Option<u32> = None;
                 let mut profile_end = 0u32;
                 let mut counter_first: Option<u32> = None;
                 let mut counter_end = 0u32;
-                for command in commands.iter().take(allowed) {
+                for command in slice {
                     event += 1;
                     if state
                         .trace
@@ -12899,20 +12995,20 @@ fn run_commands_until(
                                 heap,
                                 query_type,
                                 index,
-                            } => open_queries.push((*heap, *query_type, *index)),
+                            } => state.open_queries.push((*heap, *query_type, *index)),
                             md::Command::EndQuery {
                                 heap,
                                 query_type,
                                 index,
                             } => {
-                                if let Some(position) = open_queries.iter().rposition(
+                                if let Some(position) = state.open_queries.iter().rposition(
                                     |(open_heap, open_type, open_index)| {
                                         open_heap == heap
                                             && open_type == query_type
                                             && open_index == index
                                     },
                                 ) {
-                                    open_queries.remove(position);
+                                    state.open_queries.remove(position);
                                 }
                             }
                             _ => {}
@@ -13021,7 +13117,8 @@ fn run_commands_until(
                             emit_suspended_pass_end(state, &list4, &pass)?;
                         }
                     }
-                    for (heap_id, query_type, index) in open_queries.drain(..).rev() {
+                    for (heap_id, query_type, index) in state.open_queries.clone().into_iter().rev()
+                    {
                         let Some(heap) = state.query_heaps.get(&heap_id) else {
                             return Err(Error::MissingQueryHeap {
                                 heap: heap_id.raw(),
@@ -13515,6 +13612,134 @@ fn aliased_resource_ids(capture: &Capture, device: &ID3D12Device) -> BTreeSet<Ob
     aliased
 }
 
+fn within_atomic_tolerance(
+    capture: &Capture,
+    id: ObjectId,
+    expected: &[u8],
+    actual: &[u8],
+    differing: u64,
+    compared: u64,
+    max_difference: u8,
+) -> bool {
+    if differing.saturating_mul(100) > compared {
+        return false;
+    }
+    let Some(desc) = capture.resources.get(&id).map(|entry| &entry.resource) else {
+        return false;
+    };
+    if desc.is_buffer() {
+        return max_difference <= 16;
+    }
+    if !matches!(desc.kind, md::ResourceKind::Texture(_)) {
+        return false;
+    }
+    let Ok(left) = crate::slices::direct3d12(desc, expected) else {
+        return false;
+    };
+    let Ok(right) = crate::slices::direct3d12(desc, actual) else {
+        return false;
+    };
+    let Ok(tolerance) = godray_image::compare_resource_slices(
+        id.raw(),
+        expected,
+        actual,
+        &left,
+        &right,
+        godray_image::ImageCompareOptions {
+            absolute_tolerance: 16.0 / 255.0,
+            relative_tolerance: 1.0 / 255.0,
+            ignore_alpha: false,
+            nan_equal: false,
+        },
+    ) else {
+        return false;
+    };
+    tolerance
+        .images
+        .iter()
+        .all(|record| record.difference.differing_pixels == 0)
+}
+
+fn history_batch_supported(frame_entry: &Frame) -> bool {
+    !frame_entry.commands().any(|command| {
+        matches!(
+            command,
+            md::Command::BeginRenderPass { .. }
+                | md::Command::EndRenderPass
+                | md::Command::SetProgram { .. }
+                | md::Command::DispatchGraph { .. }
+        )
+    })
+}
+
+pub fn replay_history_probes(
+    capture: &Capture,
+    frame: u32,
+    probes: &[(u32, Vec<ObjectId>)],
+) -> Result<Option<ReplayReadbacks>, Error> {
+    if capture
+        .event_edits
+        .keys()
+        .any(|(edit_frame, _, _)| *edit_frame == frame)
+    {
+        return Ok(None);
+    }
+    let frame_ref = capture.check_replayable(frame)?;
+    if !history_batch_supported(frame_ref) {
+        return Ok(None);
+    }
+    let mut state = ReplayState::create_with_state(capture, frame, false, &Default::default())?;
+    initialize_frame_state(&mut state, capture, frame)?;
+    upload_start(&mut state, capture, frame)?;
+    let mut order: Vec<usize> = (0..probes.len()).collect();
+    order.sort_by_key(|&index| probes[index].0);
+    let mut results: Vec<Option<BTreeMap<ObjectId, Vec<u8>>>> =
+        (0..probes.len()).map(|_| None).collect();
+    let mut current = 0u32;
+    let mut position = 0usize;
+    while position < order.len() {
+        let event = probes[order[position]].0;
+        if event > current {
+            run_commands_range(
+                &mut state,
+                capture,
+                frame,
+                frame_ref,
+                current,
+                Some(event),
+                None,
+            )?;
+            current = event;
+        }
+        let group_start = position;
+        while position < order.len() && probes[order[position]].0 == event {
+            position += 1;
+        }
+        let mut requested = BTreeSet::new();
+        for &index in &order[group_start..position] {
+            requested.extend(probes[index].1.iter().copied());
+        }
+        let ids: Vec<ObjectId> = requested.iter().copied().collect();
+        let mut actual = read_contents(&mut state, &ids)?;
+        invert_readback(capture, &state, &requested, &mut actual);
+        for &index in &order[group_start..position] {
+            let mut probe = BTreeMap::new();
+            for id in &probes[index].1 {
+                if let Some(data) = actual.get(id) {
+                    probe.insert(*id, data.clone());
+                }
+            }
+            results[index] = Some(probe);
+        }
+    }
+    Ok(Some(
+        results
+            .into_iter()
+            .map(|result| result.unwrap_or_default())
+            .collect(),
+    ))
+}
+
 pub fn replay(
     capture: &Capture,
     frame: u32,
@@ -13685,12 +13910,22 @@ pub fn replay(
                 if compared.differing > 0 {
                     comparison.differing += compared.differing;
                     if settled.unresolved.differing > 0 {
+                        let within_atomic_tolerance = within_atomic_tolerance(
+                            capture,
+                            id,
+                            &expected,
+                            actual_data.as_slice(),
+                            settled.unresolved.differing,
+                            compared.compared,
+                            settled.unresolved.max_difference,
+                        );
                         comparison.differing_resources.push(id.raw());
                         comparison.differences.push(ComparisonDifference {
                             resource: id.raw(),
                             differing: settled.unresolved.differing,
                             compared: compared.compared,
                             max_difference: settled.unresolved.max_difference,
+                            within_atomic_tolerance,
                             first_difference: settled.unresolved.first_difference.unwrap_or(0),
                         });
                     }

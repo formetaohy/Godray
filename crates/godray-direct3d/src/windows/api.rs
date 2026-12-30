@@ -28,6 +28,8 @@ pub struct ReplayOutcome {
     pub readback: BTreeMap<ObjectId, Vec<u8>>,
 }
 
+pub type ReplayReadbacks = Vec<BTreeMap<ObjectId, Vec<u8>>>;
+
 #[derive(Clone, Debug)]
 pub struct PixelProbeTarget {
     pub resource: ObjectId,
@@ -121,6 +123,7 @@ pub struct ComparisonDifference {
     pub differing: u64,
     pub compared: u64,
     pub max_difference: u8,
+    pub within_atomic_tolerance: bool,
     pub first_difference: u64,
 }
 

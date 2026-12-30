@@ -626,48 +626,57 @@ fn history_output(
         }
         if keys.len() > 1 {
             let keys: Vec<(u32, Vec<ObjectId>)> = keys.into_iter().collect();
-            let slots: Vec<OnceLock<ReplayContents>> =
-                (0..keys.len()).map(|_| OnceLock::new()).collect();
-            let next = AtomicUsize::new(0);
-            let workers = std::thread::available_parallelism()
-                .map(|count| count.get())
-                .unwrap_or(1)
-                .min(8)
-                .min(keys.len());
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| {
-                        loop {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            if index >= keys.len() {
-                                break;
-                            }
-                            let (event, resources) = &keys[index];
-                            let result = godray_direct3d::windows::replay(
-                                capture,
-                                frame,
-                                &godray_direct3d::windows::ReplayOptions {
-                                    compare: false,
-                                    validate: false,
-                                    boundary: Some(*event),
-                                    readback: resources.clone(),
-                                    variant: None,
-                                    state: Default::default(),
-                                    image_compare: None,
-                                },
-                            )
-                            .map(|outcome| outcome.readback)
-                            .map_err(|error| error.to_string());
-                            slots[index]
-                                .set(result)
-                                .unwrap_or_else(|_| unreachable!("history probe recorded once"));
-                        }
-                    });
+            let batched = godray_direct3d::windows::replay_history_probes(capture, frame, &keys)
+                .ok()
+                .flatten();
+            if let Some(values) = batched {
+                for (key, value) in keys.into_iter().zip(values) {
+                    replay_precomputed.insert(key, Ok(value));
                 }
-            });
-            for (key, slot) in keys.into_iter().zip(slots) {
-                if let Some(result) = slot.into_inner() {
-                    replay_precomputed.insert(key, result);
+            } else {
+                let slots: Vec<OnceLock<ReplayContents>> =
+                    (0..keys.len()).map(|_| OnceLock::new()).collect();
+                let next = AtomicUsize::new(0);
+                let workers = std::thread::available_parallelism()
+                    .map(|count| count.get())
+                    .unwrap_or(1)
+                    .min(8)
+                    .min(keys.len());
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        scope.spawn(|| {
+                            loop {
+                                let index = next.fetch_add(1, Ordering::Relaxed);
+                                if index >= keys.len() {
+                                    break;
+                                }
+                                let (event, resources) = &keys[index];
+                                let result = godray_direct3d::windows::replay(
+                                    capture,
+                                    frame,
+                                    &godray_direct3d::windows::ReplayOptions {
+                                        compare: false,
+                                        validate: false,
+                                        boundary: Some(*event),
+                                        readback: resources.clone(),
+                                        variant: None,
+                                        state: Default::default(),
+                                        image_compare: None,
+                                    },
+                                )
+                                .map(|outcome| outcome.readback)
+                                .map_err(|error| error.to_string());
+                                slots[index].set(result).unwrap_or_else(|_| {
+                                    unreachable!("history probe recorded once")
+                                });
+                            }
+                        });
+                    }
+                });
+                for (key, slot) in keys.into_iter().zip(slots) {
+                    if let Some(result) = slot.into_inner() {
+                        replay_precomputed.insert(key, result);
+                    }
                 }
             }
         }

@@ -601,7 +601,7 @@ fn boost_readback_residency(
     true
 }
 
-const MAX_RESOURCE_CONTENT_BYTES: u64 = 512 << 20;
+const MAX_RESOURCE_CONTENT_BYTES: u64 = 1 << 30;
 const MAX_FRAME_CONTENT_BYTES: u64 = 4 << 30;
 
 struct ActiveFrame {
@@ -1323,7 +1323,10 @@ pub extern "system" fn godray_direct3d_attach() -> u32 {
         return 1;
     }
     match unsafe { install_export_hooks() } {
-        Ok(()) => 0,
+        Ok(()) => {
+            crate::windows::inject::spawn_child_watcher();
+            0
+        }
         Err(message) => {
             failure_message(&message);
             1
