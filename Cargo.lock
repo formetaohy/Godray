@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "godray"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ash",
  "godray-cli",
@@ -989,7 +989,7 @@ dependencies = [
 
 [[package]]
 name = "godray-android"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "godray-cli",
  "jni-sys 0.3.1",
@@ -998,7 +998,7 @@ dependencies = [
 
 [[package]]
 name = "godray-android-pack"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "clap",
  "godray-environment",
@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "godray-capture"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ash",
  "godray-control",
@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "godray-cli"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "addr2line",
  "clap",
@@ -1065,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "godray-compile"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "godray-environment",
  "godray-shader",
@@ -1076,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "godray-control"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -1085,7 +1085,7 @@ dependencies = [
 
 [[package]]
 name = "godray-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "godray-direct3d"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "godray-control",
  "godray-core",
@@ -1109,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "godray-environment"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1118,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "godray-format"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "godray-core",
  "thiserror 2.0.21",
@@ -1128,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "godray-frame"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "godray-core",
  "godray-format",
@@ -1141,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "godray-image"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bcdec_rs",
  "exr",
@@ -1153,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "godray-metal"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "block2",
  "godray-control",
@@ -1172,7 +1172,7 @@ dependencies = [
 
 [[package]]
 name = "godray-minimize"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "godray-core",
  "godray-direct3d",
@@ -1186,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "godray-model"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "godray-core",
  "godray-format",
@@ -1196,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "godray-multisample"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ash",
  "godray-image",
@@ -1205,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "godray-provision"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "godray-environment",
  "sha1 0.10.7",
@@ -1218,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "godray-query"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "godray-core",
  "godray-direct3d",
@@ -1236,7 +1236,7 @@ dependencies = [
 
 [[package]]
 name = "godray-replay"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ash",
  "godray-core",
@@ -1251,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "godray-shader"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "godray-core",
  "pdb",
@@ -1262,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "godray-uninstall"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "godray-environment",
  "godray-update",
@@ -1272,7 +1272,7 @@ dependencies = [
 
 [[package]]
 name = "godray-update"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "flate2",
  "godray-capture",
