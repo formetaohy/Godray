@@ -2,8 +2,6 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use xxhash_rust::xxh3::Xxh3;
-
 use crate::chunk::{END_PAYLOAD_LEN, ids};
 use crate::error::Error;
 use crate::reader::{
@@ -32,10 +30,8 @@ impl TailCursor {
     pub fn open(path: &Path) -> Result<Self, Error> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
-        let header = read_file_header(&mut reader, None)?;
-        let mut hasher = Xxh3::new();
-        let (directory, cursor, file_len) =
-            read_directory_checked(&mut reader, &mut hasher, false, &header)?;
+        let header = read_file_header(&mut reader)?;
+        let (directory, cursor, file_len) = read_directory_checked(&mut reader, &header)?;
         Ok(Self {
             file: reader,
             directory,

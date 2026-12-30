@@ -8,7 +8,6 @@ use godray_core::binary::Reader;
 use crate::Error;
 
 const MAGIC: &[u8; 8] = b"GODRAYRL";
-const PROTOCOL: u32 = 2;
 pub(crate) const OP_PROBE: u8 = 0;
 pub(crate) const OP_RUN: u8 = 1;
 const MAX_STRING_BYTES: usize = 64 << 20;
@@ -20,7 +19,6 @@ fn protocol(message: impl Into<String>) -> Error {
 
 pub(crate) fn write_protocol_header(out: &mut impl Write) -> Result<(), Error> {
     out.write_all(MAGIC)?;
-    out.write_all(&PROTOCOL.to_le_bytes())?;
     Ok(())
 }
 
@@ -33,12 +31,6 @@ pub(crate) fn read_protocol_header(input: &mut impl Read) -> Result<(), Error> {
         return Err(protocol(
             "remote program did not start the godray relay protocol",
         ));
-    }
-    let version = read_u32(input)?;
-    if version != PROTOCOL {
-        return Err(protocol(format!(
-            "remote godray uses relay protocol {version}, but this host requires protocol {PROTOCOL}; install matching versions"
-        )));
     }
     Ok(())
 }

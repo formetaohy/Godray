@@ -3,7 +3,6 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use godray_core::GraphicsApi;
-use xxhash_rust::xxh3::Xxh3;
 
 use crate::error::Error;
 use crate::policy::Category;
@@ -60,11 +59,9 @@ impl RawFile {
     pub fn open(path: &Path) -> Result<Self, Error> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
-        let header = read_file_header(&mut reader, None)?;
+        let header = read_file_header(&mut reader)?;
         let api = header.api;
-        let mut hasher = Xxh3::new();
-        let (directory, _, file_len) =
-            read_directory_checked(&mut reader, &mut hasher, false, &header)?;
+        let (directory, _, file_len) = read_directory_checked(&mut reader, &header)?;
         Ok(Self {
             file: reader,
             api,

@@ -1054,7 +1054,6 @@ dependencies = [
  "libc",
  "object",
  "pdb",
- "semver",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

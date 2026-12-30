@@ -70,47 +70,16 @@ pub(crate) fn resolve(args: &RemoteArgs) -> Result<Option<Host>, Error> {
     }))
 }
 
-fn check_version(version: &str, host: &Host) -> Result<(), Error> {
-    let remote = semver::Version::parse(version).ok();
-    let local = semver::Version::parse(godray_core::VERSION).ok();
-    let destination = host.destination();
-    match (local, remote) {
-        (Some(local), Some(remote)) => {
-            if local.major != remote.major || local.minor != remote.minor {
-                return Err(Error::Forward(format!(
-                    "remote host {destination} runs godray {version}, but this host runs {}; install compatible versions",
-                    godray_core::VERSION
-                )));
-            }
-            if local.patch != remote.patch {
-                crate::note(format!(
-                    "remote host {destination} runs godray {version}, this host runs {}",
-                    godray_core::VERSION
-                ));
-            }
-        }
-        _ if version != godray_core::VERSION => {
-            return Err(Error::Forward(format!(
-                "remote host {destination} runs godray {version}, but this host runs {}; install matching versions",
-                godray_core::VERSION
-            )));
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 fn check_environment(
-    info: &client::RemoteInfo,
+    environment: &CaptureEnvironment,
     recorded: &CaptureEnvironment,
     host: &Host,
 ) -> Result<(), Error> {
-    if info.environment.os != recorded.os || info.environment.architecture != recorded.architecture
-    {
+    if environment.os != recorded.os || environment.architecture != recorded.architecture {
         return Err(Error::RemoteEnvironment {
             recorded: recorded.describe(),
             target: host.destination().to_owned(),
-            remote: info.environment.describe(),
+            remote: environment.describe(),
         });
     }
     Ok(())
@@ -121,10 +90,9 @@ pub(crate) fn forward(
     plan: Plan,
     recorded: Option<&CaptureEnvironment>,
 ) -> Result<String, Error> {
-    let info = host.probe()?;
-    check_version(&info.version, host)?;
     if let Some(recorded) = recorded {
-        check_environment(&info, recorded, host)?;
+        let environment = host.probe()?;
+        check_environment(&environment, recorded, host)?;
     }
     for pull in &plan.pulls {
         if !pull.force && pull.host.exists() {
@@ -195,35 +163,22 @@ mod tests {
     }
 
     #[test]
-    fn remote_environment_and_version_are_negotiated() {
+    fn remote_environment_is_negotiated() {
         let recorded = capture_environment();
-        let info = client::RemoteInfo {
-            version: godray_core::VERSION.to_owned(),
-            environment: recorded.clone(),
-        };
-        check_version(&info.version, &host()).unwrap();
-        check_environment(&info, &recorded, &host()).unwrap();
-        let wrong = client::RemoteInfo {
-            version: godray_core::VERSION.to_owned(),
-            environment: CaptureEnvironment {
-                architecture: Architecture::AArch64,
-                device: Some(DeviceIdentity {
-                    serial: None,
-                    model: "phone".to_owned(),
-                    build: String::new(),
-                    soc: String::new(),
-                }),
-                ..recorded.clone()
-            },
+        check_environment(&recorded, &recorded, &host()).unwrap();
+        let wrong = CaptureEnvironment {
+            architecture: Architecture::AArch64,
+            device: Some(DeviceIdentity {
+                serial: None,
+                model: "phone".to_owned(),
+                build: String::new(),
+                soc: String::new(),
+            }),
+            ..recorded.clone()
         };
         assert!(matches!(
             check_environment(&wrong, &recorded, &host()).unwrap_err(),
             Error::RemoteEnvironment { .. }
         ));
-        let old = client::RemoteInfo {
-            version: "0.2.9".to_owned(),
-            environment: recorded.clone(),
-        };
-        assert!(check_version(&old.version, &host()).is_err());
     }
 }

@@ -8,8 +8,8 @@ use super::daemon::STOP_COMMAND;
 use super::endpoint::{self, Endpoint};
 use crate::Error;
 
-const HANDSHAKE_PREFIX: &str = "GODRAY-SESSION 1 ";
-const HANDSHAKE_OK: &str = "OK godray-session 1";
+const HANDSHAKE_PREFIX: &str = "GODRAY-SESSION ";
+const HANDSHAKE_OK: &str = "OK GODRAY-SESSION";
 
 pub struct Connection {
     reader: BufReader<TcpStream>,

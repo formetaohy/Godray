@@ -105,7 +105,6 @@ fn execute_command(arguments: Vec<String>) -> (i32, String, String) {
 
 fn probe_response(out: &mut impl Write) -> Result<(), Error> {
     write_protocol_header(out)?;
-    write_string(out, godray_core::VERSION)?;
     let mut encoded = Writer::new();
     CaptureEnvironment::current()
         .encode(&mut encoded)

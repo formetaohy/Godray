@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use godray_core::GraphicsApi;
 use godray_format::chunk::ids;
-use godray_format::header::DigestScheme;
 use godray_format::policy::Category;
 use godray_format::reader::Verification;
 use godray_format::section::SectionKind;
@@ -366,7 +365,6 @@ fn cursors_and_raw_files_reject_skips_malformed_ranges_and_chunk_claims() {
     let directory_claim = scratch.file("directory-claim.dray");
     let mut bytes = Header {
         api: GraphicsApi::Vulkan,
-        digest: DigestScheme::Whole,
         directory_len: 1u32 << 28,
     }
     .encode()
@@ -510,27 +508,4 @@ fn append_record_rewrites_sections_and_preserves_complete_verification() {
     );
     let contents = file.directory.find(SectionKind::Contents).unwrap();
     assert_eq!(file.scan(contents).unwrap().len(), 2);
-}
-
-#[test]
-fn whole_digest_capture_remains_readable() {
-    let scratch = Scratch::new("whole-digest");
-    let fixture = build_fixture(&scratch);
-    write_fixture(&fixture);
-    let mut bytes = std::fs::read(&fixture.path).unwrap();
-    assert_eq!(bytes[9], DigestScheme::Sections.code());
-    let end = bytes.len() - (CHUNK_HEADER_LEN + END_PAYLOAD_LEN as usize);
-    bytes[9] = DigestScheme::Whole.code();
-    let digest = xxhash_rust::xxh3::xxh3_128(&bytes[..end]).to_le_bytes();
-    let payload = end + CHUNK_HEADER_LEN;
-    bytes[payload + 8..payload + 24].copy_from_slice(&digest);
-    let checksum = xxhash_rust::xxh3::xxh3_64(&bytes[payload..payload + 24]).to_le_bytes();
-    bytes[end + 16..end + 24].copy_from_slice(&checksum);
-    std::fs::write(&fixture.path, &bytes).unwrap();
-    let mut reader = CaptureReader::open(&fixture.path, Verification::Complete).unwrap();
-    let mut count = 0;
-    while reader.next_metadata_chunk().unwrap().is_some() {
-        count += 1;
-    }
-    assert_eq!(count, 2);
 }

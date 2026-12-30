@@ -140,7 +140,6 @@ impl CaptureEnvironment {
     }
 
     pub fn encode(&self, writer: &mut Writer) -> Result<(), BinaryError> {
-        writer.u8(1);
         writer.u8(self.os.code());
         writer.u8(self.architecture.code());
         put_optional_string(writer, self.machine.as_deref());
@@ -158,13 +157,6 @@ impl CaptureEnvironment {
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self, BinaryError> {
-        let version = reader.u8()?;
-        if version != 1 {
-            return Err(BinaryError::Discriminant {
-                kind: "capture environment version",
-                value: u32::from(version),
-            });
-        }
         let os_code = reader.u8()?;
         let os = OperatingSystem::from_code(os_code).ok_or(BinaryError::Discriminant {
             kind: "operating system",

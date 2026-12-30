@@ -9,7 +9,6 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::chunk::{END_PAYLOAD_LEN, MAX_CHUNK_BYTES, ids};
 use crate::error::Error;
-use crate::header::DigestScheme;
 use crate::header::{HEADER_LEN, Header};
 use crate::policy::Category;
 use crate::section::{SectionDirectory, SectionEntry, SectionKind};
@@ -301,7 +300,6 @@ impl Core {
         let mut sink = Sink::new(file, limits);
         let header = Header {
             api: self.api,
-            digest: DigestScheme::Sections,
             directory_len: u32::try_from(self.directory_len)
                 .expect("godray section directory fits the capture format"),
         };
@@ -597,7 +595,6 @@ impl Core {
         }
         let header = Header {
             api: self.api,
-            digest: DigestScheme::Sections,
             directory_len: u32::try_from(self.directory_len)
                 .expect("godray section directory fits the capture format"),
         };

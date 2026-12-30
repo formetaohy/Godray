@@ -9,8 +9,8 @@ use super::endpoint::{self, Endpoint};
 use super::{Session, process_line, report};
 
 pub const STOP_COMMAND: &str = "@@godray stop";
-const HANDSHAKE_PREFIX: &str = "GODRAY-SESSION 1 ";
-const HANDSHAKE_OK: &str = "OK godray-session 1";
+const HANDSHAKE_PREFIX: &str = "GODRAY-SESSION ";
+const HANDSHAKE_OK: &str = "OK GODRAY-SESSION";
 
 enum ServerEvent {
     Request { client: u64, line: String },

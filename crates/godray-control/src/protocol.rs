@@ -164,10 +164,10 @@ impl<'a> Decoder<'a> {
     }
 }
 
-const TRIGGER_MAGIC: &[u8] = b"LCT2";
-const RESULT_MAGIC: &[u8] = b"LCR1";
-const STATUS_MAGIC: &[u8] = b"LCS1";
-const TARGET_MAGIC: &[u8] = b"LCG2";
+const TRIGGER_MAGIC: &[u8] = b"GODRAYTR";
+const RESULT_MAGIC: &[u8] = b"GODRAYRS";
+const STATUS_MAGIC: &[u8] = b"GODRAYST";
+const TARGET_MAGIC: &[u8] = b"GODRAYTG";
 
 impl Trigger {
     pub fn encode(&self) -> Vec<u8> {

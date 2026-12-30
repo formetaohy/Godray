@@ -122,7 +122,6 @@ fn request(
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"GODRAYRL");
-    push_u32(&mut out, 2);
     out.push(u8::from(!probe));
     if probe {
         return out;
@@ -171,9 +170,8 @@ fn exchange(input: &[u8]) -> Vec<u8> {
     output.stdout
 }
 
-fn reader(bytes: &[u8]) -> (u32, &[u8]) {
-    let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    (version, &bytes[12..])
+fn reader(bytes: &[u8]) -> &[u8] {
+    &bytes[8..]
 }
 
 fn take_u32(bytes: &mut &[u8]) -> u32 {
@@ -195,23 +193,18 @@ fn take_bytes(bytes: &mut &[u8]) -> Vec<u8> {
     value
 }
 
-fn take_string(bytes: &mut &[u8]) -> String {
-    let length = take_u32(bytes) as usize;
-    let value = String::from_utf8(bytes[..length].to_vec()).unwrap();
-    *bytes = &bytes[length..];
-    value
-}
-
 #[test]
-fn relay_probe_reports_version_and_environment() {
+fn relay_probe_reports_environment() {
     let output = exchange(&request(true, false, &[], &[], &[]));
     assert_eq!(&output[..8], b"GODRAYRL");
-    let (version, mut body) = reader(&output);
-    assert_eq!(version, 2);
-    assert_eq!(take_string(&mut body), godray_core::VERSION);
-    let environment = take_bytes(&mut body);
-    assert!(body.is_empty());
-    assert!(!environment.is_empty());
+    let length = u64::from_le_bytes(output[8..16].try_into().unwrap()) as usize;
+    assert_eq!(output.len(), 16 + length);
+    let mut reader = godray_core::binary::Reader::new(&output[16..]);
+    let environment = godray_core::CaptureEnvironment::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    let current = godray_core::CaptureEnvironment::current();
+    assert_eq!(environment.os, current.os);
+    assert_eq!(environment.architecture, current.architecture);
 }
 
 #[test]
@@ -228,8 +221,7 @@ fn relay_summary_accepts_uploaded_capture_and_reports_errors() {
         &[],
     ));
     assert_eq!(&output[..8], b"GODRAYRL");
-    let (version, mut body) = reader(&output);
-    assert_eq!(version, 2);
+    let mut body = reader(&output);
     let status = i32::from_le_bytes(body[..4].try_into().unwrap());
     body = &body[4..];
     let stdout = String::from_utf8(take_bytes(&mut body)).unwrap();
@@ -251,7 +243,7 @@ fn relay_summary_accepts_uploaded_capture_and_reports_errors() {
         &[("remote-capture.dray", &bytes)],
         &[],
     ));
-    let (_, mut body) = reader(&output);
+    let mut body = reader(&output);
     let status = i32::from_le_bytes(body[..4].try_into().unwrap());
     body = &body[4..];
     let stdout = String::from_utf8(take_bytes(&mut body)).unwrap();
@@ -271,7 +263,7 @@ fn relay_targets_runs_without_a_workspace() {
         &[("GODRAY_TARGET_DIR", registry.to_str().unwrap())],
     );
     assert!(output.status.success(), "{}", text(&output.stderr));
-    let (_, mut body) = reader(&output.stdout);
+    let mut body = reader(&output.stdout);
     let status = i32::from_le_bytes(body[..4].try_into().unwrap());
     body = &body[4..];
     let stdout = String::from_utf8(take_bytes(&mut body)).unwrap();
@@ -331,8 +323,7 @@ fn relay_capture_returns_the_capture_file_and_strips_the_workspace_path() {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(&output.stdout[..8], b"GODRAYRL");
-    let (version, mut body) = reader(&output.stdout);
-    assert_eq!(version, 2);
+    let mut body = reader(&output.stdout);
     let status = i32::from_le_bytes(body[..4].try_into().unwrap());
     body = &body[4..];
     let stdout = String::from_utf8(take_bytes(&mut body)).unwrap();

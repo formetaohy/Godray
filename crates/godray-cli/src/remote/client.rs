@@ -39,7 +39,7 @@ impl Host {
         command
     }
 
-    pub(crate) fn probe(&self) -> Result<RemoteInfo, Error> {
+    pub(crate) fn probe(&self) -> Result<CaptureEnvironment, Error> {
         let mut child = self.command().spawn().map_err(|error| {
             Error::Forward(format!("cannot run {}: {error}", self.ssh.display()))
         })?;
@@ -58,23 +58,19 @@ impl Host {
         if let Err(error) = write_result {
             return Err(transport_error(error, &output.stderr, output.status));
         }
-        let parsed = (|| -> Result<RemoteInfo, Error> {
+        let parsed = (|| -> Result<CaptureEnvironment, Error> {
             let mut cursor = std::io::Cursor::new(output.stdout.as_slice());
             read_protocol_header(&mut cursor)?;
-            let version = read_string(&mut cursor)?;
             let environment = decode_environment(&read_bytes(&mut cursor)?)?;
             if cursor.position() as usize != output.stdout.len() {
                 return Err(Error::Forward(
                     "relay protocol: trailing bytes in the probe response".to_owned(),
                 ));
             }
-            Ok(RemoteInfo {
-                version,
-                environment,
-            })
+            Ok(environment)
         })();
         match parsed {
-            Ok(info) if output.status.success() => Ok(info),
+            Ok(environment) if output.status.success() => Ok(environment),
             Ok(_) => Err(transport_error(
                 Error::Forward("remote relay probe failed".to_owned()),
                 &output.stderr,
@@ -133,11 +129,6 @@ impl Host {
         }
         Ok(outcome)
     }
-}
-
-pub(crate) struct RemoteInfo {
-    pub(crate) version: String,
-    pub(crate) environment: CaptureEnvironment,
 }
 
 #[derive(Debug)]

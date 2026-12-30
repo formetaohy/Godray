@@ -2,7 +2,7 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::section::SectionKind;
 
-const ROOT_MAGIC: &[u8] = b"godray-section-digest-v1";
+const ROOT_MAGIC: &[u8] = b"godray-section-digest";
 
 pub(crate) fn root(
     prefix: &[u8],
