@@ -846,16 +846,53 @@ impl ModuleText {
         (major, minor)
     }
 
+    pub(crate) fn validator_version(&self) -> (u32, u32) {
+        let Some(value) = self.named_value("dx.valver") else {
+            return (1, 0);
+        };
+        let Ok(operands) = tuple_operands(value) else {
+            return (1, 0);
+        };
+        let Some(id) = operands.first().and_then(|token| reference_id(token)) else {
+            return (1, 0);
+        };
+        let Ok(node) = self.node(id) else {
+            return (1, 0);
+        };
+        let Ok(fields) = tuple_operands(node) else {
+            return (1, 0);
+        };
+        (
+            fields
+                .first()
+                .and_then(|token| parse_tagged_u32(token))
+                .unwrap_or(1),
+            fields
+                .get(1)
+                .and_then(|token| parse_tagged_u32(token))
+                .unwrap_or(0),
+        )
+    }
+
+    pub(crate) fn uavs_at_every_stage_required(&self) -> bool {
+        if !self.is_library() {
+            return false;
+        }
+        let (major, minor) = self.validator_version();
+        major == 1 && minor < 8
+    }
+
     pub(crate) fn ensure_stage_flags(&mut self, entry_node: u32, stage: TraceStage) -> Result<()> {
         let mut required = 1u64 << 4;
-        if !self.is_library()
+        if (!self.is_library()
             && matches!(
                 stage,
                 TraceStage::Vertex
                     | TraceStage::Geometry
                     | TraceStage::TessellationControl
                     | TraceStage::TessellationEvaluation
-            )
+            ))
+            || self.uavs_at_every_stage_required()
         {
             required |= 1u64 << 16;
         }

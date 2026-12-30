@@ -155,6 +155,39 @@ where
     Ok(())
 }
 
+pub(super) fn transform_section_selective<F, G>(
+    source: &mut RawFile,
+    kind: SectionKind,
+    spool: &mut ChunkSpool,
+    mut selected: F,
+    mut transform: G,
+) -> Result<(), Error>
+where
+    F: FnMut(ChunkId) -> bool,
+    G: FnMut(ChunkId, Vec<u8>) -> Result<Option<(ChunkId, Category, Vec<u8>)>, Error>,
+{
+    let Some(section) = source.directory.find(kind) else {
+        return Ok(());
+    };
+    let chunks = source.scan(section)?;
+    let mut index = 0usize;
+    while index < chunks.len() {
+        let chunk = &chunks[index];
+        if !selected(chunk.id) && !chunk.fragmented {
+            let bytes = source.read_range(chunk.offset, chunk.end() - chunk.offset)?;
+            spool.append_verbatim(chunk, &bytes)?;
+            index += 1;
+            continue;
+        }
+        let (payload, consumed) = source.assembled_payload(&chunks, index)?;
+        if let Some((id, category, payload)) = transform(chunk.id, payload)? {
+            spool.push(id, category, &payload)?;
+        }
+        index += consumed;
+    }
+    Ok(())
+}
+
 fn content_block_keys(id: ChunkId, payload: &[u8]) -> Result<Vec<[u8; 16]>, Error> {
     let mut reader = godray_core::binary::Reader::new(payload);
     if matches!(id, ids::D3D_CONTENT_BLOCKS | ids::D3D11_CONTENT_BLOCKS) {
@@ -277,14 +310,17 @@ where
             continue;
         }
         if chunk.id == ids::DEDUP_BLOCK {
-            let payload = source.chunk_payload(chunk)?;
-            let key: [u8; 16] = payload
-                .get(..godray_format::content::DEDUP_KEY_BYTES)
-                .ok_or(Error::Model(godray_model::Error::Binary(
-                    godray_core::binary::Error::LengthOverflow(payload.len()),
-                )))?
-                .try_into()
-                .expect("godray dedup key length is fixed");
+            let key_bytes = source.read_range(
+                chunk
+                    .offset
+                    .saturating_add(godray_format::CHUNK_HEADER_LEN as u64),
+                godray_format::content::DEDUP_KEY_BYTES as u64,
+            )?;
+            let key: [u8; 16] = key_bytes.as_slice().try_into().map_err(|_| {
+                Error::Model(godray_model::Error::Binary(
+                    godray_core::binary::Error::LengthOverflow(key_bytes.len()),
+                ))
+            })?;
             let bytes = source.read_range(chunk.offset, chunk.end() - chunk.offset)?;
             dedup_blocks.push((index, bytes, key));
             index += 1;

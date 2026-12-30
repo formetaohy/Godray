@@ -265,6 +265,13 @@ pub struct SparseContentChunk {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct AccelerationContent {
+    pub resource: ObjectId,
+    pub offset: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Record {
     CaptureInfo(CaptureInfo),
     CaptureEnvironment(CaptureEnvironment),
@@ -424,6 +431,10 @@ pub enum Record {
     },
     VideoPrestate(VideoPrestate),
     AccelerationPrestate(Vec<Command>),
+    AccelerationContent {
+        frame: u32,
+        entries: Vec<AccelerationContent>,
+    },
     PsdbBinding {
         object: ObjectId,
         binding: Option<PsdbBinding>,
@@ -516,6 +527,7 @@ impl Record {
             Self::Video { .. } => ids::D3D_VIDEO,
             Self::VideoPrestate(_) => ids::D3D_VIDEO_PRESTATE,
             Self::AccelerationPrestate(_) => ids::D3D_ACCELERATION_PRESTATE,
+            Self::AccelerationContent { .. } => ids::D3D_ACCELERATION_CONTENT,
             Self::PsdbBinding { .. } => ids::D3D_PSDB_BINDING,
             Self::ApplicationIdentity(_) => ids::D3D_APPLICATION_IDENTITY,
             Self::Runtime(_) => ids::D3D_RUNTIME,
@@ -549,7 +561,8 @@ impl Record {
             | Self::ContentBlocks { .. }
             | Self::ContentPart { .. }
             | Self::ContentPartBlocks { .. }
-            | Self::SparseContent { .. } => godray_format::Category::Texture,
+            | Self::SparseContent { .. }
+            | Self::AccelerationContent { .. } => godray_format::Category::Texture,
             _ => godray_format::Category::Metadata,
         }
     }
@@ -859,6 +872,16 @@ impl Record {
                 writer.count(commands.len())?;
                 for command in commands {
                     command.encode(&mut writer)?;
+                }
+            }
+            Self::AccelerationContent { frame, entries } => {
+                writer.u32(*frame);
+                writer.count(entries.len())?;
+                for entry in entries {
+                    writer.u32(entry.resource.raw());
+                    writer.u64(entry.offset);
+                    writer.count(entry.data.len())?;
+                    writer.bytes(&entry.data);
                 }
             }
         }
@@ -1205,6 +1228,21 @@ impl Record {
                 commands.push(Command::decode(&mut reader)?);
             }
             Self::AccelerationPrestate(commands)
+        } else if id == ids::D3D_ACCELERATION_CONTENT {
+            let frame = reader.u32()?;
+            let count = reader.count()?;
+            let mut entries = Vec::with_capacity(count.min(1 << 16));
+            for _ in 0..count {
+                let resource = ObjectId::from_raw(reader.u32()?);
+                let offset = reader.u64()?;
+                let data = reader.bytes()?;
+                entries.push(AccelerationContent {
+                    resource,
+                    offset,
+                    data,
+                });
+            }
+            Self::AccelerationContent { frame, entries }
         } else {
             return Err(Error::UnknownChunk(id));
         };

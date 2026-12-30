@@ -8,7 +8,9 @@ use godray_model::direct3d11 as md;
 
 use crate::backend::{self, Plan};
 use crate::oracle::Error;
-use crate::records::{Spools, transform_contents_section, transform_section};
+use crate::records::{
+    Spools, transform_contents_section, transform_section, transform_section_selective,
+};
 use crate::scan::{Selection, Unit};
 use crate::transform::Rewrite;
 
@@ -140,10 +142,22 @@ impl Plan for Direct3D11Plan {
         let original = source.file_len;
         let mut spools = Spools::new(output);
         let event_map = event_map(self, selection);
-        transform_section(
+        transform_section_selective(
             &mut source,
             SectionKind::Objects,
             &mut spools.objects,
+            |id| {
+                id == ids::ANNOTATION
+                    || id == ids::EVENT_STACKS
+                    || id == ids::D3D11_TILE_OPERATION
+                    || id == ids::CONTENT_STATS
+                    || id == ids::D3D11_COMMANDS
+                    || id == ids::D3D11_PRESENT
+                    || id == ids::D3D11_CONTENT
+                    || id == ids::D3D11_CONTENT_PART
+                    || id == ids::D3D11_FRAME_BEGIN
+                    || id == ids::D3D11_FRAME_END
+            },
             |id, payload| {
                 if id == ids::ANNOTATION {
                     return crate::records::remap_annotation(payload, self.frame, &event_map);

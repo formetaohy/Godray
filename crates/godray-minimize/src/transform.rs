@@ -180,15 +180,17 @@ fn copy_contents(
         match chunk.id {
             ids::DEDUP_INDEX => {}
             ids::DEDUP_BLOCK => {
-                let payload = source.chunk_payload(chunk)?;
-                if payload.len() < 16 {
-                    return Err(Error::Model(godray_model::Error::Binary(
-                        godray_core::binary::Error::LengthOverflow(payload.len()),
-                    )));
-                }
-                let key: [u8; 16] = payload[..16]
-                    .try_into()
-                    .expect("godray dedup key length is fixed");
+                let key_bytes = source.read_range(
+                    chunk
+                        .offset
+                        .saturating_add(godray_format::CHUNK_HEADER_LEN as u64),
+                    godray_format::content::DEDUP_KEY_BYTES as u64,
+                )?;
+                let key: [u8; 16] = key_bytes.as_slice().try_into().map_err(|_| {
+                    Error::Model(godray_model::Error::Binary(
+                        godray_core::binary::Error::LengthOverflow(key_bytes.len()),
+                    ))
+                })?;
                 if needed_keys.contains(&key) && copied_keys.insert(key) {
                     copy_chunk(source, spool, chunk)?;
                 }

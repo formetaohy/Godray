@@ -3013,36 +3013,26 @@ fn declare_host_write_patches(
     relocation: &Relocation,
 ) -> Result<HostWritePatchMap, Error> {
     let mut patches: HostWritePatchMap = BTreeMap::new();
-    if relocation.buffer_patches.is_empty() {
+    if relocation.buffer_patches.is_empty() && relocation.buffer_scan.is_empty() {
         return Ok(patches);
     }
     let Some(frame_entry) = capture.frames.get(&frame) else {
         return Ok(patches);
     };
     struct Field {
-        offset: u64,
-        bytes: Option<Vec<u8>>,
+        bytes: Option<[u8; 8]>,
+        exact: bool,
     }
-    let mut fields: BTreeMap<ObjectId, Vec<Field>> = BTreeMap::new();
-    for (&resource, positions) in &relocation.buffer_patches {
-        let content = capture
+    let mut fields: BTreeMap<(ObjectId, u64), Field> = BTreeMap::new();
+    let relocate = |value: u64| {
+        lookup_address(&relocation.addresses, value)
+            .or_else(|| relocate_descriptor_handle(value, &relocation.descriptor_heaps, false))
+    };
+    let base_content = |resource: ObjectId| {
+        capture
             .content(frame, resource, ContentStage::Start)
-            .or_else(|| capture.content(frame, resource, ContentStage::End));
-        fields.insert(
-            resource,
-            positions
-                .iter()
-                .map(|&offset| Field {
-                    offset,
-                    bytes: content.and_then(|data| {
-                        let start = usize::try_from(offset).ok()?;
-                        let end = start.checked_add(8)?;
-                        Some(data.get(start..end)?.to_vec())
-                    }),
-                })
-                .collect(),
-        );
-    }
+            .or_else(|| capture.content(frame, resource, ContentStage::End))
+    };
     for (submission_index, submission) in frame_entry.submissions.iter().enumerate() {
         let md::Submission::HostWrite {
             resource,
@@ -3052,53 +3042,82 @@ fn declare_host_write_patches(
         else {
             continue;
         };
-        let Some(entries) = fields.get_mut(resource) else {
+        if data.is_empty() {
             continue;
-        };
-        let data_end = offset.saturating_add(data.len() as u64);
-        for field in entries.iter_mut() {
-            let field_end = field.offset.saturating_add(8);
-            let overlap_start = field.offset.max(*offset);
-            let overlap_end = field_end.min(data_end);
+        }
+        let positions = relocation
+            .buffer_patches
+            .get(resource)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let ranges = relocation
+            .buffer_scan
+            .get(resource)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if positions.is_empty() && ranges.is_empty() {
+            continue;
+        }
+        let write_start = *offset;
+        let write_end = offset.saturating_add(data.len() as u64);
+        let mut touched: BTreeSet<u64> = BTreeSet::new();
+        for &position in positions {
+            if position.saturating_add(8) > write_start && position < write_end {
+                touched.insert(position);
+            }
+        }
+        for &(start, end) in ranges {
+            if start >= write_end || end <= write_start {
+                continue;
+            }
+            let mut absolute = start
+                .max(write_start.saturating_sub(7))
+                .div_ceil(8)
+                .saturating_mul(8);
+            let limit = end.min(write_end);
+            while absolute.saturating_add(8) <= end && absolute < limit {
+                touched.insert(absolute);
+                absolute = absolute.saturating_add(8);
+            }
+        }
+        for field_offset in touched {
+            let exact = positions.binary_search(&field_offset).is_ok();
+            let field = fields.entry((*resource, field_offset)).or_insert_with(|| {
+                let bytes = base_content(*resource).and_then(|content| {
+                    let start = usize::try_from(field_offset).ok()?;
+                    let end = start.checked_add(8)?;
+                    content.get(start..end)?.try_into().ok()
+                });
+                Field { bytes, exact }
+            });
+            let overlap_start = field_offset.max(write_start);
+            let overlap_end = field_offset.saturating_add(8).min(write_end);
             if overlap_start >= overlap_end {
                 continue;
             }
-            let field_bytes = match field.bytes.as_mut() {
-                Some(bytes) => bytes,
-                None if overlap_start == field.offset && overlap_end == field_end => {
-                    let start = usize::try_from(overlap_start - *offset).expect("overlap start");
-                    let end = start + 8;
-                    field.bytes = Some(data[start..end].to_vec());
-                    continue;
-                }
-                None => {
+            let full = overlap_start == field_offset && overlap_end == field_offset + 8;
+            let Some(bytes) = field.bytes.as_mut() else {
+                if field.exact && !full {
                     return Err(Error::Windows(format!(
-                        "Direct3D 12 host write at offset {offset} to buffer #{} partially updates a relocated device address at offset {} without captured buffer content to reconstruct the field",
-                        resource.raw(),
-                        field.offset
+                        "Direct3D 12 host write at offset {offset} to buffer #{} partially updates a relocated device address at offset {field_offset} without captured buffer content to reconstruct the field",
+                        resource.raw()
                     )));
                 }
+                continue;
             };
-            let field_start = usize::try_from(overlap_start - field.offset).expect("field start");
+            let field_start = usize::try_from(overlap_start - field_offset).expect("field start");
             let field_length = usize::try_from(overlap_end - overlap_start).expect("field length");
             let data_start = usize::try_from(overlap_start - *offset).expect("data start");
-            field_bytes[field_start..field_start + field_length]
+            bytes[field_start..field_start + field_length]
                 .copy_from_slice(&data[data_start..data_start + field_length]);
-            if overlap_start != field.offset || overlap_end != field_end {
-                let captured = u64::from_le_bytes(
-                    field_bytes
-                        .as_slice()
-                        .try_into()
-                        .expect("eight field bytes"),
-                );
-                let replacement = lookup_address(&relocation.addresses, captured)
-                    .unwrap_or(captured)
-                    .to_le_bytes()
-                    .to_vec();
-                patches
-                    .entry((submission_index, *resource))
-                    .or_default()
-                    .push((field.offset, replacement));
+            if !full {
+                let captured = u64::from_le_bytes(*bytes);
+                if let Some(replacement) = relocate(captured) {
+                    patches
+                        .entry((submission_index, *resource))
+                        .or_default()
+                        .push((field_offset, replacement.to_le_bytes().to_vec()));
+                }
             }
         }
     }
@@ -5111,6 +5130,89 @@ fn record_resource_transition(
     Ok(())
 }
 
+fn restore_acceleration_contents(
+    state: &mut ReplayState,
+    capture: &Capture,
+    frame: u32,
+) -> Result<(), Error> {
+    let Some(entries) = capture.acceleration_contents.get(&frame) else {
+        return Ok(());
+    };
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut jobs = Vec::new();
+    for entry in entries {
+        let resource = state
+            .resources
+            .get(&entry.resource)
+            .ok_or(Error::MissingResource {
+                resource: entry.resource.raw(),
+            })?;
+        if !resource.desc.is_acceleration_structure_buffer() {
+            return Err(Error::Windows(format!(
+                "acceleration content targets resource #{}, which is not an acceleration structure buffer",
+                entry.resource.raw()
+            )));
+        }
+        let size = resource.desc.buffer_size().unwrap_or(0);
+        if entry.offset >= size {
+            return Err(Error::Windows(format!(
+                "acceleration content offset {} exceeds buffer #{} size {size}",
+                entry.offset,
+                entry.resource.raw()
+            )));
+        }
+        let destination = resource.gpu_base + entry.offset;
+        let length = entry.data.len() as u64;
+        let source = create_structured_buffer(
+            state,
+            length.max(1),
+            md::HeapType::Default,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_FLAG_NONE,
+            0,
+        )?;
+        let staging = create_buffer(
+            &state.device,
+            md::HeapType::Upload,
+            length.max(1),
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        )?;
+        map_write(&staging, &entry.data)?;
+        jobs.push((destination, length, source, staging));
+    }
+    state.internal.begin()?;
+    let list = state.internal.list.clone();
+    let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+        Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+    })?;
+    for (destination, length, source, staging) in &jobs {
+        unsafe { list.CopyBufferRegion(source, 0, staging, 0, *length) };
+        let source_raw = Interface::as_raw(source);
+        let barrier = transition_barrier(
+            source_raw,
+            0,
+            D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32,
+            0,
+        );
+        unsafe { list.ResourceBarrier(&[barrier]) };
+        let source_va = unsafe { source.GetGPUVirtualAddress() };
+        unsafe {
+            list4.CopyRaytracingAccelerationStructure(
+                *destination,
+                source_va,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE(4),
+            );
+        }
+    }
+    state.internal.close()?;
+    state.internal.finish()?;
+    drop(jobs);
+    Ok(())
+}
+
 fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Result<(), Error> {
     let ids: Vec<ObjectId> = state.resources.keys().copied().collect();
     let contents: Vec<(ObjectId, &[u8])> = ids
@@ -5123,6 +5225,7 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
         .collect();
     upload_contents(state, &contents)?;
     upload_sparse_start(state, capture, frame)?;
+    restore_acceleration_contents(state, capture, frame)?;
     if !state.acceleration_prestate_applied {
         state.acceleration_prestate_applied = true;
         if state.needs_synthetic_tlas && state.synthetic_instances == 0 {

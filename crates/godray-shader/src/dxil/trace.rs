@@ -1058,7 +1058,7 @@ fn half_literal(value: &str) -> Option<f32> {
 impl ModuleText {
     pub(crate) fn ensure_shader_flags(&mut self, entry_node: u32, scope: TraceScope) -> Result<()> {
         let mut required = 1u64 << 4;
-        if !self.is_library()
+        if (!self.is_library()
             && matches!(
                 scope,
                 TraceScope::Invocation(
@@ -1067,7 +1067,8 @@ impl ModuleText {
                         | Invocation::TessellationControl { .. }
                         | Invocation::TessellationEvaluation { .. }
                 )
-            )
+            ))
+            || self.uavs_at_every_stage_required()
         {
             required |= 1u64 << 16;
         }
@@ -1420,13 +1421,30 @@ impl ModuleText {
             }
             if is_terminator(trimmed) {
                 if !pending.is_empty() {
-                    let label = append_trace_block(
-                        &mut body,
-                        std::mem::take(&mut pending),
-                        &mut trace_blocks,
-                    );
-                    if let Some(old) = &block_label {
-                        split_predecessors.push((old.clone(), label));
+                    if trimmed.starts_with("unreachable")
+                        && body
+                            .last()
+                            .is_some_and(|line| line.trim_start().starts_with("call void @dx.op."))
+                    {
+                        let call = body.pop().expect("checked last body line");
+                        let label = append_trace_block(
+                            &mut body,
+                            std::mem::take(&mut pending),
+                            &mut trace_blocks,
+                        );
+                        if let Some(old) = &block_label {
+                            split_predecessors.push((old.clone(), label));
+                        }
+                        body.push(call);
+                    } else {
+                        let label = append_trace_block(
+                            &mut body,
+                            std::mem::take(&mut pending),
+                            &mut trace_blocks,
+                        );
+                        if let Some(old) = &block_label {
+                            split_predecessors.push((old.clone(), label));
+                        }
                     }
                 }
                 body.push(line);

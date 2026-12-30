@@ -8,7 +8,9 @@ use godray_model::direct3d as md;
 
 use crate::backend::{self, Plan};
 use crate::oracle::Error;
-use crate::records::{Spools, transform_contents_section, transform_section};
+use crate::records::{
+    Spools, transform_contents_section, transform_section, transform_section_selective,
+};
 use crate::scan::{Selection, Unit};
 use crate::transform::Rewrite;
 
@@ -134,6 +136,24 @@ pub fn load(path: &Path, frame: Option<u32>) -> Result<Direct3DPlan, Error> {
     })
 }
 
+fn object_record_selected(id: godray_format::ChunkId) -> bool {
+    id == ids::ANNOTATION
+        || id == ids::D3D_QUERY_RESULT
+        || id == ids::EVENT_STACKS
+        || id == ids::D3D_DESCRIPTOR
+        || id == ids::D3D_FENCE_VALUE
+        || id == ids::D3D_TILE_MAPPING
+        || id == ids::D3D_RESOURCE_STATE
+        || id == ids::D3D_RESOURCE_LAYOUT
+        || id == ids::D3D_SUBMISSION
+        || id == ids::D3D_PRESENT
+        || id == ids::D3D_CONTENT
+        || id == ids::D3D_CONTENT_PART
+        || id == ids::CONTENT_STATS
+        || id == ids::D3D_FRAME_BEGIN
+        || id == ids::D3D_FRAME_END
+}
+
 fn event_map(plan: &Direct3DPlan, selection: &Selection) -> BTreeMap<u32, u32> {
     let mut map = BTreeMap::new();
     let mut old = 0u32;
@@ -233,10 +253,11 @@ impl Plan for Direct3DPlan {
         }
         let original = source.file_len;
         let mut spools = Spools::new(output);
-        transform_section(
+        transform_section_selective(
             &mut source,
             SectionKind::Objects,
             &mut spools.objects,
+            object_record_selected,
             |id, payload| {
                 if id == ids::ANNOTATION {
                     return crate::records::remap_annotation(payload, self.frame, &event_map);
@@ -336,6 +357,7 @@ impl Plan for Direct3DPlan {
                 md::Record::ContentPartReuse(reuse) => {
                     kept_content.contains(&(reuse.frame, reuse.resource, reuse.stage))
                 }
+                md::Record::AccelerationContent { frame, .. } => *frame == self.frame,
                 _ => true,
             };
             if !keep {

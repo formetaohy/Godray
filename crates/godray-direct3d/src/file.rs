@@ -445,6 +445,7 @@ pub struct Capture {
     pub video_objects: BTreeMap<ObjectId, md::VideoObject>,
     pub video_prestate: Vec<md::VideoPrestate>,
     pub acceleration_prestate: Vec<md::Command>,
+    pub acceleration_contents: BTreeMap<u32, Vec<md::AccelerationContent>>,
     pub psdb_bindings: BTreeMap<ObjectId, Option<md::PsdbBinding>>,
     pub state_object_identifiers: BTreeMap<(ObjectId, md::IdentifierKind, String), Vec<u8>>,
     pub buffer_addresses: BTreeMap<ObjectId, u64>,
@@ -528,6 +529,7 @@ impl Capture {
             video_objects: BTreeMap::new(),
             video_prestate: Vec::new(),
             acceleration_prestate: Vec::new(),
+            acceleration_contents: BTreeMap::new(),
             psdb_bindings: BTreeMap::new(),
             state_object_identifiers: BTreeMap::new(),
             buffer_addresses: BTreeMap::new(),
@@ -819,6 +821,13 @@ impl Capture {
                 md::Record::VideoPrestate(prestate) => capture.video_prestate.push(prestate),
                 md::Record::AccelerationPrestate(commands) => {
                     capture.acceleration_prestate.extend(commands)
+                }
+                md::Record::AccelerationContent { frame, entries } => {
+                    capture
+                        .acceleration_contents
+                        .entry(frame)
+                        .or_default()
+                        .extend(entries);
                 }
                 md::Record::PsdbBinding { object, binding } => {
                     if capture.psdb_bindings.insert(object, binding).is_some() {

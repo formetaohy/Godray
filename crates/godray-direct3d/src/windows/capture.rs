@@ -832,6 +832,7 @@ struct State {
     records: Vec<md::Record>,
     video_prestate_journal: VideoPrestateJournal,
     acceleration_prestate: Vec<md::Command>,
+    acceleration_restore: Vec<(ObjectId, u64)>,
     resources: BTreeMap<u32, LiveResource>,
     gpu_buffers: BTreeMap<u64, Vec<GpuBufferEntry>>,
     gpu_interval_overlap: bool,
@@ -1250,6 +1251,7 @@ pub extern "system" fn godray_direct3d_attach() -> u32 {
             MAX_VIDEO_PRESTATE_BYTES,
         ),
         acceleration_prestate: Vec::new(),
+        acceleration_restore: Vec::new(),
         resources: BTreeMap::new(),
         gpu_buffers: BTreeMap::new(),
         gpu_interval_overlap: false,
@@ -2979,6 +2981,7 @@ fn clear_capture_state(guard: &mut State) {
     guard.content_generations.clear();
     guard.content_baselines.clear();
     guard.acceleration_prestate.clear();
+    guard.acceleration_restore.clear();
     guard.dxgi.swapchains.clear();
     guard.internal.clear();
 }
@@ -16666,11 +16669,29 @@ fn emit_acceleration_prestate(guard: &mut State) {
             kept.push(command);
         } else {
             dropped += 1;
+            match &command {
+                md::Command::BuildRaytracingAccelerationStructure { build }
+                    if !matches!(
+                        build.inputs,
+                        md::AccelerationStructureInputs::TopLevel { .. }
+                    ) =>
+                {
+                    guard
+                        .acceleration_restore
+                        .push((build.destination.resource, build.destination.offset));
+                }
+                md::Command::CopyRaytracingAccelerationStructure { copy } => {
+                    guard
+                        .acceleration_restore
+                        .push((copy.destination.resource, copy.destination.offset));
+                }
+                _ => {}
+            }
         }
     }
     if dropped != 0 {
         guard.records.push(md::Record::Warning(format!(
-            "Direct3D 12 acceleration structure prestate dropped {dropped} command(s) that reference resources not alive in the captured frame"
+            "Direct3D 12 acceleration structure prestate dropped {dropped} command(s) that reference resources not alive in the captured frame; their surviving structures are restored from serialized content"
         )));
     }
     if !kept.is_empty() {
@@ -16680,6 +16701,264 @@ fn emit_acceleration_prestate(guard: &mut State) {
     }
     guard.acceleration_prestate = kept;
 }
+const MAX_ACCELERATION_CONTENT_BYTES: u64 = 256 << 20;
+
+fn create_flagged_buffer(
+    device: &ID3D12Device,
+    heap: md::HeapType,
+    size: u64,
+    initial_state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Result<ID3D12Resource, String> {
+    let properties = D3D12_HEAP_PROPERTIES {
+        Type: crate::windows::translate::resource::heap_to_windows(heap),
+        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+        MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
+        CreationNodeMask: 1,
+        VisibleNodeMask: 1,
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+    };
+    let mut resource: Option<ID3D12Resource> = None;
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &properties,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                initial_state,
+                None,
+                &mut resource,
+            )
+            .map_err(|error| format!("CreateCommittedResource failed: {error}"))?;
+    }
+    resource.ok_or_else(|| "CreateCommittedResource returned no resource".to_owned())
+}
+
+fn serialize_acceleration_restores(
+    guard: &mut State,
+) -> Result<Vec<md::AccelerationContent>, String> {
+    let mut seen = BTreeSet::new();
+    let mut grouped: BTreeMap<usize, Vec<(ObjectId, u64, u64)>> = BTreeMap::new();
+    for &(resource, offset) in &guard.acceleration_restore {
+        if !seen.insert((resource, offset)) {
+            continue;
+        }
+        let Some(live) = guard.resources.get(&resource.raw()) else {
+            continue;
+        };
+        if !live.desc.is_acceleration_structure_buffer() {
+            continue;
+        }
+        let Some(size) = live.desc.buffer_size() else {
+            continue;
+        };
+        if offset >= size || live.gpu_base == 0 {
+            continue;
+        }
+        let address = live.gpu_base + offset;
+        if address % 256 != 0 {
+            continue;
+        }
+        grouped
+            .entry(live.device_inner)
+            .or_default()
+            .push((resource, offset, address));
+    }
+    let mut results = Vec::new();
+    for (device_inner, targets) in grouped {
+        ensure_internal(guard, device_inner)?;
+        let device =
+            unsafe { ManuallyDrop::new(ID3D12Device::from_raw(device_inner as *mut c_void)) };
+        let info_size = (targets.len() as u64 * 16).div_ceil(256).max(256);
+        let info = create_flagged_buffer(
+            &device,
+            md::HeapType::Default,
+            info_size,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )?;
+        let info_readback = create_buffer(
+            &device,
+            md::HeapType::Readback,
+            info_size,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )?;
+        let info_va = unsafe { info.GetGPUVirtualAddress() };
+        {
+            let internal = guard
+                .internal
+                .get_mut(&device_inner)
+                .ok_or_else(|| "internal capture state is missing".to_owned())?;
+            unsafe { internal.allocator.Reset() }.map_err(|error| {
+                format!("Reset allocator for acceleration serialization failed: {error}")
+            })?;
+            unsafe {
+                internal
+                    .list
+                    .Reset(&internal.allocator, None::<&ID3D12PipelineState>)
+            }
+            .map_err(|error| {
+                format!("Reset list for acceleration serialization failed: {error}")
+            })?;
+            let list_raw = Interface::as_raw(&internal.list);
+            let to_uav = transition_barrier(
+                Interface::as_raw(&info),
+                0,
+                D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+            );
+            unsafe { list_barrier(list_raw, &to_uav) };
+            let list4: ID3D12GraphicsCommandList4 = internal
+                .list
+                .cast()
+                .map_err(|error| format!("ID3D12GraphicsCommandList4 unavailable: {error}"))?;
+            let sources: Vec<u64> = targets.iter().map(|target| target.2).collect();
+            let desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                DestBuffer: info_va,
+                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE(2),
+            };
+            unsafe {
+                list4.EmitRaytracingAccelerationStructurePostbuildInfo(&desc, &sources);
+            }
+            let to_copy = transition_barrier(
+                Interface::as_raw(&info),
+                0,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
+            );
+            unsafe { list_barrier(list_raw, &to_copy) };
+            unsafe {
+                list_copy_buffer(
+                    list_raw,
+                    Interface::as_raw(&info_readback),
+                    0,
+                    Interface::as_raw(&info),
+                    0,
+                    info_size,
+                );
+            }
+            unsafe { internal.list.Close() }
+                .map_err(|error| format!("Close acceleration info list failed: {error}"))?;
+            let queue_raw = Interface::as_raw(&internal.queue);
+            unsafe { execute_queue(queue_raw, &[list_raw]) };
+            wait_internal_idle(internal)?;
+        }
+        let info_bytes = unsafe { map_read(Interface::as_raw(&info_readback), info_size)? };
+        let mut jobs = Vec::new();
+        for (index, (resource, offset, address)) in targets.iter().enumerate() {
+            let base = index * 16;
+            let size = u64::from_le_bytes(
+                info_bytes[base..base + 8]
+                    .try_into()
+                    .expect("serialization size field"),
+            );
+            let pointers = u64::from_le_bytes(
+                info_bytes[base + 8..base + 16]
+                    .try_into()
+                    .expect("serialization pointer count field"),
+            );
+            if size == 0 || size > MAX_ACCELERATION_CONTENT_BYTES || pointers != 0 {
+                continue;
+            }
+            let dest = create_flagged_buffer(
+                &device,
+                md::HeapType::Default,
+                size,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )?;
+            let readback = create_buffer(
+                &device,
+                md::HeapType::Readback,
+                size,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )?;
+            jobs.push((*resource, *offset, *address, size, dest, readback));
+        }
+        if jobs.is_empty() {
+            continue;
+        }
+        {
+            let internal = guard
+                .internal
+                .get_mut(&device_inner)
+                .ok_or_else(|| "internal capture state is missing".to_owned())?;
+            unsafe { internal.allocator.Reset() }.map_err(|error| {
+                format!("Reset allocator for acceleration serialization failed: {error}")
+            })?;
+            unsafe {
+                internal
+                    .list
+                    .Reset(&internal.allocator, None::<&ID3D12PipelineState>)
+            }
+            .map_err(|error| {
+                format!("Reset list for acceleration serialization failed: {error}")
+            })?;
+            let list_raw = Interface::as_raw(&internal.list);
+            let list4: ID3D12GraphicsCommandList4 = internal
+                .list
+                .cast()
+                .map_err(|error| format!("ID3D12GraphicsCommandList4 unavailable: {error}"))?;
+            for (_, _, address, size, dest, readback) in &jobs {
+                let dest_va = unsafe { dest.GetGPUVirtualAddress() };
+                unsafe {
+                    list4.CopyRaytracingAccelerationStructure(
+                        dest_va,
+                        *address,
+                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE(3),
+                    );
+                }
+                let to_copy = transition_barrier(
+                    Interface::as_raw(dest),
+                    0,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
+                );
+                unsafe { list_barrier(list_raw, &to_copy) };
+                unsafe {
+                    list_copy_buffer(
+                        list_raw,
+                        Interface::as_raw(readback),
+                        0,
+                        Interface::as_raw(dest),
+                        0,
+                        *size,
+                    );
+                }
+            }
+            unsafe { internal.list.Close() }.map_err(|error| {
+                format!("Close acceleration serialization list failed: {error}")
+            })?;
+            let queue_raw = Interface::as_raw(&internal.queue);
+            unsafe { execute_queue(queue_raw, &[list_raw]) };
+            wait_internal_idle(internal)?;
+        }
+        for (resource, offset, _, size, _, readback) in jobs {
+            let data = unsafe { map_read(Interface::as_raw(&readback), size)? };
+            results.push(md::AccelerationContent {
+                resource,
+                offset,
+                data,
+            });
+        }
+    }
+    Ok(results)
+}
+
 fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     ensure_internal(guard, guard.device_inner)?;
     wait_all_queues_idle(guard)?;
@@ -16779,6 +17058,13 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         layouts,
         queries: query::QueryCapture::default(),
     });
+    let acceleration_contents = serialize_acceleration_restores(guard)?;
+    if !acceleration_contents.is_empty() {
+        guard.records.push(md::Record::AccelerationContent {
+            frame,
+            entries: acceleration_contents,
+        });
+    }
     let reserved_reads = collect_reserved_buffer_reads(guard, None);
     if !reserved_reads.is_empty() {
         let chunks = read_reserved_buffers(guard, &reserved_reads)?;
