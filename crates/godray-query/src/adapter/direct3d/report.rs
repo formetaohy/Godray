@@ -28,7 +28,7 @@ use crate::adapter::Error;
 use crate::adapter::direct3d::descriptor_resource_id;
 use crate::adapter::geometry_contents::{BufferWriteSpans, EventBuffers};
 use crate::adapter::names;
-use crate::geometry::{GeometryIssue, analysis_issues, empty_draw, mesh_issues};
+use crate::geometry::{GeometryIssue, analysis_issues, empty_draw};
 use godray_direct3d::windows::root_signature::{
     RootDescriptorKind, RootParameterBody, RootSignatureDesc,
 };
@@ -2762,11 +2762,6 @@ pub fn geometry_issues_with_query(
                         z
                     ),
                 });
-                state.apply(command);
-                continue;
-            }
-            if let Ok(geometry) = mesh_shader_geometry(capture, frame, event.id, false) {
-                issues.extend(mesh_issues(event.id, &event.label, &geometry.analysis()));
             }
             state.apply(command);
             continue;

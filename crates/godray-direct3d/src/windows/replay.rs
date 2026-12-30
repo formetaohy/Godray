@@ -5478,7 +5478,40 @@ fn upload_batch(state: &mut ReplayState, contents: &[(ObjectId, &[u8])]) -> Resu
                 let entry = state.resources.get(id).expect("replay resource exists");
                 let raw = Interface::as_raw(&entry.resource);
                 let staging_raw = Interface::as_raw(staging);
+                let reserved_legacy =
+                    matches!(entry.desc.placement, md::ResourcePlacement::Reserved)
+                        && entry.layouts.iter().all(Option::is_none);
+                if reserved_legacy {
+                    let current = entry.states.first().copied().unwrap_or(0);
+                    let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
+                    if current != copy_dest {
+                        let barrier = transition_barrier(raw, u32::MAX, current, copy_dest, 0);
+                        unsafe { list.ResourceBarrier(&[barrier]) };
+                    }
+                    for (index, layout) in layouts.iter().enumerate() {
+                        let mut destination = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: unsafe { resource_option(raw) },
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            ..Default::default()
+                        };
+                        destination.Anonymous.SubresourceIndex = index as u32;
+                        let mut source = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: unsafe { resource_option(staging_raw) },
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            ..Default::default()
+                        };
+                        source.Anonymous.PlacedFootprint = layout.footprint;
+                        unsafe { list.CopyTextureRegion(&destination, 0, 0, 0, &source, None) };
+                    }
+                    if current != copy_dest {
+                        let barrier = transition_barrier(raw, u32::MAX, copy_dest, current, 0);
+                        unsafe { list.ResourceBarrier(&[barrier]) };
+                    }
+                }
                 for (index, layout) in layouts.iter().enumerate() {
+                    if reserved_legacy {
+                        break;
+                    }
                     let current = entry.states.get(index).copied().unwrap_or(0);
                     let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
                     let enhanced_layout = entry.layouts.get(index).copied().flatten();

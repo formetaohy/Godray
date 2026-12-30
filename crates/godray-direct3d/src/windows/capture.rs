@@ -579,6 +579,9 @@ fn boost_readback_residency(
     description: String,
     residency: &mut Vec<(usize, usize)>,
 ) -> bool {
+    if matches!(request.desc.placement, md::ResourcePlacement::Reserved) {
+        return true;
+    }
     let Some(pageable) = res_pageable(guard, request) else {
         guard.records.push(md::Record::Warning(format!(
             "resource #{} ({description}) was captured without content: placement has no resident pageable",
@@ -16859,6 +16862,7 @@ fn serialize_acceleration_restores(
         }
         let info_bytes = unsafe { map_read(Interface::as_raw(&info_readback), info_size)? };
         let mut jobs = Vec::new();
+        let mut serialized = 0u64;
         for (index, (resource, offset, address)) in targets.iter().enumerate() {
             let base = index * 16;
             let size = u64::from_le_bytes(
@@ -16871,9 +16875,14 @@ fn serialize_acceleration_restores(
                     .try_into()
                     .expect("serialization pointer count field"),
             );
-            if size == 0 || size > MAX_ACCELERATION_CONTENT_BYTES || pointers != 0 {
+            if size == 0
+                || size > MAX_ACCELERATION_CONTENT_BYTES
+                || pointers != 0
+                || serialized.saturating_add(size) > MAX_ACCELERATION_CONTENT_BYTES
+            {
                 continue;
             }
+            serialized = serialized.saturating_add(size);
             let dest = create_flagged_buffer(
                 &device,
                 md::HeapType::Default,

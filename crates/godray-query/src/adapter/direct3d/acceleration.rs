@@ -1101,6 +1101,34 @@ fn scene_input(
             _ => {}
         }
     }
+    if let Some(entries) = capture.acceleration_contents.get(&frame) {
+        for entry in entries {
+            let key = StructureKey {
+                id: entry.resource,
+                offset: entry.offset,
+            };
+            if latest.contains_key(&key) {
+                continue;
+            }
+            if let Some(base) = capture.buffer_addresses.get(&key.id)
+                && let Some(address) = base.checked_add(key.offset)
+            {
+                input.references.insert(address, key);
+            }
+            let structure = StructureInput {
+                event: 0,
+                key,
+                kind: StructureKind::BottomLevel,
+                flags: 0,
+                geometries: Vec::new(),
+                instances: None,
+                source: None,
+                restored: true,
+            };
+            latest.insert(key, structure.clone());
+            structures.entry(key).or_default().push(structure);
+        }
+    }
     input.structures = structures.into_values().flatten().collect();
     Ok(input)
 }
