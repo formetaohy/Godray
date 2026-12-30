@@ -1413,55 +1413,6 @@ fn direct_geometry_snapshots<'a>(
     Some((input, buffers))
 }
 
-fn draw_geometry_issues(
-    capture: &mut Capture,
-    frame: &Frame,
-    frame_index: u32,
-    event: u32,
-    label: &str,
-    validate: bool,
-) -> Result<Vec<GeometryIssue>, Error> {
-    let plan = Plan::of(capture, frame, event)?;
-    let entry = frame.event(event).expect("geometry event checked present");
-    let options = || Options {
-        compare: false,
-        validate,
-        profile: false,
-        profile_counters: false,
-        boundary: Some(Boundary {
-            event,
-            depth: entry.depth,
-            resource: None,
-            probe: None,
-        }),
-        target: None,
-        frame: Some(frame_index),
-        variant: None,
-        overrides: Default::default(),
-        state: Default::default(),
-        image_compare: None,
-    };
-    let probe = godray_replay::read_buffers(capture, &options(), plan.ranges())?;
-    let mut validation = probe.validation;
-    let mut contents: BTreeMap<ObjectId, Vec<u8>> = probe
-        .value
-        .into_iter()
-        .map(|read| (read.buffer, read.data))
-        .collect();
-    let extra = plan.extra_buffers(capture, &contents)?;
-    if !extra.is_empty() {
-        let extra_read = godray_replay::read_buffers(capture, &options(), &extra)?;
-        godray_replay::merge_validation(&mut validation, extra_read.validation);
-        for read in extra_read.value {
-            contents.insert(read.buffer, read.data);
-        }
-    }
-    let (input, _) = plan.input(capture, &contents)?;
-    Ok(draw_issues_from_input(event, label, &input, |selection| {
-        input.decode(&contents, selection)
-    }))
-}
-
 pub fn geometry_issues(
     capture: &mut Capture,
     path: &Path,
@@ -1533,10 +1484,6 @@ pub fn geometry_issues(
             &last_write,
             &label,
         ) {
-            issues.extend(found);
-            continue;
-        }
-        if let Ok(found) = draw_geometry_issues(capture, frame, frame_index, event, &label, false) {
             issues.extend(found);
         }
     }

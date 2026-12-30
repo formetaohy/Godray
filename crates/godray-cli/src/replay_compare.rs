@@ -70,10 +70,12 @@ pub(crate) fn render(context: ReplayText<'_>) -> Result<String, Error> {
     if let Some(line) = context.image {
         text.push_str(&line);
     }
-    text.push_str(&format!(
-        "resources {}\nbytes {}\n",
-        comparison.resources, comparison.bytes
-    ));
+    if compare {
+        text.push_str(&format!(
+            "resources {}\nbytes {}\n",
+            comparison.resources, comparison.bytes
+        ));
+    }
     if context.boundary.is_some() {
         text.push_str("compare notApplicable boundary\n");
     } else if context.no_compare {

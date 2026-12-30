@@ -688,6 +688,52 @@ fn select_export(
     }
 }
 
+fn collect_local_root_uav_slots(
+    capture: &crate::file::Capture,
+    state_object: ObjectId,
+    depth: usize,
+    occupied: &mut godray_shader::dxil::UavRanges,
+) -> Result<(), Error> {
+    if depth > 16 {
+        return Err(windows_error(format!(
+            "Direct3D 12 state object {state_object} nests collections too deeply for shader trace",
+            state_object = state_object.raw()
+        )));
+    }
+    let object = capture
+        .state_objects
+        .get(&state_object)
+        .ok_or(Error::MissingStateObject {
+            state_object: state_object.raw(),
+        })?;
+    for subobject in &object.desc.subobjects {
+        match subobject {
+            md::StateSubobject::LocalRootSignature {
+                root_signature: Some(root_signature),
+            } => {
+                let root = capture.root_signatures.get(root_signature).ok_or(
+                    Error::MissingRootSignature {
+                        root_signature: root_signature.raw(),
+                    },
+                )?;
+                let blob =
+                    root_signature::resolve_root_signature_blob(root).map_err(windows_error)?;
+                let (_, local) = inspect_root_signature(&blob)?;
+                occupied.merge(&local);
+            }
+            md::StateSubobject::ExistingCollection {
+                collection: Some(collection),
+                ..
+            } => collect_local_root_uav_slots(capture, *collection, depth + 1, occupied)?,
+            _ => {}
+        }
+    }
+    if let Some(base) = object.base {
+        collect_local_root_uav_slots(capture, base, depth + 1, occupied)?;
+    }
+    Ok(())
+}
+
 fn find_global_root_signature(
     capture: &crate::file::Capture,
     state_object: ObjectId,
@@ -898,7 +944,8 @@ pub(super) fn prepare_state_object_context(
             )
         }
     };
-    let (root_parameter, occupied_uav_slots) = inspect_root_signature(&root_blob)?;
+    let (root_parameter, mut occupied_uav_slots) = inspect_root_signature(&root_blob)?;
+    collect_local_root_uav_slots(capture, state_object, 0, &mut occupied_uav_slots)?;
     Ok(StateObjectStageContext {
         candidate,
         library,

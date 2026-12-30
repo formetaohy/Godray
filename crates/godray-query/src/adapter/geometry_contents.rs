@@ -117,6 +117,7 @@ pub(crate) struct EventBuffers<'a> {
     position: usize,
     writes: &'a BufferWriteSpans,
     replayed: BTreeMap<ObjectId, Vec<u8>>,
+    tracked: Option<&'a BTreeMap<ObjectId, Option<Vec<u8>>>>,
     allow_replay: bool,
 }
 
@@ -135,6 +136,7 @@ impl<'a> EventBuffers<'a> {
             position,
             writes,
             replayed: BTreeMap::new(),
+            tracked: None,
             allow_replay: true,
         }
     }
@@ -153,6 +155,27 @@ impl<'a> EventBuffers<'a> {
             position,
             writes,
             replayed: BTreeMap::new(),
+            tracked: None,
+            allow_replay: false,
+        }
+    }
+
+    pub(crate) fn tracked(
+        capture: &'a dyn GeometryCapture,
+        frame: u32,
+        event: u32,
+        position: usize,
+        writes: &'a BufferWriteSpans,
+        tracked: &'a BTreeMap<ObjectId, Option<Vec<u8>>>,
+    ) -> Self {
+        Self {
+            capture,
+            frame,
+            event,
+            position,
+            writes,
+            replayed: BTreeMap::new(),
+            tracked: Some(tracked),
             allow_replay: false,
         }
     }
@@ -160,6 +183,11 @@ impl<'a> EventBuffers<'a> {
     fn content_for(&self, buffer: ObjectId) -> Option<&[u8]> {
         if let Some(data) = self.replayed.get(&buffer) {
             return Some(data);
+        }
+        if let Some(tracked) = self.tracked
+            && let Some(state) = tracked.get(&buffer)
+        {
+            return state.as_deref();
         }
         if let Some(stage) = self.writes.content_stage(buffer, self.position)
             && let Some(data) = self.capture.content(self.frame, buffer, stage)

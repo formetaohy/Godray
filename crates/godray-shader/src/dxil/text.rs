@@ -31,6 +31,10 @@ impl UavRanges {
         })
     }
 
+    pub fn merge(&mut self, other: &Self) {
+        self.ranges.extend_from_slice(&other.ranges);
+    }
+
     fn contains(&self, slot: u32) -> bool {
         let slot = u64::from(slot);
         self.ranges

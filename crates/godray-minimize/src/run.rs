@@ -424,6 +424,8 @@ fn run_replay_process(
     parse_replay_output(output.status.code(), &output.stdout, &output.stderr)
 }
 
+const MAX_CONCURRENT_REPLAYS: usize = 4;
+
 fn run_replay_batch(
     godray: &Path,
     frame: Option<u32>,
@@ -431,18 +433,43 @@ fn run_replay_batch(
     candidates: &[PathBuf],
     limits: Limits,
 ) -> Vec<Outcome> {
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = candidates
+    if candidates.len() <= 1 {
+        return candidates
             .iter()
-            .map(|candidate| {
-                scope.spawn(move || run_replay_process(godray, frame, validate, candidate, limits))
-            })
+            .map(|candidate| run_replay_process(godray, frame, validate, candidate, limits))
             .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("replay oracle probe panics"))
-            .collect()
-    })
+    }
+    let workers = candidates.len().min(MAX_CONCURRENT_REPLAYS);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let outcomes = std::sync::Mutex::new(Vec::with_capacity(candidates.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(candidate) = candidates.get(index) else {
+                        break;
+                    };
+                    let outcome = run_replay_process(godray, frame, validate, candidate, limits);
+                    outcomes
+                        .lock()
+                        .expect("replay outcome lock must not be poisoned")
+                        .push((index, outcome));
+                }
+            });
+        }
+    });
+    let mut ordered: Vec<Option<Outcome>> = (0..candidates.len()).map(|_| None).collect();
+    for (index, outcome) in outcomes
+        .into_inner()
+        .expect("replay outcome lock must not be poisoned")
+    {
+        ordered[index] = Some(outcome);
+    }
+    ordered
+        .into_iter()
+        .map(|outcome| outcome.expect("every replay candidate has an outcome"))
+        .collect()
 }
 
 const CRASH_CODES: [i32; 6] = [

@@ -2476,6 +2476,7 @@ pub fn geometry_issues_with_query(
         return Ok(Vec::new());
     };
     let mut state = D3d11DrawState::default();
+    let mut tracker = BufferTracker::new(capture, frame);
     let mut cache = super::cache::Cache::new(capture);
     let mut issues = Vec::new();
     for (position, command) in entry.commands.iter().enumerate() {
@@ -2488,7 +2489,14 @@ pub fn geometry_issues_with_query(
         ) {
             let stages = interface_stages_for_state(&state, &mut cache);
             let vertex_semantics = vertex_input_semantics(&stages);
-            let mut buffers = EventBuffers::new(capture, frame, event.id, position, &writes);
+            let mut buffers = EventBuffers::tracked(
+                capture,
+                frame,
+                event.id,
+                position,
+                &writes,
+                tracker.contents(),
+            );
             let input = geometry_input(
                 capture,
                 frame,
@@ -2526,8 +2534,274 @@ pub fn geometry_issues_with_query(
             }
         }
         apply_state_command(capture, &mut state, command, 0);
+        tracker.apply(event, command);
     }
     Ok(issues)
+}
+
+struct BufferTracker<'a> {
+    capture: &'a Capture,
+    frame: u32,
+    contents: BTreeMap<ObjectId, Option<Vec<u8>>>,
+}
+
+impl<'a> BufferTracker<'a> {
+    fn new(capture: &'a Capture, frame: u32) -> Self {
+        Self {
+            capture,
+            frame,
+            contents: BTreeMap::new(),
+        }
+    }
+
+    fn contents(&self) -> &BTreeMap<ObjectId, Option<Vec<u8>>> {
+        &self.contents
+    }
+
+    fn width(&self, resource: ObjectId) -> Option<usize> {
+        match &self.capture.resources.get(&resource)?.resource.kind {
+            md::ResourceKind::Buffer(buffer) => usize::try_from(buffer.byte_width).ok(),
+            _ => None,
+        }
+    }
+
+    fn ensure(&mut self, resource: ObjectId) {
+        if !self.contents.contains_key(&resource) {
+            let start = self
+                .capture
+                .content(self.frame, resource, godray_model::ContentStage::Start)
+                .map(<[u8]>::to_vec);
+            self.contents.insert(resource, start);
+        }
+    }
+
+    fn invalidate(&mut self, resource: ObjectId) {
+        self.contents.insert(resource, None);
+    }
+
+    fn apply(&mut self, event: &Event, command: &md::Command) {
+        let tracked_write = match command {
+            md::Command::MapWrite {
+                resource,
+                subresource,
+                data,
+                ..
+            } if *subresource == 0 && self.width(*resource) == Some(data.len()) => {
+                self.contents.insert(*resource, Some(data.clone()));
+                Some(*resource)
+            }
+            md::Command::UpdateSubresource {
+                destination,
+                destination_subresource,
+                destination_box,
+                data,
+            }
+            | md::Command::UpdateSubresource1 {
+                destination,
+                destination_subresource,
+                destination_box,
+                data,
+                ..
+            } => {
+                self.update(
+                    *destination,
+                    *destination_subresource,
+                    destination_box.as_ref(),
+                    data,
+                );
+                Some(*destination)
+            }
+            md::Command::CopyResource {
+                destination,
+                source,
+            } => {
+                self.copy(*destination, *source);
+                Some(*destination)
+            }
+            md::Command::CopySubresourceRegion {
+                destination,
+                destination_subresource,
+                destination_x,
+                source,
+                source_subresource,
+                source_box,
+                ..
+            }
+            | md::Command::CopySubresourceRegion1 {
+                destination,
+                destination_subresource,
+                destination_x,
+                source,
+                source_subresource,
+                source_box,
+                ..
+            } => {
+                self.copy_region(
+                    *destination,
+                    *destination_subresource,
+                    *destination_x,
+                    *source,
+                    *source_subresource,
+                    source_box.as_ref(),
+                );
+                Some(*destination)
+            }
+            _ => None,
+        };
+        for access in &event.accesses {
+            if !access.access.is_write() || tracked_write == Some(access.resource) {
+                continue;
+            }
+            if self.width(access.resource).is_some() {
+                self.invalidate(access.resource);
+            }
+        }
+    }
+
+    fn update(
+        &mut self,
+        destination: ObjectId,
+        subresource: u32,
+        destination_box: Option<&godray_model::direct3d::Box3D>,
+        data: &[u8],
+    ) {
+        let Some(width) = self.width(destination) else {
+            return;
+        };
+        let range = if subresource != 0 {
+            None
+        } else {
+            match destination_box {
+                Some(region)
+                    if region.top == 0
+                        && region.front == 0
+                        && region.bottom == 1
+                        && region.back == 1
+                        && region.right >= region.left =>
+                {
+                    let start = region.left as usize;
+                    let length = (region.right - region.left) as usize;
+                    start
+                        .checked_add(length)
+                        .filter(|end| *end <= width && length == data.len())
+                        .map(|end| (start, end))
+                }
+                Some(_) => None,
+                None => (width == data.len()).then_some((0, width)),
+            }
+        };
+        let Some((start, end)) = range else {
+            self.invalidate(destination);
+            return;
+        };
+        self.ensure(destination);
+        let written = match self.contents.get_mut(&destination) {
+            Some(Some(buffer)) => {
+                buffer[start..end].copy_from_slice(data);
+                true
+            }
+            _ => false,
+        };
+        if !written {
+            self.invalidate(destination);
+        }
+    }
+
+    fn copy(&mut self, destination: ObjectId, source: ObjectId) {
+        let Some(destination_width) = self.width(destination) else {
+            return;
+        };
+        if self.width(source) != Some(destination_width) {
+            self.invalidate(destination);
+            return;
+        }
+        self.ensure(source);
+        let data = self
+            .contents
+            .get(&source)
+            .and_then(Option::as_deref)
+            .map(<[u8]>::to_vec);
+        match data {
+            Some(data) => {
+                self.contents.insert(destination, Some(data));
+            }
+            None => self.invalidate(destination),
+        }
+    }
+
+    fn copy_region(
+        &mut self,
+        destination: ObjectId,
+        destination_subresource: u32,
+        destination_x: u32,
+        source: ObjectId,
+        source_subresource: u32,
+        source_box: Option<&godray_model::direct3d::Box3D>,
+    ) {
+        let Some(destination_width) = self.width(destination) else {
+            return;
+        };
+        let Some(source_width) = self.width(source) else {
+            self.invalidate(destination);
+            return;
+        };
+        if destination_subresource != 0 || source_subresource != 0 {
+            self.invalidate(destination);
+            return;
+        }
+        let range = match source_box {
+            Some(region)
+                if region.top == 0
+                    && region.front == 0
+                    && region.bottom == 1
+                    && region.back == 1
+                    && region.right >= region.left
+                    && region.right as usize <= source_width =>
+            {
+                Some((region.left as usize, region.right as usize))
+            }
+            Some(_) => None,
+            None => Some((0, source_width)),
+        };
+        let Some((source_start, source_end)) = range else {
+            self.invalidate(destination);
+            return;
+        };
+        let Ok(offset) = usize::try_from(destination_x) else {
+            self.invalidate(destination);
+            return;
+        };
+        let Some(end) = offset.checked_add(source_end - source_start) else {
+            self.invalidate(destination);
+            return;
+        };
+        if end > destination_width {
+            self.invalidate(destination);
+            return;
+        }
+        self.ensure(source);
+        let Some(data) = self
+            .contents
+            .get(&source)
+            .and_then(Option::as_deref)
+            .and_then(|data| data.get(source_start..source_end))
+            .map(<[u8]>::to_vec)
+        else {
+            self.invalidate(destination);
+            return;
+        };
+        self.ensure(destination);
+        let written = match self.contents.get_mut(&destination) {
+            Some(Some(buffer)) => {
+                buffer[offset..end].copy_from_slice(&data);
+                true
+            }
+            _ => false,
+        };
+        if !written {
+            self.invalidate(destination);
+        }
+    }
 }
 
 fn vertex_input_semantics(stages: &[crate::view::GeometryStageView]) -> Option<Vec<String>> {
