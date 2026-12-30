@@ -522,13 +522,15 @@ pub fn stop(args: StopArgs) -> Result<String, Error> {
         }
     };
     if target_alive(&record) {
-        godray_control::terminate_process(record.pid, false).map_err(Error::Target)?;
+        godray_control::terminate_process_tree(record.pid, record.started, false)
+            .map_err(Error::Target)?;
         let deadline = Instant::now() + Duration::from_secs(args.timeout);
         while target_alive(&record) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         if target_alive(&record) {
-            godray_control::terminate_process(record.pid, true).map_err(Error::Target)?;
+            godray_control::terminate_process_tree(record.pid, record.started, true)
+                .map_err(Error::Target)?;
             let forced = Instant::now() + Duration::from_secs(2);
             while target_alive(&record) && Instant::now() < forced {
                 std::thread::sleep(Duration::from_millis(10));
@@ -540,6 +542,9 @@ pub fn stop(args: StopArgs) -> Result<String, Error> {
                 record.name, record.pid
             )));
         }
+    } else {
+        godray_control::terminate_process_tree(record.pid, record.started, true)
+            .map_err(Error::Target)?;
     }
     cleanup_control_files(&directory);
     godray_format::SpoolTarget::cleanup_temporary_process(record.pid);

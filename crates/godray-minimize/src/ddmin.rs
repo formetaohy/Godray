@@ -88,7 +88,7 @@ impl Prober<'_> {
                 .iter()
                 .zip(slots.iter())
                 .map(|(path, selection)| {
-                    scope.spawn(move || plan.rewrite(pruned, path, selection, true, None))
+                    scope.spawn(move || plan.rewrite(pruned, path, selection, true, None, true))
                 })
                 .collect();
             handles
@@ -121,7 +121,7 @@ fn run(
 
     let full_selection = plan.full();
     let pruned_input = scratch.join("frame-pruned.godray");
-    plan.rewrite(input, &pruned_input, &full_selection, false, None)?;
+    plan.rewrite(input, &pruned_input, &full_selection, false, None, false)?;
     if oracle.test(&pruned_input) != Verdict::Holds {
         return Err(Error::PruneUnsound);
     }
@@ -212,6 +212,7 @@ fn run(
         &final_selection,
         true,
         max_bytes,
+        true,
     )?;
     if oracle.test(&final_path) != Verdict::Holds {
         return Err(Error::FinalOracle);

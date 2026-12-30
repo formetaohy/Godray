@@ -9,7 +9,7 @@ use godray_model::direct3d11 as md;
 use crate::backend::{self, Plan};
 use crate::oracle::Error;
 use crate::records::{
-    Spools, transform_contents_section, transform_section, transform_section_selective,
+    Spools, Transform, transform_contents_section, transform_section, transform_section_selective,
 };
 use crate::scan::{Selection, Unit};
 use crate::transform::Rewrite;
@@ -130,6 +130,7 @@ impl Plan for Direct3D11Plan {
         selection: &Selection,
         prune_dead: bool,
         max_bytes: Option<u64>,
+        source_pruned: bool,
     ) -> Result<Rewrite, Error> {
         let live = prune_dead.then(|| self.live_resources(selection));
         let mut source = RawFile::open(input)?;
@@ -147,6 +148,9 @@ impl Plan for Direct3D11Plan {
             SectionKind::Objects,
             &mut spools.objects,
             |id| {
+                if source_pruned {
+                    return id == ids::ANNOTATION || id == ids::EVENT_STACKS;
+                }
                 id == ids::ANNOTATION
                     || id == ids::EVENT_STACKS
                     || id == ids::D3D11_TILE_OPERATION
@@ -159,30 +163,63 @@ impl Plan for Direct3D11Plan {
                     || id == ids::D3D11_FRAME_END
             },
             |id, payload| {
-                if id == ids::ANNOTATION {
-                    return crate::records::remap_annotation(payload, self.frame, &event_map);
-                }
-                let mut record = md::Record::decode(id, &payload)?;
-                if let md::Record::EventStacks {
-                    frame,
-                    first,
-                    stacks,
-                } = &mut record
-                {
-                    if *frame != self.frame {
-                        return Ok(None);
+                match id {
+                    ids::ANNOTATION => {
+                        return Ok(crate::records::remap_annotation(
+                            payload, self.frame, &event_map,
+                        )?
+                        .into());
                     }
-                    let old = std::mem::take(stacks);
-                    let Some((new_first, new_stacks)) =
-                        crate::records::remap_event_stacks(*first, old, &event_map)
-                    else {
-                        return Ok(None);
-                    };
-                    *first = new_first;
-                    *stacks = new_stacks;
-                    let payload = record.encode()?;
-                    return Ok(Some((record.chunk_id(), record.category(), payload)));
+                    ids::EVENT_STACKS => {
+                        let mut record = md::Record::decode(id, &payload)?;
+                        if let md::Record::EventStacks {
+                            frame,
+                            first,
+                            stacks,
+                        } = &mut record
+                        {
+                            if *frame != self.frame {
+                                return Ok(Transform::Drop);
+                            }
+                            let old = std::mem::take(stacks);
+                            let Some((new_first, new_stacks)) =
+                                crate::records::remap_event_stacks(*first, old, &event_map)
+                            else {
+                                return Ok(Transform::Drop);
+                            };
+                            *first = new_first;
+                            *stacks = new_stacks;
+                            let payload = record.encode()?;
+                            return Ok(Transform::Replace(
+                                record.chunk_id(),
+                                record.category(),
+                                payload,
+                            ));
+                        }
+                        return Ok(Transform::Drop);
+                    }
+                    ids::D3D11_TILE_OPERATION => {
+                        let record = md::Record::decode(id, &payload)?;
+                        let keep = match &record {
+                            md::Record::TileOperation { frame, .. } => *frame < self.frame,
+                            _ => false,
+                        };
+                        return Ok(if keep {
+                            Transform::Verbatim
+                        } else {
+                            Transform::Drop
+                        });
+                    }
+                    ids::CONTENT_STATS
+                    | ids::D3D11_COMMANDS
+                    | ids::D3D11_PRESENT
+                    | ids::D3D11_CONTENT
+                    | ids::D3D11_CONTENT_PART
+                    | ids::D3D11_FRAME_BEGIN
+                    | ids::D3D11_FRAME_END => return Ok(Transform::Drop),
+                    _ => {}
                 }
+                let record = md::Record::decode(id, &payload)?;
                 let keep = match &record {
                     md::Record::TileOperation { frame, .. } => *frame < self.frame,
                     md::Record::ContentStats { .. } => false,
@@ -194,11 +231,11 @@ impl Plan for Direct3D11Plan {
                     | md::Record::FrameEnd(_) => false,
                     _ => true,
                 };
-                if !keep {
-                    return Ok(None);
-                }
-                let payload = record.encode()?;
-                Ok(Some((record.chunk_id(), record.category(), payload)))
+                Ok(if keep {
+                    Transform::Verbatim
+                } else {
+                    Transform::Drop
+                })
             },
         )?;
         let kept_content =
@@ -239,10 +276,9 @@ impl Plan for Direct3D11Plan {
                 _ => true,
             };
             if !keep {
-                return Ok(None);
+                return Ok(Transform::Drop);
             }
-            let payload = record.encode()?;
-            Ok(Some((record.chunk_id(), record.category(), payload)))
+            Ok(Transform::Verbatim)
         })?;
         transform_section(
             &mut source,
@@ -255,17 +291,17 @@ impl Plan for Direct3D11Plan {
                         let commands = filter_commands(commands, selection, &self.action_positions);
                         let record = md::Record::Commands { frame, commands };
                         let payload = record.encode()?;
-                        Ok(Some((record.chunk_id(), record.category(), payload)))
+                        Ok(Transform::Replace(
+                            record.chunk_id(),
+                            record.category(),
+                            payload,
+                        ))
                     }
                     md::Record::Present { frame, .. } if frame == self.frame => {
-                        let payload = record.encode()?;
-                        Ok(Some((record.chunk_id(), record.category(), payload)))
+                        Ok(Transform::Verbatim)
                     }
-                    md::Record::Commands { .. } | md::Record::Present { .. } => Ok(None),
-                    _ => {
-                        let payload = record.encode()?;
-                        Ok(Some((record.chunk_id(), record.category(), payload)))
-                    }
+                    md::Record::Commands { .. } | md::Record::Present { .. } => Ok(Transform::Drop),
+                    _ => Ok(Transform::Verbatim),
                 }
             },
         )?;
@@ -279,21 +315,26 @@ impl Plan for Direct3D11Plan {
                     md::Record::FrameBegin(frame) | md::Record::FrameEnd(frame)
                         if *frame != self.frame =>
                     {
-                        return Ok(None);
+                        return Ok(Transform::Drop);
                     }
                     md::Record::QueryResult { frame, result } if *frame != self.frame => {
-                        return Ok(None);
+                        return Ok(Transform::Drop);
                     }
                     md::Record::QueryResult { frame, result } if *frame == self.frame => {
                         let Some(event) = event_map.get(&result.event) else {
-                            return Ok(None);
+                            return Ok(Transform::Drop);
                         };
                         result.event = *event;
+                        let payload = record.encode()?;
+                        return Ok(Transform::Replace(
+                            record.chunk_id(),
+                            record.category(),
+                            payload,
+                        ));
                     }
                     _ => {}
                 }
-                let payload = record.encode()?;
-                Ok(Some((record.chunk_id(), record.category(), payload)))
+                Ok(Transform::Verbatim)
             },
         )?;
         let kept = selection

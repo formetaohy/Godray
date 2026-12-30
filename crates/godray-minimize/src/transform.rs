@@ -28,7 +28,7 @@ pub fn rewrite<P: Plan + ?Sized>(
     prune_dead: bool,
     max_bytes: Option<u64>,
 ) -> Result<Rewrite, Error> {
-    plan.rewrite(input, output, selection, prune_dead, max_bytes)
+    plan.rewrite(input, output, selection, prune_dead, max_bytes, false)
 }
 
 pub(crate) fn rewrite_capture(
@@ -89,6 +89,46 @@ pub(crate) fn rewrite_capture(
     })
 }
 
+fn copy_runs(
+    source: &mut RawFile,
+    spool: &mut ChunkSpool,
+    chunks: &[RawChunk],
+    copy: &[bool],
+) -> Result<(), Error> {
+    const BATCH_BYTES: u64 = 4 << 20;
+    let mut index = 0usize;
+    while index < chunks.len() {
+        if !copy.get(index).copied().unwrap_or(false) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        let offset = chunks[index].offset;
+        let mut end = index + 1;
+        while end < chunks.len()
+            && copy.get(end).copied().unwrap_or(false)
+            && chunks[end].offset == chunks[end - 1].end()
+            && chunks[end].end() - offset <= BATCH_BYTES
+        {
+            end += 1;
+        }
+        let length = chunks[end - 1].end() - offset;
+        let bytes = source.read_range(offset, length)?;
+        let mut cursor = 0usize;
+        for chunk in &chunks[start..end] {
+            let size = usize::try_from(chunk.end() - chunk.offset).map_err(|_| {
+                Error::Model(godray_model::Error::Binary(
+                    godray_core::binary::Error::LengthOverflow(usize::MAX),
+                ))
+            })?;
+            spool.append_verbatim(chunk, &bytes[cursor..cursor + size])?;
+            cursor += size;
+        }
+        index = end;
+    }
+    Ok(())
+}
+
 fn copy_verbatim(
     source: &mut RawFile,
     kind: SectionKind,
@@ -97,14 +137,12 @@ fn copy_verbatim(
     let Some(section) = source.directory.find(kind) else {
         return Ok(());
     };
-    for chunk in source.scan(section)? {
-        if kind == SectionKind::Objects && chunk.id == ids::CONTENT_STATS {
-            continue;
-        }
-        let bytes = source.read_range(chunk.offset, chunk.end() - chunk.offset)?;
-        spool.append_verbatim(&chunk, &bytes)?;
-    }
-    Ok(())
+    let chunks = source.scan(section)?;
+    let copy: Vec<bool> = chunks
+        .iter()
+        .map(|chunk| !(kind == SectionKind::Objects && chunk.id == ids::CONTENT_STATS))
+        .collect();
+    copy_runs(source, spool, &chunks, &copy)
 }
 
 fn decoded_record(source: &mut RawFile, chunk: &RawChunk) -> Result<Option<Record>, Error> {
@@ -135,18 +173,25 @@ fn copy_contents(
     let mut keeps: Vec<bool> = Vec::with_capacity(chunks.len());
     let mut keep_current = true;
     let mut needed_keys: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
+    let mut header_position: Option<usize> = None;
+    let mut header_stage = godray_model::ContentStage::End;
+    let mut layout_headers: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut layout_manifests: std::collections::BTreeMap<usize, Vec<u8>> =
+        std::collections::BTreeMap::new();
     let mut index = 0usize;
     while index < chunks.len() {
         let chunk = &chunks[index];
         let mut consumed = 1usize;
         let keep = match chunk.id {
             ids::CONTENT_HEADER => {
+                header_position = Some(index);
                 keep_current = match decoded_record(source, chunk)? {
                     Some(Record::ContentHeader {
                         resource,
                         frame: snapshot_frame,
-                        ..
+                        stage,
                     }) => {
+                        header_stage = stage;
                         snapshot_frame == frame && live.is_none_or(|live| live.contains(&resource))
                     }
                     _ => true,
@@ -156,13 +201,23 @@ fn copy_contents(
             ids::CONTENT | ids::CONTENT_SUMMARY => keep_current,
             _ => true,
         };
-        if chunk.id == ids::CONTENT && keep {
+        if chunk.id == ids::CONTENT {
             let (payload, used) = source.assembled_payload(&chunks, index)?;
             consumed = used;
-            for step in godray_model::vulkan::manifest::parse_manifest(&payload)? {
-                if let godray_model::vulkan::manifest::ManifestStep::Blocks { keys, .. } = step {
-                    needed_keys.extend(keys);
+            if keep {
+                for step in godray_model::vulkan::manifest::parse_manifest(&payload)? {
+                    if let godray_model::vulkan::manifest::ManifestStep::Blocks { keys, .. } = step
+                    {
+                        needed_keys.extend(keys);
+                    }
                 }
+            } else if header_stage == godray_model::ContentStage::Start
+                && let Some(stripped) = layout_only_image_manifest(&payload)
+            {
+                if let Some(position) = header_position {
+                    layout_headers.insert(position);
+                }
+                layout_manifests.insert(index, stripped);
             }
         }
         for offset in 0..consumed {
@@ -175,7 +230,16 @@ fn copy_contents(
         index += consumed;
     }
     let mut copied_keys: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
+    let mut copy = vec![false; chunks.len()];
+    for position in &layout_headers {
+        if let Some(flag) = copy.get_mut(*position) {
+            *flag = true;
+        }
+    }
     for (position, chunk) in chunks.iter().enumerate() {
+        if layout_manifests.contains_key(&position) {
+            continue;
+        }
         let keep = keeps.get(position).copied().unwrap_or(true);
         match chunk.id {
             ids::DEDUP_INDEX => {}
@@ -192,17 +256,69 @@ fn copy_contents(
                     ))
                 })?;
                 if needed_keys.contains(&key) && copied_keys.insert(key) {
-                    copy_chunk(source, spool, chunk)?;
+                    copy[position] = true;
                 }
             }
             _ => {
                 if keep {
-                    copy_chunk(source, spool, chunk)?;
+                    copy[position] = true;
                 }
             }
         }
     }
-    Ok(())
+    let mut cursor = 0usize;
+    for (position, payload) in layout_manifests {
+        copy_runs(
+            source,
+            spool,
+            &chunks[cursor..position],
+            &copy[cursor..position],
+        )?;
+        let chunk = &chunks[position];
+        spool.push(chunk.id, chunk.category, &payload)?;
+        cursor = position + 1;
+    }
+    copy_runs(source, spool, &chunks[cursor..], &copy[cursor..])
+}
+
+fn layout_only_image_manifest(payload: &[u8]) -> Option<Vec<u8>> {
+    use godray_model::vulkan::manifest::{ManifestStep, parse_manifest};
+    let steps = parse_manifest(payload).ok()?;
+    let Some(ManifestStep::Bytes {
+        start: prefix_start,
+        len: prefix_len,
+    }) = steps.first()
+    else {
+        return None;
+    };
+    let prefix = &payload[*prefix_start..*prefix_start + *prefix_len];
+    let mut reader = godray_core::binary::Reader::new(prefix);
+    godray_model::ContentStage::decode(&mut reader).ok()?;
+    let layouts = reader.count().ok()?;
+    if layouts == 0 {
+        return None;
+    }
+    let tag = *payload.get(prefix.len())?;
+    if tag != 1 {
+        return None;
+    }
+    let Some(ManifestStep::Bytes {
+        start: header_start,
+        len: header_len,
+    }) = steps.get(1)
+    else {
+        return None;
+    };
+    if *header_start != prefix.len() || *header_len < 4 {
+        return None;
+    }
+    let header = &payload[*header_start..*header_start + *header_len];
+    let mut stripped = Vec::with_capacity(prefix.len() + header.len());
+    stripped.extend_from_slice(prefix);
+    stripped.extend_from_slice(header);
+    let length = stripped.len();
+    stripped[length - 4..].copy_from_slice(&0u32.to_le_bytes());
+    Some(stripped)
 }
 
 fn copy_frames(

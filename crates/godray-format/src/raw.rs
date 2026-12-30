@@ -127,7 +127,7 @@ impl RawFile {
             });
             position = end;
             self.file
-                .seek(SeekFrom::Start(position))
+                .seek_relative(i64::from(header.stored_len))
                 .map_err(Error::Io)?;
         }
         if position != section.end() {
@@ -183,7 +183,7 @@ impl RawFile {
             }
             position = end;
             self.file
-                .seek(SeekFrom::Start(position))
+                .seek_relative(i64::from(header.stored_len))
                 .map_err(Error::Io)?;
         }
         if position != section.end() {

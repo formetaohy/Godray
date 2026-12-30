@@ -130,6 +130,69 @@ pub(super) fn remap_annotation(
     Ok(Some((ids::ANNOTATION, Category::Metadata, payload)))
 }
 
+pub(super) enum Transform {
+    Verbatim,
+    Drop,
+    Replace(ChunkId, Category, Vec<u8>),
+}
+
+impl From<Option<(ChunkId, Category, Vec<u8>)>> for Transform {
+    fn from(value: Option<(ChunkId, Category, Vec<u8>)>) -> Self {
+        match value {
+            Some((id, category, payload)) => Self::Replace(id, category, payload),
+            None => Self::Drop,
+        }
+    }
+}
+
+fn copy_fragments(
+    source: &mut RawFile,
+    spool: &mut ChunkSpool,
+    chunks: &[godray_format::RawChunk],
+    start: usize,
+    consumed: usize,
+) -> Result<(), Error> {
+    for offset in 0..consumed {
+        let part = &chunks[start + offset];
+        let bytes = source.read_range(part.offset, part.end() - part.offset)?;
+        spool.append_verbatim(part, &bytes)?;
+    }
+    Ok(())
+}
+
+fn emit_transform(
+    source: &mut RawFile,
+    spool: &mut ChunkSpool,
+    chunks: &[godray_format::RawChunk],
+    index: usize,
+    consumed: usize,
+    raw: Option<Vec<u8>>,
+    action: Transform,
+) -> Result<(), Error> {
+    match action {
+        Transform::Verbatim => {
+            if let Some(raw) = raw {
+                spool.append_verbatim(&chunks[index], &raw)?;
+            } else {
+                copy_fragments(source, spool, chunks, index, consumed)?;
+            }
+        }
+        Transform::Drop => {}
+        Transform::Replace(id, category, payload) => spool.push(id, category, &payload)?,
+    }
+    Ok(())
+}
+
+fn read_chunk_payload(
+    source: &mut RawFile,
+    chunk: &godray_format::RawChunk,
+) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let raw = source.read_range(chunk.offset, chunk.end() - chunk.offset)?;
+    let stored = raw[godray_format::CHUNK_HEADER_LEN..].to_vec();
+    let payload = godray_format::reader::decode_payload(&chunk.header(), stored)?;
+    Ok((raw, payload))
+}
+
 pub(super) fn transform_section<F>(
     source: &mut RawFile,
     kind: SectionKind,
@@ -137,7 +200,7 @@ pub(super) fn transform_section<F>(
     mut transform: F,
 ) -> Result<(), Error>
 where
-    F: FnMut(ChunkId, Vec<u8>) -> Result<Option<(ChunkId, Category, Vec<u8>)>, Error>,
+    F: FnMut(ChunkId, Vec<u8>) -> Result<Transform, Error>,
 {
     let Some(section) = source.directory.find(kind) else {
         return Ok(());
@@ -146,10 +209,16 @@ where
     let mut index = 0usize;
     while index < chunks.len() {
         let chunk = &chunks[index];
-        let (payload, consumed) = source.assembled_payload(&chunks, index)?;
-        if let Some((id, category, payload)) = transform(chunk.id, payload)? {
-            spool.push(id, category, &payload)?;
+        if !chunk.fragmented {
+            let (raw, payload) = read_chunk_payload(source, chunk)?;
+            let action = transform(chunk.id, payload)?;
+            emit_transform(source, spool, &chunks, index, 1, Some(raw), action)?;
+            index += 1;
+            continue;
         }
+        let (payload, consumed) = source.assembled_payload(&chunks, index)?;
+        let action = transform(chunk.id, payload)?;
+        emit_transform(source, spool, &chunks, index, consumed, None, action)?;
         index += consumed;
     }
     Ok(())
@@ -164,25 +233,55 @@ pub(super) fn transform_section_selective<F, G>(
 ) -> Result<(), Error>
 where
     F: FnMut(ChunkId) -> bool,
-    G: FnMut(ChunkId, Vec<u8>) -> Result<Option<(ChunkId, Category, Vec<u8>)>, Error>,
+    G: FnMut(ChunkId, Vec<u8>) -> Result<Transform, Error>,
 {
     let Some(section) = source.directory.find(kind) else {
         return Ok(());
     };
     let chunks = source.scan(section)?;
     let mut index = 0usize;
+    const VERBATIM_BATCH_BYTES: u64 = 4 << 20;
     while index < chunks.len() {
         let chunk = &chunks[index];
-        if !selected(chunk.id) && !chunk.fragmented {
-            let bytes = source.read_range(chunk.offset, chunk.end() - chunk.offset)?;
-            spool.append_verbatim(chunk, &bytes)?;
+        if !chunk.fragmented && !selected(chunk.id) {
+            let start = index;
+            let offset = chunk.offset;
+            let mut end = index + 1;
+            while end < chunks.len() {
+                let next = &chunks[end];
+                if next.fragmented
+                    || selected(next.id)
+                    || next.end() - offset > VERBATIM_BATCH_BYTES
+                {
+                    break;
+                }
+                end += 1;
+            }
+            let length = chunks[end - 1].end() - offset;
+            let bytes = source.read_range(offset, length)?;
+            let mut cursor = 0usize;
+            for chunk in &chunks[start..end] {
+                let size = usize::try_from(chunk.end() - chunk.offset).map_err(|_| {
+                    Error::Model(godray_model::Error::Binary(
+                        godray_core::binary::Error::LengthOverflow(usize::MAX),
+                    ))
+                })?;
+                spool.append_verbatim(chunk, &bytes[cursor..cursor + size])?;
+                cursor += size;
+            }
+            index = end;
+            continue;
+        }
+        if !chunk.fragmented {
+            let (raw, payload) = read_chunk_payload(source, chunk)?;
+            let action = transform(chunk.id, payload)?;
+            emit_transform(source, spool, &chunks, index, 1, Some(raw), action)?;
             index += 1;
             continue;
         }
         let (payload, consumed) = source.assembled_payload(&chunks, index)?;
-        if let Some((id, category, payload)) = transform(chunk.id, payload)? {
-            spool.push(id, category, &payload)?;
-        }
+        let action = transform(chunk.id, payload)?;
+        emit_transform(source, spool, &chunks, index, consumed, None, action)?;
         index += consumed;
     }
     Ok(())
@@ -294,14 +393,14 @@ pub(super) fn transform_contents_section<F>(
     mut transform: F,
 ) -> Result<(), Error>
 where
-    F: FnMut(ChunkId, Vec<u8>) -> Result<Option<(ChunkId, Category, Vec<u8>)>, Error>,
+    F: FnMut(ChunkId, Vec<u8>) -> Result<Transform, Error>,
 {
     let Some(section) = source.directory.find(SectionKind::Contents) else {
         return Ok(());
     };
     let chunks = source.scan(section)?;
     let mut index = 0usize;
-    let mut dedup_blocks: Vec<(usize, Vec<u8>, [u8; 16])> = Vec::new();
+    let mut dedup_blocks: Vec<(usize, [u8; 16])> = Vec::new();
     let mut needed_keys: HashSet<[u8; 16]> = HashSet::new();
     while index < chunks.len() {
         let chunk = &chunks[index];
@@ -321,23 +420,43 @@ where
                     godray_core::binary::Error::LengthOverflow(key_bytes.len()),
                 ))
             })?;
-            let bytes = source.read_range(chunk.offset, chunk.end() - chunk.offset)?;
-            dedup_blocks.push((index, bytes, key));
+            dedup_blocks.push((index, key));
+            index += 1;
+            continue;
+        }
+        if !chunk.fragmented {
+            let (raw, payload) = read_chunk_payload(source, chunk)?;
+            let keys = content_block_keys(chunk.id, &payload)?;
+            let action = transform(chunk.id, payload)?;
+            match &action {
+                Transform::Verbatim => needed_keys.extend(keys),
+                Transform::Replace(id, _, payload) => {
+                    needed_keys.extend(content_block_keys(*id, payload)?);
+                }
+                Transform::Drop => {}
+            }
+            emit_transform(source, spool, &chunks, index, 1, Some(raw), action)?;
             index += 1;
             continue;
         }
         let (payload, consumed) = source.assembled_payload(&chunks, index)?;
-        if let Some((id, category, payload)) = transform(chunk.id, payload)? {
-            for key in content_block_keys(id, &payload)? {
-                needed_keys.insert(key);
+        let keys = content_block_keys(chunk.id, &payload)?;
+        let action = transform(chunk.id, payload)?;
+        match &action {
+            Transform::Verbatim => needed_keys.extend(keys),
+            Transform::Replace(id, _, payload) => {
+                needed_keys.extend(content_block_keys(*id, payload)?);
             }
-            spool.push(id, category, &payload)?;
+            Transform::Drop => {}
         }
+        emit_transform(source, spool, &chunks, index, consumed, None, action)?;
         index += consumed;
     }
-    for (position, bytes, key) in dedup_blocks {
+    for (position, key) in dedup_blocks {
         if needed_keys.contains(&key) {
-            spool.append_verbatim(&chunks[position], &bytes)?;
+            let chunk = &chunks[position];
+            let bytes = source.read_range(chunk.offset, chunk.end() - chunk.offset)?;
+            spool.append_verbatim(chunk, &bytes)?;
         }
     }
     Ok(())

@@ -27,6 +27,23 @@ pub fn terminate(pid: u32, force: bool) -> Result<(), String> {
     }
 }
 
+#[cfg(unix)]
+pub fn terminate_tree(pid: u32, _started: u64, force: bool) -> Result<(), String> {
+    if pid == 0 {
+        return Ok(());
+    }
+    let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+    let group = unsafe { libc::kill(-(pid as libc::pid_t), signal) };
+    if group == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return terminate(pid, force);
+    }
+    Err(format!("cannot terminate process group {pid}: {error}"))
+}
+
 #[cfg(windows)]
 const STILL_ACTIVE: u32 = 259;
 
@@ -119,6 +136,90 @@ pub fn terminate(pid: u32, _force: bool) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
+pub fn terminate_tree(pid: u32, started: u64, force: bool) -> Result<(), String> {
+    if pid == 0 {
+        return Ok(());
+    }
+    let current = std::process::id();
+    if pid == current {
+        return Err(format!("cannot terminate the current process {pid}"));
+    }
+    let root_started = (started != 0).then_some(started);
+    let root_matches =
+        alive(pid) && root_started.is_none_or(|started| start_time(pid) == Some(started));
+    if root_matches {
+        terminate(pid, force)?;
+    }
+    for _ in 0..32 {
+        let descendants = descendants(pid, root_started, current);
+        if descendants.is_empty() {
+            if !root_matches || !alive(pid) {
+                return Ok(());
+            }
+            terminate(pid, force)?;
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
+        for child in &descendants {
+            let _ = terminate(*child, force);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let remaining = descendants(pid, root_started, current);
+    if remaining.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "cannot terminate child processes of process {pid}: {remaining:?}"
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn descendants(root: u32, root_started: Option<u64>, current: u32) -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    let mut entry = unsafe { std::mem::zeroed::<PROCESSENTRY32W>() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut okay = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+    while okay {
+        entries.push((entry.th32ProcessID, entry.th32ParentProcessID));
+        okay = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+    }
+    unsafe {
+        CloseHandle(snapshot);
+    }
+    let mut found = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(parent) = frontier.pop() {
+        for &(pid, parent_pid) in &entries {
+            if parent_pid != parent || pid == 0 || pid == parent || pid == current {
+                continue;
+            }
+            if found.contains(&pid) {
+                continue;
+            }
+            if let Some(started) = root_started
+                && start_time(pid).is_some_and(|child_started| child_started < started)
+            {
+                continue;
+            }
+            found.push(pid);
+            frontier.push(pid);
+        }
+    }
+    found
+}
+
 #[cfg(not(any(unix, windows)))]
 pub fn alive(pid: u32) -> bool {
     pid != 0
@@ -127,4 +228,9 @@ pub fn alive(pid: u32) -> bool {
 #[cfg(not(any(unix, windows)))]
 pub fn terminate(_pid: u32, _force: bool) -> Result<(), String> {
     Err("process termination is unsupported on this platform".to_owned())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn terminate_tree(pid: u32, _started: u64, force: bool) -> Result<(), String> {
+    terminate(pid, force)
 }

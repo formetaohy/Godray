@@ -306,6 +306,7 @@ impl crate::backend::Plan for CapturePlan {
         selection: &Selection,
         prune_dead: bool,
         max_bytes: Option<u64>,
+        _source_pruned: bool,
     ) -> Result<crate::transform::Rewrite, crate::oracle::Error> {
         crate::transform::rewrite_capture(input, output, self, selection, prune_dead, max_bytes)
     }

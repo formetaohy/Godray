@@ -67,7 +67,6 @@ pub struct ProcessOracle {
     oracle: OracleImpl,
     timeout: Duration,
     output_limit: usize,
-    replay_batch_parallel: bool,
 }
 
 impl ProcessOracle {
@@ -105,13 +104,7 @@ impl ProcessOracle {
             oracle,
             timeout: ORACLE_TIMEOUT,
             output_limit: ORACLE_OUTPUT_LIMIT,
-            replay_batch_parallel: true,
         }
-    }
-
-    pub fn with_replay_batch_parallel(mut self, parallel: bool) -> Self {
-        self.replay_batch_parallel = parallel;
-        self
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -153,15 +146,7 @@ impl Oracle for ProcessOracle {
     fn test_batch(&mut self, candidates: &[PathBuf]) -> Vec<Verdict> {
         let limits = self.limits();
         match &mut self.oracle {
-            OracleImpl::Replay(oracle) => {
-                if !self.replay_batch_parallel {
-                    return candidates
-                        .iter()
-                        .map(|candidate| oracle.test(candidate, limits))
-                        .collect();
-                }
-                oracle.test_batch(candidates, limits)
-            }
+            OracleImpl::Replay(oracle) => oracle.test_batch(candidates, limits),
             OracleImpl::Shell { program, arguments } => {
                 let mut verdicts = Vec::with_capacity(candidates.len());
                 std::thread::scope(|scope| {

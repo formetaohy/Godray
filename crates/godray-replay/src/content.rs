@@ -80,6 +80,7 @@ struct Plan {
     chunks: Vec<Chunk>,
     remaining_layers: BTreeMap<ObjectId, usize>,
     layouts: BTreeMap<ObjectId, Vec<LayoutRange>>,
+    layout_only: BTreeMap<ObjectId, Vec<LayoutRange>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -309,7 +310,7 @@ fn upload_plan(
         scene, federation, capture, frame, contents, warnings, transfers, excluded,
     )?;
     let mut plan = Plan::build(scene, contents, warnings, excluded)?;
-    if plan.chunks.is_empty() {
+    if plan.chunks.is_empty() && plan.layout_only.is_empty() {
         return Ok(multisample);
     }
     let mut patched = Patched::default();
@@ -354,6 +355,34 @@ fn upload_plan(
             &mut lease,
         )?;
         lease.submit()?;
+    }
+    let layout_only = std::mem::take(&mut plan.layout_only);
+    if !layout_only.is_empty() {
+        let mut by_realm: BTreeMap<usize, Vec<(ObjectId, Vec<LayoutRange>)>> = BTreeMap::new();
+        for (image, records) in layout_only {
+            by_realm
+                .entry(scene.owner(image)?)
+                .or_default()
+                .push((image, records));
+        }
+        for (realm, entries) in by_realm {
+            let context = federation.realm(realm);
+            let transfer = transfer_for(transfers, federation, capture, frame, realm)?;
+            let lease = transfer.acquire()?;
+            let command = lease.command();
+            for (image, records) in entries {
+                for entry in &records {
+                    scene.ensure_layout(
+                        &context.device,
+                        command,
+                        image,
+                        &entry.range,
+                        entry.layout,
+                    )?;
+                }
+            }
+            lease.submit()?;
+        }
     }
     Ok(multisample)
 }
@@ -438,6 +467,7 @@ impl Plan {
             chunks: Vec::new(),
             remaining_layers: BTreeMap::new(),
             layouts: BTreeMap::new(),
+            layout_only: BTreeMap::new(),
         };
         let mut chunk = Chunk::new();
         for memory_first in [true, false] {
@@ -504,9 +534,15 @@ impl Plan {
                         ..
                     } => {
                         if *source_samples > 1 {
+                            if !snapshot.layouts.is_empty() {
+                                plan.layout_only.insert(*id, snapshot.layouts.clone());
+                            }
                             continue;
                         }
                         if layers.is_empty() {
+                            if !snapshot.layouts.is_empty() {
+                                plan.layout_only.insert(*id, snapshot.layouts.clone());
+                            }
                             continue;
                         }
                         let mut pieces = 0usize;
@@ -527,6 +563,9 @@ impl Plan {
                         }
                         if pieces != 0 {
                             plan.remaining_layers.insert(*id, pieces);
+                        } else if !snapshot.layouts.is_empty() {
+                            plan.layouts.remove(id);
+                            plan.layout_only.insert(*id, snapshot.layouts.clone());
                         }
                     }
                     Content::Memory { ranges, .. } => {

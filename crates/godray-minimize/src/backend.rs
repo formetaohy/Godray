@@ -35,6 +35,7 @@ pub trait Plan: Sync {
         selection: &Selection,
         prune_dead: bool,
         max_bytes: Option<u64>,
+        source_pruned: bool,
     ) -> Result<Rewrite, Error>;
 }
 

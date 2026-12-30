@@ -9,7 +9,7 @@ use godray_model::direct3d as md;
 use crate::backend::{self, Plan};
 use crate::oracle::Error;
 use crate::records::{
-    Spools, transform_contents_section, transform_section, transform_section_selective,
+    Spools, Transform, transform_contents_section, transform_section, transform_section_selective,
 };
 use crate::scan::{Selection, Unit};
 use crate::transform::Rewrite;
@@ -241,6 +241,7 @@ impl Plan for Direct3DPlan {
         selection: &Selection,
         prune_dead: bool,
         max_bytes: Option<u64>,
+        source_pruned: bool,
     ) -> Result<Rewrite, Error> {
         let live = prune_dead.then(|| self.live_resources(selection));
         let event_map = event_map(self, selection);
@@ -257,43 +258,121 @@ impl Plan for Direct3DPlan {
             &mut source,
             SectionKind::Objects,
             &mut spools.objects,
-            object_record_selected,
-            |id, payload| {
-                if id == ids::ANNOTATION {
-                    return crate::records::remap_annotation(payload, self.frame, &event_map);
-                }
-                let mut record = md::Record::decode(id, &payload)?;
-                if let md::Record::QueryResult { frame, result } = &mut record {
-                    if *frame != self.frame {
-                        return Ok(None);
-                    }
-                    let Some(event) = event_map.get(&result.event) else {
-                        return Ok(None);
-                    };
-                    result.event = *event;
-                    let payload = record.encode()?;
-                    return Ok(Some((record.chunk_id(), record.category(), payload)));
-                }
-                if let md::Record::EventStacks {
-                    frame,
-                    first,
-                    stacks,
-                } = &mut record
+            |id| {
+                if source_pruned
+                    && matches!(
+                        id,
+                        ids::D3D_DESCRIPTOR
+                            | ids::D3D_FENCE_VALUE
+                            | ids::D3D_TILE_MAPPING
+                            | ids::D3D_RESOURCE_STATE
+                            | ids::D3D_RESOURCE_LAYOUT
+                            | ids::D3D_SUBMISSION
+                            | ids::D3D_PRESENT
+                            | ids::D3D_CONTENT
+                            | ids::D3D_CONTENT_PART
+                            | ids::CONTENT_STATS
+                            | ids::D3D_FRAME_BEGIN
+                            | ids::D3D_FRAME_END
+                    )
                 {
-                    if *frame != self.frame {
-                        return Ok(None);
-                    }
-                    let old = std::mem::take(stacks);
-                    let Some((new_first, new_stacks)) =
-                        crate::records::remap_event_stacks(*first, old, &event_map)
-                    else {
-                        return Ok(None);
-                    };
-                    *first = new_first;
-                    *stacks = new_stacks;
-                    let payload = record.encode()?;
-                    return Ok(Some((record.chunk_id(), record.category(), payload)));
+                    return false;
                 }
+                object_record_selected(id)
+            },
+            |id, payload| {
+                match id {
+                    ids::ANNOTATION => {
+                        return Ok(crate::records::remap_annotation(
+                            payload, self.frame, &event_map,
+                        )?
+                        .into());
+                    }
+                    ids::EVENT_STACKS => {
+                        let mut record = md::Record::decode(id, &payload)?;
+                        if let md::Record::EventStacks {
+                            frame,
+                            first,
+                            stacks,
+                        } = &mut record
+                        {
+                            if *frame != self.frame {
+                                return Ok(Transform::Drop);
+                            }
+                            let old = std::mem::take(stacks);
+                            let Some((new_first, new_stacks)) =
+                                crate::records::remap_event_stacks(*first, old, &event_map)
+                            else {
+                                return Ok(Transform::Drop);
+                            };
+                            *first = new_first;
+                            *stacks = new_stacks;
+                            let payload = record.encode()?;
+                            return Ok(Transform::Replace(
+                                record.chunk_id(),
+                                record.category(),
+                                payload,
+                            ));
+                        }
+                        return Ok(Transform::Drop);
+                    }
+                    ids::D3D_QUERY_RESULT => {
+                        if payload.len() < 4 {
+                            return Err(Error::Model(godray_model::Error::Binary(
+                                godray_core::binary::Error::LengthOverflow(payload.len()),
+                            )));
+                        }
+                        let frame =
+                            u32::from_le_bytes(payload[..4].try_into().expect("four bytes"));
+                        if frame != self.frame {
+                            return Ok(Transform::Drop);
+                        }
+                        let mut record = md::Record::decode(id, &payload)?;
+                        if let md::Record::QueryResult { frame, result } = &mut record {
+                            let Some(event) = event_map.get(&result.event) else {
+                                return Ok(Transform::Drop);
+                            };
+                            result.event = *event;
+                            if *frame != self.frame {
+                                return Ok(Transform::Drop);
+                            }
+                            let payload = record.encode()?;
+                            return Ok(Transform::Replace(
+                                record.chunk_id(),
+                                record.category(),
+                                payload,
+                            ));
+                        }
+                        return Ok(Transform::Drop);
+                    }
+                    ids::D3D_DESCRIPTOR
+                    | ids::D3D_FENCE_VALUE
+                    | ids::D3D_TILE_MAPPING
+                    | ids::D3D_RESOURCE_STATE
+                    | ids::D3D_RESOURCE_LAYOUT => {
+                        if payload.len() < 4 {
+                            return Err(Error::Model(godray_model::Error::Binary(
+                                godray_core::binary::Error::LengthOverflow(payload.len()),
+                            )));
+                        }
+                        let frame =
+                            u32::from_le_bytes(payload[..4].try_into().expect("four bytes"));
+                        return Ok(if frame == self.frame {
+                            Transform::Verbatim
+                        } else {
+                            Transform::Drop
+                        });
+                    }
+                    ids::D3D_SUBMISSION
+                    | ids::D3D_PRESENT
+                    | ids::D3D_CONTENT
+                    | ids::D3D_CONTENT_PART
+                    | ids::CONTENT_STATS
+                    | ids::D3D_FRAME_BEGIN
+                    | ids::D3D_FRAME_END => return Ok(Transform::Drop),
+                    _ => {}
+                }
+                let record = md::Record::decode(id, &payload)?;
                 let keep = match &record {
                     md::Record::Descriptor { frame, .. }
                     | md::Record::FenceValue { frame, .. }
@@ -309,11 +388,11 @@ impl Plan for Direct3DPlan {
                     | md::Record::FrameEnd(_) => false,
                     _ => true,
                 };
-                if !keep {
-                    return Ok(None);
-                }
-                let payload = record.encode()?;
-                Ok(Some((record.chunk_id(), record.category(), payload)))
+                Ok(if keep {
+                    Transform::Verbatim
+                } else {
+                    Transform::Drop
+                })
             },
         )?;
         let kept_content =
@@ -361,10 +440,9 @@ impl Plan for Direct3DPlan {
                 _ => true,
             };
             if !keep {
-                return Ok(None);
+                return Ok(Transform::Drop);
             }
-            let payload = record.encode()?;
-            Ok(Some((record.chunk_id(), record.category(), payload)))
+            Ok(Transform::Verbatim)
         })?;
         let mut submission_ordinals: BTreeMap<u32, u32> = BTreeMap::new();
         transform_section(
@@ -378,38 +456,36 @@ impl Plan for Direct3DPlan {
                         let ordinal = submission_ordinals.entry(frame).or_insert(0);
                         let group = *ordinal;
                         *ordinal += 1;
-                        let submission = match submission {
-                            md::Submission::Execute { queue, commands } => {
-                                if !selection.roots.contains(&group) {
-                                    return Ok(None);
-                                }
-                                let positions = self
-                                    .action_positions
-                                    .get(&group)
-                                    .map(Vec::as_slice)
-                                    .unwrap_or(&[]);
-                                md::Submission::Execute {
-                                    queue,
-                                    commands: filter_commands(
-                                        commands, group, selection, positions,
-                                    ),
-                                }
-                            }
-                            other => other,
+                        let md::Submission::Execute { queue, commands } = submission else {
+                            return Ok(Transform::Verbatim);
+                        };
+                        if !selection.roots.contains(&group) {
+                            return Ok(Transform::Drop);
+                        }
+                        let positions = self
+                            .action_positions
+                            .get(&group)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let submission = md::Submission::Execute {
+                            queue,
+                            commands: filter_commands(commands, group, selection, positions),
                         };
                         let record = md::Record::Submission { frame, submission };
                         let payload = record.encode()?;
-                        Ok(Some((record.chunk_id(), record.category(), payload)))
+                        Ok(Transform::Replace(
+                            record.chunk_id(),
+                            record.category(),
+                            payload,
+                        ))
                     }
                     md::Record::Present { frame, .. } if frame == self.frame => {
-                        let payload = record.encode()?;
-                        Ok(Some((record.chunk_id(), record.category(), payload)))
+                        Ok(Transform::Verbatim)
                     }
-                    md::Record::Submission { .. } | md::Record::Present { .. } => Ok(None),
-                    _ => {
-                        let payload = record.encode()?;
-                        Ok(Some((record.chunk_id(), record.category(), payload)))
+                    md::Record::Submission { .. } | md::Record::Present { .. } => {
+                        Ok(Transform::Drop)
                     }
+                    _ => Ok(Transform::Verbatim),
                 }
             },
         )?;
@@ -423,12 +499,11 @@ impl Plan for Direct3DPlan {
                     md::Record::FrameBegin(frame) | md::Record::FrameEnd(frame)
                         if *frame != self.frame =>
                     {
-                        return Ok(None);
+                        return Ok(Transform::Drop);
                     }
                     _ => {}
                 }
-                let payload = record.encode()?;
-                Ok(Some((record.chunk_id(), record.category(), payload)))
+                Ok(Transform::Verbatim)
             },
         )?;
         let kept = selection

@@ -2480,6 +2480,13 @@ pub fn run(
                 ));
                 continue;
             }
+            if content
+                .start
+                .as_ref()
+                .is_none_or(|start| start.byte_len() == 0)
+            {
+                continue;
+            }
             totals.uncovered += 1;
             totals.uncovered_bytes = totals
                 .uncovered_bytes

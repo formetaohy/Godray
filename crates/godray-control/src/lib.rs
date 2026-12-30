@@ -12,6 +12,7 @@ mod protocol;
 
 pub use process::{
     alive as process_alive, start_time as process_start_time, terminate as terminate_process,
+    terminate_tree as terminate_process_tree,
 };
 pub use protocol::{
     Error, METADATA_FILE, REQUEST_FILE, STATUS_FILE, TargetRecord, TargetState, Trigger,

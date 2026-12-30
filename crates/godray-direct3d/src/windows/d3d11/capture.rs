@@ -12397,6 +12397,22 @@ fn resource_kind_of(desc: &md::ResourceDesc) -> Kind {
     }
 }
 
+unsafe fn canonical_resource_interface(raw: *mut c_void, kind: Kind) -> *mut c_void {
+    let iid = match kind {
+        Kind::Buffer => ID3D11Buffer::IID,
+        Kind::Texture1D => ID3D11Texture1D::IID,
+        Kind::Texture2D => ID3D11Texture2D::IID,
+        Kind::Texture3D => ID3D11Texture3D::IID,
+        _ => return raw,
+    };
+    let canonical = unsafe { raw_query_interface_iid(raw, &iid) };
+    if canonical.is_null() {
+        return raw;
+    }
+    unsafe { raw_release(raw) };
+    canonical
+}
+
 unsafe fn wrap_shared_resource(
     guard: &mut State,
     raw: *mut c_void,
@@ -12407,6 +12423,7 @@ unsafe fn wrap_shared_resource(
         && let Some(entry) = guard.resources.get(&id)
     {
         let kind = resource_kind_of(&entry.desc);
+        let raw = unsafe { canonical_resource_interface(raw, kind) };
         guard.objects.insert(raw as usize, id);
         return unsafe { wrap_object(raw, kind, id, table_for(kind)) };
     }
@@ -12424,6 +12441,7 @@ unsafe fn wrap_shared_resource(
             buffer.misc_flags
         ));
     }
+    let raw = unsafe { canonical_resource_interface(raw, kind) };
     let (_, wrapped) = register_resource_locked(guard, raw, desc, kind);
     guard.records.push(md::Record::Warning(format!(
         "Direct3D 11 {description} imported a shared resource created outside the captured device; replay recreates it locally from captured content"
