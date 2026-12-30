@@ -64,6 +64,28 @@ impl ImageCompareArgs {
 }
 
 #[derive(Args, Clone, Debug, Default)]
+pub(crate) struct RemoteArgs {
+    #[arg(
+        long,
+        value_name = "HOST",
+        help = "SSH destination (user@host) on which to run the command, capture frames or replay a capture"
+    )]
+    pub(crate) remote: Option<String>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "SSH executable used for remote commands; defaults to ssh"
+    )]
+    pub(crate) ssh: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "COMMAND",
+        help = "Godray command used on the remote host; defaults to godray"
+    )]
+    pub(crate) remote_godray: Option<String>,
+}
+
+#[derive(Args, Clone, Debug, Default)]
 pub(crate) struct ReplayTargetArgs {
     #[arg(
         long,
@@ -72,24 +94,8 @@ pub(crate) struct ReplayTargetArgs {
     pub(crate) device: Option<String>,
     #[arg(long, help = "ADB executable used to reach an Android replay device")]
     pub(crate) adb: Option<PathBuf>,
-    #[arg(
-        long,
-        value_name = "HOST",
-        help = "SSH destination (user@host) on which to replay a capture recorded for another desktop OS or architecture"
-    )]
-    pub(crate) remote: Option<String>,
-    #[arg(
-        long,
-        value_name = "PATH",
-        help = "SSH executable used for remote replay; defaults to ssh"
-    )]
-    pub(crate) ssh: Option<PathBuf>,
-    #[arg(
-        long,
-        value_name = "COMMAND",
-        help = "Godray command used on the remote host for remote replay; defaults to godray"
-    )]
-    pub(crate) remote_godray: Option<String>,
+    #[command(flatten)]
+    pub(crate) remote: RemoteArgs,
 }
 
 #[derive(Args, Clone, Debug, Default)]
@@ -429,6 +435,16 @@ pub enum CaptureApi {
     Metal,
 }
 
+impl CaptureApi {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Vulkan => "vulkan",
+            Self::Direct3d => "direct3d",
+            Self::Metal => "metal",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum InitComponent {
     Adb,
@@ -568,6 +584,8 @@ pub(crate) enum Command {
         log: Option<PathBuf>,
         #[arg(long, help = "Enable API validation layers (Vulkan, Direct3D, Metal)")]
         validate: bool,
+        #[command(flatten)]
+        remote: RemoteArgs,
         #[arg(
             required = true,
             num_args = 1..,
@@ -581,6 +599,8 @@ pub(crate) enum Command {
     Arm {
         #[arg(long, help = "Target name; defaults to the only running target")]
         target: Option<String>,
+        #[command(flatten)]
+        remote: RemoteArgs,
     },
     #[command(about = "Trigger a running target to capture its next presented frames")]
     Capture {
@@ -618,9 +638,14 @@ pub(crate) enum Command {
         max_bytes: Option<u64>,
         #[command(flatten)]
         debug: ShaderDebugArgs,
+        #[command(flatten)]
+        remote: RemoteArgs,
     },
     #[command(about = "List running launched targets")]
-    Targets,
+    Targets {
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
     #[command(about = "Stop a running launched target")]
     Stop {
         #[arg(long, help = "Target name; defaults to the only running target")]
@@ -631,6 +656,8 @@ pub(crate) enum Command {
             help = "Seconds to wait before forcing termination"
         )]
         timeout: u64,
+        #[command(flatten)]
+        remote: RemoteArgs,
     },
     #[command(about = "Capture frames from an Android application through ADB")]
     Android {

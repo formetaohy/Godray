@@ -59,6 +59,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
     if let Some(text) = annotations::dispatch(&command, session)? {
         return Ok(text);
     }
+    if let Some(text) = crate::remote::dispatch_target(&command)? {
+        return Ok(text);
+    }
     let frame = command.frame();
     if let Some(text) = replay_target::dispatch(&command, frame)? {
         return Ok(text);
@@ -94,6 +97,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             log,
             validate,
             program,
+            ..
         } => target::launch(target::LaunchArgs {
             name,
             apis: apis
@@ -117,7 +121,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             program,
             validation: validate,
         })?,
-        Command::Arm { target } => target::arm(target::ArmArgs { target })?,
+        Command::Arm { target, .. } => target::arm(target::ArmArgs { target })?,
         Command::Capture {
             target,
             out,
@@ -127,6 +131,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             timeout,
             max_bytes,
             debug,
+            ..
         } => target::capture(target::CaptureArgs {
             target,
             out,
@@ -141,8 +146,10 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             max_bytes,
             pdb_dir: debug.pdb_dir,
         })?,
-        Command::Targets => target::targets()?,
-        Command::Stop { target, timeout } => target::stop(target::StopArgs { target, timeout })?,
+        Command::Targets { .. } => target::targets()?,
+        Command::Stop {
+            target, timeout, ..
+        } => target::stop(target::StopArgs { target, timeout })?,
         Command::Android {
             options,
             device,

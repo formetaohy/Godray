@@ -10,7 +10,6 @@ mod buffer;
 pub mod calls;
 pub mod content;
 mod content_override;
-mod desktop_replay;
 mod diff;
 mod direct3d;
 mod direct3d11;
@@ -21,13 +20,14 @@ pub mod embed;
 mod error;
 mod filter;
 pub mod format;
+mod forward;
 mod image_content;
 mod init;
 mod launcher;
 mod metal;
 mod output;
 mod overdraw;
-mod relay;
+mod remote;
 mod replay_compare;
 mod replay_forward;
 mod replay_image;
@@ -130,7 +130,7 @@ pub fn run() -> Result<(), Error> {
         }
     };
     if let Command::Relay = arguments.command {
-        return relay::serve();
+        return remote::serve();
     }
     if let Command::Session { command } = arguments.command {
         let output = session::dispatch(command)?;

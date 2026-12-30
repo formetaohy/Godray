@@ -1,8 +1,6 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="Godray" width="256" />
+  <img src="assets/banner.svg" alt="Godray"/>
 </p>
-
-<h1 align="center">Godray</h1>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT licensed" /></a>

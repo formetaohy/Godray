@@ -106,7 +106,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
         if same_environment(&recorded, &current) {
             return Ok(None);
         }
-        if target.remote.is_some() {
+        if target.remote.remote.is_some() {
             return Err(Error::Forward(
                 "Android captures replay through ADB; use --device instead of --remote".to_owned(),
             ));
@@ -126,9 +126,9 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
         )
         .map(Some);
     }
-    if let Some(remote) = crate::desktop_replay::requested(target) {
-        return crate::desktop_replay::execute(&recorded, command, frame, &remote, target)
-            .map(Some);
+    if let Some(output) = crate::remote::dispatch_replay(&recorded, command, frame, &target.remote)?
+    {
+        return Ok(Some(output));
     }
     if same_environment(&recorded, &current) {
         return Ok(None);

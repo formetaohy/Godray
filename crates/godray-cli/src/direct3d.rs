@@ -1344,7 +1344,7 @@ pub(crate) fn dispatch(
         Command::Launch { .. }
         | Command::Arm { .. }
         | Command::Capture { .. }
-        | Command::Targets
+        | Command::Targets { .. }
         | Command::Stop { .. }
         | Command::Android { .. }
         | Command::Annotate { .. }

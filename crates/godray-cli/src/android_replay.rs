@@ -6,7 +6,7 @@ use godray_core::{CaptureEnvironment, DeviceIdentity};
 
 use crate::Error;
 use crate::adb::{AdbTransport, checked, shell_quote, text};
-use crate::replay_forward::{DirectoryPull, Plan, RemoteLayout, Upload};
+use crate::forward::{DirectoryPull, Plan, RemoteLayout, Upload};
 
 const ANDROID_REPLAY_ENV: &str = "GODRAY_ANDROID_REPLAY_APK";
 const HELPER_PACKAGE: &str = "dev.godray.replay";
@@ -390,8 +390,8 @@ fn finish<T: AdbTransport + ?Sized>(
     for pull in &plan.directories {
         pull_directory(transport, serial, pull)?;
     }
-    let stdout = substitute(&outcome.stdout, &plan.replacements);
-    let stderr = substitute(&outcome.stderr, &plan.replacements);
+    let stdout = crate::forward::substitute(&outcome.stdout, &plan.replacements);
+    let stderr = crate::forward::substitute(&outcome.stderr, &plan.replacements);
     if outcome.status == 0 {
         if !stderr.is_empty() {
             crate::note(stderr.trim_end_matches('\n'));
@@ -479,14 +479,6 @@ fn pull_directory<T: AdbTransport + ?Sized>(
         }
     }
     Ok(())
-}
-
-fn substitute(input: &str, replacements: &[(String, String)]) -> String {
-    let mut output = input.to_owned();
-    for (from, to) in replacements {
-        output = output.replace(from, to);
-    }
-    output
 }
 
 fn shell_args(serial: &str, command: &str) -> Vec<OsString> {
