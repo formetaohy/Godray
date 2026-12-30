@@ -1,8 +1,6 @@
 use std::io::Write;
 use std::path::Path;
 
-use godray_metal::file::Error as MetalFileError;
-
 pub use godray_direct3d::file::Error as Direct3DFileError;
 
 use crate::adapter::Error;
@@ -26,10 +24,6 @@ pub fn write_file(out: &Path, data: &[u8], force: bool) -> Result<(), Error> {
     };
     file.write_all(data)?;
     Ok(())
-}
-
-pub fn metal_error(message: impl Into<String>) -> Error {
-    Error::Metal(MetalFileError::Metal(message.into()))
 }
 
 pub fn d3d_error(message: impl Into<String>) -> Error {

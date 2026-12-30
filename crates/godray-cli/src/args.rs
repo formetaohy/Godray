@@ -124,8 +124,6 @@ pub(crate) enum ShaderTraceArg {
     Compute,
     Task,
     Mesh,
-    Object,
-    Tile,
     RayGeneration,
     Intersection,
     AnyHit,
@@ -432,7 +430,6 @@ pub(crate) struct FrameArg {
 pub enum CaptureApi {
     Vulkan,
     Direct3d,
-    Metal,
 }
 
 impl CaptureApi {
@@ -440,7 +437,6 @@ impl CaptureApi {
         match self {
             Self::Vulkan => "vulkan",
             Self::Direct3d => "direct3d",
-            Self::Metal => "metal",
         }
     }
 }
@@ -558,7 +554,7 @@ pub(crate) struct BufferArgs {
     bin_name = "godray",
     version,
     disable_help_subcommand = true,
-    about = "Frame capture and inspection for Vulkan, Direct3D 12, Direct3D 11 and Metal"
+    about = "Frame capture and inspection for Vulkan, Direct3D 12 and Direct3D 11"
 )]
 pub struct Arguments {
     #[command(subcommand)]
@@ -574,7 +570,7 @@ pub(crate) enum Command {
         #[arg(
             long,
             value_delimiter = ',',
-            help = "Graphics APIs to hook in the launched program; defaults to vulkan,direct3d,metal"
+            help = "Graphics APIs to hook in the launched program; defaults to vulkan,direct3d"
         )]
         apis: Option<Vec<CaptureApi>>,
         #[arg(
@@ -582,7 +578,7 @@ pub(crate) enum Command {
             help = "Write program stdout and stderr to this file; defaults inside the target directory"
         )]
         log: Option<PathBuf>,
-        #[arg(long, help = "Enable API validation layers (Vulkan, Direct3D, Metal)")]
+        #[arg(long, help = "Enable API validation layers (Vulkan, Direct3D)")]
         validate: bool,
         #[command(flatten)]
         remote: RemoteArgs,
@@ -1178,13 +1174,13 @@ pub(crate) enum Command {
         #[arg(
             long,
             value_name = "ID=FILE",
-            help = "Replace shader: ID=SPIR-V/HLSL (D3D11) / MSL (Metal) / DXIL (D3D12 pipeline:ID:STAGE or state:ID:library:INDEX); repeatable"
+            help = "Replace shader: ID=SPIR-V/HLSL (D3D11) / DXIL (D3D12 pipeline:ID:STAGE or state:ID:library:INDEX); repeatable"
         )]
         shader: Vec<String>,
         #[arg(
             long,
             value_name = "TARGET[@ENTRY]=FILE",
-            help = "Compile replacement shader: TARGET[@ENTRY]=FILE (Vulkan GLSL/HLSL, D3D11/D3D12 HLSL, Metal MSL); repeatable"
+            help = "Compile replacement shader: TARGET[@ENTRY]=FILE (Vulkan GLSL/HLSL, D3D11/D3D12 HLSL); repeatable"
         )]
         shader_source: Vec<String>,
         #[arg(
@@ -1515,7 +1511,7 @@ pub(crate) enum Command {
         capture: PathBuf,
         #[arg(
             long,
-            help = "Write captured shader modules into this directory (SPIR-V, DXBC/DXIL or Metal library)"
+            help = "Write captured shader modules into this directory (SPIR-V or DXBC/DXIL)"
         )]
         dump: Option<PathBuf>,
         #[arg(long, help = "Write shader disassembly into this directory")]
@@ -1850,46 +1846,6 @@ pub(crate) enum Command {
 impl Arguments {}
 
 impl Command {
-    pub(crate) fn validation_capture(&self) -> Option<&PathBuf> {
-        match self {
-            Self::Content {
-                capture, validate, ..
-            }
-            | Self::Stats {
-                capture, validate, ..
-            }
-            | Self::Texel {
-                capture, validate, ..
-            }
-            | Self::Replay {
-                capture, validate, ..
-            }
-            | Self::Profile {
-                capture, validate, ..
-            }
-            | Self::Overdraw {
-                capture, validate, ..
-            }
-            | Self::Geometry {
-                capture, validate, ..
-            }
-            | Self::History {
-                capture, validate, ..
-            }
-            | Self::Trace {
-                capture, validate, ..
-            }
-            | Self::Messages {
-                capture, validate, ..
-            }
-            | Self::Instrumentation {
-                capture, validate, ..
-            } => (*validate).then_some(capture),
-            Self::Buffer(arguments) => arguments.validate.then_some(&arguments.capture),
-            _ => None,
-        }
-    }
-
     pub(crate) fn frame(&self) -> Option<u32> {
         match self {
             Self::Summary { frame, .. }

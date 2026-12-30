@@ -413,84 +413,6 @@ fn direct3d11(parameters: &Parameters<'_>, session: &mut Session) -> Result<Stri
     render(&view, &parameters.output)
 }
 
-fn metal(parameters: &Parameters<'_>, session: &mut Session) -> Result<String, Error> {
-    let data = session.metal(parameters.capture)?;
-    let index = data.select_frame(parameters.frame)?;
-    let resource = ObjectId::from_raw(parameters.resource);
-    let entry = data.resource(resource)?;
-    let kind = entry.resource.kind.kind_name();
-    if kind != "buffer" {
-        return Err(Error::NotBuffer {
-            id: parameters.resource,
-            kind: kind.to_owned(),
-        });
-    }
-    let name = data
-        .names
-        .get(&resource)
-        .cloned()
-        .unwrap_or_else(|| entry.resource.name.clone());
-    let layout = match parameters.layout_explicit() {
-        Some(layout) => layout,
-        None => {
-            let shaders = godray_query::adapter::metal::reflection::reflection(&data);
-            parameters.reflection(&shaders)?
-        }
-    };
-    let bytes = if let Some(event_id) = parameters.event {
-        crate::replay_target::ensure_local(parameters.capture)?;
-        let count = data
-            .frames
-            .get(&index)
-            .map(|entry| entry.commands.len() as u32)
-            .unwrap_or(0);
-        if event_id == 0 || event_id > count {
-            return Err(Error::MissingEvent {
-                path: parameters.capture.to_path_buf(),
-                event: event_id,
-            });
-        }
-        match parameters.stage {
-            ContentStage::Start if event_id == 1 => data
-                .content(index, resource, ContentStage::Start)
-                .ok_or(Error::MissingContent(
-                    parameters.resource,
-                    ContentStage::Start,
-                ))?
-                .to_vec(),
-            ContentStage::Start => {
-                let replayed = godray_metal::event_content(
-                    &data,
-                    index,
-                    event_id - 1,
-                    resource,
-                    parameters.validate,
-                )?;
-                crate::metal::require_clean_validation(replayed.validation.as_ref())?;
-                replayed.data
-            }
-            ContentStage::End => {
-                let replayed = godray_metal::event_content(
-                    &data,
-                    index,
-                    event_id,
-                    resource,
-                    parameters.validate,
-                )?;
-                crate::metal::require_clean_validation(replayed.validation.as_ref())?;
-                replayed.data
-            }
-        }
-    } else {
-        data.content(index, resource, parameters.stage)
-            .ok_or(Error::MissingContent(parameters.resource, parameters.stage))?
-            .to_vec()
-    };
-    let request = parameters.request(index, "buffer".to_owned(), name, layout, bytes);
-    let view = BufferView::build(request)?;
-    render(&view, &parameters.output)
-}
-
 pub(crate) fn dispatch(
     command: &Command,
     frame: Option<u32>,
@@ -553,7 +475,6 @@ pub(crate) fn dispatch(
         GraphicsApi::Vulkan => vulkan(&parameters, session)?,
         GraphicsApi::Direct3D12 => direct3d(&parameters, session)?,
         GraphicsApi::Direct3D11 => direct3d11(&parameters, session)?,
-        GraphicsApi::Metal => metal(&parameters, session)?,
     };
     Ok(Some(text))
 }

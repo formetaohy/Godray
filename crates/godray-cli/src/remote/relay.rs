@@ -298,7 +298,6 @@ pub(crate) fn serve_io<R: Read, W: Write>(input: &mut R, output: &mut W) -> Resu
 }
 
 pub(crate) fn serve() -> Result<(), Error> {
-    godray_metal::prepare_validation()?;
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut input = BufReader::new(stdin.lock());

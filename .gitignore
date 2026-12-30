@@ -1,6 +1,6 @@
 /target
 /dist
 /tmp
-*.dray
+*.godray
 __pycache__/
 /dev

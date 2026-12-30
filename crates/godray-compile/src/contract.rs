@@ -4,7 +4,7 @@ use godray_shader::dxbc::reflect::Reflection as DxbcReflection;
 use godray_shader::dxil;
 use godray_shader::{ArrayShape, Binding, BindingKind};
 
-use crate::{Error, MetalOptions};
+use crate::Error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BindingContract {
@@ -463,28 +463,4 @@ pub fn dxil_library_profile(bytecode: &[u8]) -> Result<String, Error> {
         return Ok(format!("lib_{major}_{minor}"));
     }
     Ok("lib_6_3".to_owned())
-}
-
-pub fn msl_contract(
-    source: &str,
-    function: &str,
-    options: &MetalOptions,
-) -> Result<Contract, Error> {
-    let compile_options = options.shader_compile_options();
-    let reflection = godray_shader::msl::reflection(source, function, &compile_options)?
-        .ok_or_else(|| {
-            Error::Contract(format!(
-                "Metal shader source defines no shader function {function}"
-            ))
-        })?;
-    Ok(from_dxbc_reflection(&reflection, Some(function.to_owned())))
-}
-
-pub fn metallib_contract(bytecode: &[u8], function: &str) -> Result<Contract, Error> {
-    let reflection = godray_shader::metallib::reflection(bytecode, function)?.ok_or_else(|| {
-        Error::Contract(format!(
-            "Metal library carries no reflection for function {function}"
-        ))
-    })?;
-    Ok(from_dxbc_reflection(&reflection, Some(function.to_owned())))
 }

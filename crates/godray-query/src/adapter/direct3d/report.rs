@@ -1758,8 +1758,6 @@ fn stage_from_report_name(name: &str) -> Option<ShaderStage> {
         "closest-hit" => ShaderStage::ClosestHit,
         "miss" => ShaderStage::Miss,
         "callable" => ShaderStage::Callable,
-        "object" => ShaderStage::Object,
-        "tile" => ShaderStage::Tile,
         "node" => ShaderStage::Node,
         _ => return None,
     })

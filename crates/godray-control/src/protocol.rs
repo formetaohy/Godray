@@ -20,7 +20,6 @@ pub enum Error {
 pub enum TriggerApi {
     Vulkan,
     Direct3d,
-    Metal,
 }
 
 impl TriggerApi {
@@ -28,7 +27,6 @@ impl TriggerApi {
         match self {
             Self::Vulkan => 1,
             Self::Direct3d => 2,
-            Self::Metal => 3,
         }
     }
 
@@ -36,7 +34,6 @@ impl TriggerApi {
         match code {
             1 => Ok(Self::Vulkan),
             2 => Ok(Self::Direct3d),
-            3 => Ok(Self::Metal),
             other => Err(Error::Format(format!("invalid trigger api code {other}"))),
         }
     }

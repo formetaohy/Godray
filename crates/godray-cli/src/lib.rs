@@ -24,7 +24,6 @@ mod forward;
 mod image_content;
 mod init;
 mod launcher;
-mod metal;
 mod output;
 mod overdraw;
 mod remote;

@@ -308,81 +308,6 @@ fn direct3d11(
     ))
 }
 
-fn metal(
-    capture: &Path,
-    frame: Option<u32>,
-    resource: Option<u32>,
-    stage: ContentStage,
-    event: Option<u32>,
-    selection: Selection,
-    region: TexelRegion,
-    validate: bool,
-    session: &mut Session,
-) -> Result<String, Error> {
-    let data = session.metal(capture)?;
-    let index = data.select_frame(frame)?;
-    let resource = match resource {
-        Some(id) => ObjectId::from_raw(id),
-        None => data
-            .presented_image(index)
-            .ok_or_else(|| Error::NoPresentedImage(capture.to_path_buf()))?,
-    };
-    let entry = data.resource(resource)?;
-    let kind = match &entry.resource.kind {
-        godray_model::metal::ResourceKind::Texture(texture) => {
-            godray_metal::layout::texture_type_name(texture.texture_type).to_owned()
-        }
-        other => other.kind_name().to_owned(),
-    };
-    let name = data
-        .names
-        .get(&resource)
-        .cloned()
-        .unwrap_or_else(|| entry.resource.name.clone());
-    let bytes;
-    let content = if let Some(event_id) = event {
-        crate::replay_target::ensure_local(capture)?;
-        let count = data
-            .frames
-            .get(&index)
-            .map(|frame| frame.commands.len() as u32)
-            .unwrap_or(0);
-        if event_id == 0 || event_id > count {
-            return Err(Error::MissingEvent {
-                path: capture.to_path_buf(),
-                event: event_id,
-            });
-        }
-        bytes = match stage {
-            ContentStage::Start if event_id == 1 => data
-                .content(index, resource, ContentStage::Start)
-                .ok_or(Error::MissingContent(resource.raw(), ContentStage::Start))?
-                .to_vec(),
-            ContentStage::Start => {
-                let replayed =
-                    godray_metal::event_content(&data, index, event_id - 1, resource, validate)?;
-                crate::metal::require_clean_validation(replayed.validation.as_ref())?;
-                replayed.data
-            }
-            ContentStage::End => {
-                let replayed =
-                    godray_metal::event_content(&data, index, event_id, resource, validate)?;
-                crate::metal::require_clean_validation(replayed.validation.as_ref())?;
-                replayed.data
-            }
-        };
-        bytes.as_slice()
-    } else {
-        data.content(index, resource, stage)
-            .ok_or(Error::MissingContent(resource.raw(), stage))?
-    };
-    let texel =
-        godray_query::adapter::metal::texel_data(&data, resource, content, selection, region)?;
-    Ok(render(
-        index, resource, kind, name, stage, event, selection, texel,
-    ))
-}
-
 pub(crate) fn dispatch(
     command: &Command,
     frame: Option<u32>,
@@ -425,9 +350,6 @@ pub(crate) fn dispatch(
             capture, frame, *resource, stage, *event, selection, region, *validate, session,
         )?,
         godray_core::GraphicsApi::Direct3D11 => direct3d11(
-            capture, frame, *resource, stage, *event, selection, region, *validate, session,
-        )?,
-        godray_core::GraphicsApi::Metal => metal(
             capture, frame, *resource, stage, *event, selection, region, *validate, session,
         )?,
     };

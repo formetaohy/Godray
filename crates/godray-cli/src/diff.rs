@@ -15,7 +15,6 @@ use crate::Error;
 enum Loaded {
     D3D12(Box<godray_direct3d::file::Capture>),
     D3D11(Box<godray_direct3d::d3d11::Capture>),
-    Metal(Box<godray_metal::file::Capture>),
     Vulkan(Box<godray_frame::Capture>),
 }
 
@@ -28,7 +27,6 @@ struct Side {
 enum Source<'a> {
     D3D12(&'a godray_direct3d::file::Capture),
     D3D11(&'a godray_direct3d::d3d11::Capture),
-    Metal(&'a godray_metal::file::Capture),
     Vulkan(&'a godray_frame::Capture),
 }
 
@@ -43,7 +41,6 @@ impl Source<'_> {
         let capture = match self {
             Self::D3D12(capture) => CaptureRef::Direct3D12(capture),
             Self::D3D11(capture) => CaptureRef::Direct3D11(capture),
-            Self::Metal(capture) => CaptureRef::Metal(capture),
             Self::Vulkan(capture) => CaptureRef::Vulkan(capture),
         };
         godray_query::adapter::content::slices(capture, resource, frame, stage)
@@ -143,17 +140,6 @@ impl Side {
                     digest,
                 })
             }
-            GraphicsApi::Metal => {
-                let capture =
-                    godray_metal::file::Capture::load_unannotated(path, Verification::Complete)?;
-                let index = capture.select_frame(frame)?;
-                let digest = metal_digest(&capture, index, content);
-                Ok(Self {
-                    api,
-                    capture: Loaded::Metal(Box::new(capture)),
-                    digest,
-                })
-            }
             GraphicsApi::Vulkan => {
                 let mut capture = godray_frame::Capture::load_metadata_unannotated(path)?;
                 let index = crate::select_frame(&capture, path, frame)?;
@@ -176,7 +162,6 @@ impl Side {
         match &self.capture {
             Loaded::D3D12(capture) => Source::D3D12(capture),
             Loaded::D3D11(capture) => Source::D3D11(capture),
-            Loaded::Metal(capture) => Source::Metal(capture),
             Loaded::Vulkan(capture) => Source::Vulkan(capture),
         }
     }
@@ -841,131 +826,6 @@ fn d3d11_digest(
             event.label = "Present".to_owned();
             event.fields.push(("present".to_owned(), "true".to_owned()));
             events.push(event);
-        }
-    }
-    let operations = usize::from(entry.is_some());
-    FrameDigest {
-        frame,
-        events,
-        resources,
-        operations,
-    }
-}
-
-fn metal_digest(capture: &godray_metal::file::Capture, frame: u32, content: bool) -> FrameDigest {
-    let entry = capture.frames.get(&frame);
-    let presented = entry.and_then(|value| value.present);
-    let catalog = godray_query::adapter::identity::metal(capture, presented);
-    let mut resources = Vec::new();
-    for resource_entry in capture.resources.values() {
-        let id = resource_entry.id;
-        let fields = vec![
-            (
-                "kind".to_owned(),
-                resource_entry.resource.kind.kind_name().to_owned(),
-            ),
-            ("name".to_owned(), resource_entry.resource.name.clone()),
-            (
-                "resource".to_owned(),
-                catalog.bounded(&format!("{:?}", resource_entry.resource)),
-            ),
-        ];
-        let content = if content {
-            content_digests(&Source::Metal(capture), frame, id)
-        } else {
-            Vec::new()
-        };
-        resources.push(resource(&catalog, id, fields, content));
-    }
-    for (id, library) in &capture.libraries {
-        resources.push(resource(
-            &catalog,
-            *id,
-            vec![
-                ("kind".to_owned(), "library".to_owned()),
-                ("source".to_owned(), library.source.to_string()),
-                ("bytes".to_owned(), library.data.len().to_string()),
-                (
-                    "hash".to_owned(),
-                    format!("{:016x}", godray_frame::diff::hash(&library.data)),
-                ),
-            ],
-            Vec::new(),
-        ));
-    }
-    for (id, function) in &capture.functions {
-        resources.push(resource(
-            &catalog,
-            *id,
-            vec![
-                ("kind".to_owned(), "function".to_owned()),
-                ("library".to_owned(), catalog.label(function.library)),
-                ("name".to_owned(), function.name.clone()),
-            ],
-            Vec::new(),
-        ));
-    }
-    for (id, value) in &capture.render_pipelines {
-        resources.push(resource(
-            &catalog,
-            *id,
-            vec![("value".to_owned(), catalog.bounded(&format!("{value:?}")))],
-            Vec::new(),
-        ));
-    }
-    for (id, value) in &capture.compute_pipelines {
-        resources.push(resource(
-            &catalog,
-            *id,
-            vec![("value".to_owned(), catalog.bounded(&format!("{value:?}")))],
-            Vec::new(),
-        ));
-    }
-    for (id, value) in &capture.depth_stencil_states {
-        resources.push(resource(
-            &catalog,
-            *id,
-            vec![("value".to_owned(), catalog.bounded(&format!("{value:?}")))],
-            Vec::new(),
-        ));
-    }
-    for (id, value) in &capture.samplers {
-        resources.push(resource(
-            &catalog,
-            *id,
-            vec![("value".to_owned(), catalog.bounded(&format!("{value:?}")))],
-            Vec::new(),
-        ));
-    }
-    let mut events = Vec::new();
-    let mut event_id = 0u32;
-    if let Some(entry) = entry {
-        for command in &entry.commands {
-            event_id += 1;
-            events.push(debug_event(&catalog, event_id, &format!("{command:?}")));
-        }
-        if !entry.indirect_commands.is_empty() {
-            event_id += 1;
-            let debug = format!("{:?}", entry.indirect_commands);
-            events.push(EventDigest {
-                id: event_id,
-                label: "IndirectCommands".to_owned(),
-                fields: vec![
-                    ("kind".to_owned(), "IndirectCommands".to_owned()),
-                    ("value".to_owned(), catalog.bounded(&debug)),
-                ],
-            });
-        }
-        if let Some(present) = entry.present {
-            event_id += 1;
-            events.push(EventDigest {
-                id: event_id,
-                label: "Present".to_owned(),
-                fields: vec![
-                    ("kind".to_owned(), "Present".to_owned()),
-                    ("image".to_owned(), catalog.label(present)),
-                ],
-            });
         }
     }
     let operations = usize::from(entry.is_some());

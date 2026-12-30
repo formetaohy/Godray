@@ -83,8 +83,6 @@ pub(crate) fn stage_by_name(name: &str) -> Option<ShaderStage> {
         ShaderStage::ClosestHit,
         ShaderStage::Miss,
         ShaderStage::Callable,
-        ShaderStage::Object,
-        ShaderStage::Tile,
         ShaderStage::Node,
     ]
     .into_iter()

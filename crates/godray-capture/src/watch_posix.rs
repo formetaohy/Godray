@@ -35,27 +35,6 @@ fn backing_fd() -> Option<std::ffi::c_int> {
             return Some(fd);
         }
     }
-    #[cfg(target_os = "macos")]
-    unsafe {
-        let name = std::ffi::CString::new(format!(
-            "/godray-watch-{}-{}",
-            libc::getpid(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|span| span.as_nanos())
-                .unwrap_or(0)
-        ))
-        .ok()?;
-        let fd = libc::shm_open(
-            name.as_ptr(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
-            0o600,
-        );
-        if fd >= 0 {
-            libc::shm_unlink(name.as_ptr());
-            return Some(fd);
-        }
-    }
     None
 }
 

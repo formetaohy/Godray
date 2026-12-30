@@ -138,14 +138,6 @@ pub enum Error {
     DxilMalformed(&'static str),
     #[error("dxil instrumentation cannot handle {0}")]
     DxilUnsupported(String),
-    #[error("msl shader source is malformed: {0}")]
-    MslMalformed(&'static str),
-    #[error("msl instrumentation cannot handle {0}")]
-    MslUnsupported(String),
-    #[error("metal library is malformed: {0}")]
-    MetallibMalformed(&'static str),
-    #[error("metal library reflection cannot handle {0}")]
-    MetallibUnsupported(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

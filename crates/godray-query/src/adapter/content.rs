@@ -40,7 +40,6 @@ impl<'a> ContentSlices<'a> {
 pub enum CaptureRef<'a> {
     Direct3D12(&'a godray_direct3d::file::Capture),
     Direct3D11(&'a godray_direct3d::d3d11::Capture),
-    Metal(&'a godray_metal::file::Capture),
     Vulkan(&'a godray_frame::Capture),
 }
 
@@ -53,7 +52,6 @@ pub fn slices<'a>(
     match capture {
         CaptureRef::Direct3D12(capture) => direct3d12(capture, resource, frame, stage),
         CaptureRef::Direct3D11(capture) => direct3d11(capture, resource, frame, stage),
-        CaptureRef::Metal(capture) => metal(capture, resource, frame, stage),
         CaptureRef::Vulkan(capture) => vulkan(capture, resource, frame, stage),
     }
 }
@@ -145,37 +143,6 @@ fn direct3d11<'a>(
     match godray_direct3d::slices::direct3d11(&entry.resource, data) {
         Ok(slices) => ContentSlices::sliced(into_content(resource, slices)),
         Err(error) => ContentSlices::fallback(data, error),
-    }
-}
-
-fn metal<'a>(
-    capture: &'a godray_metal::file::Capture,
-    resource: ObjectId,
-    frame: u32,
-    stage: ContentStage,
-) -> ContentSlices<'a> {
-    use godray_model::metal as mdmetal;
-    let Some(data) = capture.content(frame, resource, stage) else {
-        return ContentSlices::empty();
-    };
-    let Some(entry) = capture.resources.get(&resource) else {
-        return ContentSlices::empty();
-    };
-    match &entry.resource.kind {
-        mdmetal::ResourceKind::Buffer(_) => ContentSlices::sliced(vec![buffer_slice(data)]),
-        mdmetal::ResourceKind::Texture(_) => {
-            match godray_metal::slices::image_slices(&entry.resource, data) {
-                Ok(slices) => ContentSlices::sliced(into_content(resource, slices)),
-                Err(error) => ContentSlices::fallback(data, error),
-            }
-        }
-        kind => ContentSlices::fallback(
-            data,
-            format!(
-                "Metal {} content has no image subresources",
-                kind.kind_name()
-            ),
-        ),
     }
 }
 

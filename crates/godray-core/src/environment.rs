@@ -3,7 +3,6 @@ use crate::binary::{Error as BinaryError, Reader, Writer};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperatingSystem {
     Windows,
-    MacOs,
     Linux,
     Android,
 }
@@ -12,18 +11,16 @@ impl OperatingSystem {
     pub const fn code(self) -> u8 {
         match self {
             Self::Windows => 0,
-            Self::MacOs => 1,
-            Self::Linux => 2,
-            Self::Android => 3,
+            Self::Linux => 1,
+            Self::Android => 2,
         }
     }
 
     pub const fn from_code(code: u8) -> Option<Self> {
         match code {
             0 => Some(Self::Windows),
-            1 => Some(Self::MacOs),
-            2 => Some(Self::Linux),
-            3 => Some(Self::Android),
+            1 => Some(Self::Linux),
+            2 => Some(Self::Android),
             _ => None,
         }
     }
@@ -31,7 +28,6 @@ impl OperatingSystem {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Windows => "Windows",
-            Self::MacOs => "macOS",
             Self::Linux => "Linux",
             Self::Android => "Android",
         }
@@ -106,7 +102,6 @@ impl CaptureEnvironment {
     pub fn current() -> Self {
         let os = match std::env::consts::OS {
             "windows" => OperatingSystem::Windows,
-            "macos" => OperatingSystem::MacOs,
             "linux" => OperatingSystem::Linux,
             "android" => OperatingSystem::Android,
             other => panic!("godray does not define a capture environment for target os {other}"),
@@ -119,9 +114,7 @@ impl CaptureEnvironment {
         });
         let machine = match os {
             OperatingSystem::Android => None,
-            OperatingSystem::Windows | OperatingSystem::MacOs | OperatingSystem::Linux => {
-                machine_name()
-            }
+            OperatingSystem::Windows | OperatingSystem::Linux => machine_name(),
         };
         let device = match os {
             OperatingSystem::Android => android_device(),

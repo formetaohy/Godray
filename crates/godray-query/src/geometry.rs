@@ -179,17 +179,6 @@ impl Topology {
         })
     }
 
-    pub const fn from_metal(value: u32) -> Option<Self> {
-        Some(match value {
-            0 => Self::PointList,
-            1 => Self::LineList,
-            2 => Self::LineStrip,
-            3 => Self::TriangleList,
-            4 => Self::TriangleStrip,
-            _ => return None,
-        })
-    }
-
     pub(crate) const fn from_direct3d_type(value: u32) -> Option<Self> {
         Some(match value {
             1 => Self::PointList,

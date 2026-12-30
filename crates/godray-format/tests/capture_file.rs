@@ -27,7 +27,7 @@ impl Scratch {
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("capture.dray");
+        let path = dir.join("capture.godray");
         Self { dir, path }
     }
 
@@ -248,7 +248,7 @@ fn write_rejects_existing_destination_empty_sections_and_budget_without_publishi
     );
     assert!(matches!(again, Err(Error::DestinationExists(_))));
 
-    let empty_path = scratch.file("empty.dray");
+    let empty_path = scratch.file("empty.godray");
     let empty = write(&empty_path, GraphicsApi::Vulkan, &[]);
     assert!(matches!(empty, Err(Error::EmptyDirectory)));
     assert!(!empty_path.exists());
@@ -285,7 +285,7 @@ fn reader_rejects_corrupted_headers_payloads_digests_and_trailing_data() {
     write_fixture(&fixture);
     let pristine = std::fs::read(&fixture.path).unwrap();
 
-    let bad_magic = scratch.file("bad-magic.dray");
+    let bad_magic = scratch.file("bad-magic.godray");
     let mut bytes = pristine.clone();
     bytes[0] = b'X';
     std::fs::write(&bad_magic, &bytes).unwrap();
@@ -294,7 +294,7 @@ fn reader_rejects_corrupted_headers_payloads_digests_and_trailing_data() {
         Err(Error::Magic(_))
     ));
 
-    let bad_padding = scratch.file("bad-padding.dray");
+    let bad_padding = scratch.file("bad-padding.godray");
     let mut bytes = pristine.clone();
     bytes[10] = 1;
     std::fs::write(&bad_padding, &bytes).unwrap();
@@ -303,11 +303,11 @@ fn reader_rejects_corrupted_headers_payloads_digests_and_trailing_data() {
         Err(Error::HeaderPadding)
     ));
 
-    let truncated = scratch.file("truncated.dray");
+    let truncated = scratch.file("truncated.godray");
     std::fs::write(&truncated, &pristine[..pristine.len() / 2]).unwrap();
     assert!(CaptureReader::open(&truncated, Verification::Complete).is_err());
 
-    let corrupted = scratch.file("flipped.dray");
+    let corrupted = scratch.file("flipped.godray");
     let mut bytes = pristine.clone();
     let needle = b"first-warning";
     let position = bytes
@@ -321,7 +321,7 @@ fn reader_rejects_corrupted_headers_payloads_digests_and_trailing_data() {
         Err(Error::Checksum { .. })
     ));
 
-    let trailing = scratch.file("trailing.dray");
+    let trailing = scratch.file("trailing.godray");
     let mut bytes = pristine.clone();
     bytes.push(0);
     std::fs::write(&trailing, &bytes).unwrap();
@@ -330,7 +330,7 @@ fn reader_rejects_corrupted_headers_payloads_digests_and_trailing_data() {
         Err(Error::TrailingData)
     ));
 
-    let digest_tampered = scratch.file("digest.dray");
+    let digest_tampered = scratch.file("digest.godray");
     let mut bytes = pristine;
     let end = bytes.len() - (CHUNK_HEADER_LEN + END_PAYLOAD_LEN as usize);
     let payload = end + CHUNK_HEADER_LEN;
@@ -362,7 +362,7 @@ fn cursors_and_raw_files_reject_skips_malformed_ranges_and_chunk_claims() {
     let contents = reader.directory().find(SectionKind::Contents).unwrap();
     drop(reader);
 
-    let directory_claim = scratch.file("directory-claim.dray");
+    let directory_claim = scratch.file("directory-claim.godray");
     let mut bytes = Header {
         api: GraphicsApi::Vulkan,
         directory_len: 1u32 << 28,
@@ -392,7 +392,7 @@ fn cursors_and_raw_files_reject_skips_malformed_ranges_and_chunk_claims() {
         Err(Error::RangeBeyondFile { .. })
     ));
 
-    let huge_stored = scratch.file("huge-stored.dray");
+    let huge_stored = scratch.file("huge-stored.godray");
     mutate_chunk_lengths(
         &pristine,
         contents.offset,
@@ -404,7 +404,7 @@ fn cursors_and_raw_files_reject_skips_malformed_ranges_and_chunk_claims() {
     let entry = file.directory.find(SectionKind::Contents).unwrap();
     assert!(matches!(file.scan(entry), Err(Error::ChunkTooLarge { .. })));
 
-    let huge_raw = scratch.file("huge-raw.dray");
+    let huge_raw = scratch.file("huge-raw.godray");
     mutate_chunk_lengths(
         &pristine,
         contents.offset,
@@ -419,7 +419,7 @@ fn cursors_and_raw_files_reject_skips_malformed_ranges_and_chunk_claims() {
         Err(Error::ChunkRawTooLarge { .. })
     ));
 
-    let beyond_file = scratch.file("beyond-file.dray");
+    let beyond_file = scratch.file("beyond-file.godray");
     mutate_chunk_lengths(
         &pristine,
         contents.offset,
@@ -434,7 +434,7 @@ fn cursors_and_raw_files_reject_skips_malformed_ranges_and_chunk_claims() {
         Err(Error::PayloadBeyondFile { .. })
     ));
 
-    let mismatched = scratch.file("mismatched.dray");
+    let mismatched = scratch.file("mismatched.godray");
     mutate_directory_chunks(&pristine, 3, &mismatched);
     let mut file = RawFile::open(&mismatched).unwrap();
     let entry = file.directory.find(SectionKind::Objects).unwrap();
@@ -447,7 +447,7 @@ fn cursors_and_raw_files_reject_skips_malformed_ranges_and_chunk_claims() {
         })
     ));
 
-    let huge_declared = scratch.file("huge-declared.dray");
+    let huge_declared = scratch.file("huge-declared.godray");
     mutate_directory_chunks(&pristine, u64::MAX, &huge_declared);
     let mut file = RawFile::open(&huge_declared).unwrap();
     let entry = file.directory.find(SectionKind::Objects).unwrap();
@@ -460,7 +460,7 @@ fn cursors_and_raw_files_reject_skips_malformed_ranges_and_chunk_claims() {
         })
     ));
 
-    let cursor_claim = scratch.file("cursor-claim.dray");
+    let cursor_claim = scratch.file("cursor-claim.godray");
     mutate_chunk_lengths(
         &pristine,
         objects.offset,

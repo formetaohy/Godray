@@ -557,12 +557,6 @@ pub(crate) fn resolve_event(
             "shader trace of a non draw or dispatch event",
         ));
     }
-    if matches!(stage, TraceStage::Object | TraceStage::Tile) {
-        return Err(Error::UnsupportedCapture(format!(
-            "Vulkan cannot run a {} shader trace",
-            stage.name()
-        )));
-    }
     let flag = stage.shader_stage().vulkan_flag();
     let mut target_group = None;
     let mut target_patch = ModulePatch::Stage;

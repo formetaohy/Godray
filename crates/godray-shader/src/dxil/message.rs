@@ -547,12 +547,6 @@ fn invocation(
                 "0".to_owned(),
             ]
         }
-        other => {
-            return Err(Error::DxilUnsupported(format!(
-                "stage {} cannot carry DXIL shader messages",
-                other.name()
-            )));
-        }
     };
     Ok((lines, words))
 }

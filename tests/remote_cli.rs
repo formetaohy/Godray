@@ -210,14 +210,14 @@ fn relay_probe_reports_environment() {
 #[test]
 fn relay_summary_accepts_uploaded_capture_and_reports_errors() {
     let directory = TempDir::new("relay-summary");
-    let capture = directory.path().join("capture.dray");
+    let capture = directory.path().join("capture.godray");
     write_capture(&capture);
     let bytes = std::fs::read(&capture).unwrap();
     let output = exchange(&request(
         false,
         true,
-        &["summary", "remote-capture.dray"],
-        &[("remote-capture.dray", &bytes)],
+        &["summary", "remote-capture.godray"],
+        &[("remote-capture.godray", &bytes)],
         &[],
     ));
     assert_eq!(&output[..8], b"GODRAYRL");
@@ -239,8 +239,8 @@ fn relay_summary_accepts_uploaded_capture_and_reports_errors() {
     let output = exchange(&request(
         false,
         true,
-        &["geometry", "remote-capture.dray", "999"],
-        &[("remote-capture.dray", &bytes)],
+        &["geometry", "remote-capture.godray", "999"],
+        &[("remote-capture.godray", &bytes)],
         &[],
     ));
     let mut body = reader(&output);
@@ -298,9 +298,9 @@ fn relay_capture_returns_the_capture_file_and_strips_the_workspace_path() {
     let input = request(
         false,
         true,
-        &["capture", "--target", "app", "--out", "remote-frame.dray"],
+        &["capture", "--target", "app", "--out", "remote-frame.godray"],
         &[],
-        &["remote-frame.dray"],
+        &["remote-frame.godray"],
     );
     let mut child = Command::new(env!("CARGO_BIN_EXE_godray"))
         .arg("relay")
@@ -315,7 +315,7 @@ fn relay_capture_returns_the_capture_file_and_strips_the_workspace_path() {
     let trigger = controller
         .try_claim(godray_control::TriggerApi::Vulkan)
         .expect("capture trigger must claim");
-    assert!(trigger.path.ends_with("remote-frame.dray"));
+    assert!(trigger.path.ends_with("remote-frame.godray"));
     assert!(trigger.path.is_absolute(), "{}", trigger.path.display());
     write_capture(&trigger.path);
     let expected = std::fs::read(&trigger.path).unwrap();
@@ -329,7 +329,7 @@ fn relay_capture_returns_the_capture_file_and_strips_the_workspace_path() {
     let stdout = String::from_utf8(take_bytes(&mut body)).unwrap();
     let stderr = String::from_utf8(take_bytes(&mut body)).unwrap();
     assert_eq!(status, 0, "{stderr}");
-    assert_eq!(stdout, "capture remote-frame.dray\n");
+    assert_eq!(stdout, "capture remote-frame.godray\n");
     assert!(stderr.is_empty());
     assert_eq!(take_u32(&mut body), 1);
     assert_eq!(body[0], 1);

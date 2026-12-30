@@ -95,7 +95,6 @@ pub fn run() -> Result<String, Error> {
 fn platform() -> Result<&'static str, Error> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => Ok("windows-x64"),
-        ("macos", "aarch64") => Ok("macos-arm64"),
         ("linux", "x86_64") => Ok("linux-x64"),
         _ => Err(Error::UnsupportedPlatform {
             os: std::env::consts::OS,
@@ -104,11 +103,10 @@ fn platform() -> Result<&'static str, Error> {
     }
 }
 
-fn installed_files() -> [String; 4] {
+fn installed_files() -> [String; 3] {
     [
         godray_capture::library_file_name().to_owned(),
         godray_direct3d::library_file_name().to_owned(),
-        godray_metal::library_file_name().to_owned(),
         format!("godray{}", std::env::consts::EXE_SUFFIX),
     ]
 }

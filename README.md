@@ -12,7 +12,7 @@ Frame-capture graphics debugging for AI agents: capture a frame, inspect it, and
 
 ## Features
 
-- Vulkan, D3D12, D3D11 and Metal
+- Vulkan, D3D12 and D3D11
 - Concise, token-efficient output
 - Low-overhead frame capture
 - Full frame inspection
@@ -28,7 +28,7 @@ Frame-capture graphics debugging for AI agents: capture a frame, inspect it, and
 irm https://formetaohy.github.io/Godray/install.ps1 | iex
 ```
 
-### macOS / Linux
+### Linux
 
 ```sh
 curl -fsSL https://formetaohy.github.io/Godray/install.sh | sh

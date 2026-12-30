@@ -191,49 +191,13 @@ pub mod ids {
     pub const D3D11_VIDEO: ChunkId = chunk_id(b"D1VD");
     pub const D3D11_FAULT: ChunkId = chunk_id(b"D1FT");
     pub const DIAGNOSTIC: ChunkId = chunk_id(b"DIAG");
-    pub const METAL_CAPTURE_INFO: ChunkId = chunk_id(b"MTCI");
-    pub const METAL_DEVICE: ChunkId = chunk_id(b"MTDV");
-    pub const METAL_RESOURCE: ChunkId = chunk_id(b"MTRS");
-    pub const METAL_LIBRARY: ChunkId = chunk_id(b"MTLB");
-    pub const METAL_DYNAMIC_LIBRARY: ChunkId = chunk_id(b"MTDY");
-    pub const METAL_FUNCTION: ChunkId = chunk_id(b"MTFN");
-    pub const METAL_FUNCTION_DESCRIPTOR: ChunkId = chunk_id(b"MTFD");
-    pub const METAL_BINARY_FUNCTION: ChunkId = chunk_id(b"MTBF");
-    pub const METAL_PIPELINE_LINKING: ChunkId = chunk_id(b"MTPL");
-    pub const METAL_PIPELINE_SPECIALIZATION: ChunkId = chunk_id(b"MTSZ");
-    pub const METAL_RENDER_PIPELINE: ChunkId = chunk_id(b"MTRP");
-    pub const METAL_COMPUTE_PIPELINE: ChunkId = chunk_id(b"MTCP");
-    pub const METAL_DEPTH_STENCIL: ChunkId = chunk_id(b"MTDS");
-    pub const METAL_SAMPLER: ChunkId = chunk_id(b"MTSP");
-    pub const METAL_ARGUMENT_TABLE: ChunkId = chunk_id(b"MTAT");
-    pub const METAL_FUNCTION_HANDLE: ChunkId = chunk_id(b"MTHD");
-    pub const METAL_FUNCTION_TABLE_STATE: ChunkId = chunk_id(b"MTFT");
-    pub const METAL_MACHINE_LEARNING_PIPELINE: ChunkId = chunk_id(b"MTML");
-    pub const METAL_HEAP_PLACEMENT: ChunkId = chunk_id(b"MTHP");
-    pub const METAL_TEXTURE_VIEW_POOL: ChunkId = chunk_id(b"MTPV");
-    pub const METAL_TEXTURE_VIEW: ChunkId = chunk_id(b"MTTV");
-    pub const METAL_RESIDENCY_SET: ChunkId = chunk_id(b"MTRZ");
-    pub const METAL_RESIDENCY_SET_STATE: ChunkId = chunk_id(b"MTRT");
-    pub const METAL_RESIDENCY_SET_QUEUE_BINDING: ChunkId = chunk_id(b"MTRQ");
-    pub const METAL_FRAME_BEGIN: ChunkId = chunk_id(b"MTFB");
-    pub const METAL_FRAME_END: ChunkId = chunk_id(b"MTFE");
-    pub const METAL_COMMANDS: ChunkId = chunk_id(b"MTCM");
-    pub const METAL_INDIRECT_COMMANDS: ChunkId = chunk_id(b"MTIC");
-    pub const METAL_PRESENT: ChunkId = chunk_id(b"MTPR");
-    pub const METAL_CONTENT: ChunkId = chunk_id(b"MTCT");
-    pub const METAL_CONTENT_BLOCKS: ChunkId = chunk_id(b"MTCB");
-    pub const METAL_CONTENT_PART: ChunkId = chunk_id(b"MTPT");
-    pub const METAL_CONTENT_PART_BLOCKS: ChunkId = chunk_id(b"MTPQ");
-    pub const METAL_BLOCKER: ChunkId = chunk_id(b"MTBL");
-    pub const METAL_WARNING: ChunkId = chunk_id(b"MTWN");
-    pub const METAL_GPU_TIMING: ChunkId = chunk_id(b"MTGT");
     pub const CALL_STACK: ChunkId = chunk_id(b"LSTK");
     pub const RESOURCE_STACK: ChunkId = chunk_id(b"RSTK");
     pub const EVENT_STACKS: ChunkId = chunk_id(b"ESTK");
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
     pub const SHADER_DEBUG_FILE: ChunkId = chunk_id(b"SHDB");
 
-    pub const KNOWN: [ChunkId; 190] = [
+    pub const KNOWN: [ChunkId; 154] = [
         CAPTURE_INFO,
         CAPTURE_ENVIRONMENT,
         INSTANCE,
@@ -382,42 +346,6 @@ pub mod ids {
         D3D11_SWAPCHAIN_RESIZE,
         D3D11_VIDEO,
         D3D11_FAULT,
-        METAL_CAPTURE_INFO,
-        METAL_DEVICE,
-        METAL_RESOURCE,
-        METAL_LIBRARY,
-        METAL_DYNAMIC_LIBRARY,
-        METAL_FUNCTION,
-        METAL_FUNCTION_DESCRIPTOR,
-        METAL_BINARY_FUNCTION,
-        METAL_PIPELINE_LINKING,
-        METAL_PIPELINE_SPECIALIZATION,
-        METAL_RENDER_PIPELINE,
-        METAL_COMPUTE_PIPELINE,
-        METAL_DEPTH_STENCIL,
-        METAL_SAMPLER,
-        METAL_ARGUMENT_TABLE,
-        METAL_FUNCTION_HANDLE,
-        METAL_FUNCTION_TABLE_STATE,
-        METAL_MACHINE_LEARNING_PIPELINE,
-        METAL_HEAP_PLACEMENT,
-        METAL_TEXTURE_VIEW_POOL,
-        METAL_TEXTURE_VIEW,
-        METAL_RESIDENCY_SET,
-        METAL_RESIDENCY_SET_STATE,
-        METAL_RESIDENCY_SET_QUEUE_BINDING,
-        METAL_FRAME_BEGIN,
-        METAL_FRAME_END,
-        METAL_COMMANDS,
-        METAL_INDIRECT_COMMANDS,
-        METAL_PRESENT,
-        METAL_CONTENT,
-        METAL_CONTENT_BLOCKS,
-        METAL_CONTENT_PART,
-        METAL_CONTENT_PART_BLOCKS,
-        METAL_BLOCKER,
-        METAL_WARNING,
-        METAL_GPU_TIMING,
         CALL_STACK,
         RESOURCE_STACK,
         EVENT_STACKS,

@@ -92,13 +92,7 @@ fn revision_key(revision: &str) -> Option<(u64, u64, u64)> {
 }
 
 fn prebuilt_prefix() -> &'static str {
-    if cfg!(windows) {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "darwin"
-    } else {
-        "linux"
-    }
+    if cfg!(windows) { "windows" } else { "linux" }
 }
 
 fn ndk_layout_valid(path: &Path) -> Result<String, String> {

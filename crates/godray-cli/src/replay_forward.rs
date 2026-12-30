@@ -12,8 +12,6 @@ fn shader_trace_arg_name(arg: crate::ShaderTraceArg) -> &'static str {
         ShaderTraceArg::Compute => "compute",
         ShaderTraceArg::Task => "task",
         ShaderTraceArg::Mesh => "mesh",
-        ShaderTraceArg::Object => "object",
-        ShaderTraceArg::Tile => "tile",
         ShaderTraceArg::RayGeneration => "ray-generation",
         ShaderTraceArg::Intersection => "intersection",
         ShaderTraceArg::AnyHit => "any-hit",
@@ -83,7 +81,7 @@ impl Plan {
         let capture =
             crate::replay_target::capture_path(command).expect("replay command carries a capture");
         let mut builder = Builder::new(token, layout);
-        let capture_remote = builder.upload(capture, "-capture.dray");
+        let capture_remote = builder.upload(capture, "-capture.godray");
         match command {
             crate::Command::Replay {
                 out,

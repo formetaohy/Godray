@@ -431,7 +431,7 @@ mod tests {
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&directory).unwrap();
-        let capture = directory.join("capture.dray");
+        let capture = directory.join("capture.godray");
         write_capture(&capture);
         use clap::Parser;
         let arguments = crate::Arguments::try_parse_from([

@@ -16,7 +16,6 @@ fn frame_indices(api: GraphicsApi, path: &Path, session: &mut Session) -> Result
         GraphicsApi::Vulkan => session.load(path)?.borrow().frames.clone(),
         GraphicsApi::Direct3D12 => session.direct3d(path)?.frames.keys().copied().collect(),
         GraphicsApi::Direct3D11 => session.direct3d11(path)?.frames.keys().copied().collect(),
-        GraphicsApi::Metal => session.metal(path)?.frames.keys().copied().collect(),
     })
 }
 
@@ -47,7 +46,6 @@ fn frame_exists(
         GraphicsApi::Vulkan => session.load(path)?.borrow().frames.contains(&frame),
         GraphicsApi::Direct3D12 => session.direct3d(path)?.frames.contains_key(&frame),
         GraphicsApi::Direct3D11 => session.direct3d11(path)?.frames.contains_key(&frame),
-        GraphicsApi::Metal => session.metal(path)?.frames.contains_key(&frame),
     })
 }
 
@@ -79,13 +77,6 @@ fn event_exists(
                 .get(&frame)
                 .is_some_and(|entry| entry.commands.len() >= event as usize)
         }
-        GraphicsApi::Metal => {
-            let capture = session.metal(path)?;
-            capture
-                .frames
-                .get(&frame)
-                .is_some_and(|entry| entry.commands.len() >= event as usize)
-        }
     })
 }
 
@@ -105,10 +96,6 @@ fn object_exists(
             let capture = session.direct3d11(path)?;
             capture.resources.contains_key(&object) || capture.names.contains_key(&object)
         }
-        GraphicsApi::Metal => {
-            let capture = session.metal(path)?;
-            capture.resources.contains_key(&object) || capture.names.contains_key(&object)
-        }
     })
 }
 
@@ -124,7 +111,6 @@ fn annotations_of(
         }
         GraphicsApi::Direct3D12 => session.direct3d(path)?.annotations.clone(),
         GraphicsApi::Direct3D11 => session.direct3d11(path)?.annotations.clone(),
-        GraphicsApi::Metal => session.metal(path)?.annotations.clone(),
     })
 }
 

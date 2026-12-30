@@ -28,7 +28,6 @@ struct Connection {
 }
 
 pub fn serve(name: &str) -> Result<(), crate::Error> {
-    godray_metal::prepare_validation()?;
     endpoint::validate_name(name).map_err(crate::Error::Session)?;
     let directory = endpoint::directory();
     std::fs::create_dir_all(&directory)?;

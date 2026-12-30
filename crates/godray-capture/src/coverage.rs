@@ -95,7 +95,6 @@ const PASSTHROUGH_DEVICE_ENTRIES: &[&str] = &[
     "vkGetLatencyTimingsLegacyNV",
     "vkGetMemoryFdPropertiesKHR",
     "vkGetMemoryHostPointerPropertiesEXT",
-    "vkGetMemoryMetalHandlePropertiesEXT",
     "vkGetMemoryNativeBufferOHOS",
     "vkGetMemorySciBufNV",
     "vkGetMemoryWin32HandlePropertiesKHR",

@@ -59,7 +59,7 @@ fn glslang_stage(stage: ShaderStage) -> Option<&'static str> {
         ShaderStage::ClosestHit => "rchit",
         ShaderStage::Miss => "rmiss",
         ShaderStage::Callable => "rcall",
-        ShaderStage::Object | ShaderStage::Tile | ShaderStage::Node => return None,
+        ShaderStage::Node => return None,
     })
 }
 

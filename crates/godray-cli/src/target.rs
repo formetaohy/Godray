@@ -12,7 +12,6 @@ use crate::Error;
 pub enum Api {
     Vulkan,
     Direct3d,
-    Metal,
 }
 
 pub struct LaunchArgs {
@@ -229,16 +228,6 @@ pub fn launch(args: LaunchArgs) -> Result<String, Error> {
     {
         command.env(key, value);
     }
-    if args.apis.contains(&Api::Metal)
-        && let Err(error) = godray_metal::apply_injection_environment(
-            &mut command,
-            &executable_dir,
-            args.validation,
-        )
-    {
-        cleanup(&directory);
-        return Err(error.into());
-    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -323,7 +312,10 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
         TargetState::Failed(message) => return Err(Error::Target(message)),
     }
     let out = args.out.unwrap_or_else(|| {
-        PathBuf::from(format!("capture-{}.dray", crate::launcher::unix_seconds()))
+        PathBuf::from(format!(
+            "capture-{}.godray",
+            crate::launcher::unix_seconds()
+        ))
     });
     let out = crate::launcher::absolute(&out)?;
     if out.exists() {
@@ -337,7 +329,6 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
         api: args.api.map(|api| match api {
             Api::Vulkan => godray_control::TriggerApi::Vulkan,
             Api::Direct3d => godray_control::TriggerApi::Direct3d,
-            Api::Metal => godray_control::TriggerApi::Metal,
         }),
         skip: args.skip,
         frames: args.frames,

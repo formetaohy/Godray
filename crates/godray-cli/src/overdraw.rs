@@ -428,10 +428,6 @@ pub(crate) fn dispatch(
             let data = session.direct3d11(capture)?;
             godray_query::adapter::direct3d11::overdraw_target_candidates(&data, index, &selected)
         }
-        GraphicsApi::Metal => {
-            let data = session.metal(capture)?;
-            godray_query::adapter::metal::overdraw_target_candidates(&data, index, &selected)
-        }
     };
     for (event_id, event_candidates) in selected.into_iter().zip(candidates) {
         let Some(query_event) = query.event(event_id) else {
@@ -501,12 +497,6 @@ pub(crate) fn dispatch(
                 GraphicsApi::Direct3D11 => {
                     let data = session.direct3d11(capture)?;
                     godray_direct3d::windows::overdraw_d3d11_batch(
-                        &data, index, &requests, *validate,
-                    )
-                }
-                GraphicsApi::Metal => {
-                    let data = session.metal(capture)?;
-                    godray_metal::instrumentation::overdraw_batch(
                         &data, index, &requests, *validate,
                     )
                 }
@@ -633,12 +623,6 @@ fn replay_overdraw(
         GraphicsApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
             Ok(godray_direct3d::windows::overdraw_d3d11(
-                &data, frame, event, width, height, validate,
-            )?)
-        }
-        GraphicsApi::Metal => {
-            let data = session.metal(capture)?;
-            Ok(godray_metal::instrumentation::overdraw(
                 &data, frame, event, width, height, validate,
             )?)
         }

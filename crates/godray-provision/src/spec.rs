@@ -71,14 +71,12 @@ const DXC_ENTRIES: &[Selection] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Host {
     Windows,
-    Macos,
     Linux,
 }
 
 fn host(component: &'static str) -> Result<Host, Error> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => Ok(Host::Windows),
-        ("macos", "aarch64" | "x86_64") => Ok(Host::Macos),
         ("linux", "x86_64") => Ok(Host::Linux),
         (os, arch) => Err(Error::UnsupportedHost {
             component,
@@ -101,11 +99,6 @@ pub fn spec(component: Component) -> Result<Spec, Error> {
                     8_188_601,
                     "7fea85bc18d0480bc81d3603952d666f49496e5a",
                 ),
-                Host::Macos => (
-                    "https://dl.google.com/android/repository/platform-tools_r37.0.3-darwin.zip",
-                    16_597_626,
-                    "d48920e2650321710b4d15d3acd9e277d59cd55b",
-                ),
                 Host::Linux => (
                     "https://dl.google.com/android/repository/platform-tools_r37.0.3-linux.zip",
                     9_571_024,
@@ -126,11 +119,6 @@ pub fn spec(component: Component) -> Result<Spec, Error> {
                     "https://dl.google.com/android/repository/android-ndk-r30-windows.zip",
                     727_980_788,
                     "9bf167a1985fa7d4a036186b78f702eab9179408",
-                ),
-                Host::Macos => (
-                    "https://dl.google.com/android/repository/android-ndk-r30-darwin.zip",
-                    974_984_488,
-                    "c060be96767eefbb8e0a27796d6f43115fc1a0c4",
                 ),
                 Host::Linux => (
                     "https://dl.google.com/android/repository/android-ndk-r30-linux.zip",

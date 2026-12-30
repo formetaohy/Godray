@@ -31,10 +31,6 @@ pub(crate) fn frames(
             let data = session.direct3d11(capture)?;
             Ok(godray_query::adapter::direct3d11::frames_view(&data))
         }
-        GraphicsApi::Metal => {
-            let data = session.metal(capture)?;
-            Ok(godray_query::adapter::metal::frames_view(&data))
-        }
     }
 }
 
@@ -62,11 +58,6 @@ pub(crate) fn passes(
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
             Ok(godray_query::adapter::direct3d11::passes_view(&data, index))
-        }
-        GraphicsApi::Metal => {
-            let data = session.metal(capture)?;
-            let index = data.select_frame(frame)?;
-            Ok(godray_query::adapter::metal::passes_view(&data, index))
         }
     }
 }
@@ -101,14 +92,6 @@ pub(crate) fn passes_and_query(
             Ok((
                 godray_query::adapter::direct3d11::passes_view(&data, index),
                 godray_query::adapter::direct3d11::query_frame(&data, index),
-            ))
-        }
-        GraphicsApi::Metal => {
-            let data = session.metal(capture)?;
-            let index = data.select_frame(frame)?;
-            Ok((
-                godray_query::adapter::metal::passes_view(&data, index),
-                godray_query::adapter::metal::query_frame(&data, index),
             ))
         }
     }
@@ -155,11 +138,6 @@ pub(crate) fn diagnostics(
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
             godray_query::adapter::direct3d11::diagnostics_report(&data, index, filter)
-        }
-        GraphicsApi::Metal => {
-            let data = session.metal(capture)?;
-            let index = data.select_frame(frame)?;
-            godray_query::adapter::metal::diagnostics_report(&data, index, filter)
         }
     };
     view.resolve_categories(&filter.categories)
@@ -227,24 +205,6 @@ pub(crate) fn sync(
             )?;
             godray_query::adapter::direct3d11::sync_report(&data, index)
         }
-        GraphicsApi::Metal => {
-            let data = session.metal(capture)?;
-            let index = data.select_frame(frame)?;
-            crate::filter::validate_sync_filter(
-                capture,
-                filter,
-                |resource| {
-                    data.resources
-                        .contains_key(&godray_core::ObjectId::from_raw(resource))
-                },
-                |event| {
-                    data.frames
-                        .get(&index)
-                        .is_some_and(|entry| event > 0 && event as usize <= entry.commands.len())
-                },
-            )?;
-            godray_query::adapter::metal::sync_report(&data, index)
-        }
     };
     Ok(report.filtered(filter))
 }
@@ -272,11 +232,6 @@ pub(crate) fn memory(
             Ok(godray_query::adapter::direct3d11::memory_report(
                 &data, index,
             ))
-        }
-        GraphicsApi::Metal => {
-            let data = session.metal(capture)?;
-            let index = data.select_frame(frame)?;
-            Ok(godray_query::adapter::metal::memory_report(&data, index))
         }
     }
 }
@@ -449,42 +404,6 @@ pub(crate) fn audit_report(
                 &[],
             ))
         }
-        GraphicsApi::Metal => {
-            let data = session.metal(capture)?;
-            let index = data.select_frame(frame)?;
-            let diagnostics =
-                godray_query::adapter::metal::diagnostics_report(&data, index, &filter);
-            let sync = godray_query::adapter::metal::sync_report(&data, index);
-            let passes = godray_query::adapter::metal::passes_view(&data, index);
-            let capabilities = godray_query::adapter::metal::capability_risks(&data);
-            let mut cache = godray_query::adapter::metal::Cache::new(&data);
-            let query = godray_query::adapter::metal::query_frame_cached(
-                &data,
-                index,
-                &std::collections::BTreeMap::new(),
-                &mut cache,
-            );
-            let interfaces =
-                godray_query::adapter::metal::interface_findings_cached(&data, index, &mut cache);
-            let geometry =
-                godray_query::adapter::metal::geometry_issues_with_query(&data, index, &query)?;
-            let pipeline =
-                godray_query::adapter::metal::pipeline_issues_cached(&data, index, &mut cache);
-            Ok(finish_audit(
-                index,
-                &diagnostics,
-                &sync,
-                &query,
-                &passes,
-                &capabilities,
-                &interfaces,
-                &geometry,
-                &pipeline,
-                &data.warnings,
-                &data.blockers,
-                &[],
-            ))
-        }
     }
 }
 
@@ -515,12 +434,6 @@ pub(crate) fn query_frame(
             let query = godray_query::adapter::direct3d11::query_frame(&data, index);
             Ok((api, index, query))
         }
-        GraphicsApi::Metal => {
-            let data = session.metal(capture)?;
-            let index = data.select_frame(frame)?;
-            let query = godray_query::adapter::metal::query_frame(&data, index);
-            Ok((api, index, query))
-        }
     }
 }
 
@@ -542,10 +455,6 @@ pub(crate) fn object_catalog(
             let data = session.direct3d11(capture)?;
             Ok(godray_query::adapter::identity::direct3d11(&data, None))
         }
-        GraphicsApi::Metal => {
-            let data = session.metal(capture)?;
-            Ok(godray_query::adapter::identity::metal(&data, None))
-        }
     }
 }
 
@@ -564,10 +473,6 @@ pub(crate) fn frame_list(
         }
         GraphicsApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
-            Ok(data.frames.keys().copied().collect())
-        }
-        GraphicsApi::Metal => {
-            let data = session.metal(capture)?;
             Ok(data.frames.keys().copied().collect())
         }
     }
@@ -622,13 +527,6 @@ pub(crate) fn draw_view(
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
             Ok(godray_query::adapter::direct3d11::draw_report(
-                &data, index, event,
-            )?)
-        }
-        GraphicsApi::Metal => {
-            let data = session.metal(capture)?;
-            let index = data.select_frame(frame)?;
-            Ok(godray_query::adapter::metal::draw_report(
                 &data, index, event,
             )?)
         }

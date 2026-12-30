@@ -37,7 +37,7 @@ fn direct3d11_persistent_mapped_buffer_changes_between_frames_replay_identically
     ) else {
         return;
     };
-    let capture_path = directory.path().join("mapped.dray");
+    let capture_path = directory.path().join("mapped.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 2, 30) {
         return;
@@ -99,7 +99,7 @@ fn direct3d12_pipeline_library_unbind_and_enhanced_barrier_range_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("compat.dray");
+    let capture_path = directory.path().join("compat.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 2, 30) {
         return;
@@ -222,7 +222,7 @@ fn direct3d12_state_object_probe_captures_replays_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("state.dray");
+    let capture_path = directory.path().join("state.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -269,7 +269,7 @@ fn direct3d12_work_graph_probe_captures_replays_and_audits_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("workgraph.dray");
+    let capture_path = directory.path().join("workgraph.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 2, 30) {
         return;
@@ -336,7 +336,7 @@ fn direct3d12_work_graph_probe_captures_replays_and_audits_hardware() {
         "work graph sync omits backing or output transitions:\n{sync}"
     );
 
-    let unbound_path = directory.path().join("workgraph-unbound.dray");
+    let unbound_path = directory.path().join("workgraph-unbound.godray");
     let unbound_arg = unbound_path.to_string_lossy().into_owned();
     let Some(target) = support::launch_or_skip(
         &registry,
@@ -395,7 +395,7 @@ fn direct3d12_depth_uav_probe_captures_replays_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("depth-uav.dray");
+    let capture_path = directory.path().join("depth-uav.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -446,7 +446,7 @@ fn direct3d12_persistent_mapped_buffer_changes_between_frames_replay_identically
     ) else {
         return;
     };
-    let capture_path = directory.path().join("mapped.dray");
+    let capture_path = directory.path().join("mapped.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 2, 30) {
         return;
@@ -515,7 +515,7 @@ fn direct3d12_ray_tracing_probe_reports_sbt_and_overlap_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("ray-tracing.dray");
+    let capture_path = directory.path().join("ray-tracing.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -591,7 +591,7 @@ fn video_decode_p_frame_capture_start_replays_identically_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("video.dray");
+    let capture_path = directory.path().join("video.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 4, 30) {
         return;
@@ -662,7 +662,7 @@ fn assert_indirect_audit(api: &str, probe: &str) {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("indirect-missing.dray");
+    let capture_path = directory.path().join("indirect-missing.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -729,7 +729,7 @@ fn direct3d12_generic_program_vertex_input_audit_hardware() {
         ) else {
             continue;
         };
-        let capture_path = directory.path().join(format!("{mode}.dray"));
+        let capture_path = directory.path().join(format!("{mode}.godray"));
         let capture_arg = capture_path.to_string_lossy().into_owned();
         if !target.capture_or_skip(&capture_path, 1, 30) {
             continue;
@@ -776,7 +776,7 @@ fn assert_probe_overdraw(api: &str, probe: &str, expect_reflection_io: bool) {
     let Some(target) = support::launch_or_skip(&registry, api, probe, probe, &[], &[]) else {
         return;
     };
-    let capture_path = directory.path().join(format!("{probe}.dray"));
+    let capture_path = directory.path().join(format!("{probe}.godray"));
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -938,7 +938,7 @@ fn vulkan_shader_object_overdraw_batch_matches_single_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("shader-object-graphics.dray");
+    let capture_path = directory.path().join("shader-object-graphics.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -1027,7 +1027,7 @@ fn vulkan_overdraw_batch_splits_large_captures_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("bulk-overdraw.dray");
+    let capture_path = directory.path().join("bulk-overdraw.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -1097,7 +1097,7 @@ fn direct3d_overdraw_batch_handles_large_captures_hardware() {
         ) else {
             continue;
         };
-        let capture_path = directory.path().join("bulk-overdraw.dray");
+        let capture_path = directory.path().join("bulk-overdraw.godray");
         let capture_arg = capture_path.to_string_lossy().into_owned();
         if !target.capture_or_skip(&capture_path, 1, 30) {
             continue;
@@ -1167,8 +1167,8 @@ fn rearm_captures_live_target_repeatedly_hardware() {
         let Some(target) = support::launch_or_skip(&registry, api, name, probe, &[], &[]) else {
             continue;
         };
-        let first = directory.path().join(format!("{name}-first.dray"));
-        let second = directory.path().join(format!("{name}-second.dray"));
+        let first = directory.path().join(format!("{name}-first.godray"));
+        let second = directory.path().join(format!("{name}-second.godray"));
         if !target.capture_or_skip(&first, 1, 30) {
             continue;
         }
@@ -1215,7 +1215,7 @@ fn vulkan_pipeline_audit_reports_missing_sampler_array_element_and_vertex_buffer
     else {
         return;
     };
-    let capture_path = directory.path().join("audit.dray");
+    let capture_path = directory.path().join("audit.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -1260,7 +1260,7 @@ fn vulkan_execution_graph_probe_captures_replays_and_audits_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("execution-graph.dray");
+    let capture_path = directory.path().join("execution-graph.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 2, 30) {
         return;
@@ -1319,7 +1319,7 @@ fn vulkan_execution_graph_probe_captures_replays_and_audits_hardware() {
         "execution graph sync omits scratch or output barriers:\n{sync}"
     );
 
-    let unbound_path = directory.path().join("execution-graph-unbound.dray");
+    let unbound_path = directory.path().join("execution-graph-unbound.godray");
     let unbound_arg = unbound_path.to_string_lossy().into_owned();
     let Some(target) = support::launch_or_skip(
         &registry,
@@ -1377,7 +1377,7 @@ fn vulkan_data_graph_probe_captures_replays_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("data-graph.dray");
+    let capture_path = directory.path().join("data-graph.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -1592,7 +1592,7 @@ fn vulkan_shader_capability_probes_capture_replay_validate_hardware() {
         else {
             continue;
         };
-        let capture_path = directory.path().join(format!("{}.dray", case.mode));
+        let capture_path = directory.path().join(format!("{}.godray", case.mode));
         let capture_arg = capture_path.to_string_lossy().into_owned();
         if !target.capture_or_skip(&capture_path, 1, 30) {
             continue;
@@ -1722,7 +1722,7 @@ fn vulkan_ycbcr_image_mipmaps_replay_degrades_with_validation_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("ycbcr.dray");
+    let capture_path = directory.path().join("ycbcr.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -1778,7 +1778,7 @@ fn vulkan_gpa_probe_captures_profile_counters_and_replays_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("gpa.dray");
+    let capture_path = directory.path().join("gpa.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -1833,7 +1833,7 @@ fn vulkan_performance_query_probe_captures_profile_counters_and_replays_hardware
     ) else {
         return;
     };
-    let capture_path = directory.path().join("performance-query.dray");
+    let capture_path = directory.path().join("performance-query.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -1889,7 +1889,7 @@ fn vulkan_maintenance_probe_captures_replays_and_reports_extended_sync_hardware(
     ) else {
         return;
     };
-    let capture_path = directory.path().join("maintenance.dray");
+    let capture_path = directory.path().join("maintenance.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -1947,7 +1947,7 @@ fn vulkan_state_capability_scenarios_capture_replay_hardware() {
     fs::create_dir_all(&registry).unwrap();
     let mut tested = 0usize;
 
-    let capture = directory.path().join("early-late.dray");
+    let capture = directory.path().join("early-late.godray");
     if capture_state_scenario(&registry, "early-late", "state-early-late", &capture) {
         let capture_arg = capture.to_string_lossy().into_owned();
         support::run_ok(
@@ -1982,7 +1982,7 @@ fn vulkan_state_capability_scenarios_capture_replay_hardware() {
         tested += 1;
     }
 
-    let capture = directory.path().join("restart-index.dray");
+    let capture = directory.path().join("restart-index.godray");
     if capture_state_scenario(&registry, "restart-index", "state-restart-index", &capture) {
         let capture_arg = capture.to_string_lossy().into_owned();
         support::run_ok(
@@ -2015,7 +2015,7 @@ fn vulkan_state_capability_scenarios_capture_replay_hardware() {
         tested += 1;
     }
 
-    let capture = directory.path().join("push-bank.dray");
+    let capture = directory.path().join("push-bank.godray");
     if capture_state_scenario(&registry, "push-bank", "state-push-bank", &capture) {
         let capture_arg = capture.to_string_lossy().into_owned();
         support::run_ok(
@@ -2062,7 +2062,7 @@ fn vulkan_state_capability_scenarios_capture_replay_hardware() {
         tested += 1;
     }
 
-    let capture = directory.path().join("modern.dray");
+    let capture = directory.path().join("modern.godray");
     if capture_state_scenario(&registry, "modern", "state-modern", &capture) {
         let capture_arg = capture.to_string_lossy().into_owned();
         support::run_ok(&registry, &["validate", &capture_arg], "modern validation");
@@ -2130,7 +2130,7 @@ fn descriptor_heap_host_writes_survive_multi_frame_replay_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("descriptor-heap.dray");
+    let capture_path = directory.path().join("descriptor-heap.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 2, 30) {
         return;
@@ -2204,7 +2204,7 @@ fn vulkan_host_write_between_frames_capture_replay_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("host-write.dray");
+    let capture_path = directory.path().join("host-write.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 2, 30) {
         return;
@@ -2368,7 +2368,7 @@ fn vulkan_ray_tracing_probe_reports_sbt_and_overlap_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("ray-tracing.dray");
+    let capture_path = directory.path().join("ray-tracing.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -2457,7 +2457,7 @@ fn vulkan_extended_feature_probes_replay_and_audit_clean_hardware() {
         else {
             continue;
         };
-        let capture_path = directory.path().join(format!("{probe}.dray"));
+        let capture_path = directory.path().join(format!("{probe}.godray"));
         let capture_arg = capture_path.to_string_lossy().into_owned();
         if !target.capture_or_skip(&capture_path, 1, 30) {
             continue;
@@ -2510,7 +2510,7 @@ fn vulkan_image_tiling_control_probe_captures_replays_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("image-tiling-control.dray");
+    let capture_path = directory.path().join("image-tiling-control.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -2566,7 +2566,7 @@ fn vulkan_extended_flags_and_zero_initialize_probe_captures_replays_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("extended-flags.dray");
+    let capture_path = directory.path().join("extended-flags.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -2633,7 +2633,7 @@ fn vulkan_remaining_extension_probes_capture_replays_hardware() {
         else {
             continue;
         };
-        let capture_path = directory.path().join(format!("{probe}.dray"));
+        let capture_path = directory.path().join(format!("{probe}.godray"));
         let capture_arg = capture_path.to_string_lossy().into_owned();
         if !target.capture_or_skip(&capture_path, 1, 30) {
             continue;
@@ -2734,7 +2734,7 @@ fn vulkan_video_encode_feedback2_probe_captures_replays_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("feedback2.dray");
+    let capture_path = directory.path().join("feedback2.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -2803,7 +2803,7 @@ fn vulkan_internally_synchronized_queues_probe_captures_replays_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("sync-queues.dray");
+    let capture_path = directory.path().join("sync-queues.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -2850,7 +2850,7 @@ fn vulkan_cluster_acceleration_structure_probe_captures_replays_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("cluster.dray");
+    let capture_path = directory.path().join("cluster.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -2910,7 +2910,7 @@ fn vulkan_dense_geometry_probe_captures_replays_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("dense-geometry.dray");
+    let capture_path = directory.path().join("dense-geometry.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -2957,7 +2957,7 @@ fn direct3d12_agility_feature_probes_capture_replay_hardware() {
         else {
             continue;
         };
-        let capture_path = directory.path().join(format!("{probe}.dray"));
+        let capture_path = directory.path().join(format!("{probe}.godray"));
         let capture_arg = capture_path.to_string_lossy().into_owned();
         if !target.capture_or_skip(&capture_path, 1, 30) {
             continue;
@@ -3008,7 +3008,7 @@ fn vulkan_device_address_commands_probe_captures_replays_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("device-address-commands.dray");
+    let capture_path = directory.path().join("device-address-commands.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 2, 30) {
         return;
@@ -3070,7 +3070,7 @@ fn vulkan_unsized_uniform_buffer_probe_captures_replays_and_queries_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("unsized-ubo.dray");
+    let capture_path = directory.path().join("unsized-ubo.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
@@ -3268,7 +3268,7 @@ fn vulkan_access_frame_batch_matches_single_hardware() {
     else {
         return;
     };
-    let capture_path = directory.path().join("vk-access.dray");
+    let capture_path = directory.path().join("vk-access.godray");
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
     }
@@ -3290,7 +3290,7 @@ fn vulkan_graphics_access_frame_batch_matches_single_hardware() {
     else {
         return;
     };
-    let capture_path = directory.path().join("vk-state.dray");
+    let capture_path = directory.path().join("vk-state.godray");
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
     }
@@ -3316,7 +3316,7 @@ fn vulkan_shader_object_access_frame_batch_matches_single_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("vk-shader-object.dray");
+    let capture_path = directory.path().join("vk-shader-object.godray");
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
     }
@@ -3342,7 +3342,7 @@ fn vulkan_access_frame_batch_chunks_large_captures_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("vk-access-bulk.dray");
+    let capture_path = directory.path().join("vk-access-bulk.godray");
     if !target.capture_or_skip(&capture_path, 1, 30) {
         return;
     }
@@ -3413,7 +3413,7 @@ fn direct3d12_probes_capture_replay_and_query_hardware() {
         else {
             continue;
         };
-        let capture_path = directory.path().join(format!("{probe}.dray"));
+        let capture_path = directory.path().join(format!("{probe}.godray"));
         let capture_arg = capture_path.to_string_lossy().into_owned();
         if !target.capture_or_skip(&capture_path, 1, 30) {
             continue;
@@ -3595,7 +3595,7 @@ fn direct3d11_access_and_trace_probes_capture_replay_and_query_hardware() {
     let registry = directory.path().join("registry");
     fs::create_dir_all(&registry).unwrap();
 
-    let access_capture = directory.path().join("access.dray");
+    let access_capture = directory.path().join("access.godray");
     if capture_d3d11_probe(
         &registry,
         "d3d11-access",
@@ -3918,7 +3918,7 @@ fn direct3d11_access_and_trace_probes_capture_replay_and_query_hardware() {
         );
     }
 
-    let trace_capture = directory.path().join("trace.dray");
+    let trace_capture = directory.path().join("trace.godray");
     if capture_d3d11_probe(
         &registry,
         "d3d11-trace",
@@ -4091,7 +4091,7 @@ fn direct3d11_geometry_probe_modes_export_query_and_replay_hardware() {
             ("GODRAY_PROBE_MODE", mode),
             ("GODRAY_PROBE_INSTANCES", instances_text.as_str()),
         ];
-        let capture_path = directory.path().join(format!("{mode}.dray"));
+        let capture_path = directory.path().join(format!("{mode}.godray"));
         if !capture_d3d11_probe(
             &registry,
             &name,
@@ -4222,7 +4222,7 @@ fn direct3d11_geometry_probe_modes_export_query_and_replay_hardware() {
             ("GODRAY_PROBE_MODE", mode),
             ("GODRAY_PROBE_INSTANCES", instances_text.as_str()),
         ];
-        let capture_path = directory.path().join(format!("{mode}.dray"));
+        let capture_path = directory.path().join(format!("{mode}.godray"));
         if !capture_d3d11_probe(
             &registry,
             &name,
@@ -4321,7 +4321,7 @@ fn direct3d11_geometry_probe_modes_export_query_and_replay_hardware() {
         );
     }
 
-    let markers_path = directory.path().join("markers.dray");
+    let markers_path = directory.path().join("markers.godray");
     let markers_env = [
         ("GODRAY_PROBE_MODE", "markers"),
         ("GODRAY_PROBE_INSTANCES", "1"),
@@ -4395,7 +4395,7 @@ fn direct3d11_shader_messages_probe_capture_replay_hardware() {
             ("GODRAY_PROBE_INSTANCES", "1"),
             ("GODRAY_PROBE_DEBUG_LAYER", "1"),
         ];
-        let capture_path = directory.path().join(format!("{mode}.dray"));
+        let capture_path = directory.path().join(format!("{mode}.godray"));
         if !capture_d3d11_probe(
             &registry,
             &name,
@@ -4522,7 +4522,7 @@ fn direct3d11_state_probe_overrides_state_diff_and_msaa_hardware() {
     let directory = support::TempDir::new("d3d11-state-hardware");
     let registry = directory.path().join("registry");
     fs::create_dir_all(&registry).unwrap();
-    let capture_path = directory.path().join("state.dray");
+    let capture_path = directory.path().join("state.godray");
     if !capture_d3d11_probe(
         &registry,
         "d3d11-state",
@@ -4717,7 +4717,7 @@ fn direct3d11_state_probe_overrides_state_diff_and_msaa_hardware() {
         "different events report no differences:\n{different}"
     );
 
-    let msaa_path = directory.path().join("state-msaa.dray");
+    let msaa_path = directory.path().join("state-msaa.godray");
     let msaa_env = [("GODRAY_PROBE_SCENARIO", "msaa-mrt")];
     if capture_d3d11_probe(
         &registry,
@@ -4800,7 +4800,7 @@ fn direct3d12_video_encoder_probe_capture_replay_hardware() {
     ) else {
         return;
     };
-    let capture_path = directory.path().join("encode.dray");
+    let capture_path = directory.path().join("encode.godray");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     if !target.capture_or_skip(&capture_path, 2, 30) {
         return;
@@ -4951,7 +4951,7 @@ fn direct3d12_constant_buffer_array_probe_captures_replays_hardware() {
         ) else {
             continue;
         };
-        let capture_path = directory.path().join(format!("{mode}.dray"));
+        let capture_path = directory.path().join(format!("{mode}.godray"));
         let capture_arg = capture_path.to_string_lossy().into_owned();
         if !target.capture_or_skip(&capture_path, 1, 30) {
             continue;
@@ -5020,7 +5020,7 @@ fn direct3d12_constant_buffer_array_probe_captures_replays_hardware() {
         &[],
         &[("GODRAY_PROBE_MODE", "linalg")],
     ) {
-        let capture_path = directory.path().join("linalg.dray");
+        let capture_path = directory.path().join("linalg.godray");
         let capture_arg = capture_path.to_string_lossy().into_owned();
         if target.capture_or_skip(&capture_path, 1, 30) {
             drop(target);
@@ -5063,7 +5063,7 @@ fn direct3d12_dynamic_access_frame_batch_matches_single_hardware() {
         else {
             continue;
         };
-        let capture_path = directory.path().join(format!("{probe}.dray"));
+        let capture_path = directory.path().join(format!("{probe}.godray"));
         if !target.capture_or_skip(&capture_path, 1, 30) {
             continue;
         }
@@ -5144,7 +5144,7 @@ fn direct3d11_sparse_and_reuse_probe_capture_replay_hardware() {
     let registry = directory.path().join("registry");
     fs::create_dir_all(&registry).unwrap();
 
-    let sparse_path = directory.path().join("sparse.dray");
+    let sparse_path = directory.path().join("sparse.godray");
     if capture_d3d11_ready_probe(&registry, "d3d11-sparse", "d3d11_sparse", 2, &sparse_path) {
         let capture_arg = sparse_path.to_string_lossy().into_owned();
         let validate = support::run_ok(&registry, &["validate", &capture_arg], "sparse validation");
@@ -5298,7 +5298,7 @@ fn direct3d11_sparse_and_reuse_probe_capture_replay_hardware() {
         assert_eq!(bytes, expected);
     }
 
-    let reuse_path = directory.path().join("reuse.dray");
+    let reuse_path = directory.path().join("reuse.godray");
     if capture_d3d11_probe(&registry, "d3d11-reuse", "d3d11_reuse", &[], 2, &reuse_path) {
         let capture_arg = reuse_path.to_string_lossy().into_owned();
         support::run_ok(&registry, &["validate", &capture_arg], "reuse validation");

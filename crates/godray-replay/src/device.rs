@@ -416,8 +416,6 @@ fn replay_ignored_instance_extension(name: &str) -> bool {
             | "VK_KHR_win32_surface"
             | "VK_KHR_xcb_surface"
             | "VK_KHR_xlib_surface"
-            | "VK_MVK_macos_surface"
-            | "VK_EXT_metal_surface"
             | "VK_EXT_headless_surface"
             | "VK_KHR_get_surface_capabilities2"
             | "VK_KHR_surface_maintenance1"

@@ -88,16 +88,6 @@ pub enum InvocationView {
         y: u32,
         z: u32,
     },
-    Object {
-        x: u32,
-        y: u32,
-        z: u32,
-    },
-    Tile {
-        x: u32,
-        y: u32,
-        z: u32,
-    },
     Ray {
         stage: String,
         x: u32,
@@ -127,8 +117,6 @@ impl From<Invocation> for InvocationView {
             Invocation::Compute { x, y, z } => Self::Compute { x, y, z },
             Invocation::Task { x, y, z } => Self::Task { x, y, z },
             Invocation::Mesh { x, y, z } => Self::Mesh { x, y, z },
-            Invocation::Object { x, y, z } => Self::Object { x, y, z },
-            Invocation::Tile { x, y, z } => Self::Tile { x, y, z },
             Invocation::Ray { stage, x, y, z } => Self::Ray {
                 stage: stage.name().to_owned(),
                 x,

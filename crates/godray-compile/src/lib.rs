@@ -1,7 +1,6 @@
 mod contract;
 mod glsl;
 mod hlsl;
-mod metal;
 mod tool;
 
 use std::path::Path;
@@ -11,10 +10,8 @@ use thiserror::Error;
 
 pub use contract::{
     BindingContract, Contract, LibraryContract, dxbc_contract, dxbc_profile, dxil_library_contract,
-    dxil_library_profile, dxil_profile, metallib_contract, msl_contract, require_library_same,
-    require_same, spirv_contract,
+    dxil_library_profile, dxil_profile, require_library_same, require_same, spirv_contract,
 };
-pub use metal::MetalOptions;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -36,7 +33,6 @@ pub enum Error {
 pub enum Language {
     Glsl,
     Hlsl,
-    Msl,
 }
 
 impl Language {
@@ -44,7 +40,6 @@ impl Language {
         match self {
             Self::Glsl => "glsl",
             Self::Hlsl => "hlsl",
-            Self::Msl => "msl",
         }
     }
 
@@ -54,7 +49,6 @@ impl Language {
             "glsl" | "vert" | "frag" | "geom" | "tesc" | "tese" | "comp" | "mesh" | "task"
             | "rgen" | "rint" | "rahit" | "rchit" | "rmiss" | "rcall" => Some(Self::Glsl),
             "hlsl" | "hlsli" | "fx" | "fxh" => Some(Self::Hlsl),
-            "metal" | "msl" => Some(Self::Msl),
             _ => None,
         }
     }
@@ -79,9 +73,6 @@ pub enum Target<'a> {
     Dxil {
         profile: &'a str,
         entry_point: Option<&'a str>,
-    },
-    Metallib {
-        options: &'a MetalOptions,
     },
 }
 
@@ -131,11 +122,8 @@ pub fn compile(request: &CompileRequest<'_>) -> Result<Artifact, Error> {
             profile,
             *entry_point,
         )?)),
-        (Language::Msl, Target::Metallib { options }) => Ok(Artifact::Bytecode(
-            metal::compile_metallib(request.source, request.source_path, options)?,
-        )),
         (language, target) => Err(Error::Unsupported(format!(
-            "cannot compile {} source to {}",
+            "cannot compile {} source into {}",
             language.name(),
             target_name(target)
         ))),
@@ -158,7 +146,7 @@ pub const fn spirv_profile(stage: ShaderStage) -> &'static str {
         | ShaderStage::ClosestHit
         | ShaderStage::Miss
         | ShaderStage::Callable => "lib_6_3",
-        ShaderStage::Object | ShaderStage::Tile | ShaderStage::Node => {
+        ShaderStage::Node => {
             panic!("stage has no HLSL shader profile")
         }
     }
@@ -169,6 +157,5 @@ fn target_name(target: &Target<'_>) -> &'static str {
         Target::SpirV { .. } => "SPIR-V",
         Target::Dxbc { .. } => "DXBC",
         Target::Dxil { .. } => "DXIL",
-        Target::Metallib { .. } => "a Metal library",
     }
 }

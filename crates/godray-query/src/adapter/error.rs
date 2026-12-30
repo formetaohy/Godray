@@ -32,8 +32,6 @@ pub enum Error {
     UnsupportedQuery(String),
     #[error("{0}")]
     Direct3D(#[from] godray_direct3d::file::Error),
-    #[error("{0}")]
-    Metal(#[from] godray_metal::file::Error),
     #[error("json encoding failure: {0}")]
     Json(#[from] serde_json::Error),
     #[error("{0}")]
@@ -65,6 +63,4 @@ pub enum Error {
     Direct3DValidation { count: usize, messages: String },
     #[error("replay raised {count} Direct3D 11 validation error(s):\n{messages}")]
     Direct3D11Validation { count: usize, messages: String },
-    #[error("replay raised {count} Metal validation error(s):\n{messages}")]
-    MetalValidation { count: usize, messages: String },
 }

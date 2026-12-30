@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use crate::direct3d;
 use crate::direct3d11;
-use crate::metal;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileKind {
@@ -103,37 +102,6 @@ pub fn direct3d11_command(command: &direct3d11::Command) -> Option<ProfileKind> 
         _ => return None,
     };
     Some(kind)
-}
-
-pub fn metal_command(command: &metal::Command) -> Option<ProfileCommand> {
-    let kind = match command {
-        metal::Command::DrawPrimitives(_)
-        | metal::Command::DrawIndexedPrimitives(_)
-        | metal::Command::DrawPatches(_)
-        | metal::Command::DrawIndexedPatches(_)
-        | metal::Command::DrawPrimitivesIndirect { .. }
-        | metal::Command::DrawIndexedPrimitivesIndirect { .. }
-        | metal::Command::DrawMeshThreadgroups { .. }
-        | metal::Command::DrawMeshThreads { .. }
-        | metal::Command::DrawMeshThreadgroupsIndirect { .. } => ProfileKind::Draw,
-        metal::Command::DispatchThreadgroups { .. }
-        | metal::Command::DispatchThreads { .. }
-        | metal::Command::DispatchThreadgroupsIndirect { .. }
-        | metal::Command::DispatchThreadsIndirect { .. }
-        | metal::Command::DispatchThreadsPerTile { .. } => ProfileKind::Dispatch,
-        metal::Command::CopyBufferToBuffer { .. }
-        | metal::Command::CopyTextureToTexture { .. }
-        | metal::Command::CopyTextureToBuffer { .. }
-        | metal::Command::CopyBufferToTexture { .. }
-        | metal::Command::CopyTextureWhole { .. }
-        | metal::Command::CopyTextureSlices { .. }
-        | metal::Command::GenerateMipmaps { .. } => ProfileKind::Copy,
-        metal::Command::FillBuffer { .. } => ProfileKind::Clear,
-        metal::Command::BeginRenderPass(_) => return Some(ProfileCommand::PassBegin),
-        metal::Command::EndEncoding => return Some(ProfileCommand::PassEnd),
-        _ => return None,
-    };
-    Some(ProfileCommand::Action(kind))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -244,48 +212,6 @@ impl CounterValue {
     pub fn name(&self) -> &str {
         self.counter.name()
     }
-}
-
-pub const METAL_STATISTICS: [PipelineCounter; 8] = [
-    PipelineCounter::TessellationControlShaderPatches,
-    PipelineCounter::VertexShaderInvocations,
-    PipelineCounter::TessellationEvaluationShaderInvocations,
-    PipelineCounter::ClippingInvocations,
-    PipelineCounter::ClippingPrimitives,
-    PipelineCounter::FragmentShaderInvocations,
-    PipelineCounter::FragmentsPassed,
-    PipelineCounter::ComputeShaderInvocations,
-];
-
-pub fn metal_statistics(values: &[u64; 8], kind: ProfileKind) -> Vec<CounterValue> {
-    match kind {
-        ProfileKind::Draw => METAL_STATISTICS[..7]
-            .iter()
-            .zip(values[..7].iter())
-            .map(|(counter, value)| CounterValue::new(*counter, *value))
-            .collect(),
-        ProfileKind::Dispatch => vec![CounterValue::new(
-            PipelineCounter::ComputeShaderInvocations,
-            values[7],
-        )],
-        ProfileKind::Pass | ProfileKind::Copy | ProfileKind::Clear => Vec::new(),
-    }
-}
-
-pub fn metal_stage_utilization(values: &[u64; 6]) -> Vec<CounterValue> {
-    const NAMES: [&str; 6] = [
-        "stage total cycles",
-        "stage vertex cycles",
-        "stage tessellation cycles",
-        "stage post-tessellation vertex cycles",
-        "stage fragment cycles",
-        "stage render target cycles",
-    ];
-    NAMES
-        .iter()
-        .zip(values.iter())
-        .map(|(name, value)| CounterValue::named(*name, *value))
-        .collect()
 }
 
 pub fn pipeline_statistics(values: &[u64; 11], kind: ProfileKind) -> Vec<CounterValue> {

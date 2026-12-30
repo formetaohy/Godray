@@ -9,7 +9,6 @@ pub(crate) enum DynamicApi {
     Vulkan,
     Direct3D12,
     Direct3D11,
-    Metal,
 }
 
 pub(crate) fn dynamic_api(capture: &Path) -> Result<DynamicApi, Error> {
@@ -17,7 +16,6 @@ pub(crate) fn dynamic_api(capture: &Path) -> Result<DynamicApi, Error> {
         GraphicsApi::Vulkan => Ok(DynamicApi::Vulkan),
         GraphicsApi::Direct3D12 => Ok(DynamicApi::Direct3D12),
         GraphicsApi::Direct3D11 => Ok(DynamicApi::Direct3D11),
-        GraphicsApi::Metal => Ok(DynamicApi::Metal),
     }
 }
 
@@ -67,31 +65,6 @@ pub(crate) fn direct3d11_usage(
     })
 }
 
-pub(crate) fn metal_usage(
-    capture: &Path,
-    frame: Option<u32>,
-    resource: u32,
-    session: &mut crate::session::Session,
-) -> Result<godray_query::Usage, Error> {
-    let data = session.metal(capture)?;
-    let index = data.select_frame(frame)?;
-    let static_query = godray_query::adapter::metal::query_frame(&data, index);
-    let candidates =
-        static_query.dynamic_candidates(godray_core::ObjectId::from_raw(resource), false);
-    let traces = if candidates.is_empty() {
-        Default::default()
-    } else {
-        godray_query::adapter::metal::probe_events(&data, index, &candidates)?
-    };
-    let query = godray_query::adapter::metal::query_frame_with_access(&data, index, &traces);
-    godray_query::usage(&query, godray_core::ObjectId::from_raw(resource)).map_err(|_| {
-        Error::MissingResource {
-            path: capture.to_path_buf(),
-            resource,
-        }
-    })
-}
-
 pub(crate) fn dynamic_usage_text(
     capture: &Path,
     frame: Option<u32>,
@@ -136,10 +109,6 @@ pub(crate) fn dynamic_usage_text(
         }
         DynamicApi::Direct3D11 => {
             let usage = direct3d11_usage(capture, frame, resource, session)?;
-            Ok(godray_query::adapter::query_report::usage_text(&usage))
-        }
-        DynamicApi::Metal => {
-            let usage = metal_usage(capture, frame, resource, session)?;
             Ok(godray_query::adapter::query_report::usage_text(&usage))
         }
     }
@@ -202,19 +171,6 @@ pub(crate) fn dynamic_constants(
             )?;
             Ok(godray_query::constants::constants_text(&report))
         }
-        DynamicApi::Metal => {
-            let data = session.metal(capture)?;
-            let index = data.select_frame(frame)?;
-            let dynamic = godray_query::adapter::metal::probe_event(&data, index, event)?;
-            let report = godray_query::adapter::metal::constants_report_with_dynamic(
-                &data,
-                index,
-                event,
-                stage,
-                Some(&dynamic),
-            )?;
-            Ok(godray_query::constants::constants_text(&report))
-        }
     }
 }
 
@@ -273,22 +229,6 @@ pub(crate) fn dynamic_history(
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
             Ok(godray_query::adapter::direct3d11::history_text_dynamic(
-                &data,
-                index,
-                x,
-                y,
-                resource,
-                aspect,
-                mip,
-                layer,
-                events_limit,
-                validate,
-            )?)
-        }
-        DynamicApi::Metal => {
-            let data = session.metal(capture)?;
-            let index = data.select_frame(frame)?;
-            Ok(godray_query::adapter::metal::history_text_dynamic(
                 &data,
                 index,
                 x,
@@ -418,28 +358,6 @@ pub(crate) fn flow_view(
                     godray_query::adapter::direct3d11::probe_events(&data, index, &candidates)?
                 };
                 godray_query::adapter::direct3d11::query_frame_with_access(&data, index, &traces)
-            }
-            DynamicApi::Metal => {
-                let data = session.metal(capture)?;
-                let index = data.select_frame(frame)?;
-                let static_query = godray_query::adapter::metal::query_frame(&data, index);
-                let static_flow = compute_flow(&static_query, event, resource, depth)
-                    .map_err(|error| map_flow_error(capture, error))?;
-                let candidates: Vec<u32> = static_flow
-                    .candidate_events()
-                    .into_iter()
-                    .filter(|id| {
-                        static_query
-                            .event(*id)
-                            .is_some_and(|candidate| godray_query::view::is_draw(candidate.kind))
-                    })
-                    .collect();
-                let traces = if candidates.is_empty() {
-                    Default::default()
-                } else {
-                    godray_query::adapter::metal::probe_events(&data, index, &candidates)?
-                };
-                godray_query::adapter::metal::query_frame_with_access(&data, index, &traces)
             }
         }
     } else {

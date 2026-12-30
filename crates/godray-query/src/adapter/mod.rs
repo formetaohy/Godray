@@ -9,7 +9,6 @@ pub(crate) mod geometry_contents;
 mod history;
 pub mod identity;
 pub mod io;
-pub mod metal;
 mod names;
 pub mod query_report;
 pub mod selection;

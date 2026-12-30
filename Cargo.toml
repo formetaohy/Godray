@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.3.2"
 edition = "2024"
-description = "Next-generation graphics debugger for Vulkan, Direct3D 12, Direct3D 11 and Metal"
+description = "Next-generation graphics debugger for Vulkan, Direct3D 12 and Direct3D 11"
 license = "MIT"
 repository = "https://github.com/formetaohy/Godray"
 
@@ -46,7 +46,6 @@ godray-environment = { version = "0.3.2", path = "crates/godray-environment" }
 godray-format = { version = "0.3.2", path = "crates/godray-format" }
 godray-frame = { version = "0.3.2", path = "crates/godray-frame" }
 godray-image = { version = "0.3.2", path = "crates/godray-image" }
-godray-metal = { version = "0.3.2", path = "crates/godray-metal" }
 godray-model = { version = "0.3.2", path = "crates/godray-model" }
 godray-multisample = { version = "0.3.2", path = "crates/godray-multisample" }
 godray-minimize = { version = "0.3.2", path = "crates/godray-minimize" }

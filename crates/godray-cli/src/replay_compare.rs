@@ -6,7 +6,6 @@ use crate::Error;
 pub(crate) enum ReplayApi {
     Direct3D12,
     Direct3D11,
-    Metal,
 }
 
 impl ReplayApi {
@@ -14,7 +13,6 @@ impl ReplayApi {
         match self {
             Self::Direct3D12 => "Direct3D 12",
             Self::Direct3D11 => "Direct3D 11",
-            Self::Metal => "Metal",
         }
     }
 
@@ -22,7 +20,6 @@ impl ReplayApi {
         match self {
             Self::Direct3D12 => Error::Direct3DValidation { count, messages },
             Self::Direct3D11 => Error::Direct3D11Validation { count, messages },
-            Self::Metal => Error::MetalValidation { count, messages },
         }
     }
 }

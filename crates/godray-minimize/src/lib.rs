@@ -2,7 +2,6 @@ pub mod backend;
 pub mod ddmin;
 pub mod direct3d;
 pub mod direct3d11;
-pub mod metal;
 pub mod oracle;
 pub mod records;
 pub mod run;
@@ -23,6 +22,5 @@ pub fn load_plan(path: &std::path::Path, frame: Option<u32>) -> Result<Box<dyn P
         godray_core::GraphicsApi::Vulkan => Ok(Box::new(scan::CapturePlan::load(path, frame)?)),
         godray_core::GraphicsApi::Direct3D12 => Ok(Box::new(direct3d::load(path, frame)?)),
         godray_core::GraphicsApi::Direct3D11 => Ok(Box::new(direct3d11::load(path, frame)?)),
-        godray_core::GraphicsApi::Metal => Ok(Box::new(metal::load(path, frame)?)),
     }
 }

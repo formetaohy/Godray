@@ -136,7 +136,10 @@ fn prepare(command: &Command) -> Result<Option<(Host, Prepared)>, Error> {
             };
             let out = match out {
                 Some(path) => path.clone(),
-                None => PathBuf::from(format!("capture-{}.dray", crate::launcher::unix_seconds())),
+                None => PathBuf::from(format!(
+                    "capture-{}.godray",
+                    crate::launcher::unix_seconds()
+                )),
             };
             let out = crate::launcher::absolute(&out)?;
             if out.exists() {
@@ -281,7 +284,7 @@ mod tests {
     #[test]
     fn capture_pulls_the_capture_to_the_local_output_path() {
         let directory = temporary("capture");
-        let out = directory.join("frame.dray");
+        let out = directory.join("frame.godray");
         let pdb = directory.join("symbols");
         let out_text = out.to_str().unwrap();
         let pdb_text = pdb.to_str().unwrap();
@@ -353,7 +356,7 @@ mod tests {
     #[test]
     fn capture_rejects_an_existing_local_destination() {
         let directory = temporary("existing");
-        let out = directory.join("frame.dray");
+        let out = directory.join("frame.godray");
         std::fs::write(&out, b"existing").unwrap();
         let out_text = out.to_str().unwrap();
         let command = parse(&[

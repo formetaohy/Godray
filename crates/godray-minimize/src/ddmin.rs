@@ -76,7 +76,7 @@ impl Prober<'_> {
         let mut paths = Vec::with_capacity(selections.len());
         let mut slots = Vec::with_capacity(selections.len());
         for selection in selections {
-            let path = self.scratch.join(format!("candidate-{}.dray", self.next));
+            let path = self.scratch.join(format!("candidate-{}.godray", self.next));
             self.next = self.next.saturating_add(1);
             paths.push(path);
             slots.push(selection);
@@ -120,7 +120,7 @@ fn run(
     let mut log = vec!["oracle holds on the full capture".to_owned()];
 
     let full_selection = plan.full();
-    let pruned_input = scratch.join("frame-pruned.dray");
+    let pruned_input = scratch.join("frame-pruned.godray");
     plan.rewrite(input, &pruned_input, &full_selection, false, None)?;
     if oracle.test(&pruned_input) != Verdict::Holds {
         return Err(Error::PruneUnsound);
@@ -205,7 +205,7 @@ fn run(
         roots: kept_roots.clone(),
         actions: kept_actions.clone(),
     };
-    let final_path = scratch.join("final.dray");
+    let final_path = scratch.join("final.godray");
     let result = plan.rewrite(
         &pruned_input,
         &final_path,

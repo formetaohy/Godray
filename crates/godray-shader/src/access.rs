@@ -2205,26 +2205,3 @@ pub fn dxbc(code: &[u8]) -> Option<AccessSet> {
 pub fn dxil_ir(ir: &str) -> Option<AccessSet> {
     crate::dxil::access(ir)
 }
-
-pub fn msl(
-    source: &str,
-    function: &str,
-    options: &crate::msl::CompileOptions,
-) -> Option<AccessSet> {
-    crate::msl::binding_access(source, function, options)
-}
-
-pub fn air(module: &crate::metallib::air::Module, function: &str) -> Option<AccessSet> {
-    crate::metallib::air::access(module, function)
-}
-
-pub fn metallib(data: &[u8], function: &str) -> Option<AccessSet> {
-    let library = crate::metallib::Library::parse(data).ok()?;
-    let entry = library
-        .functions
-        .iter()
-        .find(|entry| entry.name == function)?;
-    let bitcode = entry.bitcode.as_deref()?;
-    let module = crate::metallib::air::decode(bitcode).ok()?;
-    air(&module, function)
-}

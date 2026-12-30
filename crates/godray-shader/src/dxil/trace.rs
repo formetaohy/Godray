@@ -1119,12 +1119,6 @@ impl ModuleText {
                 );
             }
             TraceScope::Invocation(invocation) => match invocation {
-                Invocation::Object { .. } | Invocation::Tile { .. } => {
-                    return Err(Error::DxilUnsupported(format!(
-                        "stage {} cannot be traced through DXIL",
-                        invocation.stage().name()
-                    )));
-                }
                 Invocation::Compute { x, y, z }
                 | Invocation::Task { x, y, z }
                 | Invocation::Mesh { x, y, z } => {

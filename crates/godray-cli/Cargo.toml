@@ -22,7 +22,6 @@ godray-shader = { workspace = true }
 godray-capture = { workspace = true }
 godray-direct3d = { workspace = true }
 godray-environment = { workspace = true }
-godray-metal = { workspace = true }
 godray-minimize = { workspace = true }
 godray-provision = { workspace = true }
 godray-query = { workspace = true }

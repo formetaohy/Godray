@@ -76,8 +76,6 @@ pub fn trace_stage(stage: crate::ShaderTraceArg) -> ShaderStage {
         crate::ShaderTraceArg::Compute => ShaderStage::Compute,
         crate::ShaderTraceArg::Task => ShaderStage::Task,
         crate::ShaderTraceArg::Mesh => ShaderStage::Mesh,
-        crate::ShaderTraceArg::Object => ShaderStage::Object,
-        crate::ShaderTraceArg::Tile => ShaderStage::Tile,
         crate::ShaderTraceArg::RayGeneration => ShaderStage::RayGeneration,
         crate::ShaderTraceArg::Intersection => ShaderStage::Intersection,
         crate::ShaderTraceArg::AnyHit => ShaderStage::AnyHit,

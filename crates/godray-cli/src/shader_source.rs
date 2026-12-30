@@ -1,12 +1,11 @@
 use std::path::PathBuf;
 
 use godray_compile::{
-    Artifact, CompileRequest, Contract, Language, MetalOptions, Target, compile, dxbc_contract,
-    dxbc_profile, dxil_library_contract, dxil_library_profile, dxil_profile, metallib_contract,
-    msl_contract, require_library_same, require_same, spirv_contract,
+    Artifact, CompileRequest, Language, Target, compile, dxbc_contract, dxbc_profile,
+    dxil_library_contract, dxil_library_profile, dxil_profile, require_library_same, require_same,
+    spirv_contract,
 };
 use godray_core::ObjectId;
-use godray_model::metal as mm;
 use godray_model::vulkan::{Object, SHADER_CODE_TYPE_SPIRV};
 use godray_shader::ShaderStage;
 
@@ -69,7 +68,6 @@ fn language_description(allowed: &[Language]) -> String {
         .map(|language| match language {
             Language::Glsl => "GLSL (.glsl/.vert/.frag/.comp)",
             Language::Hlsl => "HLSL (.hlsl)",
-            Language::Msl => "Metal MSL (.metal/.msl)",
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -674,120 +672,6 @@ pub(crate) fn apply_direct3d11_overrides(
             "override shader-source {} language=hlsl stage={} entry={entry} bytes={length}\n",
             id.raw(),
             stage.name()
-        ));
-    }
-    Ok(lines)
-}
-
-pub(crate) fn apply_metal_overrides(
-    capture: &mut godray_metal::file::Capture,
-    specs: &[String],
-) -> Result<Vec<String>, Error> {
-    const OPTION: &str = "--shader-source";
-    let mut lines = Vec::new();
-    for text in specs {
-        let spec = parse_source_spec(OPTION, text)?;
-        if spec.entry.is_some() {
-            return Err(source_error(
-                &spec.target,
-                "Metal library source replacement compiles every captured function; @ENTRY is not allowed"
-                    .to_owned(),
-            ));
-        }
-        let (_language, source) = read_source(
-            &spec,
-            &[Language::Msl],
-            &language_description(&[Language::Msl]),
-        )?;
-        let raw_id = spec.target.parse::<u32>().map_err(|_| {
-            source_error(
-                &spec.target,
-                format!(
-                    "Metal shader source target {:?} is not a library id",
-                    spec.target
-                ),
-            )
-        })?;
-        let id = ObjectId::from_raw(raw_id);
-        let library = capture.libraries.get(&id).ok_or_else(|| {
-            source_error(&spec.target, format!("Metal library {raw_id} is missing"))
-        })?;
-        let options = MetalOptions {
-            language_version: library.compile_options.language_version,
-            macros: library.compile_options.macro_definitions(),
-        };
-        let mut functions: Vec<&mm::Function> = capture
-            .functions
-            .values()
-            .filter(|function| function.library == id)
-            .collect();
-        functions.sort_by(|left, right| left.name.cmp(&right.name));
-        if functions.is_empty() {
-            return Err(source_error(
-                &spec.target,
-                format!("Metal library {raw_id} has no captured functions to validate"),
-            ));
-        }
-        let original_contracts: Vec<Contract> = if library.source {
-            if library.data.is_empty() {
-                return Err(source_error(
-                    &spec.target,
-                    format!("Metal library {raw_id} carries no captured shader source"),
-                ));
-            }
-            let original = std::str::from_utf8(&library.data).map_err(|_| {
-                source_error(
-                    &spec.target,
-                    format!("Metal library {raw_id} captured source is not UTF-8"),
-                )
-            })?;
-            functions
-                .iter()
-                .map(|function| msl_contract(original, &function.name, &options))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| source_error(&spec.target, error.to_string()))?
-        } else if !library.data.is_empty() {
-            functions
-                .iter()
-                .map(|function| metallib_contract(&library.data, &function.name))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| source_error(&spec.target, error.to_string()))?
-        } else {
-            return Err(source_error(
-                &spec.target,
-                format!(
-                    "Metal library {raw_id} carries no captured source or metallib to verify the reflection contract"
-                ),
-            ));
-        };
-        let artifact = compile(&CompileRequest {
-            language: Language::Msl,
-            source: &source,
-            source_path: Some(&spec.path),
-            target: Target::Metallib { options: &options },
-        })
-        .map_err(|error| source_error(&spec.target, error.to_string()))?;
-        let Artifact::Bytecode(metallib) = artifact else {
-            unreachable!("Metal compilation returns bytecode");
-        };
-        for (function, original_contract) in functions.iter().zip(original_contracts) {
-            let replacement_contract =
-                metallib_contract(&metallib, &function.name).map_err(|error| {
-                    source_error(
-                        &spec.target,
-                        format!("compiled metal library function {}: {error}", function.name),
-                    )
-                })?;
-            require_same(&original_contract, &replacement_contract).map_err(|error| {
-                source_error(&spec.target, format!("function {}: {error}", function.name))
-            })?;
-        }
-        let function_count = functions.len();
-        let bytes = metallib.len();
-        capture.override_shader_library_metallib(id, metallib)?;
-        lines.push(format!(
-            "override shader-source library {} language=msl functions={function_count} bytes={bytes}\n",
-            id.raw()
         ));
     }
     Ok(lines)

@@ -111,7 +111,7 @@ pub fn parse_format(format: &str) -> Result<Vec<MessageFormatArgument>> {
                 }
                 if spec.conversion == printf::Conversion::Pointer {
                     return Err(Error::MessageUnsupported(
-                        "Metal shader messages do not support pointer format specifiers".to_owned(),
+                        "shader messages do not support pointer format specifiers".to_owned(),
                     ));
                 }
                 let (kind, size) = if spec.conversion.is_float() {
@@ -429,7 +429,6 @@ fn execution_models(stage: ShaderStage) -> &'static [ExecutionModel] {
         ShaderStage::Compute => &[ExecutionModel::GLCompute],
         ShaderStage::Task => &[ExecutionModel::TaskNV, ExecutionModel::TaskEXT],
         ShaderStage::Mesh => &[ExecutionModel::MeshNV, ExecutionModel::MeshEXT],
-        ShaderStage::Object | ShaderStage::Tile => &[],
         ShaderStage::RayGeneration => &[ExecutionModel::RayGenerationKHR],
         ShaderStage::Intersection => &[ExecutionModel::IntersectionKHR],
         ShaderStage::AnyHit => &[ExecutionModel::AnyHitKHR],
@@ -827,12 +826,10 @@ impl Emitter {
                 self.builtin_component(out, BuiltIn::LaunchIdKHR, 2)?,
                 zero,
             ]),
-            ShaderStage::Object | ShaderStage::Tile | ShaderStage::Node => {
-                Err(Error::MessageUnsupported(format!(
-                    "shader stage {} has no Vulkan invocation coordinates",
-                    self.stage.name()
-                )))
-            }
+            ShaderStage::Node => Err(Error::MessageUnsupported(format!(
+                "shader stage {} has no Vulkan invocation coordinates",
+                self.stage.name()
+            ))),
         }
     }
 
@@ -1331,16 +1328,13 @@ fn decode_invocation(stage: ShaderStage, words: [u32; 4]) -> Result<MessageInvoc
             x: f32::from_bits(words[0]),
             y: f32::from_bits(words[1]),
         },
-        ShaderStage::Compute
-        | ShaderStage::Task
-        | ShaderStage::Mesh
-        | ShaderStage::Object
-        | ShaderStage::Tile
-        | ShaderStage::Node => MessageInvocation::Global {
-            x: words[0],
-            y: words[1],
-            z: words[2],
-        },
+        ShaderStage::Compute | ShaderStage::Task | ShaderStage::Mesh | ShaderStage::Node => {
+            MessageInvocation::Global {
+                x: words[0],
+                y: words[1],
+                z: words[2],
+            }
+        }
         ShaderStage::RayGeneration
         | ShaderStage::Intersection
         | ShaderStage::AnyHit

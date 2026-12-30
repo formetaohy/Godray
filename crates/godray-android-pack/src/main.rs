@@ -175,8 +175,6 @@ fn find_prebuilt(ndk: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let root = ndk.join("toolchains").join("llvm").join("prebuilt");
     let prefix = if cfg!(target_os = "windows") {
         "windows"
-    } else if cfg!(target_os = "macos") {
-        "darwin"
     } else {
         "linux"
     };

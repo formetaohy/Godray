@@ -22,12 +22,8 @@ pub enum Error {
     Direct3D(#[from] godray_direct3d::file::Error),
     #[error("{0}")]
     DxDump(#[from] godray_direct3d::dxdmp::Error),
-    #[error("{0}")]
-    Metal(#[from] godray_metal::file::Error),
     #[error("Direct3D 11 captures do not support {command} yet")]
     Direct3D11Unsupported { command: &'static str },
-    #[error("replay raised {count} Metal validation error(s):\n{messages}")]
-    MetalValidation { count: usize, messages: String },
     #[error("overdraw: {0}")]
     Overdraw(String),
     #[error("io: {0}")]

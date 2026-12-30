@@ -10,8 +10,6 @@ pub enum Error {
     Frame(#[from] godray_frame::Error),
     #[error("direct3d: {0}")]
     Direct3D(#[from] godray_direct3d::file::Error),
-    #[error("metal: {0}")]
-    Metal(#[from] godray_metal::file::Error),
     #[error("query: {0}")]
     Query(#[from] godray_query::adapter::Error),
     #[error("capture names graphics API {actual}, expected {expected}")]

@@ -25,11 +25,6 @@ fn direct3d_trace_stage(
         crate::ShaderTraceArg::Compute => godray_shader::trace::TraceStage::Compute,
         crate::ShaderTraceArg::Task => godray_shader::trace::TraceStage::Task,
         crate::ShaderTraceArg::Mesh => godray_shader::trace::TraceStage::Mesh,
-        crate::ShaderTraceArg::Object | crate::ShaderTraceArg::Tile => {
-            return Err(Error::ShaderTraceSelection(
-                "Direct3D 12 shader trace does not support object or tile stages",
-            ));
-        }
         crate::ShaderTraceArg::RayGeneration => godray_shader::trace::TraceStage::RayGeneration,
         crate::ShaderTraceArg::Intersection => godray_shader::trace::TraceStage::Intersection,
         crate::ShaderTraceArg::AnyHit => godray_shader::trace::TraceStage::AnyHit,
@@ -1073,11 +1068,6 @@ pub(crate) fn dispatch(
                 crate::ShaderTraceArg::Compute => godray_shader::trace::TraceStage::Compute,
                 crate::ShaderTraceArg::Task => godray_shader::trace::TraceStage::Task,
                 crate::ShaderTraceArg::Mesh => godray_shader::trace::TraceStage::Mesh,
-                crate::ShaderTraceArg::Object | crate::ShaderTraceArg::Tile => {
-                    return Err(Error::ShaderTraceSelection(
-                        "Direct3D 12 shader trace does not support object or tile stages",
-                    ));
-                }
                 crate::ShaderTraceArg::RayGeneration => {
                     godray_shader::trace::TraceStage::RayGeneration
                 }
@@ -1236,11 +1226,6 @@ pub(crate) fn dispatch(
             }
             let stage = match stage {
                 None => None,
-                Some(crate::ShaderTraceArg::Object | crate::ShaderTraceArg::Tile) => {
-                    return Err(Error::MessageStage(
-                        "Direct3D 12 shader messages do not support object or tile stages",
-                    ));
-                }
                 Some(stage) => Some(direct3d_trace_stage(*stage)?),
             };
             if *limit == 0 || *limit > godray_shader::message::MAX_CAPACITY {

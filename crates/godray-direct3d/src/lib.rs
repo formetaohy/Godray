@@ -15,8 +15,6 @@ pub const LIBRARY_ENV: &str = "GODRAY_DIRECT3D_LIBRARY";
 pub fn library_file_name() -> &'static str {
     if cfg!(target_os = "windows") {
         "godray_direct3d.dll"
-    } else if cfg!(target_os = "macos") {
-        "libgodray_direct3d.dylib"
     } else {
         "libgodray_direct3d.so"
     }

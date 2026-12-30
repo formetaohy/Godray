@@ -31,14 +31,6 @@ impl FaceCull {
             Self::Back => 3,
         }
     }
-
-    pub const fn metal(self) -> u32 {
-        match self {
-            Self::None => 0,
-            Self::Front => 1,
-            Self::Back => 2,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,13 +56,6 @@ impl FrontFace {
 
     pub const fn direct3d_ccw(self) -> bool {
         matches!(self, Self::CounterClockwise)
-    }
-
-    pub const fn metal(self) -> u32 {
-        match self {
-            Self::Clockwise => 0,
-            Self::CounterClockwise => 1,
-        }
     }
 }
 
@@ -99,13 +84,6 @@ impl FillMode {
         match self {
             Self::Solid => 3,
             Self::Wireframe => 2,
-        }
-    }
-
-    pub const fn metal(self) -> u32 {
-        match self {
-            Self::Solid => 0,
-            Self::Wireframe => 1,
         }
     }
 }
@@ -160,10 +138,6 @@ impl CompareOp {
             Self::GreaterEqual => 7,
             Self::Always => 8,
         }
-    }
-
-    pub const fn metal(self) -> u32 {
-        self.vulkan()
     }
 }
 
@@ -260,30 +234,6 @@ impl BlendFactor {
             Self::OneMinusSrc1Alpha => 19,
         }
     }
-
-    pub const fn metal(self) -> u32 {
-        match self {
-            Self::Zero => 0,
-            Self::One => 1,
-            Self::SrcColor => 2,
-            Self::OneMinusSrcColor => 3,
-            Self::SrcAlpha => 4,
-            Self::OneMinusSrcAlpha => 5,
-            Self::DstColor => 6,
-            Self::OneMinusDstColor => 7,
-            Self::DstAlpha => 8,
-            Self::OneMinusDstAlpha => 9,
-            Self::SrcAlphaSaturate => 10,
-            Self::ConstantColor => 11,
-            Self::OneMinusConstantColor => 12,
-            Self::ConstantAlpha => 13,
-            Self::OneMinusConstantAlpha => 14,
-            Self::Src1Color => 15,
-            Self::OneMinusSrc1Color => 16,
-            Self::Src1Alpha => 17,
-            Self::OneMinusSrc1Alpha => 18,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,24 +271,6 @@ impl PrimitiveTopology {
     }
 
     pub const fn direct3d_type(self) -> u32 {
-        match self {
-            Self::PointList => 1,
-            Self::LineList | Self::LineStrip => 2,
-            Self::TriangleList | Self::TriangleStrip => 3,
-        }
-    }
-
-    pub const fn metal(self) -> u32 {
-        match self {
-            Self::PointList => 0,
-            Self::LineList => 1,
-            Self::LineStrip => 2,
-            Self::TriangleList => 3,
-            Self::TriangleStrip => 4,
-        }
-    }
-
-    pub const fn metal_class(self) -> u32 {
         match self {
             Self::PointList => 1,
             Self::LineList | Self::LineStrip => 2,
@@ -465,10 +397,6 @@ impl BlendOp {
     pub const fn direct3d(self) -> u32 {
         self.vulkan() + 1
     }
-
-    pub const fn metal(self) -> u32 {
-        self.vulkan()
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -512,10 +440,6 @@ impl StencilOp {
 
     pub const fn direct3d(self) -> u32 {
         self.vulkan() + 1
-    }
-
-    pub const fn metal(self) -> u32 {
-        self.vulkan()
     }
 }
 
@@ -608,23 +532,6 @@ pub const COLOR_MASK_GREEN: u8 = 2;
 pub const COLOR_MASK_BLUE: u8 = 4;
 pub const COLOR_MASK_ALPHA: u8 = 8;
 pub const COLOR_MASK_ALL: u8 = 0xf;
-
-pub fn metal_color_write_mask(mask: u8) -> u64 {
-    let mut metal = 0u64;
-    if mask & COLOR_MASK_RED != 0 {
-        metal |= 1 << 3;
-    }
-    if mask & COLOR_MASK_GREEN != 0 {
-        metal |= 1 << 2;
-    }
-    if mask & COLOR_MASK_BLUE != 0 {
-        metal |= 1 << 1;
-    }
-    if mask & COLOR_MASK_ALPHA != 0 {
-        metal |= 1;
-    }
-    metal
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotOverride<T> {

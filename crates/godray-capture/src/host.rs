@@ -22,7 +22,7 @@ pub const ANDROID_FRAME_PROPERTY: &str = "debug.godray.capture_frames";
 pub const ANDROID_MAX_BYTES_PROPERTY: &str = "debug.godray.capture_max_bytes";
 pub const ANDROID_APP_PROPERTY: &str = "debug.godray.capture_app";
 pub const ANDROID_PROCESS_PROPERTY: &str = "debug.godray.capture_process";
-pub const ANDROID_CAPTURE_RELATIVE_PATH: &str = "cache/godray.dray";
+pub const ANDROID_CAPTURE_RELATIVE_PATH: &str = "cache/godray.godray";
 pub const ANDROID_LAYER_FILE_NAME: &str = "libVkLayer_GODRAY_capture.so";
 
 pub const CAPTURE_FAILURE_SUFFIX: &str = ".failure";
@@ -102,8 +102,6 @@ pub enum Error {
 pub fn library_file_name() -> &'static str {
     if cfg!(target_os = "windows") {
         "godray_capture.dll"
-    } else if cfg!(target_os = "macos") {
-        "libgodray_capture.dylib"
     } else {
         "libgodray_capture.so"
     }

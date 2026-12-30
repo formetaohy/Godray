@@ -37,7 +37,6 @@ pub struct Session {
     frames: HashMap<(PathBuf, u32), Rc<Frame>>,
     direct3d: HashMap<PathBuf, Rc<godray_direct3d::file::Capture>>,
     direct3d11: HashMap<PathBuf, Rc<godray_direct3d::d3d11::Capture>>,
-    metal: HashMap<PathBuf, Rc<godray_metal::file::Capture>>,
     stamps: HashMap<PathBuf, FileStamp>,
 }
 
@@ -61,7 +60,6 @@ impl Session {
         self.captures.remove(key);
         self.direct3d.remove(key);
         self.direct3d11.remove(key);
-        self.metal.remove(key);
     }
 
     pub fn load(&mut self, path: &Path) -> Result<Rc<RefCell<Capture>>, crate::Error> {
@@ -128,19 +126,6 @@ impl Session {
         Ok(Rc::clone(entry))
     }
 
-    pub fn metal(&mut self, path: &Path) -> Result<Rc<godray_metal::file::Capture>, crate::Error> {
-        let key = self.refresh(path)?;
-        if !self.metal.contains_key(&key) {
-            let capture = godray_metal::file::Capture::load(path, Verification::Complete)?;
-            self.metal.insert(key.clone(), Rc::new(capture));
-        }
-        let entry = self
-            .metal
-            .get(&key)
-            .expect("godray session cache holds the Metal capture it just loaded");
-        Ok(Rc::clone(entry))
-    }
-
     pub fn unload(&mut self, path: &Path) -> bool {
         let key = Self::key(path);
         self.stamps.remove(&key);
@@ -148,7 +133,6 @@ impl Session {
         removed |= self.captures.contains_key(&key);
         removed |= self.direct3d.contains_key(&key);
         removed |= self.direct3d11.contains_key(&key);
-        removed |= self.metal.contains_key(&key);
         self.drop_cached(&key);
         removed
     }
@@ -158,7 +142,6 @@ impl Session {
         keys.extend(self.captures.keys().cloned());
         keys.extend(self.direct3d.keys().cloned());
         keys.extend(self.direct3d11.keys().cloned());
-        keys.extend(self.metal.keys().cloned());
         keys.into_iter().collect()
     }
 }

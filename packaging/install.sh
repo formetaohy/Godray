@@ -98,15 +98,10 @@ case "$(uname -s)" in
       x86_64|amd64) platform=linux-x64 ;;
       *) fail "x86_64 is required" ;;
     esac
-    files="godray libgodray_capture.so libgodray_direct3d.so libgodray_metal.so"
-    ;;
-  Darwin)
-    [ "$(uname -m)" = arm64 ] || fail "arm64 is required"
-    platform=macos-arm64
-    files="godray libgodray_capture.dylib libgodray_direct3d.dylib libgodray_metal.dylib"
+    files="godray libgodray_capture.so libgodray_direct3d.so"
     ;;
   *)
-    fail "Linux or macOS is required"
+    fail "Linux is required"
     ;;
 esac
 row platform "$platform"

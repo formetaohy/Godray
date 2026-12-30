@@ -157,10 +157,7 @@ where
 
 fn content_block_keys(id: ChunkId, payload: &[u8]) -> Result<Vec<[u8; 16]>, Error> {
     let mut reader = godray_core::binary::Reader::new(payload);
-    if matches!(
-        id,
-        ids::D3D_CONTENT_BLOCKS | ids::D3D11_CONTENT_BLOCKS | ids::METAL_CONTENT_BLOCKS
-    ) {
+    if matches!(id, ids::D3D_CONTENT_BLOCKS | ids::D3D11_CONTENT_BLOCKS) {
         reader.u32()?;
         reader.u8()?;
         reader.u32()?;
@@ -169,9 +166,7 @@ fn content_block_keys(id: ChunkId, payload: &[u8]) -> Result<Vec<[u8; 16]>, Erro
     }
     if matches!(
         id,
-        ids::D3D_CONTENT_PART_BLOCKS
-            | ids::D3D11_CONTENT_PART_BLOCKS
-            | ids::METAL_CONTENT_PART_BLOCKS
+        ids::D3D_CONTENT_PART_BLOCKS | ids::D3D11_CONTENT_PART_BLOCKS
     ) {
         reader.u32()?;
         reader.u8()?;
@@ -233,10 +228,8 @@ pub(super) fn kept_content_keys(
             chunk.id,
             ids::D3D_CONTENT_BLOCKS
                 | ids::D3D11_CONTENT_BLOCKS
-                | ids::METAL_CONTENT_BLOCKS
                 | ids::D3D_CONTENT_PART_BLOCKS
                 | ids::D3D11_CONTENT_PART_BLOCKS
-                | ids::METAL_CONTENT_PART_BLOCKS
         ) {
             let mut reader = godray_core::binary::Reader::new(&payload);
             let candidate = reader.u32()?;

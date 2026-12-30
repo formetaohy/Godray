@@ -179,9 +179,7 @@ pub(crate) fn stage_code(stage: ShaderStage) -> u32 {
         ShaderStage::ClosestHit => 12,
         ShaderStage::Miss => 13,
         ShaderStage::Callable => 14,
-        ShaderStage::Object => 15,
-        ShaderStage::Tile => 16,
-        ShaderStage::Node => 17,
+        ShaderStage::Node => 15,
     }
 }
 
@@ -201,9 +199,7 @@ fn stage_from_code(code: u32) -> Option<ShaderStage> {
         12 => ShaderStage::ClosestHit,
         13 => ShaderStage::Miss,
         14 => ShaderStage::Callable,
-        15 => ShaderStage::Object,
-        16 => ShaderStage::Tile,
-        17 => ShaderStage::Node,
+        15 => ShaderStage::Node,
         _ => return None,
     })
 }

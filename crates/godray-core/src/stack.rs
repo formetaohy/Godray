@@ -48,14 +48,9 @@ pub const MAX_FRAMES: usize = 32;
 fn internal_module(module: &str) -> bool {
     let lower = module.to_ascii_lowercase();
     let lower = lower.strip_prefix("lib").unwrap_or(&lower);
-    [
-        "godray_core",
-        "godray_capture",
-        "godray_direct3d",
-        "godray_metal",
-    ]
-    .iter()
-    .any(|prefix| lower.starts_with(prefix))
+    ["godray_core", "godray_capture", "godray_direct3d"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
 }
 
 fn push_frame(frames: &mut Vec<StackFrame>, module: &str, offset: u64) {
@@ -134,7 +129,7 @@ mod platform {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 mod platform {
     use std::ffi::{CStr, c_void};
 
@@ -181,7 +176,7 @@ mod platform {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
     pub fn capture_addresses(_skip: usize) -> super::StackAddresses {
         super::StackAddresses {

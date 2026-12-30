@@ -72,38 +72,6 @@ impl GeometryCapture for godray_direct3d::d3d11::Capture {
     }
 }
 
-impl GeometryCapture for godray_metal::file::Capture {
-    fn content(&self, frame: u32, buffer: ObjectId, stage: ContentStage) -> Option<&[u8]> {
-        self.content(frame, buffer, stage)
-    }
-
-    fn replay_buffers(
-        &self,
-        frame: u32,
-        event: u32,
-        buffers: &[ObjectId],
-    ) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
-        if event <= 1 {
-            return Err(Error::UnsupportedQuery(format!(
-                "buffer contents before event {event} require a captured start snapshot"
-            )));
-        }
-        let mut contents = BTreeMap::new();
-        for &buffer in buffers {
-            let data = godray_metal::event_content(self, frame, event - 1, buffer, false)
-                .map_err(|error| {
-                    Error::UnsupportedQuery(format!(
-                        "Metal buffer {} before event {event} replay failed: {error}",
-                        buffer.raw()
-                    ))
-                })?
-                .data;
-            contents.insert(buffer, data);
-        }
-        Ok(contents)
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BufferWriteSpans {
     first: BTreeMap<ObjectId, usize>,

@@ -242,6 +242,6 @@ pub fn embed_in_capture(path: &Path, extra_roots: &[PathBuf]) -> Result<(), crat
             };
             append_files(path, &capture.debug_files, &files)
         }
-        GraphicsApi::Vulkan | GraphicsApi::Metal => Ok(()),
+        GraphicsApi::Vulkan => Ok(()),
     }
 }

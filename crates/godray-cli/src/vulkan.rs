@@ -16,11 +16,6 @@ fn vulkan_trace_stage(
         crate::ShaderTraceArg::Compute => TraceStage::Compute,
         crate::ShaderTraceArg::Task => TraceStage::Task,
         crate::ShaderTraceArg::Mesh => TraceStage::Mesh,
-        crate::ShaderTraceArg::Object | crate::ShaderTraceArg::Tile => {
-            return Err(Error::ShaderInstrumentationSelection(
-                "Vulkan shader instrumentation does not support object or tile stages",
-            ));
-        }
         crate::ShaderTraceArg::RayGeneration => TraceStage::RayGeneration,
         crate::ShaderTraceArg::Intersection => TraceStage::Intersection,
         crate::ShaderTraceArg::AnyHit => TraceStage::AnyHit,
@@ -520,11 +515,6 @@ pub(crate) fn dispatch(
                 }
                 Some(crate::ShaderTraceArg::Callable) => {
                     Some(godray_shader::reflect::ShaderStage::Callable)
-                }
-                Some(crate::ShaderTraceArg::Object | crate::ShaderTraceArg::Tile) => {
-                    return Err(Error::MessageStage(
-                        "Vulkan shader messages do not support object or tile stages",
-                    ));
                 }
             };
             if *limit == 0 || *limit > godray_shader::message::MAX_CAPACITY {

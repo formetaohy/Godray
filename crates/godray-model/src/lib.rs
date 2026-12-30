@@ -5,7 +5,6 @@ pub mod diagnostic;
 pub mod direct3d;
 pub mod direct3d11;
 pub mod error;
-pub mod metal;
 pub mod overdraw;
 pub mod profile;
 pub mod record;
@@ -36,6 +35,6 @@ pub use state_override::{
     BlendFactor, BlendOp, COLOR_MASK_ALL, COLOR_MASK_ALPHA, COLOR_MASK_BLUE, COLOR_MASK_GREEN,
     COLOR_MASK_RED, CompareOp, DepthBiasOverride, FaceCull, FillMode, FrontFace, LogicOp,
     PrimitiveTopology, ScissorOverride, SlotOverride, StateOverride, StencilFaceOverride,
-    StencilOp, ViewportOverride, metal_color_write_mask,
+    StencilOp, ViewportOverride,
 };
 pub use vulkan::names;
