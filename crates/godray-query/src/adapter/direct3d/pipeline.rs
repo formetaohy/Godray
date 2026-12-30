@@ -111,8 +111,15 @@ pub fn pipeline_issues_cached(
         return Vec::new();
     };
     let mut state = D3d12State::new(capture, frame);
+    let owners: Vec<u64> = entry
+        .command_owners()
+        .map(|(_, sequence)| sequence)
+        .collect();
     let mut issues = Vec::new();
     for (index, command) in entry.commands().enumerate() {
+        if index == 0 || owners.get(index) != owners.get(index - 1) {
+            state.reset_command_list();
+        }
         let event_id = index as u32 + 1;
         let kind = super::report::event_kind(command);
         let indirect_draw = matches!(

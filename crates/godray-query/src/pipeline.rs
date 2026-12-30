@@ -294,7 +294,7 @@ pub(crate) fn semantic_shader_inputs(
 ) -> Vec<ShaderInput> {
     inputs
         .iter()
-        .filter(|column| column.builtin.is_none())
+        .filter(|column| column.builtin.is_none() && column.used)
         .filter_map(|column| {
             let semantic = column.semantic.as_deref()?;
             Some(ShaderInput::new(semantic, column.name.clone()))

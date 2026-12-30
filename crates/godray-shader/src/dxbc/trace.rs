@@ -174,6 +174,15 @@ impl Container {
     }
 }
 
+pub(super) fn signature_input_register(code: &[u8], system_value: u32) -> Option<u32> {
+    super::signature::input_signature(code)
+        .ok()?
+        .parameter
+        .into_iter()
+        .find(|parameter| parameter.system_value == system_value)
+        .map(|parameter| parameter.register)
+}
+
 pub(super) fn append_signature_inputs(
     existing: Option<&[u8]>,
     additions: &[SignatureInput],
@@ -582,6 +591,7 @@ pub(super) fn ensure_special_decl(
 
 fn build_guard(
     scope: TraceScope,
+    code: &[u8],
     tokens: &mut [u32],
     instructions: &[&Instruction],
     new_decls: &mut Vec<u32>,
@@ -677,7 +687,13 @@ fn build_guard(
                             }
                         }
                     }
-                    let register = allocate_input(used)?;
+                    let register = match signature_input_register(code, semantic) {
+                        Some(register) => {
+                            used.insert(register);
+                            register
+                        }
+                        None => allocate_input(used)?,
+                    };
                     new_decls.extend_from_slice(&[
                         (4u32 << 24) | u32::from(OP_DCL_INPUT_SGV),
                         0x0010_1012,
@@ -746,7 +762,10 @@ fn build_guard(
                 let register = match existing {
                     Some(register) => register,
                     None => {
-                        let register = allocate_input(used_inputs)?;
+                        let register = match signature_input_register(code, NAME_POSITION) {
+                            Some(register) => register,
+                            None => allocate_input(used_inputs)?,
+                        };
                         new_decls.extend_from_slice(&[
                             (4u32 << 24) | 0x2064,
                             0x0010_1032,
@@ -1548,6 +1567,11 @@ pub fn instrument_reserved_scope_with_lines(
     let mut temps_declared = false;
     let mut used_uavs = [false; MAX_UAV_SLOTS as usize];
     let mut used_inputs = BTreeSet::new();
+    if let Ok(signature) = super::signature::input_signature(code) {
+        for parameter in signature.parameter {
+            used_inputs.insert(parameter.register);
+        }
+    }
     for instruction in &traceable {
         if instruction.opcode == OP_DCL_TEMPS && instruction.len >= 2 {
             if temps_declared {
@@ -1616,6 +1640,7 @@ pub fn instrument_reserved_scope_with_lines(
     let mut signature_inputs = Vec::new();
     let mut prologue = build_guard(
         scope,
+        code,
         &mut tokens,
         &traceable,
         &mut new_decls,

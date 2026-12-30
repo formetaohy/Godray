@@ -368,7 +368,14 @@ fn analyze(
         return Ok(plans);
     };
     let mut state = D3d12State::new(capture, frame);
+    let owners: Vec<u64> = entry
+        .command_owners()
+        .map(|(_, sequence)| sequence)
+        .collect();
     for (index, command) in entry.commands().enumerate() {
+        if index == 0 || owners.get(index) != owners.get(index - 1) {
+            state.reset_command_list();
+        }
         let event = index as u32 + 1;
         if matches!(
             command,

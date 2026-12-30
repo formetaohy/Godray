@@ -389,9 +389,16 @@ pub struct Frame {
 
 impl Frame {
     pub fn commands(&self) -> impl Iterator<Item = &md::Command> {
+        self.command_lists().flatten()
+    }
+
+    pub fn command_lists(&self) -> impl Iterator<Item = &[md::Command]> {
         self.submissions
             .iter()
-            .flat_map(|submission| submission.commands().iter())
+            .filter_map(|submission| match submission {
+                md::Submission::Execute { commands, .. } => Some(commands.as_slice()),
+                _ => None,
+            })
     }
 
     pub fn command_owners(&self) -> impl Iterator<Item = (u32, u64)> + '_ {

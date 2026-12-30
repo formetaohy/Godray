@@ -34,6 +34,8 @@ pub struct GeometryStageColumnView {
     pub sample: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub interpolation_known: bool,
+    #[serde(skip)]
+    pub used: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -58,6 +60,7 @@ impl GeometryStageColumnView {
             centroid: column.centroid,
             sample: column.sample,
             interpolation_known: column.interpolation_known,
+            used: column.used,
         }
     }
 }

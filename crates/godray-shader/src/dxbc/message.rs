@@ -379,6 +379,7 @@ fn emit_message(
 
 fn invocation_sources(
     stage: ShaderStage,
+    code: &[u8],
     tokens: &mut [u32],
     instructions: &[&Instruction],
     new_decls: &mut Vec<u32>,
@@ -412,7 +413,13 @@ fn invocation_sources(
                         }
                     }
                 }
-                let register = allocate_input(used)?;
+                let register = match super::trace::signature_input_register(code, semantic) {
+                    Some(register) => {
+                        used.insert(register);
+                        register
+                    }
+                    None => allocate_input(used)?,
+                };
                 new_decls.extend_from_slice(&[
                     (4u32 << 24) | u32::from(OP_DCL_INPUT_SGV),
                     0x0010_1012,
@@ -462,7 +469,11 @@ fn invocation_sources(
             let register = match existing {
                 Some(register) => register,
                 None => {
-                    let register = allocate_input(used_inputs)?;
+                    let register = match super::trace::signature_input_register(code, NAME_POSITION)
+                    {
+                        Some(register) => register,
+                        None => allocate_input(used_inputs)?,
+                    };
                     new_decls.extend_from_slice(&[
                         (4u32 << 24) | 0x2064,
                         0x0010_1032,
@@ -701,6 +712,11 @@ pub fn instrument_reserved_with_lines(
     let mut base_temp = 0u32;
     let mut temps_declared = false;
     let mut used_inputs = BTreeSet::new();
+    if let Ok(signature) = super::signature::input_signature(code) {
+        for parameter in signature.parameter {
+            used_inputs.insert(parameter.register);
+        }
+    }
     for instruction in &instructions {
         if instruction.opcode == OP_DCL_TEMPS && instruction.len >= 2 {
             if temps_declared {
@@ -736,6 +752,7 @@ pub fn instrument_reserved_with_lines(
     let mut signature_inputs = Vec::new();
     let invocation = invocation_sources(
         stage,
+        code,
         &mut tokens,
         &instruction_refs,
         &mut new_decls,

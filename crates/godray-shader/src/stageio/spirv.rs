@@ -250,6 +250,7 @@ fn emit_columns(
                     centroid: flags.centroid,
                     sample: flags.sample,
                     interpolation_known: true,
+                    used: true,
                 },
             )
         }

@@ -292,6 +292,7 @@ mod tests {
             centroid: false,
             sample: false,
             interpolation_known,
+            used: true,
         }
     }
 

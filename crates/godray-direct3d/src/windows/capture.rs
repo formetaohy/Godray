@@ -651,30 +651,40 @@ impl SubmittedList {
     }
 }
 
-fn aggregate_submitted(
-    submitted: Vec<SubmittedList>,
-) -> (
-    Vec<md::Command>,
-    Vec<u32>,
-    Vec<(u32, godray_model::DiagnosticMessage)>,
-) {
+struct SplitSubmission {
+    commands: Vec<md::Command>,
+    stacks: Vec<u32>,
+    lengths: Vec<usize>,
+    diagnostics: Vec<(u32, godray_model::DiagnosticMessage)>,
+}
+
+fn split_submitted(submitted: Vec<SubmittedList>) -> SplitSubmission {
     let mut commands = Vec::new();
     let mut stacks = Vec::new();
-    let mut pending_diagnostics = Vec::new();
+    let mut lengths = Vec::with_capacity(submitted.len());
+    let mut diagnostics = Vec::new();
     for entry in submitted {
         let offset = commands.len() as u32;
         for diagnostic in entry.diagnostics {
-            pending_diagnostics.push((
+            diagnostics.push((
                 offset.saturating_add(diagnostic.local_command),
                 diagnostic.message,
             ));
         }
+        let count = entry.commands.len();
         commands.extend(entry.commands);
-        stacks.extend(entry.stacks);
+        let mut list_stacks = entry.stacks;
+        list_stacks.resize(count, 0);
+        list_stacks.truncate(count);
+        stacks.extend(list_stacks);
+        lengths.push(count);
     }
-    stacks.resize(commands.len(), 0);
-    stacks.truncate(commands.len());
-    (commands, stacks, pending_diagnostics)
+    SplitSubmission {
+        commands,
+        stacks,
+        lengths,
+        diagnostics,
+    }
 }
 
 struct LiveDescriptorHeap {
@@ -5585,6 +5595,7 @@ fn prepend_descriptor_writes(
     guard: &mut State,
     commands: &mut Vec<md::Command>,
     stacks: &mut Vec<u32>,
+    lengths: &mut Vec<usize>,
     pending: &mut [(u32, godray_model::DiagnosticMessage)],
 ) {
     let writes = std::mem::take(&mut guard.descriptor_writes);
@@ -5593,6 +5604,11 @@ fn prepend_descriptor_writes(
     }
     commands.insert(0, md::Command::DescriptorWrites { writes });
     stacks.insert(0, 0);
+    if let Some(first) = lengths.first_mut() {
+        *first = first.saturating_add(1);
+    } else {
+        lengths.push(1);
+    }
     for (index, _) in pending {
         *index = index.saturating_add(1);
     }
@@ -15024,7 +15040,12 @@ unsafe extern "system" fn queue_execute_command_lists(
             unsafe { execute_queue(wrapper.inner, &real_lists) };
             return;
         }
-        let (mut commands, mut stacks, mut pending_diagnostics) = aggregate_submitted(submitted);
+        let SplitSubmission {
+            mut commands,
+            mut stacks,
+            lengths: mut list_lengths,
+            diagnostics: mut pending_diagnostics,
+        } = split_submitted(submitted);
         if let Err(message) = begin_frame(&mut guard, frame) {
             fail_capture_session(&mut guard, &message);
             drop(guard);
@@ -15035,6 +15056,7 @@ unsafe extern "system" fn queue_execute_command_lists(
             &mut guard,
             &mut commands,
             &mut stacks,
+            &mut list_lengths,
             &mut pending_diagnostics,
         );
         record_pending_diagnostics(&mut guard, frame, &pending_diagnostics);
@@ -15091,14 +15113,20 @@ unsafe extern "system" fn queue_execute_command_lists(
         if let Some(active) = guard.active.as_mut() {
             active.queries.track_commands(&commands, first_event);
         }
-        let submission = md::Submission::Execute {
-            queue: queue_id,
-            commands,
-        };
-        guard
-            .records
-            .push(md::Record::Submission { frame, submission });
-        record_event_stacks(&mut guard, frame, &stacks);
+        let mut commands = commands.into_iter();
+        let mut stacks = stacks.into_iter();
+        for length in list_lengths {
+            let list_commands: Vec<md::Command> = commands.by_ref().take(length).collect();
+            let list_stacks: Vec<u32> = stacks.by_ref().take(length).collect();
+            let submission = md::Submission::Execute {
+                queue: queue_id,
+                commands: list_commands,
+            };
+            guard
+                .records
+                .push(md::Record::Submission { frame, submission });
+            record_event_stacks(&mut guard, frame, &list_stacks);
+        }
         drop(guard);
         if let Some(list) = capture_list {
             real_lists.insert(0, list);
@@ -15139,7 +15167,12 @@ unsafe extern "system" fn queue_execute_command_lists(
         unsafe { execute_queue(wrapper.inner, &real_lists) };
         return;
     }
-    let (mut commands, mut stacks, mut pending_diagnostics) = aggregate_submitted(submitted);
+    let SplitSubmission {
+        mut commands,
+        mut stacks,
+        lengths: mut list_lengths,
+        diagnostics: mut pending_diagnostics,
+    } = split_submitted(submitted);
     if let Err(message) = prepare_queue_operation(&mut guard) {
         fail_capture_session(&mut guard, &message);
         drop(guard);
@@ -15150,6 +15183,7 @@ unsafe extern "system" fn queue_execute_command_lists(
         &mut guard,
         &mut commands,
         &mut stacks,
+        &mut list_lengths,
         &mut pending_diagnostics,
     );
     if guard
@@ -15194,11 +15228,17 @@ unsafe extern "system" fn queue_execute_command_lists(
                 .map(|(resource, _)| *resource),
         );
     }
-    let submission = md::Submission::Execute {
-        queue: queue_id,
-        commands,
-    };
-    record_present_submission(&mut guard, submission, &stacks);
+    let mut commands = commands.into_iter();
+    let mut stacks = stacks.into_iter();
+    for length in list_lengths {
+        let list_commands: Vec<md::Command> = commands.by_ref().take(length).collect();
+        let list_stacks: Vec<u32> = stacks.by_ref().take(length).collect();
+        let submission = md::Submission::Execute {
+            queue: queue_id,
+            commands: list_commands,
+        };
+        record_present_submission(&mut guard, submission, &list_stacks);
+    }
     drop(guard);
     if let Some(list) = capture_list {
         real_lists.insert(0, list);

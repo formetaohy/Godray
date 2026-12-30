@@ -45,6 +45,7 @@ fn position_input(
     instructions: &[super::trace::Instruction],
     new_decls: &mut Vec<u32>,
     used_inputs: &BTreeSet<u32>,
+    signature_register: Option<u32>,
 ) -> Result<u32> {
     for instruction in instructions {
         if instruction.opcode == OP_DCL_INPUT_PS_SIV && instruction.len >= 4 {
@@ -58,9 +59,12 @@ fn position_input(
             }
         }
     }
-    let register = (0..32u32)
-        .find(|candidate| !used_inputs.contains(candidate))
-        .ok_or_else(|| Error::DxbcUnsupported("no free shader input register".to_owned()))?;
+    let register = match signature_register {
+        Some(register) => register,
+        None => (0..32u32)
+            .find(|candidate| !used_inputs.contains(candidate))
+            .ok_or_else(|| Error::DxbcUnsupported("no free shader input register".to_owned()))?,
+    };
     new_decls.extend_from_slice(&[(4u32 << 24) | 0x2064, 0x0010_1032, register, NAME_POSITION]);
     Ok(register)
 }
@@ -205,6 +209,11 @@ fn instrument_log_source(
     let mut base_temp = 0u32;
     let mut temps_declared = false;
     let mut used_inputs = BTreeSet::new();
+    if let Ok(signature) = super::signature::input_signature(code) {
+        for parameter in signature.parameter {
+            used_inputs.insert(parameter.register);
+        }
+    }
     for instruction in &instructions {
         if instruction.opcode == OP_DCL_TEMPS && instruction.len >= 2 {
             if temps_declared {
@@ -237,7 +246,13 @@ fn instrument_log_source(
         .find(|slot| !used_uavs[*slot as usize] && reserved_uav_slots & (1 << slot) == 0)
         .ok_or_else(|| Error::DxbcUnsupported("shader uses every UAV slot".to_owned()))?;
     new_decls.extend_from_slice(&uav_declaration(uav_slot, model));
-    let register = position_input(&mut tokens, &instructions, &mut new_decls, &used_inputs)?;
+    let register = position_input(
+        &mut tokens,
+        &instructions,
+        &mut new_decls,
+        &used_inputs,
+        super::trace::signature_input_register(code, NAME_POSITION),
+    )?;
     let signature_inputs = vec![SignatureInput {
         name: "SV_Position",
         semantic_index: 0,

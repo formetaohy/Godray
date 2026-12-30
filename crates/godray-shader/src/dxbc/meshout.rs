@@ -201,6 +201,7 @@ fn input_registers(
 }
 
 fn find_sgv(
+    code: &[u8],
     tokens: &mut [u32],
     instructions: &[Instruction],
     new_decls: &mut Vec<u32>,
@@ -219,9 +220,17 @@ fn find_sgv(
             }
         }
     }
-    let register = (0..32u32)
-        .find(|candidate| !used_inputs.contains(candidate))
-        .ok_or_else(|| Error::DxbcUnsupported("no free vertex shader input register".to_owned()))?;
+    let register = match super::trace::signature_input_register(code, semantic) {
+        Some(register) => {
+            used_inputs.insert(register);
+            register
+        }
+        None => (0..32u32)
+            .find(|candidate| !used_inputs.contains(candidate))
+            .ok_or_else(|| {
+                Error::DxbcUnsupported("no free vertex shader input register".to_owned())
+            })?,
+    };
     used_inputs.insert(register);
     new_decls.extend_from_slice(&[
         (4u32 << 24) | u32::from(OP_DCL_INPUT_SGV),
@@ -344,6 +353,7 @@ pub fn instrument_vertex_output(
     new_decls.extend_from_slice(&uav_declaration(uav_slot, model));
     let mut used_inputs = input_registers(code, &tokens, &instructions);
     let vertex_register = find_sgv(
+        code,
         &mut tokens,
         &instructions,
         &mut new_decls,
@@ -351,6 +361,7 @@ pub fn instrument_vertex_output(
         NAME_VERTEX_ID,
     )?;
     let instance_register = find_sgv(
+        code,
         &mut tokens,
         &instructions,
         &mut new_decls,

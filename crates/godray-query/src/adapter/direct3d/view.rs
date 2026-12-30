@@ -121,16 +121,28 @@ pub fn frames_view(capture: &Capture) -> FramesView {
 }
 
 pub fn passes_view(capture: &Capture, frame: u32) -> PassesView {
-    let commands: Vec<&md::Command> = capture
-        .frames
-        .get(&frame)
+    let entry = capture.frames.get(&frame);
+    let commands: Vec<&md::Command> = entry
         .map(|entry| entry.commands().collect())
+        .unwrap_or_default();
+    let owners: Vec<u64> = entry
+        .map(|entry| {
+            entry
+                .command_owners()
+                .map(|(_, sequence)| sequence)
+                .collect()
+        })
         .unwrap_or_default();
     let mut state = D3d12State::new(capture, frame);
     let mut passes: Vec<PassView> = Vec::new();
     let mut explicit: Option<usize> = None;
     let mut derived: Option<(Vec<(u32, String)>, usize)> = None;
     for (position, command) in commands.iter().enumerate() {
+        if position == 0 || owners.get(position) != owners.get(position - 1) {
+            state.reset_command_list();
+            explicit = None;
+            derived = None;
+        }
         let event = position as u32 + 1;
         match command {
             md::Command::BeginRenderPass {

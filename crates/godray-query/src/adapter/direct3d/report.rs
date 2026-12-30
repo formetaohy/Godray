@@ -126,6 +126,7 @@ pub fn query_frame_cached(
         if current_owner != owner {
             owner = current_owner;
             depth = 0;
+            state.reset_command_list();
         }
         let closes_scope = matches!(command, md::Command::EndRenderPass)
             || matches!(
@@ -2166,7 +2167,14 @@ pub fn interface_findings_cached(
     };
     let mut state = D3d12State::new(capture, frame);
     let mut findings = Vec::new();
+    let owners: Vec<u64> = entry
+        .command_owners()
+        .map(|(_, sequence)| sequence)
+        .collect();
     for (index, command) in entry.commands().enumerate() {
+        if index == 0 || owners.get(index) != owners.get(index - 1) {
+            state.reset_command_list();
+        }
         let event_id = index as u32 + 1;
         if event_kind(command) == crate::EventKind::Draw {
             let views = stage_views_for_state(capture, &state, cache);
@@ -2730,9 +2738,16 @@ pub fn geometry_issues_with_query(
         return Ok(Vec::new());
     };
     let commands: Vec<&md::Command> = entry.commands().collect();
+    let owners: Vec<u64> = entry
+        .command_owners()
+        .map(|(_, sequence)| sequence)
+        .collect();
     let mut state = D3d12State::new(capture, frame);
     let mut issues = Vec::new();
     for (position, event) in query.events.iter().enumerate() {
+        if position == 0 || owners.get(position) != owners.get(position - 1) {
+            state.reset_command_list();
+        }
         let Some(command) = commands.get(position).copied() else {
             break;
         };
@@ -4768,7 +4783,14 @@ pub fn overdraw_target_candidates(
         return result;
     };
     let mut state = D3d12State::new(capture, frame);
+    let owners: Vec<u64> = entry
+        .command_owners()
+        .map(|(_, sequence)| sequence)
+        .collect();
     for (index, command) in entry.commands().enumerate() {
+        if index == 0 || owners.get(index) != owners.get(index - 1) {
+            state.reset_command_list();
+        }
         let event = index as u32 + 1;
         if let Some(indices) = by_event.get(&event) {
             let mut candidates = Vec::new();
@@ -6051,7 +6073,14 @@ fn profile_gpu(capture: &Capture, frame: u32, samples: &[ProfileSample]) -> GpuP
     let mut spans = Vec::new();
     let mut passes = Vec::new();
     if let Some(entry) = capture.frames.get(&frame) {
+        let owners: Vec<u64> = entry
+            .command_owners()
+            .map(|(_, sequence)| sequence)
+            .collect();
         for (index, command) in entry.commands().enumerate() {
+            if index == 0 || owners.get(index) != owners.get(index - 1) {
+                passes.clear();
+            }
             let event = index as u32 + 1;
             let sample = samples.get(&event).copied();
             match godray_model::profile::direct3d_command(command) {

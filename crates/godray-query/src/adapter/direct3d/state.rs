@@ -61,18 +61,37 @@ impl D3d12State {
             .frames
             .get(&frame)
             .ok_or(Error::Direct3D(FileError::MissingFrame { frame }))?;
-        let commands: Vec<&md::Command> = entry.commands().collect();
-        if event == 0 || event as usize > commands.len() {
+        let command_count = entry.commands().count();
+        if event == 0 || event as usize > command_count {
             return Err(Error::MissingEvent {
                 path: capture.path.clone(),
                 event,
             });
         }
+        let mut remaining = event as usize - 1;
         let mut state = Self::new(capture, frame);
-        for command in commands.iter().take(event as usize - 1) {
-            state.apply(command);
+        for commands in entry.command_lists() {
+            state.reset_command_list();
+            if remaining < commands.len() {
+                for command in &commands[..remaining] {
+                    state.apply(command);
+                }
+                break;
+            }
+            for command in commands {
+                state.apply(command);
+            }
+            remaining -= commands.len();
         }
         Ok(state)
+    }
+
+    pub(crate) fn reset_command_list(&mut self) {
+        let descriptors = std::mem::take(&mut self.descriptors);
+        *self = Self {
+            descriptors,
+            ..Self::default()
+        };
     }
 
     pub(crate) fn root_signature_blob<'a>(

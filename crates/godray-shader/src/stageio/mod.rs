@@ -28,6 +28,7 @@ pub struct StageColumn {
     pub centroid: bool,
     pub sample: bool,
     pub interpolation_known: bool,
+    pub used: bool,
 }
 
 impl StageColumn {

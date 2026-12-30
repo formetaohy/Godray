@@ -51,10 +51,17 @@ fn push_elements(
     elements: &[SignatureElement],
     per_primitive: bool,
     patch: bool,
+    input: bool,
+    usage_masks: bool,
 ) -> Result<()> {
     for element in elements {
         let scalar = crate::dxil::signature::component_scalar(element.component_type)?;
         let count = u32::from(element.columns.max(1));
+        let declared = ((1u32 << count.min(4)) - 1) << element.start_column;
+        let used = !input
+            || !usage_masks
+            || ((u32::from(element.usage_mask) << element.start_column) & declared) != 0
+            || element.dynamic_index_mask != 0;
         let builtin = semantic_builtin(element.semantic_kind);
         let indices: Vec<u32> = if element.semantic_indices.is_empty() {
             vec![0]
@@ -87,6 +94,7 @@ fn push_elements(
                     centroid: false,
                     sample: false,
                     interpolation_known: false,
+                    used,
                 },
             )?;
         }
@@ -94,34 +102,96 @@ fn push_elements(
     Ok(())
 }
 
+fn has_usage_masks(elements: &[SignatureElement]) -> bool {
+    elements
+        .iter()
+        .any(|element| element.usage_mask != 0 || element.dynamic_index_mask != 0)
+}
+
 fn io_from_extension(extension: &StageExtension) -> Result<StageIo> {
     let mut io = StageIo::default();
     match extension {
         StageExtension::Vertex(info) => {
-            push_elements(&mut io.inputs, &info.input, false, false)?;
-            push_elements(&mut io.outputs, &info.output, false, false)?;
+            push_elements(
+                &mut io.inputs,
+                &info.input,
+                false,
+                false,
+                true,
+                has_usage_masks(&info.input),
+            )?;
+            push_elements(&mut io.outputs, &info.output, false, false, false, false)?;
         }
         StageExtension::Pixel(info) => {
-            push_elements(&mut io.inputs, &info.input, false, false)?;
-            push_elements(&mut io.outputs, &info.output, false, false)?;
+            push_elements(
+                &mut io.inputs,
+                &info.input,
+                false,
+                false,
+                true,
+                has_usage_masks(&info.input),
+            )?;
+            push_elements(&mut io.outputs, &info.output, false, false, false, false)?;
         }
         StageExtension::Hull(info) => {
-            push_elements(&mut io.inputs, &info.input, false, false)?;
-            push_elements(&mut io.outputs, &info.output, false, false)?;
-            push_elements(&mut io.outputs, &info.patch_constant_output, false, true)?;
+            push_elements(
+                &mut io.inputs,
+                &info.input,
+                false,
+                false,
+                true,
+                has_usage_masks(&info.input),
+            )?;
+            push_elements(&mut io.outputs, &info.output, false, false, false, false)?;
+            push_elements(
+                &mut io.outputs,
+                &info.patch_constant_output,
+                false,
+                true,
+                false,
+                false,
+            )?;
         }
         StageExtension::Domain(info) => {
-            push_elements(&mut io.inputs, &info.input, false, false)?;
-            push_elements(&mut io.inputs, &info.patch_constant_input, false, true)?;
-            push_elements(&mut io.outputs, &info.output, false, false)?;
+            push_elements(
+                &mut io.inputs,
+                &info.input,
+                false,
+                false,
+                true,
+                has_usage_masks(&info.input),
+            )?;
+            push_elements(
+                &mut io.inputs,
+                &info.patch_constant_input,
+                false,
+                true,
+                true,
+                has_usage_masks(&info.patch_constant_input),
+            )?;
+            push_elements(&mut io.outputs, &info.output, false, false, false, false)?;
         }
         StageExtension::Geometry(info) => {
-            push_elements(&mut io.inputs, &info.input, false, false)?;
-            push_elements(&mut io.outputs, &info.output, false, false)?;
+            push_elements(
+                &mut io.inputs,
+                &info.input,
+                false,
+                false,
+                true,
+                has_usage_masks(&info.input),
+            )?;
+            push_elements(&mut io.outputs, &info.output, false, false, false, false)?;
         }
         StageExtension::Mesh(info) => {
-            push_elements(&mut io.outputs, &info.output, false, false)?;
-            push_elements(&mut io.outputs, &info.primitive_output, true, false)?;
+            push_elements(&mut io.outputs, &info.output, false, false, false, false)?;
+            push_elements(
+                &mut io.outputs,
+                &info.primitive_output,
+                true,
+                false,
+                false,
+                false,
+            )?;
         }
         StageExtension::Compute(_)
         | StageExtension::Amplification(_)
