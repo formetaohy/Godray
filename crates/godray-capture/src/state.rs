@@ -5647,11 +5647,17 @@ pub fn register_swapchain_image_shared(swapchain: vk::SwapchainKHR, image: Objec
     if image.raw() == 0 && !tables().resources_read().contains_key(&image) {
         return;
     }
+    let key = swapchain.as_raw() as usize;
     let mut table = tables()
         .swapchains
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = table.get_mut(&(swapchain.as_raw() as usize))
+    for (other, entry) in table.iter_mut() {
+        if *other != key {
+            entry.1.retain(|existing| *existing != image);
+        }
+    }
+    if let Some(entry) = table.get_mut(&key)
         && !entry.1.contains(&image)
     {
         entry.1.push(image);

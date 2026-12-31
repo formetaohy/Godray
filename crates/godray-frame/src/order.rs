@@ -2139,10 +2139,17 @@ impl Track {
         let domain = access::bits::ATTACHMENT_ACCESSES;
         let attachment_accesses =
             |access: Access| access.writes & domain != 0 || access.reads & domain != 0;
+        if !attachment_accesses(previous) || !attachment_accesses(current) {
+            return false;
+        }
+        if previous.pass.is_some() && previous.pass == current.pass {
+            return true;
+        }
         previous.pass.is_some()
-            && previous.pass == current.pass
-            && attachment_accesses(previous)
-            && attachment_accesses(current)
+            && current.pass.is_some()
+            && previous.pos.queue == current.pos.queue
+            && previous.pos.sequence == current.pos.sequence
+            && previous.pos.precedes(current.pos)
     }
 
     fn unordered(
