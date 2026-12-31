@@ -91,6 +91,10 @@ pub fn unbound_binding_issues(event: u32, report: &DrawReport) -> Vec<PipelineIs
         if binding.resource.is_some()
             || binding.stage.is_empty()
             || binding.kind == "class-instance"
+            || matches!(
+                binding.stage,
+                "ray generation" | "closest hit" | "any hit" | "miss" | "intersection" | "callable"
+            )
         {
             continue;
         }

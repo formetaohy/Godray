@@ -572,6 +572,7 @@ mod tests {
         md::VideoPrestate {
             submission: md::Submission::Execute {
                 queue: ObjectId::from_raw(queue),
+                batch: None,
                 commands,
             },
             contents: vec![md::VideoPrestateContent {

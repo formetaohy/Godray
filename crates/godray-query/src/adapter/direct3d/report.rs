@@ -5791,7 +5791,9 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
     for (index, submission) in entry.submissions.iter().enumerate() {
         let sequence = index as u64 + 1;
         let row = match submission {
-            md::Submission::Execute { queue, commands } => SubmissionInfo {
+            md::Submission::Execute {
+                queue, commands, ..
+            } => SubmissionInfo {
                 family: None,
                 sequence,
                 kind: "execute".to_owned(),
@@ -5967,7 +5969,10 @@ pub fn timing(capture: &Capture, frame: u32) -> Option<TimingInfo> {
     }
     let mut query_queues: BTreeMap<ObjectId, ObjectId> = BTreeMap::new();
     for submission in &entry.submissions {
-        let md::Submission::Execute { queue, commands } = submission else {
+        let md::Submission::Execute {
+            queue, commands, ..
+        } = submission
+        else {
             continue;
         };
         for command in commands {

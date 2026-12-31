@@ -456,7 +456,12 @@ impl Plan for Direct3DPlan {
                         let ordinal = submission_ordinals.entry(frame).or_insert(0);
                         let group = *ordinal;
                         *ordinal += 1;
-                        let md::Submission::Execute { queue, commands } = submission else {
+                        let md::Submission::Execute {
+                            queue,
+                            batch,
+                            commands,
+                        } = submission
+                        else {
                             return Ok(Transform::Verbatim);
                         };
                         if !selection.roots.contains(&group) {
@@ -469,6 +474,7 @@ impl Plan for Direct3DPlan {
                             .unwrap_or(&[]);
                         let submission = md::Submission::Execute {
                             queue,
+                            batch,
                             commands: filter_commands(commands, group, selection, positions),
                         };
                         let record = md::Record::Submission { frame, submission };

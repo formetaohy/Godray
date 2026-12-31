@@ -1372,7 +1372,9 @@ pub(crate) fn calls_view(capture: &Capture, frame: u32) -> godray_query::view::C
         for submission in &entry.submissions {
             sequence += 1;
             match submission {
-                md::Submission::Execute { queue, commands } => {
+                md::Submission::Execute {
+                    queue, commands, ..
+                } => {
                     for command in commands {
                         view.push(
                             sequence,

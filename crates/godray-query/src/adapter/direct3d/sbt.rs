@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use godray_direct3d::file::Capture;
 use godray_model::direct3d as md;
@@ -113,8 +113,30 @@ fn groups_of(
     };
     let mut entries = Vec::new();
     let mut ordinal = 0u32;
+    let mut owners = BTreeSet::new();
+    let mut frontier = vec![state_object];
+    while let Some(owner) = frontier.pop() {
+        if !owners.insert(owner) {
+            continue;
+        }
+        let Some(object) = capture.state_objects.get(&owner) else {
+            continue;
+        };
+        if let Some(base) = object.base {
+            frontier.push(base);
+        }
+        for subobject in &object.desc.subobjects {
+            if let md::StateSubobject::ExistingCollection {
+                collection: Some(collection),
+                ..
+            } = subobject
+            {
+                frontier.push(*collection);
+            }
+        }
+    }
     for ((owner, kind, name), data) in &capture.state_object_identifiers {
-        if *owner != state_object || *kind != md::IdentifierKind::Shader {
+        if !owners.contains(owner) || *kind != md::IdentifierKind::Shader {
             continue;
         }
         if data.len() != D3D12_SHADER_IDENTIFIER_BYTES {

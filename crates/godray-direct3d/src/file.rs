@@ -406,7 +406,9 @@ impl Frame {
             .iter()
             .enumerate()
             .filter_map(|(index, submission)| match submission {
-                md::Submission::Execute { queue, commands } => {
+                md::Submission::Execute {
+                    queue, commands, ..
+                } => {
                     let sequence = index as u64 + 1;
                     Some(std::iter::repeat_n((queue.raw(), sequence), commands.len()))
                 }

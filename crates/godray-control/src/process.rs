@@ -148,21 +148,26 @@ pub fn terminate_tree(pid: u32, started: u64, force: bool) -> Result<(), String>
     let root_started = (started != 0).then_some(started);
     let root_matches =
         alive(pid) && root_started.is_none_or(|started| start_time(pid) == Some(started));
-    if root_matches {
-        terminate(pid, force)?;
+    let mut last_error = None;
+    if root_matches && let Err(error) = terminate(pid, force) {
+        last_error = Some(error);
     }
-    for _ in 0..32 {
+    for _ in 0..256 {
         let descendants = descendants(pid, root_started, current);
         if descendants.is_empty() {
             if !root_matches || !alive(pid) {
                 return Ok(());
             }
-            terminate(pid, force)?;
+            if let Err(error) = terminate(pid, force) {
+                last_error = Some(error);
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }
         for child in &descendants {
-            let _ = terminate(*child, force);
+            if let Err(error) = terminate(*child, force) {
+                last_error = Some(error);
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -171,7 +176,8 @@ pub fn terminate_tree(pid: u32, started: u64, force: bool) -> Result<(), String>
         Ok(())
     } else {
         Err(format!(
-            "cannot terminate child processes of process {pid}: {remaining:?}"
+            "cannot terminate child processes of process {pid}: {remaining:?}{}",
+            last_error.map_or_else(String::new, |error| format!(": {error}"))
         ))
     }
 }

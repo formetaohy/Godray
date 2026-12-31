@@ -123,6 +123,9 @@ fn relocate_descriptor_handle(
 struct Relocation {
     addresses: BTreeMap<u64, (u64, u64)>,
     inverse_addresses: BTreeMap<u64, (u64, u64)>,
+    acceleration_addresses: BTreeMap<u64, u64>,
+    inverse_acceleration_addresses: BTreeMap<u64, u64>,
+    acceleration_scan: BTreeSet<ObjectId>,
     descriptor_heaps: Vec<DescriptorHeapRelocation>,
     identifiers: BTreeMap<[u8; 32], [u8; 32]>,
     inverse_identifiers: BTreeMap<[u8; 32], [u8; 32]>,
@@ -302,6 +305,39 @@ impl Relocation {
         }
     }
 
+    fn rewrite_acceleration_addresses(
+        &self,
+        resource: ObjectId,
+        data: &mut [u8],
+        base_offset: u64,
+        inverse: bool,
+    ) {
+        if !self.acceleration_scan.contains(&resource) || data.len() < 8 {
+            return;
+        }
+        let addresses = if inverse {
+            &self.inverse_acceleration_addresses
+        } else {
+            &self.acceleration_addresses
+        };
+        if addresses.is_empty() {
+            return;
+        }
+        let alignment = ((8 - (base_offset % 8)) % 8) as usize;
+        let mut offset = alignment;
+        while offset + 8 <= data.len() {
+            let value = u64::from_le_bytes(
+                data[offset..offset + 8]
+                    .try_into()
+                    .expect("eight byte acceleration address slice"),
+            );
+            if let Some(&target) = addresses.get(&value) {
+                data[offset..offset + 8].copy_from_slice(&target.to_le_bytes());
+            }
+            offset += 8;
+        }
+    }
+
     fn patch_buffer(&self, resource: ObjectId, data: &mut [u8], inverse: bool) {
         let (addresses, identifiers) = if inverse {
             (&self.inverse_addresses, &self.inverse_identifiers)
@@ -309,6 +345,7 @@ impl Relocation {
             (&self.addresses, &self.identifiers)
         };
         Self::rewrite_identifiers(data, 0, identifiers);
+        self.rewrite_acceleration_addresses(resource, data, 0, inverse);
         let positions = self.buffer_patches.get(&resource).map(Vec::as_slice);
         if let Some(positions) = positions {
             for &position in positions {
@@ -335,6 +372,7 @@ impl Relocation {
         data: &mut [u8],
     ) -> Result<(), Error> {
         Self::rewrite_identifiers(data, base_offset, &self.identifiers);
+        self.rewrite_acceleration_addresses(resource, data, base_offset, false);
         let data_end = base_offset
             .checked_add(data.len() as u64)
             .ok_or_else(|| Error::Windows("Direct3D 12 host write range overflows".to_owned()))?;
@@ -3006,6 +3044,55 @@ fn build_relocation(
             replay_increment: replay.increment,
         });
     }
+    let mut acceleration_destinations: BTreeSet<(ObjectId, u64)> = BTreeSet::new();
+    if let Some(entry) = capture.frames.get(&frame) {
+        for command in entry.commands().chain(capture.acceleration_prestate.iter()) {
+            match command {
+                md::Command::BuildRaytracingAccelerationStructure { build } => {
+                    acceleration_destinations
+                        .insert((build.destination.resource, build.destination.offset));
+                }
+                md::Command::CopyRaytracingAccelerationStructure { copy } => {
+                    acceleration_destinations
+                        .insert((copy.destination.resource, copy.destination.offset));
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(entries) = capture.acceleration_contents.get(&frame) {
+        for entry in entries {
+            acceleration_destinations.insert((entry.resource, entry.offset));
+        }
+    }
+    for (resource, offset) in acceleration_destinations {
+        let Some(&captured_base) = capture.buffer_addresses.get(&resource) else {
+            continue;
+        };
+        let Some(entry) = state.resources.get(&resource) else {
+            continue;
+        };
+        if captured_base == 0 || entry.gpu_base == 0 {
+            continue;
+        }
+        let captured = captured_base.saturating_add(offset);
+        let replay = entry.gpu_base.saturating_add(offset);
+        relocation.acceleration_addresses.insert(captured, replay);
+        relocation
+            .inverse_acceleration_addresses
+            .insert(replay, captured);
+    }
+    for (&id, entry) in &capture.resources {
+        if entry.resource.is_buffer()
+            && !entry.resource.is_acceleration_structure_buffer()
+            && entry
+                .resource
+                .buffer_size()
+                .is_some_and(|size| size <= 64 * 1024 * 1024)
+        {
+            relocation.acceleration_scan.insert(id);
+        }
+    }
     Ok(relocation)
 }
 
@@ -5182,6 +5269,18 @@ fn restore_acceleration_contents(
                 entry.resource.raw()
             )));
         }
+        let mut data = entry.data.clone();
+        for chunk in data.as_chunks_mut::<8>().0 {
+            let value = u64::from_le_bytes(*chunk);
+            if !value.is_multiple_of(8) {
+                continue;
+            }
+            if let Some(target) = lookup_address(&state.relocation.addresses, value)
+                && target != value
+            {
+                *chunk = target.to_le_bytes();
+            }
+        }
         let size = resource.desc.buffer_size().unwrap_or(0);
         if entry.offset >= size {
             return Err(Error::Windows(format!(
@@ -5191,7 +5290,7 @@ fn restore_acceleration_contents(
             )));
         }
         let destination = resource.gpu_base + entry.offset;
-        let length = entry.data.len() as u64;
+        let length = data.len() as u64;
         let source = create_structured_buffer(
             state,
             length.max(1),
@@ -5206,7 +5305,7 @@ fn restore_acceleration_contents(
             length.max(1),
             D3D12_RESOURCE_STATE_GENERIC_READ,
         )?;
-        map_write(&staging, &entry.data)?;
+        map_write(&staging, &data)?;
         jobs.push((destination, length, source, staging));
     }
     state.internal.begin()?;
@@ -12631,7 +12730,9 @@ fn run_video_prefix_commands(state: &mut ReplayState, frame_entry: &Frame) -> Re
                 *depth_pitch,
                 data,
             )?,
-            md::Submission::Execute { queue, commands } => {
+            md::Submission::Execute {
+                queue, commands, ..
+            } => {
                 apply_video_execute(state, *queue, commands)?;
             }
             _ => {}
@@ -12652,7 +12753,9 @@ fn initialize_frame_state(
 
 fn is_video_submission(state: &ReplayState, submission: &md::Submission) -> bool {
     match submission {
-        md::Submission::Execute { queue, commands } => {
+        md::Submission::Execute {
+            queue, commands, ..
+        } => {
             !commands.is_empty()
                 && state
                     .queues
@@ -12694,7 +12797,10 @@ fn seed_video_reference_frames(
             .map(|content| (content.resource, content.data.as_slice()))
             .collect();
         upload_contents(state, &contents)?;
-        if let md::Submission::Execute { queue, commands } = &prestate.submission {
+        if let md::Submission::Execute {
+            queue, commands, ..
+        } = &prestate.submission
+        {
             apply_video_execute(state, *queue, commands)?;
             state.wait_queues_idle()?;
         }
@@ -12734,52 +12840,41 @@ fn run_commands_range(
     stop_after: Option<u32>,
     variant: Option<crate::windows::ReplayVariant>,
 ) -> Result<(), Error> {
+    let submissions = &frame_entry.submissions;
     let mut event = 0u32;
-    for (submission_index, submission) in frame_entry.submissions.iter().enumerate() {
+    let mut index = 0usize;
+    while index < submissions.len() {
         if stop_after.is_some_and(|limit| event >= limit) {
             break;
         }
-        let execute = matches!(submission, md::Submission::Execute { .. });
-        if !execute && event < from_event {
-            continue;
-        }
-        match submission {
-            md::Submission::HostWrite {
-                resource,
-                offset,
-                data,
-            } => {
-                if state.pending_resources.contains(resource) {
-                    state.wait_queues_idle()?;
+        let submission = &submissions[index];
+        if let md::Submission::Execute { queue, batch, .. } = submission {
+            let mut group_end = index + 1;
+            if let Some(batch) = batch {
+                while group_end < submissions.len() {
+                    match &submissions[group_end] {
+                        md::Submission::Execute {
+                            queue: next_queue,
+                            batch: next_batch,
+                            ..
+                        } if next_queue == queue && next_batch == &Some(*batch) => group_end += 1,
+                        _ => break,
+                    }
                 }
-                apply_host_write(state, *resource, *offset, data, Some(submission_index))?;
             }
-            md::Submission::HostTextureWrite {
-                resource,
-                subresource,
-                destination_box,
-                row_pitch,
-                depth_pitch,
-                data,
-            } => {
-                if state.pending_resources.contains(resource) {
-                    state.wait_queues_idle()?;
+            let group = &submissions[index..group_end];
+            let group_commands: usize = group.iter().map(|entry| entry.commands().len()).sum();
+            let group_end_event =
+                event.saturating_add(u32::try_from(group_commands).unwrap_or(u32::MAX));
+            let truncated = stop_after.is_some_and(|limit| limit < group_end_event);
+            let mut plan: Vec<(usize, &[md::Command], u32, usize, usize)> = Vec::new();
+            let mut simulated = event;
+            for (offset, entry) in group.iter().enumerate() {
+                if stop_after.is_some_and(|limit| simulated >= limit) {
+                    break;
                 }
-                apply_host_texture_write(
-                    state,
-                    *resource,
-                    *subresource,
-                    destination_box.as_ref(),
-                    *row_pitch,
-                    *depth_pitch,
-                    data,
-                )?;
-            }
-            md::Submission::Execute { queue, commands } => {
-                if commands.is_empty() {
-                    continue;
-                }
-                let base_event = event;
+                let commands = entry.commands();
+                let base_event = simulated;
                 let start = usize::try_from(from_event.saturating_sub(base_event))
                     .unwrap_or(usize::MAX)
                     .min(commands.len());
@@ -12790,412 +12885,451 @@ fn run_commands_range(
                     None => commands.len(),
                 };
                 if start >= end {
-                    event = base_event
+                    simulated = base_event
                         .saturating_add(u32::try_from(commands.len()).unwrap_or(u32::MAX));
                     continue;
                 }
+                plan.push((offset, commands, base_event, start, end));
+                simulated = base_event.saturating_add(u32::try_from(end).unwrap_or(u32::MAX));
+                if end < commands.len() {
+                    break;
+                }
+            }
+            if plan.is_empty() {
+                event = simulated;
+                index = group_end;
+                continue;
+            }
+            let (queue_object, list_type) = {
+                let entry = state
+                    .queues
+                    .get(queue)
+                    .ok_or(Error::MissingQueue { queue: queue.raw() })?;
+                (entry.queue.clone(), entry.list_type)
+            };
+            let last_offset = plan.last().map(|entry| entry.0);
+            let mut recorded = Vec::with_capacity(plan.len());
+            for &(offset, commands, base_event, start, end) in &plan {
+                if stop_after.is_some_and(|limit| event >= limit) {
+                    break;
+                }
                 let continuing = base_event < from_event;
-                let slice = &commands[start..end];
-                event = base_event.saturating_add(u32::try_from(start).unwrap_or(u32::MAX));
-                let mut references = md::CommandReferences::default();
-                for command in slice {
-                    md::collect_command_references(command, &mut references);
-                }
-                for (reference, _) in references.into_accesses() {
-                    if let md::CommandReference::Resource(resource) = reference {
-                        state.pending_resources.insert(resource);
-                    }
-                }
-                let (queue_object, list_type) = {
-                    let entry = state
-                        .queues
-                        .get(queue)
-                        .ok_or(Error::MissingQueue { queue: queue.raw() })?;
-                    (entry.queue.clone(), entry.list_type)
-                };
-                let allocator: ID3D12CommandAllocator =
-                    unsafe { state.device.CreateCommandAllocator(list_type) }.map_err(|error| {
-                        Error::Windows(match device_removed_reason(&state.device) {
-                            Some(reason) => format!(
-                                "CreateCommandAllocator failed: {error}; device removed: {reason}"
-                            ),
-                            None => format!("CreateCommandAllocator failed: {error}"),
-                        })
-                    })?;
-                if video::list_kind(list_type).is_some() {
-                    let list = video::VideoList::create(
-                        &state.device,
-                        list_type,
-                        Interface::as_raw(&allocator),
-                    )?;
-                    for command in slice {
-                        event += 1;
-                        if capture
-                            .event_edits
-                            .keys()
-                            .any(|(edit_frame, edit_event, _)| {
-                                *edit_frame == frame && *edit_event == event
-                            })
-                        {
-                            return Err(Error::Windows(
-                                "content edits by event are not supported on Direct3D 12 video command lists"
-                                    .to_owned(),
-                            ));
-                        }
-                        if state
-                            .trace
-                            .as_ref()
-                            .is_some_and(|trace| trace.event == event)
-                        {
-                            return Err(Error::Windows(
-                                "shader trace cannot target a Direct3D 12 video command".to_owned(),
-                            ));
-                        }
-                        video::apply_command(&mut *state, &list, command)?;
-                    }
-                    list.close()?;
-                    let raw = list.raw();
-                    unsafe { execute_lists(&queue_object, &[raw]) };
-                    state
-                        .in_flight
-                        .push((allocator, ReplayCommandList::Video(list)));
-                    continue;
-                }
-                let list: ID3D12GraphicsCommandList = unsafe {
-                    state.device.CreateCommandList(
-                        0,
-                        list_type,
-                        &allocator,
-                        None::<&ID3D12PipelineState>,
-                    )
-                }
-                .map_err(windows_error("CreateCommandList"))?;
-                apply_initial_state_override(state, &list)?;
-                if continuing {
-                    restore_command_list_state(state, &list)?;
-                    for (heap_id, query_type, index) in state.open_queries.clone() {
-                        let heap =
-                            state
-                                .query_heaps
-                                .get(&heap_id)
-                                .ok_or(Error::MissingQueryHeap {
-                                    heap: heap_id.raw(),
-                                })?;
-                        unsafe {
-                            list.BeginQuery(heap, D3D12_QUERY_TYPE(query_type as i32), index)
-                        };
-                    }
-                }
-                state.graphics.in_render_pass = false;
-                state.graphics.active_render_pass = None;
-                state.graphics.suspended_render_pass = None;
-                let partial = end < commands.len();
-                let mut profile_first: Option<u32> = None;
-                let mut profile_end = 0u32;
-                let mut counter_first: Option<u32> = None;
-                let mut counter_end = 0u32;
-                for command in slice {
-                    event += 1;
-                    if state
-                        .trace
-                        .as_ref()
-                        .is_some_and(|trace| trace.event == event)
-                    {
-                        let trace = state.trace.take().expect("checked trace event");
-                        apply_trace(state, &list, &trace)?;
-                        state.trace = Some(trace);
-                    }
-                    let batch_trace = state
-                        .trace_batch
-                        .as_mut()
-                        .and_then(|batch| batch.traces.remove(&event));
-                    if let Some(trace) = &batch_trace {
-                        apply_trace(state, &list, trace)?;
-                    }
-                    let mesh_event = state
-                        .mesh
-                        .as_ref()
-                        .is_some_and(|mirror| mirror.event == event);
-                    let mut mesh_handled = false;
-                    if mesh_event {
-                        let mirror = state.mesh.take().expect("checked mesh event");
-                        apply_mesh_mirror(state, &list, &mirror)?;
-                        if !mirror.passes.is_empty() {
-                            record_mesh_passes(state, &list, &mirror)?;
-                            mesh_handled = true;
-                        }
-                        state.mesh = Some(mirror);
-                    }
-                    apply_event_edits(state, capture, frame, event, &list)?;
-                    let mut instrument = None;
-                    if list_type == D3D12_COMMAND_LIST_TYPE_DIRECT
-                        && let Some(kind) = instrumentation_kind(command)
-                        && let Some(instrumentation) = state.instrumentation.as_mut()
-                    {
-                        if instrumentation.next >= instrumentation.capacity {
-                            return Err(Error::Windows(
-                                "Direct3D 12 instrumentation query count exceeds the prepared heap"
-                                    .to_owned(),
-                            ));
-                        }
-                        let query = instrumentation.next;
-                        instrumentation.next += 1;
-                        unsafe {
-                            list.BeginQuery(
-                                &instrumentation.heap,
-                                D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
-                                query,
-                            )
-                        };
-                        instrument = Some((query, kind));
-                    }
-                    let applied = match variant.filter(|target| target.event == event) {
-                        Some(target) => {
-                            apply_history_variant(state, capture, &list, target.kind, command)?
-                        }
-                        None => false,
-                    };
-                    let profile_write = state
-                        .profile
-                        .as_ref()
-                        .and_then(|profile| profile.writes.get(&event).copied());
-                    if let Some(write) = profile_write
-                        && let Some(query) = write.before
-                    {
-                        state.write_profile_timestamp(&list, query);
-                        profile_first = Some(profile_first.map_or(query, |first| first.min(query)));
-                        profile_end = profile_end.max(query + 1);
-                    }
-                    let counter_query = state
-                        .profile
-                        .as_ref()
-                        .and_then(|profile| profile.counters.as_ref())
-                        .and_then(|counters| counters.queries.get(&event))
-                        .map(|slot| slot.query);
-                    if let Some(query) = counter_query
-                        && let Some(counters) = state
-                            .profile
-                            .as_ref()
-                            .and_then(|profile| profile.counters.as_ref())
-                    {
-                        unsafe {
-                            list.BeginQuery(
-                                &counters.heap,
-                                D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
-                                query,
-                            )
-                        };
-                        counter_first = Some(counter_first.map_or(query, |first| first.min(query)));
-                        counter_end = counter_end.max(query + 1);
-                    }
-                    if !mesh_handled {
-                        record_command(state, &list, command)?;
-                        match command {
-                            md::Command::BeginQuery {
-                                heap,
-                                query_type,
-                                index,
-                            } => state.open_queries.push((*heap, *query_type, *index)),
-                            md::Command::EndQuery {
-                                heap,
-                                query_type,
-                                index,
-                            } => {
-                                if let Some(position) = state.open_queries.iter().rposition(
-                                    |(open_heap, open_type, open_index)| {
-                                        open_heap == heap
-                                            && open_type == query_type
-                                            && open_index == index
-                                    },
-                                ) {
-                                    state.open_queries.remove(position);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(query) = counter_query
-                        && let Some(counters) = state
-                            .profile
-                            .as_ref()
-                            .and_then(|profile| profile.counters.as_ref())
-                    {
-                        unsafe {
-                            list.EndQuery(
-                                &counters.heap,
-                                D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
-                                query,
-                            )
-                        };
-                    }
-                    if let Some((query, kind)) = instrument {
-                        let instrumentation = state
-                            .instrumentation
-                            .as_mut()
-                            .expect("instrumentation state exists");
-                        unsafe {
-                            list.EndQuery(
-                                &instrumentation.heap,
-                                D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
-                                query,
-                            )
-                        };
-                        instrumentation.events.push((event, kind, query));
-                    }
-                    if let Some(write) = profile_write
-                        && let Some(query) = write.after
-                    {
-                        state.write_profile_timestamp(&list, query);
-                        profile_first = Some(profile_first.map_or(query, |first| first.min(query)));
-                        profile_end = profile_end.max(query + 1);
-                    }
-                    if applied {
-                        restore_history_variant(state, &list)?;
-                    }
-                    if let Some(trace) = batch_trace {
-                        if let Some(batch) = state.trace_batch.as_mut() {
-                            batch.traces.insert(event, trace);
-                        }
-                        restore_trace_state(state, &list)?;
-                    }
-                }
-                if let Some(first) = profile_first
-                    && let Some(profile) = state.profile.as_ref()
-                {
-                    let count = profile_end.saturating_sub(first);
-                    if count > 0 {
-                        unsafe {
-                            list.ResolveQueryData(
-                                &profile.heap,
-                                D3D12_QUERY_TYPE_TIMESTAMP,
-                                first,
-                                count,
-                                &profile.readback,
-                                u64::from(first) * 8,
-                            )
-                        };
-                    }
-                }
-                if let Some(first) = counter_first
-                    && let Some(counters) = state
-                        .profile
-                        .as_ref()
-                        .and_then(|profile| profile.counters.as_ref())
-                {
-                    let count = counter_end.saturating_sub(first);
-                    if count > 0 {
-                        let stride =
-                            std::mem::size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>() as u64;
-                        unsafe {
-                            list.ResolveQueryData(
-                                &counters.heap,
-                                D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
-                                first,
-                                count,
-                                &counters.readback,
-                                u64::from(first) * stride,
-                            )
-                        };
-                    }
-                }
-                if partial {
-                    let active = state.graphics.active_render_pass.take();
-                    let suspended = state.graphics.suspended_render_pass.take();
-                    if active.is_some() || suspended.is_some() {
-                        let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
-                            Error::Windows(format!(
-                                "ID3D12GraphicsCommandList4 unavailable: {error}"
-                            ))
-                        })?;
-                        if let Some(pass) = active {
-                            unsafe { list4.EndRenderPass() };
-                            state.graphics.in_render_pass = false;
-                            if pass.flags & 2 != 0 {
-                                emit_suspended_pass_end(state, &list4, &pass)?;
-                            }
-                        } else if let Some(pass) = suspended {
-                            emit_suspended_pass_end(state, &list4, &pass)?;
-                        }
-                    }
-                    for (heap_id, query_type, index) in state.open_queries.clone().into_iter().rev()
-                    {
-                        let Some(heap) = state.query_heaps.get(&heap_id) else {
-                            return Err(Error::MissingQueryHeap {
-                                heap: heap_id.raw(),
-                            });
-                        };
-                        unsafe { list.EndQuery(heap, D3D12_QUERY_TYPE(query_type as i32), index) };
-                    }
-                }
-                unsafe { list.Close() }.map_err(|error| {
-                    Error::Windows(format!(
-                        "Close command list failed after event {event} (partial={partial}, render_pass={}): {error}",
-                        state.graphics.in_render_pass
-                    ))
-                })?;
-                let raw = Interface::as_raw(&list);
-                unsafe { execute_lists(&queue_object, &[raw]) };
-                state
-                    .in_flight
-                    .push((allocator, ReplayCommandList::Graphics(list)));
-            }
-            md::Submission::Signal {
-                queue,
-                fence,
-                value,
-            } => {
-                let queue = state.queue(*queue)?;
-                let fence = state.fence(*fence)?;
-                unsafe { queue.Signal(&fence, *value) }.map_err(windows_error("Signal"))?;
-            }
-            md::Submission::Wait {
-                queue,
-                fence,
-                value,
-            } => {
-                let queue = state.queue(*queue)?;
-                let fence = state.fence(*fence)?;
-                unsafe { queue.Wait(&fence, *value) }.map_err(windows_error("Wait"))?;
-            }
-            md::Submission::Marker { queue, marker } => {
-                let queue = state.queue(*queue)?;
-                call_queue_marker(&queue, marker);
-            }
-            md::Submission::UpdateTileMappings { queue, update } => {
-                let queue_object = state.queue(*queue)?;
-                apply_tile_operation(
+                let partial = end < commands.len() || (truncated && Some(offset) == last_offset);
+                let mut list_event =
+                    base_event.saturating_add(u32::try_from(start).unwrap_or(u32::MAX));
+                let list = record_execute_list(
                     state,
-                    &queue_object,
-                    &md::TileMappingOperation::Update(update.clone()),
+                    capture,
+                    frame,
+                    list_type,
+                    commands,
+                    start,
+                    end,
+                    continuing,
+                    partial,
+                    variant,
+                    &mut list_event,
                 )?;
+                event = list_event;
+                recorded.push(list);
             }
-            md::Submission::CopyTileMappings { queue, copy } => {
-                let queue_object = state.queue(*queue)?;
-                apply_tile_operation(state, &queue_object, &md::TileMappingOperation::Copy(*copy))?;
+            if !recorded.is_empty() {
+                let raw: Vec<*mut c_void> = recorded.iter().map(|entry| entry.list.raw()).collect();
+                unsafe { execute_lists(&queue_object, &raw) };
+                state.in_flight.extend(
+                    recorded
+                        .into_iter()
+                        .map(|entry| (entry.allocator, entry.list)),
+                );
             }
-            md::Submission::VideoEncoderCpuResolve {
-                encoder,
-                input,
-                output,
-            } => {
-                video::apply_encoder_cpu_resolve(state, *encoder, input, output)?;
-            }
-            md::Submission::VideoDeviceExecuteExtensionCommand {
-                extension_command,
-                parameters,
-                output,
-            } => {
-                video::apply_device_extension_command(
-                    state,
-                    *extension_command,
+            event = simulated.max(event);
+            index = group_end;
+            continue;
+        }
+        if event >= from_event {
+            match submission {
+                md::Submission::HostWrite {
+                    resource,
+                    offset,
+                    data,
+                } => {
+                    if state.pending_resources.contains(resource) {
+                        state.wait_queues_idle()?;
+                    }
+                    apply_host_write(state, *resource, *offset, data, Some(index))?;
+                }
+                md::Submission::HostTextureWrite {
+                    resource,
+                    subresource,
+                    destination_box,
+                    row_pitch,
+                    depth_pitch,
+                    data,
+                } => {
+                    if state.pending_resources.contains(resource) {
+                        state.wait_queues_idle()?;
+                    }
+                    apply_host_texture_write(
+                        state,
+                        *resource,
+                        *subresource,
+                        destination_box.as_ref(),
+                        *row_pitch,
+                        *depth_pitch,
+                        data,
+                    )?;
+                }
+                md::Submission::Signal {
+                    queue,
+                    fence,
+                    value,
+                } => {
+                    let queue = state.queue(*queue)?;
+                    let fence = state.fence(*fence)?;
+                    unsafe { queue.Signal(&fence, *value) }.map_err(windows_error("Signal"))?;
+                }
+                md::Submission::Wait {
+                    queue,
+                    fence,
+                    value,
+                } => {
+                    let queue = state.queue(*queue)?;
+                    let fence = state.fence(*fence)?;
+                    unsafe { queue.Wait(&fence, *value) }.map_err(windows_error("Wait"))?;
+                }
+                md::Submission::Marker { queue, marker } => {
+                    let queue = state.queue(*queue)?;
+                    call_queue_marker(&queue, marker);
+                }
+                md::Submission::UpdateTileMappings { queue, update } => {
+                    let queue_object = state.queue(*queue)?;
+                    apply_tile_operation(
+                        state,
+                        &queue_object,
+                        &md::TileMappingOperation::Update(update.clone()),
+                    )?;
+                }
+                md::Submission::CopyTileMappings { queue, copy } => {
+                    let queue_object = state.queue(*queue)?;
+                    apply_tile_operation(
+                        state,
+                        &queue_object,
+                        &md::TileMappingOperation::Copy(*copy),
+                    )?;
+                }
+                md::Submission::VideoEncoderCpuResolve {
+                    encoder,
+                    input,
+                    output,
+                } => {
+                    video::apply_encoder_cpu_resolve(state, *encoder, input, output)?;
+                }
+                md::Submission::VideoDeviceExecuteExtensionCommand {
+                    extension_command,
                     parameters,
                     output,
-                )?;
+                } => {
+                    video::apply_device_extension_command(
+                        state,
+                        *extension_command,
+                        parameters,
+                        output,
+                    )?;
+                }
+                md::Submission::Execute { .. } => {}
             }
         }
+        index += 1;
     }
     state.wait_queues_idle()?;
     Ok(())
+}
+
+struct RecordedExecuteList {
+    allocator: ID3D12CommandAllocator,
+    list: ReplayCommandList,
+}
+
+impl ReplayCommandList {
+    fn raw(&self) -> *mut c_void {
+        match self {
+            Self::Graphics(list) => Interface::as_raw(list),
+            Self::Video(list) => list.raw(),
+        }
+    }
+}
+
+fn record_execute_list(
+    state: &mut ReplayState,
+    capture: &Capture,
+    frame: u32,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+    commands: &[md::Command],
+    start: usize,
+    end: usize,
+    continuing: bool,
+    partial: bool,
+    variant: Option<crate::windows::ReplayVariant>,
+    event: &mut u32,
+) -> Result<RecordedExecuteList, Error> {
+    let slice = &commands[start..end];
+    let mut references = md::CommandReferences::default();
+    for command in slice {
+        md::collect_command_references(command, &mut references);
+    }
+    for (reference, _) in references.into_accesses() {
+        if let md::CommandReference::Resource(resource) = reference {
+            state.pending_resources.insert(resource);
+        }
+    }
+    let allocator: ID3D12CommandAllocator =
+        unsafe { state.device.CreateCommandAllocator(list_type) }.map_err(|error| {
+            Error::Windows(match device_removed_reason(&state.device) {
+                Some(reason) => format!(
+                    "CreateCommandAllocator failed at event {}: {error}; device removed: {reason}",
+                    *event + 1
+                ),
+                None => format!(
+                    "CreateCommandAllocator failed at event {}: {error}",
+                    *event + 1
+                ),
+            })
+        })?;
+    if video::list_kind(list_type).is_some() {
+        let list =
+            video::VideoList::create(&state.device, list_type, Interface::as_raw(&allocator))?;
+        for command in slice {
+            *event += 1;
+            if capture
+                .event_edits
+                .keys()
+                .any(|(edit_frame, edit_event, _)| *edit_frame == frame && *edit_event == *event)
+            {
+                return Err(Error::Windows(
+                    "content edits by event are not supported on Direct3D 12 video command lists"
+                        .to_owned(),
+                ));
+            }
+            if state
+                .trace
+                .as_ref()
+                .is_some_and(|trace| trace.event == *event)
+            {
+                return Err(Error::Windows(
+                    "shader trace cannot target a Direct3D 12 video command".to_owned(),
+                ));
+            }
+            video::apply_command(&mut *state, &list, command)?;
+        }
+        list.close()?;
+        return Ok(RecordedExecuteList {
+            allocator,
+            list: ReplayCommandList::Video(list),
+        });
+    }
+    let list: ID3D12GraphicsCommandList = unsafe {
+        state
+            .device
+            .CreateCommandList(0, list_type, &allocator, None::<&ID3D12PipelineState>)
+    }
+    .map_err(windows_error("CreateCommandList"))?;
+    apply_initial_state_override(state, &list)?;
+    if continuing {
+        restore_command_list_state(state, &list)?;
+        for (heap_id, query_type, index) in state.open_queries.clone() {
+            let heap = state
+                .query_heaps
+                .get(&heap_id)
+                .ok_or(Error::MissingQueryHeap {
+                    heap: heap_id.raw(),
+                })?;
+            unsafe { list.BeginQuery(heap, D3D12_QUERY_TYPE(query_type as i32), index) };
+        }
+    }
+    state.graphics.in_render_pass = false;
+    state.graphics.active_render_pass = None;
+    state.graphics.suspended_render_pass = None;
+    for command in slice {
+        *event += 1;
+        if state
+            .trace
+            .as_ref()
+            .is_some_and(|trace| trace.event == *event)
+        {
+            let trace = state.trace.take().expect("checked trace event");
+            apply_trace(state, &list, &trace)?;
+            state.trace = Some(trace);
+        }
+        let batch_trace = state
+            .trace_batch
+            .as_mut()
+            .and_then(|batch| batch.traces.remove(event));
+        if let Some(trace) = &batch_trace {
+            apply_trace(state, &list, trace)?;
+        }
+        let mesh_event = state
+            .mesh
+            .as_ref()
+            .is_some_and(|mirror| mirror.event == *event);
+        let mut mesh_handled = false;
+        if mesh_event {
+            let mirror = state.mesh.take().expect("checked mesh event");
+            apply_mesh_mirror(state, &list, &mirror)?;
+            if !mirror.passes.is_empty() {
+                record_mesh_passes(state, &list, &mirror)?;
+                mesh_handled = true;
+            }
+            state.mesh = Some(mirror);
+        }
+        apply_event_edits(state, capture, frame, *event, &list)?;
+        let mut instrument = None;
+        if list_type == D3D12_COMMAND_LIST_TYPE_DIRECT
+            && let Some(kind) = instrumentation_kind(command)
+            && let Some(instrumentation) = state.instrumentation.as_mut()
+        {
+            if instrumentation.next >= instrumentation.capacity {
+                return Err(Error::Windows(
+                    "Direct3D 12 instrumentation query count exceeds the prepared heap".to_owned(),
+                ));
+            }
+            let query = instrumentation.next;
+            instrumentation.next += 1;
+            unsafe {
+                list.BeginQuery(
+                    &instrumentation.heap,
+                    D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+                    query,
+                )
+            };
+            instrument = Some((query, kind));
+        }
+        let applied = match variant.filter(|target| target.event == *event) {
+            Some(target) => apply_history_variant(state, capture, &list, target.kind, command)?,
+            None => false,
+        };
+        let profile_write = state
+            .profile
+            .as_ref()
+            .and_then(|profile| profile.writes.get(event).copied());
+        if let Some(write) = profile_write
+            && let Some(query) = write.before
+        {
+            state.write_profile_timestamp(&list, query);
+        }
+        let counter_query = state
+            .profile
+            .as_ref()
+            .and_then(|profile| profile.counters.as_ref())
+            .and_then(|counters| counters.queries.get(event))
+            .map(|slot| slot.query);
+        if let Some(query) = counter_query
+            && let Some(counters) = state
+                .profile
+                .as_ref()
+                .and_then(|profile| profile.counters.as_ref())
+        {
+            unsafe { list.BeginQuery(&counters.heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, query) };
+        }
+        if !mesh_handled {
+            record_command(state, &list, command)?;
+            match command {
+                md::Command::BeginQuery {
+                    heap,
+                    query_type,
+                    index,
+                } => state.open_queries.push((*heap, *query_type, *index)),
+                md::Command::EndQuery {
+                    heap,
+                    query_type,
+                    index,
+                } => {
+                    if let Some(position) =
+                        state
+                            .open_queries
+                            .iter()
+                            .rposition(|(open_heap, open_type, open_index)| {
+                                open_heap == heap && open_type == query_type && open_index == index
+                            })
+                    {
+                        state.open_queries.remove(position);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(query) = counter_query
+            && let Some(counters) = state
+                .profile
+                .as_ref()
+                .and_then(|profile| profile.counters.as_ref())
+        {
+            unsafe { list.EndQuery(&counters.heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, query) };
+        }
+        if let Some((query, kind)) = instrument {
+            let instrumentation = state
+                .instrumentation
+                .as_mut()
+                .expect("instrumentation state exists");
+            unsafe {
+                list.EndQuery(
+                    &instrumentation.heap,
+                    D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+                    query,
+                )
+            };
+            instrumentation.events.push((*event, kind, query));
+        }
+        if let Some(write) = profile_write
+            && let Some(query) = write.after
+        {
+            state.write_profile_timestamp(&list, query);
+        }
+        if applied {
+            restore_history_variant(state, &list)?;
+        }
+        if let Some(trace) = batch_trace {
+            if let Some(batch) = state.trace_batch.as_mut() {
+                batch.traces.insert(*event, trace);
+            }
+            restore_trace_state(state, &list)?;
+        }
+    }
+    if partial {
+        let active = state.graphics.active_render_pass.take();
+        let suspended = state.graphics.suspended_render_pass.take();
+        if active.is_some() || suspended.is_some() {
+            let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+                Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+            })?;
+            if let Some(pass) = active {
+                unsafe { list4.EndRenderPass() };
+                state.graphics.in_render_pass = false;
+                if pass.flags & 2 != 0 {
+                    emit_suspended_pass_end(state, &list4, &pass)?;
+                }
+            } else if let Some(pass) = suspended {
+                emit_suspended_pass_end(state, &list4, &pass)?;
+            }
+        }
+        for (heap_id, query_type, index) in state.open_queries.clone().into_iter().rev() {
+            let Some(heap) = state.query_heaps.get(&heap_id) else {
+                return Err(Error::MissingQueryHeap {
+                    heap: heap_id.raw(),
+                });
+            };
+            unsafe { list.EndQuery(heap, D3D12_QUERY_TYPE(query_type as i32), index) };
+        }
+    }
+    unsafe { list.Close() }.map_err(|error| {
+        Error::Windows(format!(
+            "Close command list failed after event {event} (partial={partial}, render_pass={}): {error}",
+            state.graphics.in_render_pass
+        ))
+    })?;
+    Ok(RecordedExecuteList {
+        allocator,
+        list: ReplayCommandList::Graphics(list),
+    })
 }
 
 enum PendingRead {
@@ -15159,7 +15293,10 @@ fn plan_profile(
     let mut next = 0u32;
     let mut event = 0u32;
     for submission in &frame_entry.submissions {
-        let md::Submission::Execute { queue, commands } = submission else {
+        let md::Submission::Execute {
+            queue, commands, ..
+        } = submission
+        else {
             continue;
         };
         let queue_info = capture
@@ -15371,13 +15508,51 @@ fn finish_profile(state: &mut ReplayState) -> Result<Option<Vec<ProfileSample>>,
         .map(|slot| slot.end.max(slot.start) + 1)
         .max()
         .unwrap_or(0);
+    state.wait_queues_idle()?;
+    let stride = std::mem::size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>() as u64;
+    if count != 0
+        || profile
+            .counters
+            .as_ref()
+            .is_some_and(|counters| counters.count != 0)
+    {
+        state.internal.begin()?;
+        let list = state.internal.list.clone();
+        if count != 0 {
+            unsafe {
+                list.ResolveQueryData(
+                    &profile.heap,
+                    D3D12_QUERY_TYPE_TIMESTAMP,
+                    0,
+                    count,
+                    &profile.readback,
+                    0,
+                )
+            };
+        }
+        if let Some(counters) = &profile.counters
+            && counters.count != 0
+        {
+            unsafe {
+                list.ResolveQueryData(
+                    &counters.heap,
+                    D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+                    0,
+                    counters.count,
+                    &counters.readback,
+                    0,
+                )
+            };
+        }
+        state.internal.close()?;
+        state.internal.finish()?;
+    }
     let data = map_read(&profile.readback, u64::from(count) * 8)?;
     let read = |index: u32| -> Option<u64> {
         let offset = index as usize * 8;
         let bytes = data.get(offset..offset + 8)?;
         Some(u64::from_le_bytes(bytes.try_into().ok()?))
     };
-    let stride = std::mem::size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>() as u64;
     let counter_data = match &profile.counters {
         Some(counters) if counters.count != 0 => Some(map_read(
             &counters.readback,
@@ -15386,6 +15561,7 @@ fn finish_profile(state: &mut ReplayState) -> Result<Option<Vec<ProfileSample>>,
         _ => None,
     };
     let mut samples = Vec::with_capacity(profile.slots.len());
+    let stride = std::mem::size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>();
     for slot in &profile.slots {
         let nanos = match (read(slot.start), read(slot.end)) {
             (Some(start), Some(end)) if slot.frequency != 0 => {
@@ -15401,7 +15577,6 @@ fn finish_profile(state: &mut ReplayState) -> Result<Option<Vec<ProfileSample>>,
                 .and_then(|counters| counters.queries.get(&slot.event)),
         ) {
             (Some(bytes), Some(counter)) => {
-                let stride = stride as usize;
                 let start = counter.query as usize * stride;
                 match bytes.get(start..start + stride) {
                     Some(entry) => {

@@ -603,6 +603,28 @@ fn boost_readback_residency(
 
 const MAX_RESOURCE_CONTENT_BYTES: u64 = 1 << 30;
 const MAX_FRAME_CONTENT_BYTES: u64 = 4 << 30;
+const MAX_SMALL_RESOURCE_BYTES: u64 = 1 << 20;
+const MAX_SMALL_FRAME_CONTENT_BYTES: u64 = 256 << 20;
+
+fn snapshot_budget(total_used: u64, small_used: u64, size: u64) -> bool {
+    if size > MAX_RESOURCE_CONTENT_BYTES {
+        return false;
+    }
+    if size <= MAX_SMALL_RESOURCE_BYTES {
+        small_used.saturating_add(size) <= MAX_SMALL_FRAME_CONTENT_BYTES
+    } else {
+        let large_used = total_used.saturating_sub(small_used);
+        large_used.saturating_add(size)
+            <= MAX_FRAME_CONTENT_BYTES.saturating_sub(MAX_SMALL_FRAME_CONTENT_BYTES)
+    }
+}
+
+fn snapshot_charge(total_used: &mut u64, small_used: &mut u64, size: u64) {
+    *total_used = total_used.saturating_add(size);
+    if size <= MAX_SMALL_RESOURCE_BYTES {
+        *small_used = small_used.saturating_add(size);
+    }
+}
 
 struct ActiveFrame {
     frame: u32,
@@ -619,6 +641,7 @@ struct ActiveFrame {
     reads: BTreeSet<u32>,
     content_skipped: BTreeSet<u32>,
     snapshot_bytes: u64,
+    small_snapshot_bytes: u64,
     states: BTreeMap<u32, Vec<u32>>,
     layouts: BTreeMap<u32, Vec<Option<u32>>>,
     queries: query::QueryCapture,
@@ -840,6 +863,7 @@ struct State {
     next_id: u32,
     frames: u32,
     frame_submissions: u32,
+    next_execute_batch: u32,
     finished: bool,
     mode: FrameMode,
     records: Vec<md::Record>,
@@ -1255,6 +1279,7 @@ pub extern "system" fn godray_direct3d_attach() -> u32 {
         next_id: 1,
         frames: 0,
         frame_submissions: 0,
+        next_execute_batch: 0,
         finished: false,
         mode: FrameMode::Legacy,
         records: Vec::new(),
@@ -2878,6 +2903,7 @@ fn reset_capture_session(guard: &mut State) {
     guard.settings.max_bytes = None;
     guard.frames = 0;
     guard.frame_submissions = 0;
+    guard.next_execute_batch = 0;
     guard.video_prestate_journal.clear();
     guard.finished = false;
     guard.mode = if guard.dxgi.swapchains.is_empty() {
@@ -8952,6 +8978,10 @@ fn flush_mapped_buffers(state: &mut State, referenced: Option<&BTreeSet<ObjectId
         .active
         .as_ref()
         .map_or(0, |active| active.snapshot_bytes);
+    let mut small = state
+        .active
+        .as_ref()
+        .map_or(0, |active| active.small_snapshot_bytes);
     for &id in &ids {
         let Some(resource) = state.resources.get(&id) else {
             continue;
@@ -8970,18 +9000,17 @@ fn flush_mapped_buffers(state: &mut State, referenced: Option<&BTreeSet<ObjectId
         }
         if !tracked {
             let size = estimated_resource_size(&resource.desc);
-            if size > MAX_RESOURCE_CONTENT_BYTES
-                || used.saturating_add(size) > MAX_FRAME_CONTENT_BYTES
-            {
+            if !snapshot_budget(used, small, size) {
                 skipped_now.push(id);
                 continue;
             }
-            used = used.saturating_add(size);
+            snapshot_charge(&mut used, &mut small, size);
         }
         accepted.push(id);
     }
     if let Some(active) = state.active.as_mut() {
         active.snapshot_bytes = used;
+        active.small_snapshot_bytes = small;
         active.content_skipped.extend(skipped_now);
     }
     for id in accepted {
@@ -15070,11 +15099,14 @@ unsafe extern "system" fn queue_execute_command_lists(
         }
         let mut commands = commands.into_iter();
         let mut stacks = stacks.into_iter();
+        guard.next_execute_batch = guard.next_execute_batch.saturating_add(1);
+        let batch = guard.next_execute_batch;
         for length in list_lengths {
             let list_commands: Vec<md::Command> = commands.by_ref().take(length).collect();
             let list_stacks: Vec<u32> = stacks.by_ref().take(length).collect();
             let submission = md::Submission::Execute {
                 queue: queue_id,
+                batch: Some(batch),
                 commands: list_commands,
             };
             guard
@@ -15185,11 +15217,14 @@ unsafe extern "system" fn queue_execute_command_lists(
     }
     let mut commands = commands.into_iter();
     let mut stacks = stacks.into_iter();
+    guard.next_execute_batch = guard.next_execute_batch.saturating_add(1);
+    let batch = guard.next_execute_batch;
     for length in list_lengths {
         let list_commands: Vec<md::Command> = commands.by_ref().take(length).collect();
         let list_stacks: Vec<u32> = stacks.by_ref().take(length).collect();
         let submission = md::Submission::Execute {
             queue: queue_id,
+            batch: Some(batch),
             commands: list_commands,
         };
         record_present_submission(&mut guard, submission, &list_stacks);
@@ -16346,6 +16381,7 @@ fn build_video_prestate(
     Ok(Some(md::VideoPrestate {
         submission: md::Submission::Execute {
             queue: queue_id,
+            batch: None,
             commands,
         },
         contents,
@@ -17072,6 +17108,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         reads: BTreeSet::new(),
         content_skipped: BTreeSet::new(),
         snapshot_bytes: 0,
+        small_snapshot_bytes: 0,
         states,
         layouts,
         queries: query::QueryCapture::default(),
@@ -17535,10 +17572,8 @@ fn collect_start_requests(
     let Some(active) = guard.active.as_ref() else {
         return (Vec::new(), Vec::new());
     };
-    let mut requests: Vec<ReadRequest> = Vec::new();
     let mut reused: Vec<(u32, ContentBaseline)> = Vec::new();
-    let mut skip: Vec<u32> = Vec::new();
-    let mut used = active.snapshot_bytes;
+    let mut candidates: Vec<(u64, u32)> = Vec::new();
     for resource in resources {
         let id = resource.raw();
         if active.content_skipped.contains(&id)
@@ -17568,13 +17603,24 @@ fn collect_start_requests(
         {
             continue;
         }
-        let size = estimated_resource_size(&snapshot.desc);
-        if size > MAX_RESOURCE_CONTENT_BYTES || used.saturating_add(size) > MAX_FRAME_CONTENT_BYTES
-        {
+        candidates.push((estimated_resource_size(&snapshot.desc), id));
+    }
+    candidates.sort();
+    let mut used = active.snapshot_bytes;
+    let mut small = active.small_snapshot_bytes;
+    let mut requests: Vec<ReadRequest> = Vec::new();
+    let mut skip: Vec<u32> = Vec::new();
+    for (size, id) in candidates {
+        if !snapshot_budget(used, small, size) {
             skip.push(id);
             continue;
         }
-        used = used.saturating_add(size);
+        snapshot_charge(&mut used, &mut small, size);
+        let snapshot = active
+            .live
+            .iter()
+            .find(|candidate| candidate.id == id)
+            .expect("candidate snapshot exists");
         let mut request = ReadRequest::new(snapshot);
         if let Some(states) = active.states.get(&id) {
             request.states = states.clone();
@@ -17586,6 +17632,7 @@ fn collect_start_requests(
     }
     if let Some(active) = guard.active.as_mut() {
         active.snapshot_bytes = used;
+        active.small_snapshot_bytes = small;
         active.content_skipped.extend(skip);
     }
     (requests, reused)
@@ -17635,12 +17682,15 @@ fn ensure_present_start(guard: &mut State, image: ObjectId) -> Result<(), String
         return Ok(());
     }
     let read = read_live(guard, std::slice::from_ref(&request))?;
+    let size = estimated_resource_size(&request.desc);
     if let Some(active) = guard.active.as_mut() {
         active.content_skipped.remove(&id);
         active.start_pending.insert(id);
-        active.snapshot_bytes = active
-            .snapshot_bytes
-            .saturating_add(estimated_resource_size(&request.desc));
+        let mut used = active.snapshot_bytes;
+        let mut small = active.small_snapshot_bytes;
+        snapshot_charge(&mut used, &mut small, size);
+        active.snapshot_bytes = used;
+        active.small_snapshot_bytes = small;
         active.start.extend(read);
     }
     Ok(())

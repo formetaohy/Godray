@@ -599,7 +599,9 @@ fn d3d12_digest(
     if let Some(entry) = entry {
         for submission in &entry.submissions {
             match submission {
-                d3d12::Submission::Execute { queue, commands } => {
+                d3d12::Submission::Execute {
+                    queue, commands, ..
+                } => {
                     for command in commands {
                         event_id += 1;
                         let mut event = debug_event(&catalog, event_id, &format!("{command:?}"));

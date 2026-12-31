@@ -339,6 +339,7 @@ impl TileMappingOperation {
 pub enum Submission {
     Execute {
         queue: ObjectId,
+        batch: Option<u32>,
         commands: Vec<Command>,
     },
     Signal {
@@ -413,9 +414,20 @@ impl Submission {
 
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         match self {
-            Self::Execute { queue, commands } => {
+            Self::Execute {
+                queue,
+                batch,
+                commands,
+            } => {
                 writer.u8(0);
                 writer.u32(queue.raw());
+                match batch {
+                    Some(batch) => {
+                        writer.bool(true);
+                        writer.u32(*batch);
+                    }
+                    None => writer.bool(false),
+                }
                 writer.count(commands.len())?;
                 for command in commands {
                     command.encode(writer)?;
@@ -518,12 +530,21 @@ impl Submission {
         let tag = reader.u8()?;
         if tag == 0 {
             let queue = ObjectId::from_raw(reader.u32()?);
+            let batch = if reader.bool()? {
+                Some(reader.u32()?)
+            } else {
+                None
+            };
             let count = reader.count()?;
             let mut commands = Vec::with_capacity(count.min(1 << 16));
             for _ in 0..count {
                 commands.push(Command::decode(reader)?);
             }
-            Ok(Self::Execute { queue, commands })
+            Ok(Self::Execute {
+                queue,
+                batch,
+                commands,
+            })
         } else if tag == 1 {
             Ok(Self::Signal {
                 queue: ObjectId::from_raw(reader.u32()?),
