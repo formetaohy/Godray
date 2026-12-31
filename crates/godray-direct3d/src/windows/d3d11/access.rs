@@ -443,7 +443,7 @@ fn dynamic_access_frame_selected(
         if active.is_empty() {
             continue;
         }
-        let mut combined_used = 0u32;
+        let mut combined_used = 0u64;
         let mut masks_valid = true;
         for (_, _, shader) in &active {
             match godray_shader::dxbc::access_trace::used_uav_mask(&shader.bytecode) {

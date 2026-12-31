@@ -5,14 +5,13 @@ use crate::error::{Error, Result};
 
 use super::access::analyze;
 use super::trace::{
-    Container, ResourceModel, dest_temp, emit, immediate, is_declaration, parse_instructions,
-    uav_declaration, uav_pointer_operand, used_uav_slots,
+    Container, ResourceModel, choose_uav_slot, dest_temp, emit, immediate, is_declaration,
+    parse_instructions, uav_declaration, uav_pointer_operand, used_uav_slots,
 };
 
 const OP_IMM_ATOMIC_IADD: u16 = 180;
 const OP_DCL_TEMPS: u16 = 104;
 const OP_CUSTOMDATA: u16 = 53;
-const MAX_UAV_SLOTS: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SiteAccess {
@@ -63,11 +62,11 @@ pub fn instrument(code: &[u8]) -> Result<Instrumented> {
     instrument_reserved(code, 0)
 }
 
-pub fn instrument_reserved(code: &[u8], reserved_uav_slots: u32) -> Result<Instrumented> {
+pub fn instrument_reserved(code: &[u8], reserved_uav_slots: u64) -> Result<Instrumented> {
     instrument_reserved_offset(code, reserved_uav_slots, 0)
 }
 
-pub fn used_uav_mask(code: &[u8]) -> Result<u32> {
+pub fn used_uav_mask(code: &[u8]) -> Result<u64> {
     let container = Container::parse(code)?;
     let data = container
         .chunks
@@ -94,12 +93,12 @@ pub fn used_uav_mask(code: &[u8]) -> Result<u32> {
         .iter()
         .enumerate()
         .filter(|(_, used)| **used)
-        .fold(0u32, |mask, (slot, _)| mask | (1 << slot)))
+        .fold(0u64, |mask, (slot, _)| mask | (1u64 << slot)))
 }
 
 pub fn instrument_reserved_offset(
     code: &[u8],
-    reserved_uav_slots: u32,
+    reserved_uav_slots: u64,
     base_offset: u32,
 ) -> Result<Instrumented> {
     let mut container = Container::parse(code)?;
@@ -186,10 +185,7 @@ pub fn instrument_reserved_offset(
         new_decls.extend_from_slice(&[(2u32 << 24) | u32::from(OP_DCL_TEMPS), 1]);
     }
     let used_uavs = used_uav_slots(&tokens, &instructions, model)?;
-    let uav_slot = (0..MAX_UAV_SLOTS)
-        .rev()
-        .find(|slot| !used_uavs[*slot as usize] && reserved_uav_slots & (1 << slot) == 0)
-        .ok_or_else(|| Error::DxbcUnsupported("shader uses every UAV slot".to_owned()))?;
+    let uav_slot = choose_uav_slot(&used_uavs, reserved_uav_slots)?;
     new_decls.extend_from_slice(&uav_declaration(uav_slot, model));
     let mut output =
         Vec::with_capacity(tokens.len() + instruction_sites.len() * 4 + new_decls.len());

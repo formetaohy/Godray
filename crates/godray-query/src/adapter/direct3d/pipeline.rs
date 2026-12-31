@@ -92,7 +92,13 @@ fn vertex_issues(
             .iter()
             .map(|(slot, stride)| VertexBuffer::new(*slot, *stride))
             .collect();
-        issues.extend(vertex_input_issues(event, &inputs, &attributes, &buffers));
+        issues.extend(vertex_input_issues(
+            event,
+            &inputs,
+            &attributes,
+            &buffers,
+            crate::AuditSeverity::Warning,
+        ));
     }
     issues
 }

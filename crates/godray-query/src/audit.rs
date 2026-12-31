@@ -327,12 +327,8 @@ pub fn audit_report(frame: u32, input: AuditInput<'_>) -> AuditReport {
         ));
     }
     for issue in input.pipeline {
-        let severity = match issue.code {
-            "unbound-vertex-buffer" | "vertex-stride-too-small" => AuditSeverity::Error,
-            _ => AuditSeverity::Warning,
-        };
         findings.push(AuditFinding::new(
-            severity,
+            issue.severity,
             "pipeline",
             Some(issue.event),
             issue.code,

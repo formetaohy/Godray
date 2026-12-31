@@ -597,7 +597,7 @@ fn instrument_output_stage(
         let instrumented = godray_shader::dxbc::meshout::instrument_vertex_output(
             &shader.bytes,
             mapping,
-            occupied.bitmask(),
+            occupied.mask64(),
         )
         .map_err(|error| windows_error(format!("{capability}: {error}")))?;
         return Ok(OutputInstrumentation {
@@ -644,7 +644,7 @@ fn instrument_hull_stage(
         let instrumented = godray_shader::dxbc::meshstage::instrument_control_output(
             &shader.bytes,
             output_control_points,
-            occupied.bitmask(),
+            occupied.mask64(),
         )
         .map_err(|error| windows_error(format!("{capability}: {error}")))?;
         return Ok(OutputInstrumentation {
@@ -701,7 +701,7 @@ fn instrument_geometry_stage(
         let instrumented = godray_shader::dxbc::meshstage::instrument_geometry_output(
             &shader.bytes,
             addressing,
-            occupied.bitmask(),
+            occupied.mask64(),
         )
         .map_err(|error| windows_error(format!("{capability}: {error}")))?;
         return Ok(GeometryInstrumentation {
@@ -759,7 +759,7 @@ fn instrument_domain_stage(
         let instrumented = godray_shader::dxbc::meshstage::instrument_domain_output(
             &shader.bytes,
             capacity,
-            occupied.bitmask(),
+            occupied.mask64(),
         )
         .map_err(|error| windows_error(format!("{capability}: {error}")))?;
         return Ok(DomainInstrumentation {

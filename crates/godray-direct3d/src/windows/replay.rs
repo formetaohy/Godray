@@ -1044,6 +1044,7 @@ struct ReplayState {
     bound_heaps: Vec<ObjectId>,
     memory_heaps: BTreeMap<ObjectId, ID3D12Heap>,
     query_heaps: BTreeMap<ObjectId, ID3D12QueryHeap>,
+    performed_queries: BTreeMap<ObjectId, BTreeSet<u32>>,
     open_queries: Vec<(ObjectId, u32, u32)>,
     command_signatures: BTreeMap<ObjectId, ID3D12CommandSignature>,
     meta_commands: BTreeMap<ObjectId, ID3D12MetaCommand>,
@@ -1063,6 +1064,57 @@ struct ReplayState {
 
 fn windows_error(operation: &'static str) -> impl Fn(windows::core::Error) -> Error {
     move |error| Error::Windows(format!("{operation} failed: {error}"))
+}
+
+fn query_result_bytes(query_type: u32) -> Option<u64> {
+    Some(match query_type {
+        0..=2 => 8,
+        3 => 88,
+        4..=7 => 16,
+        10 => 112,
+        _ => return None,
+    })
+}
+
+fn performed_query_runs(
+    performed: Option<&BTreeSet<u32>>,
+    start_index: u32,
+    query_count: u32,
+    query_type: u32,
+) -> Vec<(u32, u32, u64)> {
+    if query_count == 0 {
+        return Vec::new();
+    }
+    let end = start_index.saturating_add(query_count);
+    let Some(performed) = performed else {
+        return Vec::new();
+    };
+    let Some(stride) = query_result_bytes(query_type) else {
+        let all = (start_index..end).all(|index| performed.contains(&index));
+        return if all {
+            vec![(start_index, query_count, 0)]
+        } else {
+            Vec::new()
+        };
+    };
+    let mut runs = Vec::new();
+    let mut index = start_index;
+    while index < end {
+        if !performed.contains(&index) {
+            index += 1;
+            continue;
+        }
+        let run_start = index;
+        while index < end && performed.contains(&index) {
+            index += 1;
+        }
+        runs.push((
+            run_start,
+            index - run_start,
+            u64::from(run_start - start_index) * stride,
+        ));
+    }
+    runs
 }
 
 fn format_supports_logic_op(device: &ID3D12Device, format: u32) -> bool {
@@ -2128,6 +2180,7 @@ impl ReplayState {
             bound_heaps: Vec::new(),
             memory_heaps: BTreeMap::new(),
             query_heaps: BTreeMap::new(),
+            performed_queries: BTreeMap::new(),
             open_queries: Vec::new(),
             command_signatures: BTreeMap::new(),
             meta_commands: BTreeMap::new(),
@@ -3020,7 +3073,6 @@ fn build_relocation(
         .filter(|(_, ranges)| !ranges.is_empty())
         .map(|(resource, ranges)| (resource, ranges.into_iter().collect()))
         .collect();
-    relocation.host_write_patches = declare_host_write_patches(capture, frame, &relocation)?;
     for ((state_object, kind, name), captured) in &capture.state_object_identifiers {
         let replay = replay_identifier(state, *state_object, *kind, name)?;
         relocation.insert_identifier(captured, &replay)?;
@@ -3093,124 +3145,8 @@ fn build_relocation(
             relocation.acceleration_scan.insert(id);
         }
     }
+    relocation.host_write_patches = declare_host_write_patches(capture, frame, &relocation)?;
     Ok(relocation)
-}
-
-fn declare_host_write_patches(
-    capture: &Capture,
-    frame: u32,
-    relocation: &Relocation,
-) -> Result<HostWritePatchMap, Error> {
-    let mut patches: HostWritePatchMap = BTreeMap::new();
-    if relocation.buffer_patches.is_empty() && relocation.buffer_scan.is_empty() {
-        return Ok(patches);
-    }
-    let Some(frame_entry) = capture.frames.get(&frame) else {
-        return Ok(patches);
-    };
-    struct Field {
-        bytes: Option<[u8; 8]>,
-        exact: bool,
-    }
-    let mut fields: BTreeMap<(ObjectId, u64), Field> = BTreeMap::new();
-    let relocate = |value: u64| {
-        lookup_address(&relocation.addresses, value)
-            .or_else(|| relocate_descriptor_handle(value, &relocation.descriptor_heaps, false))
-    };
-    let base_content = |resource: ObjectId| {
-        capture
-            .content(frame, resource, ContentStage::Start)
-            .or_else(|| capture.content(frame, resource, ContentStage::End))
-    };
-    for (submission_index, submission) in frame_entry.submissions.iter().enumerate() {
-        let md::Submission::HostWrite {
-            resource,
-            offset,
-            data,
-        } = submission
-        else {
-            continue;
-        };
-        if data.is_empty() {
-            continue;
-        }
-        let positions = relocation
-            .buffer_patches
-            .get(resource)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let ranges = relocation
-            .buffer_scan
-            .get(resource)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        if positions.is_empty() && ranges.is_empty() {
-            continue;
-        }
-        let write_start = *offset;
-        let write_end = offset.saturating_add(data.len() as u64);
-        let mut touched: BTreeSet<u64> = BTreeSet::new();
-        for &position in positions {
-            if position.saturating_add(8) > write_start && position < write_end {
-                touched.insert(position);
-            }
-        }
-        for &(start, end) in ranges {
-            if start >= write_end || end <= write_start {
-                continue;
-            }
-            let mut absolute = start
-                .max(write_start.saturating_sub(7))
-                .div_ceil(8)
-                .saturating_mul(8);
-            let limit = end.min(write_end);
-            while absolute.saturating_add(8) <= end && absolute < limit {
-                touched.insert(absolute);
-                absolute = absolute.saturating_add(8);
-            }
-        }
-        for field_offset in touched {
-            let exact = positions.binary_search(&field_offset).is_ok();
-            let field = fields.entry((*resource, field_offset)).or_insert_with(|| {
-                let bytes = base_content(*resource).and_then(|content| {
-                    let start = usize::try_from(field_offset).ok()?;
-                    let end = start.checked_add(8)?;
-                    content.get(start..end)?.try_into().ok()
-                });
-                Field { bytes, exact }
-            });
-            let overlap_start = field_offset.max(write_start);
-            let overlap_end = field_offset.saturating_add(8).min(write_end);
-            if overlap_start >= overlap_end {
-                continue;
-            }
-            let full = overlap_start == field_offset && overlap_end == field_offset + 8;
-            let Some(bytes) = field.bytes.as_mut() else {
-                if field.exact && !full {
-                    return Err(Error::Windows(format!(
-                        "Direct3D 12 host write at offset {offset} to buffer #{} partially updates a relocated device address at offset {field_offset} without captured buffer content to reconstruct the field",
-                        resource.raw()
-                    )));
-                }
-                continue;
-            };
-            let field_start = usize::try_from(overlap_start - field_offset).expect("field start");
-            let field_length = usize::try_from(overlap_end - overlap_start).expect("field length");
-            let data_start = usize::try_from(overlap_start - *offset).expect("data start");
-            bytes[field_start..field_start + field_length]
-                .copy_from_slice(&data[data_start..data_start + field_length]);
-            if !full {
-                let captured = u64::from_le_bytes(*bytes);
-                if let Some(replacement) = relocate(captured) {
-                    patches
-                        .entry((submission_index, *resource))
-                        .or_default()
-                        .push((field_offset, replacement.to_le_bytes().to_vec()));
-                }
-            }
-        }
-    }
-    Ok(patches)
 }
 
 #[derive(Clone, Copy)]
@@ -4627,6 +4563,161 @@ fn map_write_range(resource: &ID3D12Resource, offset: u64, data: &[u8]) -> Resul
         resource.Unmap(0, Some(&written));
     }
     Ok(())
+}
+
+fn declare_host_write_patches(
+    capture: &Capture,
+    frame: u32,
+    relocation: &Relocation,
+) -> Result<HostWritePatchMap, Error> {
+    let mut patches: BTreeMap<(usize, ObjectId), BTreeMap<u64, [u8; 8]>> = BTreeMap::new();
+    let mut mirrors: BTreeMap<ObjectId, Option<Vec<u8>>> = BTreeMap::new();
+    let Some(frame_entry) = capture.frames.get(&frame) else {
+        return Ok(BTreeMap::new());
+    };
+    for (submission_index, submission) in frame_entry.submissions.iter().enumerate() {
+        let md::Submission::HostWrite {
+            resource,
+            offset,
+            data,
+        } = submission
+        else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+        let positions = relocation
+            .buffer_patches
+            .get(resource)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let ranges = relocation
+            .buffer_scan
+            .get(resource)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let accelerated = relocation.acceleration_scan.contains(resource);
+        if positions.is_empty() && ranges.is_empty() && !accelerated {
+            continue;
+        }
+        let mirror = mirrors.entry(*resource).or_insert_with(|| {
+            capture
+                .content(frame, *resource, ContentStage::Start)
+                .or_else(|| capture.content(frame, *resource, ContentStage::End))
+                .map(<[u8]>::to_vec)
+        });
+        let write_start = *offset;
+        let write_end = offset.saturating_add(data.len() as u64);
+        let Some(bytes) = mirror.as_mut() else {
+            for &position in positions {
+                if position.saturating_add(8) > write_start && position < write_end {
+                    let full = position >= write_start && position.saturating_add(8) <= write_end;
+                    if !full {
+                        return Err(Error::Windows(format!(
+                            "Direct3D 12 host write at offset {offset} to buffer #{} partially updates a relocated device address at offset {position} without captured buffer content to reconstruct the field",
+                            resource.raw()
+                        )));
+                    }
+                }
+            }
+            continue;
+        };
+        let Some(start) = usize::try_from(write_start).ok() else {
+            continue;
+        };
+        let Some(end) = usize::try_from(write_end).ok() else {
+            continue;
+        };
+        if end > bytes.len() {
+            continue;
+        }
+        bytes[start..end].copy_from_slice(data);
+        let mut candidates: BTreeMap<u64, bool> = BTreeMap::new();
+        for &position in positions {
+            if position.saturating_add(8) > write_start
+                && position < write_end
+                && (position < write_start || position.saturating_add(8) > write_end)
+            {
+                candidates.insert(position, true);
+            }
+        }
+        let add_word = |candidates: &mut BTreeMap<u64, bool>, offset: u64| {
+            if offset.is_multiple_of(8)
+                && offset.saturating_add(8) > write_start
+                && offset < write_end
+                && (offset < write_start || offset.saturating_add(8) > write_end)
+                && offset.saturating_add(8) <= bytes.len() as u64
+            {
+                candidates.entry(offset).or_insert(false);
+            }
+        };
+        if accelerated {
+            let first = write_start & !7;
+            let last = write_end.saturating_add(7) & !7;
+            let mut word = first;
+            while word < last {
+                add_word(&mut candidates, word);
+                word = word.saturating_add(8);
+            }
+        }
+        for &(range_start, range_end) in ranges {
+            let first = range_start.max(write_start & !7).div_ceil(8) * 8;
+            let last = range_end.min(write_end.saturating_add(7) & !7);
+            let mut word = first;
+            while word < last && word.saturating_add(8) <= range_end {
+                add_word(&mut candidates, word);
+                word = word.saturating_add(8);
+            }
+        }
+        for (field_offset, declared) in candidates {
+            let Some(field_start) = usize::try_from(field_offset).ok() else {
+                continue;
+            };
+            let Some(field_end) = field_start.checked_add(8) else {
+                continue;
+            };
+            let Some(slice) = bytes.get(field_start..field_end) else {
+                continue;
+            };
+            let mut value = u64::from_le_bytes(slice.try_into().expect("eight byte field"));
+            if accelerated
+                && field_offset.is_multiple_of(8)
+                && let Some(&target) = relocation.acceleration_addresses.get(&value)
+            {
+                value = target;
+            }
+            if declared {
+                if let Some(target) = lookup_address(&relocation.addresses, value) {
+                    value = target;
+                }
+            } else if ranges.iter().any(|&(range_start, range_end)| {
+                field_offset.is_multiple_of(8)
+                    && field_offset >= range_start.div_ceil(8) * 8
+                    && field_offset.saturating_add(8) <= range_end
+            }) && let Some(target) = lookup_address(&relocation.addresses, value)
+                .or_else(|| relocate_descriptor_handle(value, &relocation.descriptor_heaps, false))
+            {
+                value = target;
+            }
+            patches
+                .entry((submission_index, *resource))
+                .or_default()
+                .insert(field_offset, value.to_le_bytes());
+        }
+    }
+    Ok(patches
+        .into_iter()
+        .map(|(key, entries)| {
+            (
+                key,
+                entries
+                    .into_iter()
+                    .map(|(offset, bytes)| (offset, bytes.to_vec()))
+                    .collect(),
+            )
+        })
+        .collect())
 }
 
 fn map_read(resource: &ID3D12Resource, size: u64) -> Result<Vec<u8>, Error> {
@@ -10187,11 +10278,17 @@ fn record_command(
             query_type,
             index,
         } => {
-            let heap = state
+            let heap_object = state
                 .query_heaps
                 .get(heap)
-                .ok_or(Error::MissingQueryHeap { heap: heap.raw() })?;
-            unsafe { list.EndQuery(heap, D3D12_QUERY_TYPE(*query_type as i32), *index) };
+                .ok_or(Error::MissingQueryHeap { heap: heap.raw() })?
+                .clone();
+            unsafe { list.EndQuery(&heap_object, D3D12_QUERY_TYPE(*query_type as i32), *index) };
+            state
+                .performed_queries
+                .entry(*heap)
+                .or_default()
+                .insert(*index);
         }
         md::Command::ResolveQueryData {
             heap,
@@ -10201,26 +10298,35 @@ fn record_command(
             destination,
             destination_offset,
         } => {
-            let heap = state
+            let heap_object = state
                 .query_heaps
                 .get(heap)
-                .ok_or(Error::MissingQueryHeap { heap: heap.raw() })?;
+                .ok_or(Error::MissingQueryHeap { heap: heap.raw() })?
+                .clone();
             let destination = state
                 .resources
                 .get(destination)
                 .ok_or(Error::MissingResource {
                     resource: destination.raw(),
                 })?;
-            unsafe {
-                list.ResolveQueryData(
-                    heap,
-                    D3D12_QUERY_TYPE(*query_type as i32),
-                    *start_index,
-                    *query_count,
-                    &destination.resource,
-                    *destination_offset,
-                )
-            };
+            let runs = performed_query_runs(
+                state.performed_queries.get(heap),
+                *start_index,
+                *query_count,
+                *query_type,
+            );
+            for (run_start, run_count, run_offset) in runs {
+                unsafe {
+                    list.ResolveQueryData(
+                        &heap_object,
+                        D3D12_QUERY_TYPE(*query_type as i32),
+                        run_start,
+                        run_count,
+                        &destination.resource,
+                        destination_offset.saturating_add(run_offset),
+                    )
+                };
+            }
         }
         md::Command::SetPredication {
             buffer,
@@ -11522,22 +11628,31 @@ fn record_command(
                 &agility::IID_GRAPHICS_COMMAND_LIST12,
                 "ID3D12GraphicsCommandList12 for async commands",
             )?;
-            let heap = state
+            let heap_object = state
                 .query_heaps
                 .get(heap)
-                .ok_or(Error::MissingQueryHeap { heap: heap.raw() })?;
+                .ok_or(Error::MissingQueryHeap { heap: heap.raw() })?
+                .clone();
             let destination_raw = state.resource_raw(*destination)?;
-            unsafe {
-                agility::resolve_query_data_async(
-                    raw,
-                    Interface::as_raw(heap),
-                    *query_type as i32,
-                    *start_index,
-                    *query_count,
-                    destination_raw,
-                    *destination_offset,
-                )
-            };
+            let runs = performed_query_runs(
+                state.performed_queries.get(heap),
+                *start_index,
+                *query_count,
+                *query_type,
+            );
+            for (run_start, run_count, run_offset) in runs {
+                unsafe {
+                    agility::resolve_query_data_async(
+                        raw,
+                        Interface::as_raw(&heap_object),
+                        *query_type as i32,
+                        run_start,
+                        run_count,
+                        destination_raw,
+                        destination_offset.saturating_add(run_offset),
+                    );
+                }
+            }
             mark_resource_state(state, *destination, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32)?;
         }
         md::Command::ClearBoundDepthStencilView {
@@ -12843,6 +12958,7 @@ fn run_commands_range(
     let submissions = &frame_entry.submissions;
     let mut event = 0u32;
     let mut index = 0usize;
+    let signaled = captured_signal_values(frame_entry);
     while index < submissions.len() {
         if stop_after.is_some_and(|limit| event >= limit) {
             break;
@@ -12993,9 +13109,11 @@ fn run_commands_range(
                     fence,
                     value,
                 } => {
-                    let queue = state.queue(*queue)?;
-                    let fence = state.fence(*fence)?;
-                    unsafe { queue.Wait(&fence, *value) }.map_err(windows_error("Wait"))?;
+                    if signaled.get(fence).is_some_and(|max| *max >= *value) {
+                        let queue = state.queue(*queue)?;
+                        let fence = state.fence(*fence)?;
+                        unsafe { queue.Wait(&fence, *value) }.map_err(windows_error("Wait"))?;
+                    }
                 }
                 md::Submission::Marker { queue, marker } => {
                     let queue = state.queue(*queue)?;
@@ -13043,6 +13161,19 @@ fn run_commands_range(
     }
     state.wait_queues_idle()?;
     Ok(())
+}
+
+fn captured_signal_values(frame_entry: &Frame) -> BTreeMap<ObjectId, u64> {
+    let mut values = BTreeMap::new();
+    for submission in &frame_entry.submissions {
+        if let md::Submission::Signal { fence, value, .. } = submission {
+            let current = values.entry(*fence).or_insert(*value);
+            if *value > *current {
+                *current = *value;
+            }
+        }
+    }
+    values
 }
 
 struct RecordedExecuteList {

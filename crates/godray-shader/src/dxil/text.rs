@@ -31,6 +31,16 @@ impl UavRanges {
         })
     }
 
+    pub fn mask64(&self) -> u64 {
+        (0..64).fold(0u64, |mask, slot| {
+            if self.contains(slot) {
+                mask | (1u64 << slot)
+            } else {
+                mask
+            }
+        })
+    }
+
     pub fn merge(&mut self, other: &Self) {
         self.ranges.extend_from_slice(&other.ranges);
     }

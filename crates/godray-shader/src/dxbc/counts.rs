@@ -3,14 +3,13 @@ use crate::error::{Error, Result};
 
 use super::mnemonics::mnemonic;
 use super::trace::{
-    Container, Instruction, ResourceModel, dest_temp, emit, immediate, is_declaration,
-    parse_instructions, uav_declaration, uav_pointer_operand, used_uav_slots,
+    Container, Instruction, ResourceModel, choose_uav_slot, dest_temp, emit, immediate,
+    is_declaration, parse_instructions, uav_declaration, uav_pointer_operand, used_uav_slots,
 };
 
 const OP_DCL_TEMPS: u16 = 104;
 const OP_CUSTOMDATA: u16 = 53;
 const OP_IMM_ATOMIC_IADD: u16 = 180;
-const MAX_UAV_SLOTS: u32 = 8;
 
 const OP_CASE: u16 = 6;
 const OP_DEFAULT: u16 = 10;
@@ -93,17 +92,17 @@ fn emit_increment(out: &mut Vec<u32>, slot: u32, model: ResourceModel, scratch: 
     );
 }
 
-pub fn instrument(code: &[u8], reserved_uav_slots: u32) -> Result<Instrumented> {
+pub fn instrument(code: &[u8], reserved_uav_slots: u64) -> Result<Instrumented> {
     instrument_reserved(code, reserved_uav_slots)
 }
 
-pub fn instrument_reserved(code: &[u8], reserved_uav_slots: u32) -> Result<Instrumented> {
+pub fn instrument_reserved(code: &[u8], reserved_uav_slots: u64) -> Result<Instrumented> {
     instrument_reserved_with_lines(code, reserved_uav_slots, None)
 }
 
 pub fn instrument_reserved_with_lines(
     code: &[u8],
-    reserved_uav_slots: u32,
+    reserved_uav_slots: u64,
     lines: Option<&crate::dxbc::spdb::LineTable>,
 ) -> Result<Instrumented> {
     let mut container = Container::parse(code)?;
@@ -174,10 +173,7 @@ pub fn instrument_reserved_with_lines(
         new_decls.extend_from_slice(&[(2u32 << 24) | u32::from(OP_DCL_TEMPS), 1]);
     }
     let used_uavs = used_uav_slots(&tokens, &instructions, model)?;
-    let uav_slot = (0..MAX_UAV_SLOTS)
-        .rev()
-        .find(|slot| !used_uavs[*slot as usize] && reserved_uav_slots & (1 << slot) == 0)
-        .ok_or_else(|| Error::DxbcUnsupported("shader uses every UAV slot".to_owned()))?;
+    let uav_slot = choose_uav_slot(&used_uavs, reserved_uav_slots)?;
     new_decls.extend_from_slice(&uav_declaration(uav_slot, model));
 
     let mut plan = Plan::default();

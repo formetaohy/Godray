@@ -1864,7 +1864,7 @@ fn plan_instrumented(
         && !godray_shader::dxil::is_dxil_container(&bytecode)
     {
         let instrumented =
-            godray_shader::dxbc::access_trace::instrument_reserved(&bytecode, occupied.bitmask())
+            godray_shader::dxbc::access_trace::instrument_reserved(&bytecode, occupied.mask64())
                 .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
         let traced = TracedShader {
             bytecode: instrumented.bytecode,
@@ -2082,7 +2082,7 @@ fn instrument_pipeline_shader(
             }
         }
     } else {
-        let occupied = occupied.bitmask();
+        let occupied = occupied.mask64();
         match mode {
             PlanMode::Trace { scope, capacity } => {
                 let instrumented = dxbc_trace::instrument_reserved_scope_with_lines(

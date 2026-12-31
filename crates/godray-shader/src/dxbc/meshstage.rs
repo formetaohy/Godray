@@ -9,8 +9,7 @@ use crate::output_mirror::{
 };
 
 use super::meshout::{
-    MAX_UAV_SLOTS, build_output, dest_output_component, emit_imul, operand_dimension,
-    register_type, used_uavs,
+    build_output, dest_output_component, emit_imul, operand_dimension, register_type, used_uavs,
 };
 use super::trace::{
     Container, Instruction, ResourceModel, SignatureInput, append_signature_inputs, dest_temp,
@@ -201,13 +200,6 @@ fn grow_temps(tokens: &mut [u32], active: &[&Instruction], extra: u32) -> Result
         }
     }
     Ok((base_temp, declared))
-}
-
-fn choose_uav_slot(used: [bool; 8], reserved_uav_slots: u32) -> Result<u32> {
-    (0..MAX_UAV_SLOTS)
-        .rev()
-        .find(|slot| !used[*slot as usize] && reserved_uav_slots & (1 << slot) == 0)
-        .ok_or_else(|| Error::DxbcUnsupported("shader uses every UAV slot".to_owned()))
 }
 
 fn redirect_outputs(
@@ -604,7 +596,7 @@ pub struct InstrumentedControl {
 pub fn instrument_control_output(
     code: &[u8],
     output_control_points: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: u64,
 ) -> Result<InstrumentedControl> {
     if output_control_points == 0 || output_control_points > 32 {
         return Err(Error::DxbcUnsupported(format!(
@@ -655,7 +647,7 @@ pub fn instrument_control_output(
         "hull shader",
     )?;
     let used = used_uavs(&program.tokens, &program.instructions, program.model);
-    let uav_slot = choose_uav_slot(used, reserved_uav_slots)?;
+    let uav_slot = super::trace::choose_uav_slot(&used, reserved_uav_slots)?;
     output.uav_slot = uav_slot;
     let model = program.model;
     let mut new_decls = Vec::new();
@@ -740,7 +732,7 @@ pub struct InstrumentedDomain {
 pub fn instrument_domain_output(
     code: &[u8],
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: u64,
 ) -> Result<InstrumentedDomain> {
     if capacity == 0 {
         return Err(Error::DxbcUnsupported(
@@ -768,7 +760,7 @@ pub fn instrument_domain_output(
         "domain shader",
     )?;
     let used = used_uavs(&program.tokens, &program.instructions, program.model);
-    let uav_slot = choose_uav_slot(used, reserved_uav_slots)?;
+    let uav_slot = super::trace::choose_uav_slot(&used, reserved_uav_slots)?;
     output.uav_slot = uav_slot;
     let model = program.model;
     let mut new_decls = Vec::new();
@@ -1063,7 +1055,7 @@ pub struct InstrumentedGeometry {
 pub fn instrument_geometry_output(
     code: &[u8],
     addressing: GeometryAddressing,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: u64,
 ) -> Result<InstrumentedGeometry> {
     let info = geometry_stage_info(code)?;
     if info.max_vertex_count == 0 {
@@ -1101,7 +1093,7 @@ pub fn instrument_geometry_output(
         "geometry shader",
     )?;
     let used = used_uavs(&program.tokens, &program.instructions, program.model);
-    let uav_slot = choose_uav_slot(used, reserved_uav_slots)?;
+    let uav_slot = super::trace::choose_uav_slot(&used, reserved_uav_slots)?;
     output.uav_slot = uav_slot;
     let model = program.model;
     let mut new_decls = Vec::new();

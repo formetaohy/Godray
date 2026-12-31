@@ -66,7 +66,7 @@ const NAME_INSTANCE_ID: u32 = 8;
 
 const EXTRA_TEMPS: u32 = 8;
 pub const RECORD_BYTES: u32 = crate::trace::RECORD_BYTES;
-const MAX_UAV_SLOTS: u32 = 8;
+const MAX_UAV_SLOTS: u32 = 64;
 
 pub struct Instrumented {
     pub bytecode: Vec<u8>,
@@ -482,6 +482,18 @@ pub(super) fn used_uav_slots(
         }
     }
     Ok(used)
+}
+
+pub(super) fn choose_uav_slot(
+    used: &[bool; MAX_UAV_SLOTS as usize],
+    reserved_uav_slots: u64,
+) -> Result<u32> {
+    let free = |slot: &u32| !used[*slot as usize] && reserved_uav_slots & (1u64 << *slot) == 0;
+    (0..8)
+        .rev()
+        .find(free)
+        .or_else(|| (8..MAX_UAV_SLOTS).rev().find(free))
+        .ok_or_else(|| Error::DxbcUnsupported("shader uses every UAV slot".to_owned()))
 }
 
 pub(super) fn uav_declaration(slot: u32, model: ResourceModel) -> Vec<u32> {
@@ -1436,7 +1448,7 @@ pub fn instrument_reserved(
     code: &[u8],
     invocation: Invocation,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: u64,
 ) -> Result<Instrumented> {
     instrument_reserved_scope_with_lines(
         code,
@@ -1451,7 +1463,7 @@ pub fn instrument_reserved_with_lines(
     code: &[u8],
     invocation: Invocation,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: u64,
     lines: Option<&crate::dxbc::spdb::LineTable>,
 ) -> Result<Instrumented> {
     instrument_reserved_scope_with_lines(
@@ -1480,7 +1492,7 @@ pub fn instrument_reserved_scope_with_lines(
     code: &[u8],
     scope: TraceScope,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: u64,
     lines: Option<&crate::dxbc::spdb::LineTable>,
 ) -> Result<Instrumented> {
     if capacity == 0 || capacity > MAX_CAPACITY {
@@ -1632,10 +1644,7 @@ pub fn instrument_reserved_scope_with_lines(
     if !temps_declared {
         new_decls.extend_from_slice(&[(2u32 << 24) | u32::from(OP_DCL_TEMPS), EXTRA_TEMPS]);
     }
-    let uav_slot = (0..MAX_UAV_SLOTS)
-        .rev()
-        .find(|slot| !used_uavs[*slot as usize] && reserved_uav_slots & (1 << slot) == 0)
-        .ok_or_else(|| Error::DxbcUnsupported("shader uses every UAV slot".to_owned()))?;
+    let uav_slot = choose_uav_slot(&used_uavs, reserved_uav_slots)?;
     new_decls.extend_from_slice(&uav_declaration(uav_slot, model));
     let mut signature_inputs = Vec::new();
     let mut prologue = build_guard(
@@ -1935,7 +1944,7 @@ fn dest_output_component(register: u32, component: u32) -> Vec<u32> {
     vec![2 | (1 << (4 + component)) | (2 << 12) | (1 << 20), register]
 }
 
-pub fn instrument_hull_output(code: &[u8], reserved_uav_slots: u32) -> Result<HullMirror> {
+pub fn instrument_hull_output(code: &[u8], reserved_uav_slots: u64) -> Result<HullMirror> {
     let declarations = super::hull_declarations(code).ok_or(Error::DxbcUnsupported(
         "hull shader has no tessellation declarations".to_owned(),
     ))?;
@@ -2097,10 +2106,7 @@ pub fn instrument_hull_output(code: &[u8], reserved_uav_slots: u32) -> Result<Hu
             }
         }
     }
-    let uav_slot = (0..MAX_UAV_SLOTS)
-        .rev()
-        .find(|slot| !used_uavs[*slot as usize] && reserved_uav_slots & (1 << slot) == 0)
-        .ok_or_else(|| Error::DxbcUnsupported("shader uses every UAV slot".to_owned()))?;
+    let uav_slot = choose_uav_slot(&used_uavs, reserved_uav_slots)?;
     let mut new_decls = Vec::new();
     if !temps_declared {
         new_decls.extend_from_slice(&[(2u32 << 24) | u32::from(OP_DCL_TEMPS), total_new_temps]);

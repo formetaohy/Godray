@@ -61,7 +61,13 @@ fn vertex_issues(
         .filter(|(_, binding)| !binding.resource.is_none())
         .map(|(slot, binding)| VertexBuffer::new(*slot, u64::from(binding.stride)))
         .collect();
-    vertex_input_issues(event, &inputs, &attributes, &buffers)
+    vertex_input_issues(
+        event,
+        &inputs,
+        &attributes,
+        &buffers,
+        crate::AuditSeverity::Warning,
+    )
 }
 
 pub fn pipeline_issues(capture: &Capture, frame: u32) -> Vec<PipelineIssue> {

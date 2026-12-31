@@ -27,7 +27,7 @@ const OPERAND_TYPE_TEMP: u32 = 0;
 
 const NAME_VERTEX_ID: u32 = 6;
 const NAME_INSTANCE_ID: u32 = 8;
-pub(super) const MAX_UAV_SLOTS: u32 = 8;
+pub(super) const MAX_UAV_SLOTS: u32 = 64;
 
 pub struct InstrumentedVertex {
     pub bytecode: Vec<u8>,
@@ -141,8 +141,8 @@ pub(super) fn used_uavs(
     tokens: &[u32],
     instructions: &[Instruction],
     model: ResourceModel,
-) -> [bool; 8] {
-    let mut used = [false; 8];
+) -> [bool; 64] {
+    let mut used = [false; 64];
     for instruction in instructions {
         if instruction.opcode != OP_DCL_UAV_TYPED
             && instruction.opcode != OP_DCL_UAV_RAW
@@ -244,7 +244,7 @@ fn find_sgv(
 pub fn instrument_vertex_output(
     code: &[u8],
     mapping: OutputMapping,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: u64,
 ) -> Result<InstrumentedVertex> {
     let mut container = Container::parse(code)?;
     let chunk_index = container
@@ -284,10 +284,7 @@ pub fn instrument_vertex_output(
     let instructions = parse_instructions(&tokens)?;
     let (mut output_mirror, shadow_registers) = build_output(code)?;
     let used = used_uavs(&tokens, &instructions, model);
-    let uav_slot = (0..MAX_UAV_SLOTS)
-        .rev()
-        .find(|slot| !used[*slot as usize] && reserved_uav_slots & (1 << slot) == 0)
-        .ok_or_else(|| Error::DxbcUnsupported("shader uses every UAV slot".to_owned()))?;
+    let uav_slot = super::trace::choose_uav_slot(&used, reserved_uav_slots)?;
     output_mirror.uav_slot = uav_slot;
 
     const FIXED_TEMPS: u32 = 3;

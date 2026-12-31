@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 
-use crate::{BindingReport, DrawReport};
+use crate::{AuditSeverity, BindingReport, DrawReport};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PipelineIssue {
     pub event: u32,
     pub code: &'static str,
     pub message: String,
+    pub severity: AuditSeverity,
 }
 
 impl PipelineIssue {
@@ -15,7 +16,13 @@ impl PipelineIssue {
             event,
             code,
             message: message.into(),
+            severity: AuditSeverity::Warning,
         }
+    }
+
+    pub fn with_severity(mut self, severity: AuditSeverity) -> Self {
+        self.severity = severity;
+        self
     }
 }
 
@@ -141,6 +148,7 @@ pub fn vertex_input_issues(
     shader_inputs: &[ShaderInput],
     attributes: &[VertexAttribute],
     buffers: &[VertexBuffer],
+    unbound_severity: AuditSeverity,
 ) -> Vec<PipelineIssue> {
     let mut issues = Vec::new();
     let mut unbound = BTreeSet::new();
@@ -164,14 +172,17 @@ pub fn vertex_input_issues(
             .find(|buffer| buffer.binding == attribute.binding)
         else {
             if unbound.insert(attribute.binding) {
-                issues.push(PipelineIssue::new(
-                    event,
-                    "unbound-vertex-buffer",
-                    format!(
-                        "vertex input binding {} used by {} ({}) has no bound vertex buffer",
-                        attribute.binding, input.key, input.name
-                    ),
-                ));
+                issues.push(
+                    PipelineIssue::new(
+                        event,
+                        "unbound-vertex-buffer",
+                        format!(
+                            "vertex input binding {} used by {} ({}) has no bound vertex buffer",
+                            attribute.binding, input.key, input.name
+                        ),
+                    )
+                    .with_severity(unbound_severity),
+                );
             }
             continue;
         };
@@ -179,19 +190,22 @@ pub fn vertex_input_issues(
             && let Some(bytes) = attribute.format_bytes
             && attribute.offset.saturating_add(bytes) > buffer.stride
         {
-            issues.push(PipelineIssue::new(
-                event,
-                "vertex-stride-too-small",
-                format!(
-                    "vertex input binding {} has stride {} but {} ({}) reads {} bytes at offset {}",
-                    attribute.binding,
-                    buffer.stride,
-                    input.key,
-                    input.name,
-                    bytes,
-                    attribute.offset
-                ),
-            ));
+            issues.push(
+                PipelineIssue::new(
+                    event,
+                    "vertex-stride-too-small",
+                    format!(
+                        "vertex input binding {} has stride {} but {} ({}) reads {} bytes at offset {}",
+                        attribute.binding,
+                        buffer.stride,
+                        input.key,
+                        input.name,
+                        bytes,
+                        attribute.offset
+                    ),
+                )
+                .with_severity(AuditSeverity::Error),
+            );
         }
     }
     issues
@@ -410,12 +424,16 @@ mod tests {
             VertexAttribute::new("location=1", 1, 0, Some(8)),
         ];
         let buffers = [VertexBuffer::new(0, 16)];
-        let issues = vertex_input_issues(4, &inputs, &attributes, &buffers);
+        let issues = vertex_input_issues(4, &inputs, &attributes, &buffers, AuditSeverity::Error);
         let codes: Vec<&str> = issues.iter().map(|issue| issue.code).collect();
         assert_eq!(codes, ["vertex-stride-too-small", "unbound-vertex-buffer"]);
+        assert_eq!(issues[0].severity, AuditSeverity::Error);
+        assert_eq!(issues[1].severity, AuditSeverity::Error);
+        let issues = vertex_input_issues(4, &inputs, &attributes, &buffers, AuditSeverity::Warning);
+        assert_eq!(issues[1].severity, AuditSeverity::Warning);
 
         let attributes = [VertexAttribute::new("location=0", 0, 0, Some(12))];
-        let issues = vertex_input_issues(4, &inputs, &attributes, &buffers);
+        let issues = vertex_input_issues(4, &inputs, &attributes, &buffers, AuditSeverity::Warning);
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].code, "missing-vertex-attribute");
     }

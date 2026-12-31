@@ -41,7 +41,6 @@ const NAME_VERTEX_ID: u32 = 6;
 const NAME_INSTANCE_ID: u32 = 8;
 
 const EXTRA_TEMPS: u32 = 4;
-const MAX_UAV_SLOTS: u32 = 8;
 const CUSTOMDATA_SHADER_MESSAGE: u32 = 4;
 
 pub struct Instrumented {
@@ -652,7 +651,7 @@ pub fn instrument_reserved(
     stage: ShaderStage,
     site_base: u32,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: u64,
 ) -> Result<Option<Instrumented>> {
     instrument_reserved_with_lines(code, stage, site_base, capacity, reserved_uav_slots, None)
 }
@@ -662,7 +661,7 @@ pub fn instrument_reserved_with_lines(
     stage: ShaderStage,
     site_base: u32,
     capacity: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: u64,
     lines: Option<&crate::dxbc::spdb::LineTable>,
 ) -> Result<Option<Instrumented>> {
     if capacity == 0 || capacity > MAX_CAPACITY {
@@ -739,10 +738,7 @@ pub fn instrument_reserved_with_lines(
         }
     }
     let used_uavs = super::meshout::used_uavs(&tokens, &instructions, model);
-    let uav_slot = (0..MAX_UAV_SLOTS)
-        .rev()
-        .find(|slot| !used_uavs[*slot as usize] && reserved_uav_slots & (1 << slot) == 0)
-        .ok_or_else(|| Error::DxbcUnsupported("shader uses every UAV slot".to_owned()))?;
+    let uav_slot = super::trace::choose_uav_slot(&used_uavs, reserved_uav_slots)?;
     let mut new_decls = Vec::new();
     if !temps_declared {
         new_decls.extend_from_slice(&[(2u32 << 24) | u32::from(OP_DCL_TEMPS), EXTRA_TEMPS]);

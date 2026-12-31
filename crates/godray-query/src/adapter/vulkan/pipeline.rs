@@ -705,6 +705,7 @@ fn generated_vertex_issues(
             inputs,
             &vertex_attributes,
             &buffers,
+            crate::AuditSeverity::Error,
         ));
     }
     Some(issues)
@@ -802,7 +803,13 @@ fn vertex_issues(
                 .collect()
         })
         .unwrap_or_default();
-    vertex_input_issues(event_id, &inputs, &attributes, &buffers)
+    vertex_input_issues(
+        event_id,
+        &inputs,
+        &attributes,
+        &buffers,
+        crate::AuditSeverity::Error,
+    )
 }
 
 pub fn pipeline_issues(capture: &Capture, frame: &Frame) -> Vec<PipelineIssue> {

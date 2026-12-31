@@ -3,9 +3,9 @@ use std::collections::BTreeSet;
 use crate::error::{Error, Result};
 
 use super::trace::{
-    Container, SignatureInput, append_signature_inputs, dest_temp, emit, emit_store_raw, immediate,
-    input_register, is_declaration, parse_instructions, src_temp_component, uav_declaration,
-    uav_pointer_operand, uav_source_operand, used_uav_slots,
+    Container, SignatureInput, append_signature_inputs, choose_uav_slot, dest_temp, emit,
+    emit_store_raw, immediate, input_register, is_declaration, parse_instructions,
+    src_temp_component, uav_declaration, uav_pointer_operand, uav_source_operand, used_uav_slots,
 };
 
 const OP_UMIN: u16 = 84;
@@ -26,7 +26,6 @@ const OP_CUSTOMDATA: u16 = 53;
 const OPERAND_TYPE_INPUT: u32 = 1;
 const NAME_POSITION: u32 = 1;
 const EXTRA_TEMPS: u32 = 8;
-const MAX_UAV_SLOTS: u32 = 8;
 
 pub struct Instrumented {
     pub bytecode: Vec<u8>,
@@ -128,7 +127,7 @@ pub fn instrument_log(
     code: &[u8],
     width: u32,
     height: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: u64,
     capacity: u32,
     tag: u32,
 ) -> Result<Instrumented> {
@@ -146,7 +145,7 @@ pub fn instrument_log_dynamic(
     code: &[u8],
     width: u32,
     height: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: u64,
     capacity: u32,
 ) -> Result<Instrumented> {
     instrument_log_source(
@@ -163,7 +162,7 @@ fn instrument_log_source(
     code: &[u8],
     width: u32,
     height: u32,
-    reserved_uav_slots: u32,
+    reserved_uav_slots: u64,
     capacity: u32,
     tag: TagSource,
 ) -> Result<Instrumented> {
@@ -241,10 +240,7 @@ fn instrument_log_source(
         new_decls.extend_from_slice(&[(2u32 << 24) | u32::from(OP_DCL_TEMPS), EXTRA_TEMPS]);
     }
     let used_uavs = used_uav_slots(&tokens, &instructions, model)?;
-    let uav_slot = (0..MAX_UAV_SLOTS)
-        .rev()
-        .find(|slot| !used_uavs[*slot as usize] && reserved_uav_slots & (1 << slot) == 0)
-        .ok_or_else(|| Error::DxbcUnsupported("shader uses every UAV slot".to_owned()))?;
+    let uav_slot = choose_uav_slot(&used_uavs, reserved_uav_slots)?;
     new_decls.extend_from_slice(&uav_declaration(uav_slot, model));
     let register = position_input(
         &mut tokens,
