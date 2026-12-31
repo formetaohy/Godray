@@ -40,8 +40,8 @@ use super::translate;
 use crate::d3d11::{planar_layout, resource_layout};
 
 const CAPTURE_ACTIVE_ENV: &str = "GODRAY_CAPTURE";
-const MAX_RESOURCE_CONTENT_BYTES: u64 = 256 << 20;
-const MAX_FRAME_CONTENT_BYTES: u64 = 2 << 30;
+const MAX_RESOURCE_CONTENT_BYTES: u64 = 1 << 30;
+const MAX_FRAME_CONTENT_BYTES: u64 = 4 << 30;
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static FAILURE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);

@@ -228,6 +228,170 @@ pub fn query_frame_cached(
     result
 }
 
+fn shader_uses_atomics(cache: &mut super::cache::Cache, shader: Option<ObjectId>) -> bool {
+    shader
+        .filter(|id| !id.is_none())
+        .and_then(|id| cache.access(id))
+        .is_some_and(|access| access.atomics)
+}
+
+fn command_uses_atomics(
+    cache: &mut super::cache::Cache,
+    state: &[Option<ObjectId>; 6],
+    command: &md::Command,
+) -> bool {
+    let stages: &[md::ShaderStage] = if is_dispatch_command(command) {
+        &[md::ShaderStage::Compute]
+    } else {
+        &[
+            md::ShaderStage::Vertex,
+            md::ShaderStage::Hull,
+            md::ShaderStage::Domain,
+            md::ShaderStage::Geometry,
+            md::ShaderStage::Pixel,
+        ]
+    };
+    stages
+        .iter()
+        .any(|stage| shader_uses_atomics(cache, state[stage_index(*stage)]))
+}
+
+fn scan_list_atomics(
+    capture: &Capture,
+    commands: &[md::Command],
+    state: &mut [Option<ObjectId>; 6],
+    cache: &mut super::cache::Cache,
+) -> bool {
+    let mut atomics = false;
+    for command in commands {
+        match command {
+            md::Command::SetShader { stage, shader, .. } => {
+                state[stage_index(*stage)] = *shader;
+            }
+            md::Command::ExecuteCommandList {
+                list,
+                restore_state,
+            } => {
+                if let Some(inner) = capture.command_lists.get(list) {
+                    let mut inner_state = *state;
+                    if scan_list_atomics(capture, &inner.commands, &mut inner_state, cache) {
+                        atomics = true;
+                    }
+                    if !*restore_state {
+                        *state = inner_state;
+                    }
+                }
+            }
+            command
+                if (is_graphics_draw_command(command) || is_dispatch_command(command))
+                    && command_uses_atomics(cache, state, command) =>
+            {
+                atomics = true;
+            }
+            _ => {}
+        }
+    }
+    atomics
+}
+
+fn event_atomic_flags(
+    capture: &Capture,
+    frame: u32,
+    cache: &mut super::cache::Cache,
+) -> BTreeMap<u32, bool> {
+    let mut flags = BTreeMap::new();
+    let Some(entry) = capture.frames.get(&frame) else {
+        return flags;
+    };
+    let mut state: [Option<ObjectId>; 6] = [None; 6];
+    for (index, command) in entry.commands.iter().enumerate() {
+        let event = index as u32 + 1;
+        let atomic = match command {
+            md::Command::SetShader { stage, shader, .. } => {
+                state[stage_index(*stage)] = *shader;
+                false
+            }
+            md::Command::ExecuteCommandList {
+                list,
+                restore_state,
+            } => {
+                let mut atomic = false;
+                if let Some(inner) = capture.command_lists.get(list) {
+                    let mut inner_state = state;
+                    atomic = scan_list_atomics(capture, &inner.commands, &mut inner_state, cache);
+                    if !*restore_state {
+                        state = inner_state;
+                    }
+                }
+                atomic
+            }
+            command if is_graphics_draw_command(command) || is_dispatch_command(command) => {
+                command_uses_atomics(cache, &state, command)
+            }
+            _ => false,
+        };
+        flags.insert(event, atomic);
+    }
+    flags
+}
+
+pub fn atomic_written_resources(
+    capture: &Capture,
+    frame: u32,
+    candidates: &BTreeSet<ObjectId>,
+) -> BTreeSet<ObjectId> {
+    let mut result = BTreeSet::new();
+    if candidates.is_empty() {
+        return result;
+    }
+    let query = query_frame(capture, frame);
+    let mut cache = super::cache::Cache::new(capture);
+    let flags = event_atomic_flags(capture, frame, &mut cache);
+    for event in &query.events {
+        if !flags.get(&event.id).copied().unwrap_or(false) {
+            continue;
+        }
+        if !event
+            .accesses
+            .iter()
+            .any(|access| access.access.is_write() && candidates.contains(&access.resource))
+        {
+            continue;
+        }
+        for access in &event.accesses {
+            if access.access.is_write() {
+                result.insert(access.resource);
+            }
+        }
+    }
+    result
+}
+
+pub fn atomic_derived_resources(capture: &Capture, frame: u32) -> BTreeSet<ObjectId> {
+    let query = query_frame(capture, frame);
+    let mut cache = super::cache::Cache::new(capture);
+    let flags = event_atomic_flags(capture, frame, &mut cache);
+    let mut tainted = BTreeSet::new();
+    for event in &query.events {
+        let mut atomic = flags.get(&event.id).copied().unwrap_or(false);
+        if !atomic {
+            atomic = event.accesses.iter().any(|access| {
+                matches!(access.access, Access::Read | Access::ReadWrite)
+                    && tainted.contains(&access.resource)
+            });
+        }
+        if !atomic {
+            continue;
+        }
+        for access in &event.accesses {
+            if access.access.is_write() {
+                tainted.insert(access.resource);
+            }
+        }
+    }
+    tainted
+}
+
 fn direct_draw_parameters(command: &md::Command) -> Option<DrawParameters> {
     match command {
         md::Command::Draw {

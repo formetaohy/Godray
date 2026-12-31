@@ -2049,18 +2049,6 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> Option<*m
         if let Some(runtime) = crate::windows::runtime::current_runtime() {
             guard.records.push(md::Record::Runtime(runtime));
         }
-    } else if !guard.devices.contains_key(&(inner as usize))
-        && guard
-            .devices
-            .values()
-            .any(|existing| *existing != adapter_luid)
-        && guard
-            .fault_keys
-            .insert(("multiple Direct3D 12 adapters".to_owned(), 0))
-    {
-        guard.records.push(md::Record::Warning(
-            "Direct3D 12 devices were created on different adapters; replay recreates all devices on the presenting device's adapter".to_owned(),
-        ));
     }
     guard.devices.insert(inner as usize, adapter_luid);
     drop(guard);
@@ -8996,36 +8984,6 @@ fn flush_mapped_buffers(state: &mut State, referenced: Option<&BTreeSet<ObjectId
         active.snapshot_bytes = used;
         active.content_skipped.extend(skipped_now);
     }
-    let mut upload_items: BTreeMap<usize, Vec<(u32, usize, u64)>> = BTreeMap::new();
-    for &id in &accepted {
-        let Some(resource) = state.resources.get(&id) else {
-            continue;
-        };
-        if !resource.desc.is_buffer() || !matches!(resource.desc.heap, md::HeapType::Upload) {
-            continue;
-        }
-        let Some(mapped) = resource.mapped.get(&0) else {
-            continue;
-        };
-        if mapped.pointer == 0 {
-            continue;
-        }
-        let size = resource.desc.buffer_size().unwrap_or(0);
-        if size == 0 {
-            continue;
-        }
-        upload_items
-            .entry(resource.device_inner)
-            .or_default()
-            .push((id, resource.inner, size));
-    }
-    let mut upload_data = BTreeMap::new();
-    for (device_inner, items) in upload_items {
-        match read_upload_buffers_gpu(state, device_inner, &items) {
-            Ok(data) => upload_data.extend(data),
-            Err(message) => abort_capture(&message),
-        }
-    }
     for id in accepted {
         let Some(resource) = state.resources.get(&id) else {
             continue;
@@ -9039,15 +8997,9 @@ fn flush_mapped_buffers(state: &mut State, referenced: Option<&BTreeSet<ObjectId
             }
             let size = usize::try_from(resource.desc.buffer_size().unwrap_or(0))
                 .expect("captured Direct3D 12 buffer size fits the host");
-            let current = if matches!(resource.desc.heap, md::HeapType::Upload) && size != 0 {
-                let Some(data) = upload_data.remove(&id) else {
-                    continue;
-                };
-                data
-            } else {
-                let pointer = mapped.pointer;
-                unsafe { std::slice::from_raw_parts(pointer as *const u8, size) }.to_vec()
-            };
+            let pointer = mapped.pointer;
+            let current =
+                unsafe { std::slice::from_raw_parts(pointer as *const u8, size) }.to_vec();
             let synced = state
                 .active
                 .as_ref()
@@ -16928,7 +16880,22 @@ fn serialize_acceleration_restores(
                 size,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )?;
-            jobs.push((*resource, *offset, *address, size, dest, readback));
+            let clone_size = guard
+                .resources
+                .get(&resource.raw())
+                .and_then(|live| live.desc.buffer_size())
+                .unwrap_or(0);
+            let clone = create_flagged_buffer(
+                &device,
+                md::HeapType::Default,
+                clone_size,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                D3D12_RESOURCE_FLAGS(
+                    D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE.0
+                        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0,
+                ),
+            )?;
+            jobs.push((*resource, *offset, *address, size, dest, readback, clone));
         }
         if jobs.is_empty() {
             continue;
@@ -16954,12 +16921,22 @@ fn serialize_acceleration_restores(
                 .list
                 .cast()
                 .map_err(|error| format!("ID3D12GraphicsCommandList4 unavailable: {error}"))?;
-            for (_, _, address, size, dest, readback) in &jobs {
+            for (_, _, address, size, dest, readback, clone) in &jobs {
+                let clone_va = unsafe { clone.GetGPUVirtualAddress() };
+                unsafe {
+                    list4.CopyRaytracingAccelerationStructure(
+                        clone_va,
+                        *address,
+                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE(0),
+                    );
+                }
+                let clone_barrier = multisample::uav_barrier(Interface::as_raw(clone));
+                unsafe { list_barrier(list_raw, &clone_barrier) };
                 let dest_va = unsafe { dest.GetGPUVirtualAddress() };
                 unsafe {
                     list4.CopyRaytracingAccelerationStructure(
                         dest_va,
-                        *address,
+                        clone_va,
                         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE(3),
                     );
                 }
@@ -16988,7 +16965,7 @@ fn serialize_acceleration_restores(
             unsafe { execute_queue(queue_raw, &[list_raw]) };
             wait_internal_idle(internal)?;
         }
-        for (resource, offset, _, size, _, readback) in jobs {
+        for (resource, offset, _, size, _, readback, _) in jobs {
             let data = unsafe { map_read(Interface::as_raw(&readback), size)? };
             results.push(md::AccelerationContent {
                 resource,
@@ -17875,6 +17852,21 @@ fn finish_frame(
         mut queries,
         ..
     } = active;
+    let multiple_adapters = live.iter().any(|resource| {
+        guard
+            .devices
+            .get(&resource.device_inner)
+            .is_some_and(|luid| *luid != guard.device_record_luid)
+    });
+    if multiple_adapters
+        && guard
+            .fault_keys
+            .insert(("multiple Direct3D 12 adapters".to_owned(), 0))
+    {
+        guard.records.push(md::Record::Warning(
+            "Direct3D 12 devices were used on different adapters; replay recreates all devices on the presenting device's adapter".to_owned(),
+        ));
+    }
     wait_all_queues_idle(guard)?;
     for batch in pending_readbacks {
         start.extend(batch.resolve()?);
@@ -19153,8 +19145,6 @@ impl StartReadbackBatch {
     }
 }
 
-const UPLOAD_READBACK_CHUNK: u64 = 32 * 1024 * 1024;
-
 fn read_upload_range(
     guard: &mut State,
     device: &ID3D12Device,
@@ -19201,67 +19191,6 @@ fn read_upload_range(
     }
     wait_internal_idle(internal)?;
     unsafe { map_read(readback_raw, size) }
-}
-
-fn read_upload_range_cpu(guard: &State, id: u32, offset: u64, size: u64) -> Option<Vec<u8>> {
-    let mapped = guard.resources.get(&id)?.mapped.get(&0)?;
-    if mapped.pointer == 0 {
-        return None;
-    }
-    let offset = usize::try_from(offset).ok()?;
-    let size = usize::try_from(size).ok()?;
-    Some(
-        unsafe { std::slice::from_raw_parts((mapped.pointer as *const u8).add(offset), size) }
-            .to_vec(),
-    )
-}
-
-fn read_upload_buffers_gpu(
-    guard: &mut State,
-    device_inner: usize,
-    items: &[(u32, usize, u64)],
-) -> Result<BTreeMap<u32, Vec<u8>>, String> {
-    ensure_internal(guard, device_inner)?;
-    let device = unsafe { ManuallyDrop::new(ID3D12Device::from_raw(device_inner as *mut c_void)) };
-    let mut results = BTreeMap::new();
-    for &(id, inner, size) in items {
-        if size == 0 {
-            results.insert(id, Vec::new());
-            continue;
-        }
-        let mut data = Vec::new();
-        let mut offset = 0u64;
-        let mut complete = true;
-        while offset < size {
-            let piece = (size - offset).min(UPLOAD_READBACK_CHUNK);
-            let mut bytes = match read_upload_range(
-                guard,
-                &device,
-                device_inner,
-                inner,
-                offset,
-                piece,
-            ) {
-                Ok(bytes) => bytes,
-                Err(gpu_error) => match read_upload_range_cpu(guard, id, offset, piece) {
-                    Some(bytes) => bytes,
-                    None => {
-                        guard.records.push(md::Record::Warning(format!(
-                            "upload buffer #{id} ({size} bytes) was captured without content: {gpu_error}"
-                        )));
-                        complete = false;
-                        break;
-                    }
-                },
-            };
-            data.append(&mut bytes);
-            offset += piece;
-        }
-        if complete {
-            results.insert(id, data);
-        }
-    }
-    Ok(results)
 }
 
 fn read_live_device(

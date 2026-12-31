@@ -283,6 +283,9 @@ pub(crate) fn analyze(code: &[u8]) -> Option<Analysis> {
             continue;
         }
         let name = mnemonic(instruction.opcode);
+        if name.starts_with("atomic_") || name.starts_with("imm_atomic_") {
+            atomics = true;
+        }
         let Ok(operands) = parse_instruction(
             &tokens,
             instruction.start,
@@ -314,11 +317,6 @@ pub(crate) fn analyze(code: &[u8]) -> Option<Analysis> {
                         BindingAccess::from_bools(true, false)
                     };
                     let binding = Binding::new(class, space, register);
-                    if class == BindingClass::UnorderedAccess
-                        && (name.starts_with("atomic_") || name.starts_with("imm_atomic_"))
-                    {
-                        atomics = true;
-                    }
                     if class == BindingClass::UnorderedAccess && write {
                         writes.insert(binding);
                     } else {

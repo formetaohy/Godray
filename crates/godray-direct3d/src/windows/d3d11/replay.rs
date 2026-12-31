@@ -6566,6 +6566,51 @@ pub fn read_stream_output_vertices(
     stream_output_vertices(capture, frame, validate, &frame_entry.commands[..limit])
 }
 
+fn within_atomic_tolerance(
+    capture: &Capture,
+    id: ObjectId,
+    expected: &[u8],
+    actual: &[u8],
+    differing: u64,
+    compared: u64,
+    max_difference: u8,
+) -> bool {
+    if differing.saturating_mul(100) > compared {
+        return false;
+    }
+    let Some(desc) = capture.resources.get(&id).map(|entry| &entry.resource) else {
+        return false;
+    };
+    if matches!(desc.kind, md::ResourceKind::Buffer(_)) {
+        return max_difference <= 16;
+    }
+    let Ok(left) = crate::slices::direct3d11(desc, expected) else {
+        return false;
+    };
+    let Ok(right) = crate::slices::direct3d11(desc, actual) else {
+        return false;
+    };
+    let Ok(tolerance) = godray_image::compare_resource_slices(
+        id.raw(),
+        expected,
+        actual,
+        &left,
+        &right,
+        godray_image::ImageCompareOptions {
+            absolute_tolerance: 16.0 / 255.0,
+            relative_tolerance: 1.0 / 255.0,
+            ignore_alpha: false,
+            nan_equal: false,
+        },
+    ) else {
+        return false;
+    };
+    tolerance
+        .images
+        .iter()
+        .all(|record| record.difference.differing_pixels == 0)
+}
+
 fn read_scene_contents(
     scene: &Scene,
     resources: &[ObjectId],
@@ -6676,7 +6721,17 @@ pub fn replay(
     } else {
         let mut ids: BTreeSet<ObjectId> = requested.clone();
         if options.compare {
-            ids.extend(crate::d3d11::content_end_resources(capture, frame));
+            let start = godray_model::ContentSource::new(frame, godray_model::ContentStage::Start);
+            ids.extend(
+                crate::d3d11::content_end_resources(capture, frame)
+                    .into_iter()
+                    .filter(|id| {
+                        capture
+                            .content_reuses
+                            .get(&(frame, *id, godray_model::ContentStage::End))
+                            != Some(&start)
+                    }),
+            );
         }
         let ids: Vec<ObjectId> = ids.into_iter().collect();
         let actual = read_scene_contents(&scene, &ids)?;
@@ -6765,13 +6820,22 @@ pub fn replay(
                 if differing > 0 {
                     comparison.differing += differing;
                     if settled.unresolved.differing > 0 {
+                        let within_atomic_tolerance = within_atomic_tolerance(
+                            capture,
+                            id,
+                            captured,
+                            actual_data.as_slice(),
+                            settled.unresolved.differing,
+                            common as u64,
+                            settled.unresolved.max_difference,
+                        );
                         comparison.differing_resources.push(id.raw());
                         comparison.differences.push(ComparisonDifference {
                             resource: id.raw(),
                             differing: settled.unresolved.differing,
                             compared: common as u64,
                             max_difference: settled.unresolved.max_difference,
-                            within_atomic_tolerance: false,
+                            within_atomic_tolerance,
                             first_difference: settled.unresolved.first_difference.unwrap_or(0),
                         });
                     }

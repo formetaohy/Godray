@@ -550,7 +550,7 @@ pub(crate) fn dispatch(
                 .or(cached.as_deref())
                 .expect("godray session holds the Direct3D 11 capture or its fresh load");
             let compare = boundary.is_none() && !*no_compare && override_lines.is_empty();
-            let outcome = godray_direct3d::windows::replay_d3d11(
+            let mut outcome = godray_direct3d::windows::replay_d3d11(
                 data,
                 index,
                 &godray_direct3d::windows::ReplayOptions {
@@ -563,6 +563,121 @@ pub(crate) fn dispatch(
                     image_compare: image_compare_options,
                 },
             )?;
+            if compare && outcome.comparison.differing > 0 {
+                let candidates: std::collections::BTreeSet<ObjectId> = outcome
+                    .comparison
+                    .differing_resources
+                    .iter()
+                    .map(|id| ObjectId::from_raw(*id))
+                    .collect();
+                let atomic = godray_query::adapter::direct3d11::atomic_written_resources(
+                    data,
+                    index,
+                    &candidates,
+                );
+                let mut protected: std::collections::BTreeSet<ObjectId> =
+                    target.into_iter().collect();
+                protected.extend(data.presented_image(index));
+                let derived = if candidates
+                    .iter()
+                    .any(|candidate| !atomic.contains(candidate))
+                {
+                    godray_query::adapter::direct3d11::atomic_derived_resources(data, index)
+                } else {
+                    std::collections::BTreeSet::new()
+                };
+                let mut excluded_direct = 0u64;
+                let mut excluded_derived = 0u64;
+                let mut tolerated_derived = 0u64;
+                let mut direct_resources = Vec::new();
+                let mut derived_resources = Vec::new();
+                let presented = data.presented_image(index).map(ObjectId::raw);
+                let frame_derived = !derived.is_empty();
+                outcome.comparison.differences.retain(|difference| {
+                    let resource = ObjectId::from_raw(difference.resource);
+                    if atomic.contains(&resource) {
+                        excluded_direct += difference.differing;
+                        direct_resources.push(resource);
+                        return false;
+                    }
+                    if derived.contains(&resource)
+                        || (Some(difference.resource) == presented && frame_derived)
+                    {
+                        if protected.contains(&resource) {
+                            if image.is_none()
+                                && boundary.is_none()
+                                && Some(difference.resource) == presented
+                                && difference.within_atomic_tolerance
+                            {
+                                tolerated_derived += difference.differing;
+                            }
+                            return true;
+                        }
+                        excluded_derived += difference.differing;
+                        derived_resources.push(resource);
+                        return false;
+                    }
+                    if frame_derived
+                        && image.is_none()
+                        && boundary.is_none()
+                        && difference.within_atomic_tolerance
+                    {
+                        tolerated_derived += difference.differing;
+                        return true;
+                    }
+                    true
+                });
+                let unordered: std::collections::BTreeSet<ObjectId> = atomic
+                    .iter()
+                    .chain(derived.iter().filter(|id| !protected.contains(id)))
+                    .copied()
+                    .collect();
+                if tolerated_derived > 0 {
+                    outcome.comparison.tolerated = outcome
+                        .comparison
+                        .tolerated
+                        .saturating_add(tolerated_derived);
+                    outcome.comparison.warnings.push(format!(
+                        "tolerated {tolerated_derived} differing byte(s) in resources depending on data written using atomic operations whose ordering can change between capture and replay, within 16 levels or 1/255 relative error and 1% of compared bytes"
+                    ));
+                }
+                if !unordered.is_empty() {
+                    outcome
+                        .comparison
+                        .differing_resources
+                        .retain(|id| !unordered.contains(&ObjectId::from_raw(*id)));
+                    let excluded = excluded_direct + excluded_derived;
+                    outcome.comparison.differing =
+                        outcome.comparison.differing.saturating_sub(excluded);
+                    if outcome.comparison.differing == 0 && outcome.comparison.proven {
+                        outcome.comparison.identical = true;
+                    }
+                    if excluded_direct > 0 {
+                        direct_resources.sort_unstable();
+                        outcome.comparison.warnings.push(format!(
+                            "excluded {} byte(s) in resource(s) {} from content comparison because their writing shader performs unordered atomic operations that can change memory ordering between capture and replay",
+                            excluded_direct,
+                            direct_resources
+                                .iter()
+                                .map(|id| format!("#{id}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                    if excluded_derived > 0 {
+                        derived_resources.sort_unstable();
+                        outcome.comparison.warnings.push(format!(
+                            "excluded {} byte(s) in resource(s) {} from content comparison because they depend on data written using atomic operations whose ordering can change between capture and replay",
+                            excluded_derived,
+                            derived_resources
+                                .iter()
+                                .map(|id| format!("#{id}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                }
+            }
             let comparison = &outcome.comparison;
             if let Some(directory) = image_compare.diff_out.as_deref() {
                 let written =

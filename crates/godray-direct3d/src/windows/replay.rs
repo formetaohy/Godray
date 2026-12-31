@@ -13253,6 +13253,9 @@ fn read_contents(
             .resources
             .get(&id)
             .ok_or(Error::MissingResource { resource: id.raw() })?;
+        if entry.desc.is_acceleration_structure_buffer() {
+            continue;
+        }
         if entry.desc.is_buffer() {
             let size = entry.desc.buffer_size().unwrap_or(0);
             if entry.desc.heap.is_cpu_accessible() {
@@ -13812,10 +13815,14 @@ pub fn replay(
             .collect();
         let mut ids: BTreeSet<ObjectId> = requested.clone();
         if options.compare {
+            let start = godray_model::ContentSource::new(frame, ContentStage::Start);
             ids.extend(
                 crate::file::content_end_resources(capture, frame)
                     .into_iter()
-                    .filter(|id| !driver_scratch.contains(id) && !aliased.contains(id)),
+                    .filter(|id| !driver_scratch.contains(id) && !aliased.contains(id))
+                    .filter(|id| {
+                        capture.content_reuses.get(&(frame, *id, ContentStage::End)) != Some(&start)
+                    }),
             );
         }
         let ids: Vec<ObjectId> = ids.into_iter().collect();
