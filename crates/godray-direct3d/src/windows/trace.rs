@@ -198,6 +198,19 @@ fn preceding_position_row(description: &md::PipelineDesc) -> Option<u32> {
     godray_shader::dxil::reflect::output_position_row(bytecode)
 }
 
+fn missing_fragment_shader(description: &md::PipelineDesc) -> bool {
+    match description {
+        md::PipelineDesc::Graphics(graphics) => graphics.ps.is_empty(),
+        md::PipelineDesc::Stream(stream) => !stream.subobjects.iter().any(|subobject| {
+            matches!(
+                subobject,
+                md::PipelineSubobject::PixelShader(bytes) if !bytes.is_empty()
+            )
+        }),
+        md::PipelineDesc::Compute(_) => false,
+    }
+}
+
 fn pipeline_bytecode(
     pipeline: ObjectId,
     stage: TraceStage,
@@ -1847,7 +1860,14 @@ fn plan_instrumented(
         .ok_or(Error::MissingPipeline {
             pipeline: pipeline.raw(),
         })?;
-    let bytecode = pipeline_bytecode(pipeline, stage, pipeline_desc, word)?;
+    let synthesize_empty = stage == TraceStage::Fragment
+        && matches!(mode, PlanMode::OverdrawLog { .. })
+        && missing_fragment_shader(pipeline_desc);
+    let bytecode = if synthesize_empty {
+        Vec::new()
+    } else {
+        pipeline_bytecode(pipeline, stage, pipeline_desc, word)?
+    };
     let position_row = (stage == TraceStage::Fragment)
         .then(|| preceding_position_row(pipeline_desc))
         .flatten();
@@ -1859,7 +1879,11 @@ fn plan_instrumented(
         })?;
     let root_blob = root_signature::resolve_root_signature_blob(root).map_err(windows_error)?;
     let (root_parameter, occupied) = inspect_root_signature(&root_blob)?;
-    let lines = crate::debug::shader_lines(&capture.path, &capture.debug_files, &bytecode);
+    let lines = if bytecode.is_empty() {
+        None
+    } else {
+        crate::debug::shader_lines(&capture.path, &capture.debug_files, &bytecode)
+    };
     let (instrumented, dxbc_access) = if matches!(mode, PlanMode::Access { .. })
         && !godray_shader::dxil::is_dxil_container(&bytecode)
     {
@@ -1921,6 +1945,48 @@ fn instrument_pipeline_shader(
     lines: Option<&godray_shader::dxbc::spdb::LineTable>,
     position_row: Option<u32>,
 ) -> Result<TracedShader, Error> {
+    if bytecode.is_empty() {
+        let PlanMode::OverdrawLog {
+            width,
+            height,
+            capacity,
+            tag,
+        } = mode
+        else {
+            return Err(windows_error(format!(
+                "Direct3D 12 {} shader is missing",
+                stage.name()
+            )));
+        };
+        if stage != TraceStage::Fragment {
+            return Err(windows_error(format!(
+                "{}: overdraw requires a pixel shader",
+                mode.error_prefix()
+            )));
+        }
+        let instrumented = godray_shader::dxil::overdraw::instrument_log_empty(
+            width,
+            height,
+            occupied,
+            capacity,
+            tag,
+            position_row,
+        )
+        .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
+        let assembled = super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
+        return Ok(TracedShader {
+            bytecode: assembled,
+            points: Vec::new(),
+            message_sites: Vec::new(),
+            uav_slot: instrumented.uav_slot,
+            buffer_bytes: instrumented.buffer_bytes,
+            counter_offset: None,
+            counts: None,
+            access_sites: 0,
+            access_unresolved: false,
+            zero_initialized: true,
+        });
+    }
     if godray_shader::dxil::is_dxil_container(bytecode) {
         let ir = super::dxc::disassemble_ir(bytecode).map_err(windows_error)?;
         match mode {

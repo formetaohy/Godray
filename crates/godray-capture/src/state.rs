@@ -4644,6 +4644,7 @@ pub struct Layer {
     pub frame_used_resources: BTreeSet<ObjectId>,
     pub frame_waited_semaphores: BTreeMap<usize, BTreeSet<ObjectId>>,
     pub content_stats: BTreeMap<u32, godray_model::ContentCaptureStats>,
+    pub content_resources: BTreeSet<ObjectId>,
     pub baseline_objects: HashSet<ObjectId>,
 }
 
@@ -4743,6 +4744,7 @@ impl Layer {
             frame_used_resources: BTreeSet::new(),
             frame_waited_semaphores: BTreeMap::new(),
             content_stats: BTreeMap::new(),
+            content_resources: BTreeSet::new(),
             baseline_objects: HashSet::new(),
         }
     }

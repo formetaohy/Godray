@@ -1322,6 +1322,9 @@ impl Layer {
         } else {
             Vec::new()
         };
+        for id in &targets {
+            self.content_resources.insert(*id);
+        }
         let mut skipped_presented = false;
         let mut has_sparse = false;
         for id in targets {
@@ -1616,6 +1619,7 @@ impl Layer {
                     let Some(handle) = handle else {
                         continue;
                     };
+                    self.content_resources.insert(*memory);
                     memory_requests.push(crate::readback::MemoryRequest {
                         id: *memory,
                         memory: vk::DeviceMemory::from_raw(handle as u64),
@@ -2328,6 +2332,7 @@ impl Layer {
         keep.extend(Self::bda_targets());
         keep.extend(crate::state::discovered_targets());
         keep.extend(tables().pending_read().keys().copied());
+        keep.extend(self.content_resources.iter().copied());
         keep.extend(crate::state::host_descriptor_resources());
         keep.extend(crate::state::optical_flow_resources());
         {
@@ -2405,6 +2410,7 @@ impl Layer {
         self.frame_used_resources.clear();
         self.frame_waited_semaphores.clear();
         self.content_stats.clear();
+        self.content_resources.clear();
         self.baseline_objects.clear();
         crate::state::clear_descriptor_resolve_cache();
         crate::state::clear_optical_flow_resources();
@@ -2526,6 +2532,7 @@ impl Layer {
         self.frame_used_resources.clear();
         self.frame_waited_semaphores.clear();
         self.content_stats.clear();
+        self.content_resources.clear();
         crate::hostpointer::clear();
         crate::state::reset_external_semaphores();
         crate::state::reset_external_memory_handles();

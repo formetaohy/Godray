@@ -2385,8 +2385,74 @@ impl ReplayState {
             let signature = create_root_signature(&state.device, root)?;
             state.roots.insert(id, signature);
         }
+        let mut used_state_objects: BTreeSet<ObjectId> =
+            if capture.state_object_databases.is_empty() {
+                BTreeSet::new()
+            } else {
+                capture.state_objects.keys().copied().collect()
+            };
+        for command in frame_ref
+            .into_iter()
+            .flat_map(|frame| frame.submissions.iter())
+            .filter_map(|submission| match submission {
+                md::Submission::Execute { commands, .. } => Some(commands.iter()),
+                _ => None,
+            })
+            .flatten()
+        {
+            match command {
+                md::Command::SetStateObject {
+                    state_object: Some(id),
+                } => {
+                    used_state_objects.insert(*id);
+                }
+                md::Command::SetProgram { program } => {
+                    let identifier = match program {
+                        md::SetProgram::GenericPipeline { program_identifier }
+                        | md::SetProgram::RaytracingPipeline { program_identifier }
+                        | md::SetProgram::WorkGraph {
+                            program_identifier, ..
+                        }
+                        | md::SetProgram::MlirProgram {
+                            program_identifier, ..
+                        } => program_identifier,
+                    };
+                    let mut bytes = Vec::with_capacity(32);
+                    for word in identifier.opaque_data {
+                        bytes.extend_from_slice(&word.to_le_bytes());
+                    }
+                    if let Some(((object, _, _), _)) =
+                        capture
+                            .state_object_identifiers
+                            .iter()
+                            .find(|((_, kind, _), data)| {
+                                *kind == md::IdentifierKind::Program
+                                    && data.as_slice() == bytes.as_slice()
+                            })
+                    {
+                        used_state_objects.insert(*object);
+                    }
+                }
+                _ => {}
+            }
+        }
+        loop {
+            let mut changed = false;
+            let current: Vec<ObjectId> = used_state_objects.iter().copied().collect();
+            for id in current {
+                for dependency in state_object_dependencies(capture, id) {
+                    changed |= used_state_objects.insert(dependency);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         let mut logic_op_applied = state_override.logic_op.is_none();
         for (&id, model) in &capture.state_objects {
+            if !used_state_objects.contains(&id) {
+                continue;
+            }
             apply_default_psdb(
                 &mut state,
                 capture.psdb_bindings.get(&id).copied().flatten(),
@@ -3074,6 +3140,9 @@ fn build_relocation(
         .map(|(resource, ranges)| (resource, ranges.into_iter().collect()))
         .collect();
     for ((state_object, kind, name), captured) in &capture.state_object_identifiers {
+        if !state.state_objects.contains_key(state_object) {
+            continue;
+        }
         let replay = replay_identifier(state, *state_object, *kind, name)?;
         relocation.insert_identifier(captured, &replay)?;
     }
