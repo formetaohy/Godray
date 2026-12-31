@@ -5,6 +5,7 @@ pub mod diagnostic;
 pub mod direct3d;
 pub mod direct3d11;
 pub mod error;
+pub mod opengl;
 pub mod overdraw;
 pub mod profile;
 pub mod record;

@@ -308,6 +308,83 @@ fn direct3d11(
     ))
 }
 
+fn opengl(
+    capture: &Path,
+    frame: Option<u32>,
+    resource: Option<u32>,
+    stage: ContentStage,
+    event: Option<u32>,
+    selection: Selection,
+    region: TexelRegion,
+    validate: bool,
+    session: &mut Session,
+) -> Result<String, Error> {
+    let data = session.opengl(capture)?;
+    let index = data.select_frame(frame)?;
+    let resource = match resource {
+        Some(id) => ObjectId::from_raw(id),
+        None => data
+            .presented_image(index)
+            .ok_or_else(|| Error::NoPresentedImage(capture.to_path_buf()))?,
+    };
+    let entry = data.resource(resource)?;
+    let kind = entry.resource.kind_name().to_owned();
+    let name = data.names.get(&resource).cloned().unwrap_or_default();
+    let content: Vec<u8>;
+    let bytes: &[u8] = if let Some(event_id) = event {
+        crate::replay_target::ensure_local(capture)?;
+        let query = godray_query::adapter::opengl::query_frame(&data, index);
+        if query.event(event_id).is_none() {
+            return Err(Error::MissingEvent {
+                path: capture.to_path_buf(),
+                event: event_id,
+            });
+        }
+        content = if stage == ContentStage::Start && event_id == 1 {
+            data.content(index, resource, ContentStage::Start)
+                .ok_or(Error::MissingContent(resource.raw(), ContentStage::Start))?
+                .to_vec()
+        } else {
+            let boundary = match stage {
+                ContentStage::Start => event_id.checked_sub(1).ok_or(Error::MissingEvent {
+                    path: capture.to_path_buf(),
+                    event: event_id,
+                })?,
+                ContentStage::End => event_id,
+            };
+            let outcome = godray_direct3d::windows::replay_opengl(
+                &data,
+                index,
+                &godray_direct3d::windows::ReplayOptions {
+                    compare: false,
+                    validate,
+                    boundary: Some(boundary),
+                    readback: vec![resource],
+                    variant: None,
+                    state: Default::default(),
+                    image_compare: None,
+                },
+            )?;
+            outcome.readback.get(&resource).cloned().ok_or_else(|| {
+                Error::Adapter(godray_query::adapter::Error::UnsupportedQuery(format!(
+                    "OpenGL replay produced no content for resource {} at event {event_id}",
+                    resource.raw()
+                )))
+            })?
+        };
+        &content
+    } else {
+        data.content(index, resource, stage)
+            .ok_or(Error::MissingContent(resource.raw(), stage))?
+    };
+    let texel = godray_query::adapter::opengl::sampling::texel_data(
+        &data, resource, bytes, selection, region,
+    )?;
+    Ok(render(
+        index, resource, kind, name, stage, event, selection, texel,
+    ))
+}
+
 pub(crate) fn dispatch(
     command: &Command,
     frame: Option<u32>,
@@ -350,6 +427,9 @@ pub(crate) fn dispatch(
             capture, frame, *resource, stage, *event, selection, region, *validate, session,
         )?,
         godray_core::GraphicsApi::Direct3D11 => direct3d11(
+            capture, frame, *resource, stage, *event, selection, region, *validate, session,
+        )?,
+        godray_core::GraphicsApi::OpenGL => opengl(
             capture, frame, *resource, stage, *event, selection, region, *validate, session,
         )?,
     };

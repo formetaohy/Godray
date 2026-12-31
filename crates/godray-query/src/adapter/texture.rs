@@ -74,6 +74,15 @@ pub fn direct3d11<'a>(
     Ok(convert("Direct3D 11", slices))
 }
 
+pub fn opengl<'a>(
+    desc: &godray_model::opengl::ResourceDesc,
+    data: &'a [u8],
+) -> Result<Vec<TextureSlice<'a>>, Error> {
+    let slices = godray_direct3d::opengl::resource_slices(desc, data)
+        .map_err(|message| Error::UnsupportedQuery(format!("OpenGL texture slices: {message}")))?;
+    Ok(convert("OpenGL", slices))
+}
+
 pub fn plane_index(format: PixelFormat, aspect: ImageAspect) -> u32 {
     match aspect {
         ImageAspect::Plane0 => 0,

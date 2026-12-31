@@ -6,6 +6,8 @@ use thiserror::Error as ThisError;
 pub enum Error {
     #[error("format: {0}")]
     Format(#[from] godray_format::Error),
+    #[error("minimize does not support {0} captures")]
+    UnsupportedApi(godray_core::GraphicsApi),
     #[error("frame: {0}")]
     Frame(#[from] godray_frame::Error),
     #[error("direct3d: {0}")]

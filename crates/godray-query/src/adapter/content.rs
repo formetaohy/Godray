@@ -40,6 +40,7 @@ impl<'a> ContentSlices<'a> {
 pub enum CaptureRef<'a> {
     Direct3D12(&'a godray_direct3d::file::Capture),
     Direct3D11(&'a godray_direct3d::d3d11::Capture),
+    OpenGL(&'a godray_direct3d::opengl::Capture),
     Vulkan(&'a godray_frame::Capture),
 }
 
@@ -52,6 +53,7 @@ pub fn slices<'a>(
     match capture {
         CaptureRef::Direct3D12(capture) => direct3d12(capture, resource, frame, stage),
         CaptureRef::Direct3D11(capture) => direct3d11(capture, resource, frame, stage),
+        CaptureRef::OpenGL(capture) => opengl(capture, resource, frame, stage),
         CaptureRef::Vulkan(capture) => vulkan(capture, resource, frame, stage),
     }
 }
@@ -141,6 +143,27 @@ fn direct3d11<'a>(
         return ContentSlices::sliced(vec![buffer_slice(data)]);
     }
     match godray_direct3d::slices::direct3d11(&entry.resource, data) {
+        Ok(slices) => ContentSlices::sliced(into_content(resource, slices)),
+        Err(error) => ContentSlices::fallback(data, error),
+    }
+}
+
+fn opengl<'a>(
+    capture: &'a godray_direct3d::opengl::Capture,
+    resource: ObjectId,
+    frame: u32,
+    stage: ContentStage,
+) -> ContentSlices<'a> {
+    let Some(data) = capture.content(frame, resource, stage) else {
+        return ContentSlices::empty();
+    };
+    let Some(entry) = capture.resources.get(&resource) else {
+        return ContentSlices::empty();
+    };
+    if entry.resource.is_buffer() {
+        return ContentSlices::sliced(vec![buffer_slice(data)]);
+    }
+    match godray_direct3d::opengl::resource_slices(&entry.resource, data) {
         Ok(slices) => ContentSlices::sliced(into_content(resource, slices)),
         Err(error) => ContentSlices::fallback(data, error),
     }

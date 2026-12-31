@@ -29,6 +29,7 @@ mod d3d12_work_graph;
 mod d3d12_write;
 mod d3d_mesh;
 mod mesh;
+mod opengl;
 mod vk_access;
 mod vk_arm_performance_counters;
 mod vk_audit;
@@ -98,6 +99,7 @@ const PROBES: &[Probe] = &[
     ("d3d12_work_graph", d3d12_work_graph::main),
     ("d3d_mesh", d3d_mesh::main),
     ("mesh", mesh::main),
+    ("opengl", opengl::main),
     ("vk_access", vk_access::main),
     (
         "vk_arm_performance_counters",

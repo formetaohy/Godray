@@ -1342,6 +1342,10 @@ pub extern "system" fn godray_direct3d_attach() -> u32 {
         failure_message(&message);
         return 1;
     }
+    if let Err(message) = crate::windows::opengl::attach() {
+        failure_message(&message);
+        return 1;
+    }
     let iat = unsafe { install_iat_hook() };
     if let Err(message) = iat {
         failure_message(&message);
@@ -1518,7 +1522,11 @@ unsafe fn patch_module_imports(base: *const u8, patched: &mut bool) -> Result<()
             module_name.push(byte.to_ascii_lowercase());
             cursor = unsafe { cursor.add(1) };
         }
-        if module_name == b"d3d12.dll" || module_name == b"dxgi.dll" || module_name == b"d3d11.dll"
+        if module_name == b"d3d12.dll"
+            || module_name == b"dxgi.dll"
+            || module_name == b"d3d11.dll"
+            || module_name == b"opengl32.dll"
+            || module_name == b"gdi32.dll"
         {
             let thunk_table = if original_thunk != 0 {
                 original_thunk
@@ -1728,7 +1736,7 @@ fn import_hook_target(module: &[u8], name: &[u8]) -> Option<(usize, &'static Ato
             &ORIGINAL_CREATE_FACTORY_2,
         ))
     } else {
-        None
+        crate::windows::opengl::import_hook_target(module, name)
     }
 }
 

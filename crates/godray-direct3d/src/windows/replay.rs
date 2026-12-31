@@ -1036,6 +1036,7 @@ struct ReplayState {
     instrumentation: Option<InstrumentationState>,
     relocation: Relocation,
     acceleration_prestate_applied: bool,
+    restored_acceleration: BTreeSet<(ObjectId, u64)>,
     prestate: bool,
     synthetic_vertex: u64,
     synthetic_instances: u64,
@@ -2284,6 +2285,13 @@ impl ReplayState {
             instrumentation: None,
             relocation: Relocation::default(),
             acceleration_prestate_applied: false,
+            restored_acceleration: capture
+                .acceleration_contents
+                .get(&frame)
+                .into_iter()
+                .flatten()
+                .map(|entry| (entry.resource, entry.offset))
+                .collect(),
             prestate: false,
             synthetic_vertex: 0,
             synthetic_instances: 0,
@@ -5650,7 +5658,7 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
             state.internal.close()?;
             state.internal.finish()?;
         }
-        apply_acceleration_prestate(state, capture, frame)?;
+        apply_acceleration_prestate(state, capture)?;
     }
     Ok(())
 }
@@ -5719,21 +5727,11 @@ fn upload_sparse_start(
     Ok(())
 }
 
-fn apply_acceleration_prestate(
-    state: &mut ReplayState,
-    capture: &Capture,
-    frame: u32,
-) -> Result<(), Error> {
+fn apply_acceleration_prestate(state: &mut ReplayState, capture: &Capture) -> Result<(), Error> {
     if capture.acceleration_prestate.is_empty() {
         return Ok(());
     }
-    let restored: BTreeSet<(ObjectId, u64)> = capture
-        .acceleration_contents
-        .get(&frame)
-        .into_iter()
-        .flatten()
-        .map(|entry| (entry.resource, entry.offset))
-        .collect();
+    let restored = state.restored_acceleration.clone();
     let destination = |command: &md::Command| match command {
         md::Command::BuildRaytracingAccelerationStructure { build } => {
             Some((build.destination.resource, build.destination.offset))
@@ -9447,10 +9445,10 @@ fn apply_event_edits(
     Ok(())
 }
 
-fn allocate_scratch_for_windows_inputs(
-    state: &mut ReplayState,
+fn raytracing_prebuild_info(
+    state: &ReplayState,
     windows_inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
-) -> Result<u64, Error> {
+) -> Result<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO, Error> {
     let device5: ID3D12Device5 = state
         .device
         .cast()
@@ -9459,14 +9457,15 @@ fn allocate_scratch_for_windows_inputs(
     unsafe {
         device5.GetRaytracingAccelerationStructurePrebuildInfo(windows_inputs, &mut info);
     }
-    if info.ScratchDataSizeInBytes == 0 {
-        return Ok(0);
-    }
+    Ok(info)
+}
+
+fn create_scratch_buffer(state: &mut ReplayState, size: u64) -> Result<u64, Error> {
     let heap = resource::heap_properties(md::HeapType::Default);
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Alignment: 0,
-        Width: info.ScratchDataSizeInBytes,
+        Width: size,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -9498,15 +9497,41 @@ fn allocate_scratch_for_windows_inputs(
     Ok(address)
 }
 
-fn allocate_raytracing_scratch(
+fn allocate_scratch_for_windows_inputs(
+    state: &mut ReplayState,
+    windows_inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+) -> Result<u64, Error> {
+    let info = raytracing_prebuild_info(state, windows_inputs)?;
+    if info.ScratchDataSizeInBytes == 0 {
+        return Ok(0);
+    }
+    create_scratch_buffer(state, info.ScratchDataSizeInBytes)
+}
+
+fn raytracing_scratch(
     state: &mut ReplayState,
     inputs: &agility::RaytracingBuildInputs,
+    captured: Option<md::BufferAddress>,
 ) -> Result<u64, Error> {
     let windows_inputs = unsafe {
         &*(std::ptr::from_ref(inputs)
             .cast::<D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS>())
     };
-    allocate_scratch_for_windows_inputs(state, windows_inputs)
+    let info = raytracing_prebuild_info(state, windows_inputs)?;
+    if info.ScratchDataSizeInBytes == 0 {
+        return Ok(0);
+    }
+    if let Some(address) = captured
+        && let Some(resource) = state.resources.get(&address.resource)
+        && !state.aliased.contains(&address.resource)
+        && resource
+            .desc
+            .buffer_size()
+            .is_some_and(|size| size.saturating_sub(address.offset) >= info.ScratchDataSizeInBytes)
+    {
+        return Ok(resource.gpu_base + address.offset);
+    }
+    create_scratch_buffer(state, info.ScratchDataSizeInBytes)
 }
 
 fn create_structured_buffer(
@@ -10871,6 +10896,26 @@ fn record_command(
             let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
                 Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
             })?;
+            let transformed;
+            let build = if build.source == Some(build.destination)
+                && state
+                    .restored_acceleration
+                    .contains(&(build.destination.resource, build.destination.offset))
+            {
+                let mut owned = build.clone();
+                owned.source = None;
+                match &mut owned.inputs {
+                    md::AccelerationStructureInputs::TopLevel { flags, .. }
+                    | md::AccelerationStructureInputs::BottomLevel { flags, .. }
+                    | md::AccelerationStructureInputs::OpacityMicromapArray { flags, .. } => {
+                        *flags &= !32;
+                    }
+                }
+                transformed = owned;
+                &transformed
+            } else {
+                build
+            };
             let destination = state.buffer_address(build.destination)?;
             let synthetic = if state.prestate {
                 !prestate_build_available(state, &build.inputs)
@@ -11023,12 +11068,7 @@ fn record_command(
                     )
                 }
             };
-            let scratch = match build.scratch {
-                Some(address) if state.resources.contains_key(&address.resource) => {
-                    state.buffer_address(address)?
-                }
-                _ => allocate_raytracing_scratch(state, &inputs)?,
-            };
+            let scratch = raytracing_scratch(state, &inputs, build.scratch)?;
             let desc = agility::RaytracingBuildDesc {
                 dest_acceleration_structure_data: destination,
                 inputs,

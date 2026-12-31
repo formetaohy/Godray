@@ -146,6 +146,8 @@ pub enum Error {
     Direct3DValidation { count: usize, messages: String },
     #[error("replay raised {count} Direct3D 11 validation error(s):\n{messages}")]
     Direct3D11Validation { count: usize, messages: String },
+    #[error("replay raised {count} OpenGL validation error(s):\n{messages}")]
+    OpenGLValidation { count: usize, messages: String },
     #[error("replay differs in {differing}/{total} bytes")]
     ReplayMismatch { differing: u64, total: u64 },
     #[error("replay could not read {bytes} byte(s), so equality is unproven")]

@@ -290,3 +290,20 @@ pub fn direct3d11(
 ) -> Catalog {
     normalized(direct3d11_entries(capture), presented)
 }
+
+pub fn opengl(capture: &godray_direct3d::opengl::Capture, presented: Option<ObjectId>) -> Catalog {
+    normalized(
+        capture
+            .resources
+            .values()
+            .map(|resource| {
+                (
+                    resource.id,
+                    resource.resource.kind_name().to_owned(),
+                    object_name(&capture.names, resource.id, ""),
+                )
+            })
+            .collect(),
+        presented,
+    )
+}

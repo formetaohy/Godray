@@ -430,6 +430,7 @@ pub(crate) struct FrameArg {
 pub enum CaptureApi {
     Vulkan,
     Direct3d,
+    Opengl,
 }
 
 impl CaptureApi {
@@ -437,6 +438,7 @@ impl CaptureApi {
         match self {
             Self::Vulkan => "vulkan",
             Self::Direct3d => "direct3d",
+            Self::Opengl => "opengl",
         }
     }
 }
@@ -554,7 +556,7 @@ pub(crate) struct BufferArgs {
     bin_name = "godray",
     version,
     disable_help_subcommand = true,
-    about = "Frame capture and inspection for Vulkan, Direct3D 12 and Direct3D 11"
+    about = "Frame capture and inspection for Vulkan, Direct3D 12, Direct3D 11 and OpenGL"
 )]
 pub struct Arguments {
     #[command(subcommand)]
@@ -570,7 +572,7 @@ pub(crate) enum Command {
         #[arg(
             long,
             value_delimiter = ',',
-            help = "Graphics APIs to hook in the launched program; defaults to vulkan,direct3d"
+            help = "Graphics APIs to hook in the launched program; defaults to vulkan,direct3d,opengl"
         )]
         apis: Option<Vec<CaptureApi>>,
         #[arg(
@@ -578,7 +580,7 @@ pub(crate) enum Command {
             help = "Write program stdout and stderr to this file; defaults inside the target directory"
         )]
         log: Option<PathBuf>,
-        #[arg(long, help = "Enable API validation layers (Vulkan, Direct3D)")]
+        #[arg(long, help = "Enable API validation layers (Vulkan, Direct3D, OpenGL)")]
         validate: bool,
         #[command(flatten)]
         remote: RemoteArgs,

@@ -5,9 +5,9 @@ use godray_model::vulkan::ContentStage;
 
 use crate::args::*;
 use crate::{
-    Error, android, annotations, buffer, content, diff, direct3d, direct3d11, init, note, overdraw,
-    replay_image, replay_target, report, search, select_frame, session, shader, shader_source,
-    target, texel, views, vulkan,
+    Error, android, annotations, buffer, content, diff, direct3d, direct3d11, init, note, opengl,
+    overdraw, replay_image, replay_target, report, search, select_frame, session, shader,
+    shader_source, target, texel, views, vulkan,
 };
 fn replay_minimize_oracle(
     property: godray_minimize::Property,
@@ -79,6 +79,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
     if let Some(text) = direct3d11::dispatch(&command, frame, session)? {
         return Ok(text);
     }
+    if let Some(text) = opengl::dispatch(&command, frame, session)? {
+        return Ok(text);
+    }
     if let Some(text) = vulkan::dispatch(&command, frame, session)? {
         return Ok(text);
     }
@@ -98,10 +101,17 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                         .map(|api| match api {
                             CaptureApi::Vulkan => target::Api::Vulkan,
                             CaptureApi::Direct3d => target::Api::Direct3d,
+                            CaptureApi::Opengl => target::Api::Opengl,
                         })
                         .collect()
                 })
-                .unwrap_or_else(|| vec![target::Api::Vulkan, target::Api::Direct3d]),
+                .unwrap_or_else(|| {
+                    vec![
+                        target::Api::Vulkan,
+                        target::Api::Direct3d,
+                        target::Api::Opengl,
+                    ]
+                }),
             log,
             program,
             validation: validate,
@@ -123,6 +133,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             api: api.map(|api| match api {
                 CaptureApi::Vulkan => target::Api::Vulkan,
                 CaptureApi::Direct3d => target::Api::Direct3d,
+                CaptureApi::Opengl => target::Api::Opengl,
             }),
             skip,
             frames,

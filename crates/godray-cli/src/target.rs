@@ -12,6 +12,7 @@ use crate::Error;
 pub enum Api {
     Vulkan,
     Direct3d,
+    Opengl,
 }
 
 pub struct LaunchArgs {
@@ -245,7 +246,9 @@ pub fn launch(args: LaunchArgs) -> Result<String, Error> {
         command.process_group(0);
     }
     let d3d_library = match crate::launcher::direct3d_library(&executable_dir) {
-        Ok(library) if args.apis.contains(&Api::Direct3d) => library,
+        Ok(library) if args.apis.contains(&Api::Direct3d) || args.apis.contains(&Api::Opengl) => {
+            library
+        }
         Ok(_) => None,
         Err(error) => {
             cleanup(&directory);
@@ -340,6 +343,7 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
         api: args.api.map(|api| match api {
             Api::Vulkan => godray_control::TriggerApi::Vulkan,
             Api::Direct3d => godray_control::TriggerApi::Direct3d,
+            Api::Opengl => godray_control::TriggerApi::OpenGL,
         }),
         skip: args.skip,
         frames: args.frames,

@@ -15,6 +15,7 @@ use crate::Error;
 enum Loaded {
     D3D12(Box<godray_direct3d::file::Capture>),
     D3D11(Box<godray_direct3d::d3d11::Capture>),
+    OpenGL(Box<godray_direct3d::opengl::Capture>),
     Vulkan(Box<godray_frame::Capture>),
 }
 
@@ -27,6 +28,7 @@ struct Side {
 enum Source<'a> {
     D3D12(&'a godray_direct3d::file::Capture),
     D3D11(&'a godray_direct3d::d3d11::Capture),
+    OpenGL(&'a godray_direct3d::opengl::Capture),
     Vulkan(&'a godray_frame::Capture),
 }
 
@@ -41,6 +43,7 @@ impl Source<'_> {
         let capture = match self {
             Self::D3D12(capture) => CaptureRef::Direct3D12(capture),
             Self::D3D11(capture) => CaptureRef::Direct3D11(capture),
+            Self::OpenGL(capture) => CaptureRef::OpenGL(capture),
             Self::Vulkan(capture) => CaptureRef::Vulkan(capture),
         };
         godray_query::adapter::content::slices(capture, resource, frame, stage)
@@ -140,6 +143,19 @@ impl Side {
                     digest,
                 })
             }
+            GraphicsApi::OpenGL => {
+                let capture = godray_direct3d::opengl::Capture::load_unannotated(
+                    path,
+                    Verification::Complete,
+                )?;
+                let index = capture.select_frame(frame)?;
+                let digest = opengl_digest(&capture, index, content);
+                Ok(Self {
+                    api,
+                    capture: Loaded::OpenGL(Box::new(capture)),
+                    digest,
+                })
+            }
             GraphicsApi::Vulkan => {
                 let mut capture = godray_frame::Capture::load_metadata_unannotated(path)?;
                 let index = crate::select_frame(&capture, path, frame)?;
@@ -162,6 +178,7 @@ impl Side {
         match &self.capture {
             Loaded::D3D12(capture) => Source::D3D12(capture),
             Loaded::D3D11(capture) => Source::D3D11(capture),
+            Loaded::OpenGL(capture) => Source::OpenGL(capture),
             Loaded::Vulkan(capture) => Source::Vulkan(capture),
         }
     }
@@ -678,6 +695,86 @@ fn d3d12_digest(
     let operations = entry.map_or(0, |value| {
         value.submissions.len() + usize::from(value.present.is_some())
     });
+    FrameDigest {
+        frame,
+        events,
+        resources,
+        operations,
+    }
+}
+
+fn opengl_digest(
+    capture: &godray_direct3d::opengl::Capture,
+    frame: u32,
+    content: bool,
+) -> FrameDigest {
+    let entry = capture.frames.get(&frame);
+    let presented = entry
+        .and_then(|value| value.present)
+        .map(|present| present.image);
+    let catalog = godray_query::adapter::identity::opengl(capture, presented);
+    let mut resources = Vec::new();
+    for resource_entry in capture.resources.values() {
+        let id = resource_entry.id;
+        let mut fields = vec![
+            (
+                "kind".to_owned(),
+                resource_entry.resource.kind_name().to_owned(),
+            ),
+            (
+                "desc".to_owned(),
+                catalog.bounded(&format!("{:?}", resource_entry.resource.kind)),
+            ),
+        ];
+        let content = if content {
+            content_digests(&Source::OpenGL(capture), frame, id)
+        } else {
+            Vec::new()
+        };
+        if let Some(name) = capture.names.get(&id) {
+            fields.push(("name".to_owned(), name.clone()));
+        }
+        resources.push(resource(&catalog, id, fields, content));
+    }
+    for (id, shader) in &capture.shaders {
+        resources.push(resource(
+            &catalog,
+            *id,
+            vec![(
+                "value".to_owned(),
+                catalog.bounded(&format!(
+                    "{}:{}",
+                    shader.stage.name(),
+                    String::from_utf8_lossy(&shader.source)
+                )),
+            )],
+            Vec::new(),
+        ));
+    }
+    for (id, program) in &capture.programs {
+        resources.push(resource(
+            &catalog,
+            *id,
+            vec![("value".to_owned(), catalog.bounded(&format!("{program:?}")))],
+            Vec::new(),
+        ));
+    }
+    let mut events = Vec::new();
+    let mut event_id = 0u32;
+    if let Some(entry) = entry {
+        for command in &entry.commands {
+            event_id += 1;
+            events.push(debug_event(&catalog, event_id, &format!("{command:?}")));
+        }
+        if let Some(present) = entry.present {
+            event_id += 1;
+            let mut event = debug_event(&catalog, event_id, &format!("{present:?}"));
+            event.label = "Present".to_owned();
+            event.fields.push(("present".to_owned(), "true".to_owned()));
+            events.push(event);
+        }
+    }
+    let operations = usize::from(entry.is_some());
     FrameDigest {
         frame,
         events,

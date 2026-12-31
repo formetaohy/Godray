@@ -1,0 +1,3064 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CString, c_void};
+use std::time::Instant;
+
+use godray_core::ObjectId;
+use godray_model::ContentStage;
+use godray_model::opengl as md;
+use godray_model::profile::ProfileSample;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Gdi::{GetDC, HDC, ReleaseDC};
+use windows::Win32::Graphics::OpenGL::{
+    ChoosePixelFormat, PFD_DOUBLEBUFFER, PFD_DRAW_TO_WINDOW, PFD_MAIN_PLANE, PFD_SUPPORT_OPENGL,
+    PFD_TYPE_RGBA, PIXELFORMATDESCRIPTOR, SetPixelFormat, wglCreateContext, wglDeleteContext,
+    wglMakeCurrent,
+};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+};
+use windows::core::w;
+
+use crate::file::Error;
+use crate::opengl::{Capture, ShaderRecord, resource_slices, texture_layout};
+use crate::windows::{
+    Comparison, ComparisonDifference, Profile, ProfilePhase, ReplayOptions, ReplayOutcome,
+    ValidationReport,
+};
+
+use super::gl::Gl;
+
+type GlError = Error;
+
+fn windows_error(message: impl Into<String>) -> GlError {
+    Error::Windows(message.into())
+}
+
+fn opengl_error(message: impl Into<String>) -> GlError {
+    windows_error(format!("OpenGL replay: {}", message.into()))
+}
+
+fn texture_target_gl(target: md::TextureTarget) -> u32 {
+    match target {
+        md::TextureTarget::Texture1D => md::gl::TEXTURE_1D,
+        md::TextureTarget::Texture2D => md::gl::TEXTURE_2D,
+        md::TextureTarget::Texture3D => md::gl::TEXTURE_3D,
+        md::TextureTarget::TextureRectangle => md::gl::TEXTURE_RECTANGLE,
+        md::TextureTarget::TextureCubeMap => md::gl::TEXTURE_CUBE_MAP,
+        md::TextureTarget::Texture1DArray => md::gl::TEXTURE_1D_ARRAY,
+        md::TextureTarget::Texture2DArray => md::gl::TEXTURE_2D_ARRAY,
+        md::TextureTarget::TextureCubeMapArray => md::gl::TEXTURE_CUBE_MAP_ARRAY,
+        md::TextureTarget::Texture2DMultisample => md::gl::TEXTURE_2D_MULTISAMPLE,
+        md::TextureTarget::Texture2DMultisampleArray => md::gl::TEXTURE_2D_MULTISAMPLE_ARRAY,
+        md::TextureTarget::TextureBuffer => md::gl::TEXTURE_BUFFER,
+    }
+}
+
+fn texture_binding_pname(target: u32) -> u32 {
+    match target {
+        md::gl::TEXTURE_1D => md::gl::TEXTURE_BINDING_1D,
+        md::gl::TEXTURE_2D => md::gl::TEXTURE_BINDING_2D,
+        md::gl::TEXTURE_3D => md::gl::TEXTURE_BINDING_3D,
+        md::gl::TEXTURE_RECTANGLE => md::gl::TEXTURE_BINDING_RECTANGLE,
+        md::gl::TEXTURE_CUBE_MAP => md::gl::TEXTURE_BINDING_CUBE_MAP,
+        md::gl::TEXTURE_1D_ARRAY => md::gl::TEXTURE_BINDING_1D_ARRAY,
+        md::gl::TEXTURE_2D_ARRAY => md::gl::TEXTURE_BINDING_2D_ARRAY,
+        md::gl::TEXTURE_CUBE_MAP_ARRAY => md::gl::TEXTURE_BINDING_CUBE_MAP_ARRAY,
+        md::gl::TEXTURE_2D_MULTISAMPLE => md::gl::TEXTURE_BINDING_2D_MULTISAMPLE,
+        md::gl::TEXTURE_2D_MULTISAMPLE_ARRAY => md::gl::TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY,
+        md::gl::TEXTURE_BUFFER => md::gl::TEXTURE_BINDING_BUFFER,
+        _ => md::gl::TEXTURE_BINDING_2D,
+    }
+}
+
+fn shader_stage_gl(stage: md::ShaderStage) -> u32 {
+    match stage {
+        md::ShaderStage::Vertex => md::gl::VERTEX_SHADER,
+        md::ShaderStage::TessControl => md::gl::TESS_CONTROL_SHADER,
+        md::ShaderStage::TessEvaluation => md::gl::TESS_EVALUATION_SHADER,
+        md::ShaderStage::Geometry => md::gl::GEOMETRY_SHADER,
+        md::ShaderStage::Fragment => md::gl::FRAGMENT_SHADER,
+        md::ShaderStage::Compute => md::gl::COMPUTE_SHADER,
+    }
+}
+
+fn requested_context(capture: &Capture) -> (i32, i32, Option<i32>, i32) {
+    let Some(device) = capture.device.as_ref() else {
+        return (4, 6, Some(2), 0);
+    };
+    let mut parts = device
+        .version
+        .split(|character: char| !character.is_ascii_digit());
+    let major = parts
+        .next()
+        .and_then(|value| value.parse::<i32>().ok())
+        .unwrap_or(4);
+    let minor = parts
+        .next()
+        .and_then(|value| value.parse::<i32>().ok())
+        .unwrap_or(6);
+    let profile = if device.profile & 1 != 0 {
+        Some(1)
+    } else if device.profile & 2 != 0 {
+        Some(2)
+    } else {
+        None
+    };
+    let gl_flags = device.context_flags & 0x7;
+    let wgl_flags = ((gl_flags & 1) << 1) | ((gl_flags & 2) >> 1) | (gl_flags & 4);
+    (major.max(2), minor, profile, wgl_flags as i32)
+}
+
+struct WindowContext {
+    hwnd: HWND,
+    dc: HDC,
+    context: windows::Win32::Graphics::OpenGL::HGLRC,
+    module: windows::Win32::Foundation::HMODULE,
+}
+
+impl WindowContext {
+    fn create(
+        width: u32,
+        height: u32,
+        desired: (i32, i32, Option<i32>, i32),
+    ) -> Result<Self, GlError> {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("godray OpenGL replay"),
+                WS_POPUP,
+                0,
+                0,
+                width.max(1) as i32,
+                height.max(1) as i32,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .map_err(|error| opengl_error(format!("cannot create replay window: {error}")))?;
+        let dc = unsafe { GetDC(Some(hwnd)) };
+        if dc.is_invalid() {
+            let _ = unsafe { DestroyWindow(hwnd) };
+            return Err(opengl_error("GetDC failed for replay window"));
+        }
+        let format = PIXELFORMATDESCRIPTOR {
+            nSize: size_of::<PIXELFORMATDESCRIPTOR>() as u16,
+            nVersion: 1,
+            dwFlags: PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
+            iPixelType: PFD_TYPE_RGBA,
+            cColorBits: 32,
+            cAlphaBits: 8,
+            cDepthBits: 24,
+            cStencilBits: 8,
+            iLayerType: PFD_MAIN_PLANE.0 as u8,
+            ..unsafe { std::mem::zeroed() }
+        };
+        let pixel_format = unsafe { ChoosePixelFormat(dc, &format) };
+        if pixel_format == 0 {
+            unsafe {
+                ReleaseDC(Some(hwnd), dc);
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err(opengl_error("ChoosePixelFormat failed"));
+        }
+        if let Err(error) = unsafe { SetPixelFormat(dc, pixel_format, &format) } {
+            unsafe {
+                ReleaseDC(Some(hwnd), dc);
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err(opengl_error(format!("SetPixelFormat failed: {error}")));
+        }
+        let module = unsafe { LoadLibraryW(w!("opengl32.dll")) }
+            .map_err(|error| opengl_error(format!("LoadLibraryW(opengl32.dll) failed: {error}")))?;
+        let legacy = unsafe { wglCreateContext(dc) }
+            .map_err(|error| opengl_error(format!("wglCreateContext failed: {error}")))?;
+        if let Err(error) = unsafe { wglMakeCurrent(dc, legacy) } {
+            unsafe {
+                let _ = wglDeleteContext(legacy);
+                ReleaseDC(Some(hwnd), dc);
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err(opengl_error(format!("wglMakeCurrent failed: {error}")));
+        }
+        let context = create_context(dc, legacy, module, desired).unwrap_or(legacy);
+        if context.0 != legacy.0 {
+            let _ = unsafe { wglMakeCurrent(dc, context) };
+            let _ = unsafe { wglDeleteContext(legacy) };
+        }
+        Ok(Self {
+            hwnd,
+            dc,
+            context,
+            module,
+        })
+    }
+
+    fn module_ptr(&self) -> *mut c_void {
+        self.module.0
+    }
+}
+
+impl Drop for WindowContext {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = wglMakeCurrent(self.dc, windows::Win32::Graphics::OpenGL::HGLRC::default());
+            let _ = wglDeleteContext(self.context);
+            ReleaseDC(Some(self.hwnd), self.dc);
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+fn create_context(
+    dc: HDC,
+    _legacy: windows::Win32::Graphics::OpenGL::HGLRC,
+    module: windows::Win32::Foundation::HMODULE,
+    desired: (i32, i32, Option<i32>, i32),
+) -> Option<windows::Win32::Graphics::OpenGL::HGLRC> {
+    let wgl_get = unsafe { GetProcAddress(module, windows::core::s!("wglGetProcAddress")) }?;
+    let wgl_get: unsafe extern "system" fn(*const i8) -> *const c_void =
+        unsafe { std::mem::transmute(wgl_get) };
+    let pointer = unsafe { wgl_get(c"wglCreateContextAttribsARB".as_ptr()) };
+    if pointer.is_null() {
+        return None;
+    }
+    let create: unsafe extern "system" fn(
+        HDC,
+        windows::Win32::Graphics::OpenGL::HGLRC,
+        *const i32,
+    ) -> windows::Win32::Graphics::OpenGL::HGLRC = unsafe { std::mem::transmute(pointer) };
+    const WGL_CONTEXT_MAJOR_VERSION_ARB: i32 = 0x2091;
+    const WGL_CONTEXT_MINOR_VERSION_ARB: i32 = 0x2092;
+    const WGL_CONTEXT_FLAGS_ARB: i32 = 0x2094;
+    const WGL_CONTEXT_PROFILE_MASK_ARB: i32 = 0x9126;
+    let mut attempts: Vec<(i32, i32, Option<i32>, i32)> = vec![desired];
+    if desired.2.is_some() || desired.3 != 0 {
+        attempts.push((desired.0, desired.1, None, desired.3));
+        attempts.push((desired.0, desired.1, desired.2, 0));
+    }
+    attempts.extend([
+        (4, 6, Some(2), 0),
+        (4, 6, None, 0),
+        (3, 3, Some(2), 0),
+        (3, 3, Some(1), 0),
+    ]);
+    for (major, minor, profile, flags) in attempts {
+        let mut attributes = vec![
+            WGL_CONTEXT_MAJOR_VERSION_ARB,
+            major,
+            WGL_CONTEXT_MINOR_VERSION_ARB,
+            minor,
+        ];
+        if let Some(profile) = profile {
+            attributes.push(WGL_CONTEXT_PROFILE_MASK_ARB);
+            attributes.push(profile);
+        }
+        if flags != 0 {
+            attributes.push(WGL_CONTEXT_FLAGS_ARB);
+            attributes.push(flags);
+        }
+        attributes.push(0);
+        let context = unsafe {
+            create(
+                dc,
+                windows::Win32::Graphics::OpenGL::HGLRC::default(),
+                attributes.as_ptr(),
+            )
+        };
+        if !context.0.is_null() {
+            return Some(context);
+        }
+    }
+    None
+}
+
+struct Engine<'a> {
+    capture: &'a Capture,
+    frame: u32,
+    gl: Gl,
+    default_framebuffer: ObjectId,
+    present_image: Option<ObjectId>,
+    tex: BTreeMap<ObjectId, u32>,
+    buf: BTreeMap<ObjectId, u32>,
+    renderbuffer: BTreeMap<ObjectId, u32>,
+    shader: BTreeMap<ObjectId, u32>,
+    program: BTreeMap<ObjectId, u32>,
+    vao: BTreeMap<ObjectId, u32>,
+    framebuffer: BTreeMap<ObjectId, u32>,
+    sampler: BTreeMap<ObjectId, u32>,
+    query: BTreeMap<ObjectId, u32>,
+    sync: BTreeMap<ObjectId, usize>,
+    max_texture_units: u32,
+    warnings: Vec<String>,
+    current_event: u32,
+    state_override: godray_model::StateOverride,
+}
+
+impl<'a> Engine<'a> {
+    fn new(
+        capture: &'a Capture,
+        frame: u32,
+        gl: Gl,
+        present_size: (u32, u32),
+    ) -> Result<Self, GlError> {
+        let default_framebuffer = capture
+            .resources
+            .values()
+            .find(|entry| {
+                matches!(
+                    entry.resource.kind,
+                    md::ResourceKind::Framebuffer(md::FramebufferDesc { default: true })
+                )
+            })
+            .map_or_else(|| ObjectId::from_raw(1), |entry| entry.id);
+        let present_image = capture.presented_image(frame);
+        let mut max_units = 0i32;
+        unsafe { (gl.get_integerv)(md::gl::MAX_TEXTURE_IMAGE_UNITS, &mut max_units) };
+        let mut engine = Self {
+            capture,
+            frame,
+            gl,
+            default_framebuffer,
+            present_image,
+            tex: BTreeMap::new(),
+            buf: BTreeMap::new(),
+            renderbuffer: BTreeMap::new(),
+            shader: BTreeMap::new(),
+            program: BTreeMap::new(),
+            vao: BTreeMap::new(),
+            framebuffer: BTreeMap::new(),
+            sampler: BTreeMap::new(),
+            query: BTreeMap::new(),
+            sync: BTreeMap::new(),
+            max_texture_units: max_units.max(16) as u32,
+            warnings: Vec::new(),
+            current_event: 0,
+            state_override: godray_model::StateOverride::default(),
+        };
+        engine.create_resources(present_size)?;
+        Ok(engine)
+    }
+
+    fn texture_name(&self, id: ObjectId) -> u32 {
+        self.tex.get(&id).copied().unwrap_or(0)
+    }
+
+    fn buffer_name(&self, id: ObjectId) -> u32 {
+        self.buf.get(&id).copied().unwrap_or(0)
+    }
+
+    fn shader_name(&self, id: ObjectId) -> u32 {
+        self.shader.get(&id).copied().unwrap_or(0)
+    }
+
+    fn program_name(&self, id: ObjectId) -> u32 {
+        self.program.get(&id).copied().unwrap_or(0)
+    }
+
+    fn vao_name(&self, id: ObjectId) -> u32 {
+        if id.is_none() {
+            0
+        } else {
+            self.vao.get(&id).copied().unwrap_or(0)
+        }
+    }
+
+    fn framebuffer_name(&self, id: ObjectId) -> u32 {
+        if id == self.default_framebuffer || id.is_none() {
+            0
+        } else {
+            self.framebuffer.get(&id).copied().unwrap_or(0)
+        }
+    }
+
+    fn sampler_name(&self, id: ObjectId) -> u32 {
+        self.sampler.get(&id).copied().unwrap_or(0)
+    }
+
+    fn query_name(&self, id: ObjectId) -> u32 {
+        self.query.get(&id).copied().unwrap_or(0)
+    }
+
+    fn renderbuffer_name(&self, id: ObjectId) -> u32 {
+        self.renderbuffer.get(&id).copied().unwrap_or(0)
+    }
+
+    fn texture_desc(&self, id: ObjectId) -> Option<md::TextureDesc> {
+        match &self.capture.resources.get(&id)?.resource.kind {
+            md::ResourceKind::Texture(desc) => Some(*desc),
+            _ => None,
+        }
+    }
+
+    fn create_resources(&mut self, present_size: (u32, u32)) -> Result<(), GlError> {
+        let _ = present_size;
+        let resource_ids: Vec<ObjectId> = self.capture.resources.keys().copied().collect();
+        for &id in &resource_ids {
+            let resource = &self.capture.resources[&id].resource;
+            match &resource.kind {
+                md::ResourceKind::Texture(desc) => {
+                    if Some(id) == self.present_image {
+                        continue;
+                    }
+                    if desc.internal_format == 0 || desc.width == 0 {
+                        continue;
+                    }
+                    let mut name = 0u32;
+                    unsafe { (self.gl.gen_textures)(1, &mut name) };
+                    self.tex.insert(id, name);
+                    let content = self.capture.content(self.frame, id, ContentStage::Start);
+                    self.allocate_texture(desc, name, content)?;
+                }
+                md::ResourceKind::Buffer(desc) => {
+                    let content = self.capture.content(self.frame, id, ContentStage::Start);
+                    let size = desc.size.max(content.map_or(0, |data| data.len() as u64));
+                    if size == 0 {
+                        continue;
+                    }
+                    let mut name = 0u32;
+                    unsafe { (self.gl.gen_buffers)(1, &mut name) };
+                    self.buf.insert(id, name);
+                    let usage = if desc.usage == 0 { 0x88E8 } else { desc.usage };
+                    unsafe {
+                        (self.gl.bind_buffer)(md::gl::ARRAY_BUFFER, name);
+                        if let Some(data) = content {
+                            (self.gl.buffer_data)(
+                                md::gl::ARRAY_BUFFER,
+                                size as isize,
+                                data.as_ptr().cast(),
+                                usage,
+                            );
+                        } else {
+                            (self.gl.buffer_data)(
+                                md::gl::ARRAY_BUFFER,
+                                size as isize,
+                                std::ptr::null(),
+                                usage,
+                            );
+                        }
+                        (self.gl.bind_buffer)(md::gl::ARRAY_BUFFER, 0);
+                    }
+                }
+                md::ResourceKind::Renderbuffer(desc) => {
+                    let mut name = 0u32;
+                    unsafe { (self.gl.gen_renderbuffers)(1, &mut name) };
+                    self.renderbuffer.insert(id, name);
+                    if desc.internal_format != 0 && desc.width > 0 && desc.height > 0 {
+                        unsafe {
+                            (self.gl.bind_renderbuffer)(md::gl::RENDERBUFFER, name);
+                            if desc.samples > 1 {
+                                (self.gl.renderbuffer_storage_multisample)(
+                                    md::gl::RENDERBUFFER,
+                                    desc.samples as i32,
+                                    desc.internal_format,
+                                    desc.width as i32,
+                                    desc.height as i32,
+                                );
+                            } else {
+                                (self.gl.renderbuffer_storage)(
+                                    md::gl::RENDERBUFFER,
+                                    desc.internal_format,
+                                    desc.width as i32,
+                                    desc.height as i32,
+                                );
+                            }
+                            (self.gl.bind_renderbuffer)(md::gl::RENDERBUFFER, 0);
+                        }
+                    }
+                }
+                md::ResourceKind::Shader(desc) => {
+                    let name = unsafe { (self.gl.create_shader)(shader_stage_gl(desc.stage)) };
+                    self.shader.insert(id, name);
+                }
+                md::ResourceKind::Program => {
+                    let name = unsafe { (self.gl.create_program)() };
+                    self.program.insert(id, name);
+                }
+                md::ResourceKind::VertexArray => {
+                    let mut name = 0u32;
+                    unsafe { (self.gl.gen_vertex_arrays)(1, &mut name) };
+                    self.vao.insert(id, name);
+                }
+                md::ResourceKind::Framebuffer(desc) => {
+                    if desc.default || id == self.default_framebuffer {
+                        self.framebuffer.insert(id, 0);
+                    } else {
+                        let mut name = 0u32;
+                        unsafe { (self.gl.gen_framebuffers)(1, &mut name) };
+                        self.framebuffer.insert(id, name);
+                    }
+                }
+                md::ResourceKind::Sampler(desc) => {
+                    let mut name = 0u32;
+                    unsafe {
+                        (self.gl.gen_samplers)(1, &mut name);
+                        if md::names::filter_name(desc.min_filter).is_some() {
+                            (self.gl.sampler_parameter_i)(
+                                name,
+                                md::gl::TEXTURE_MIN_FILTER,
+                                desc.min_filter as i32,
+                            );
+                        }
+                        if md::names::filter_name(desc.mag_filter).is_some() {
+                            (self.gl.sampler_parameter_i)(
+                                name,
+                                md::gl::TEXTURE_MAG_FILTER,
+                                desc.mag_filter as i32,
+                            );
+                        }
+                        if md::names::wrap_name(desc.wrap_s).is_some() {
+                            (self.gl.sampler_parameter_i)(
+                                name,
+                                md::gl::TEXTURE_WRAP_S,
+                                desc.wrap_s as i32,
+                            );
+                        }
+                        if md::names::wrap_name(desc.wrap_t).is_some() {
+                            (self.gl.sampler_parameter_i)(
+                                name,
+                                md::gl::TEXTURE_WRAP_T,
+                                desc.wrap_t as i32,
+                            );
+                        }
+                        if md::names::wrap_name(desc.wrap_r).is_some() {
+                            (self.gl.sampler_parameter_i)(
+                                name,
+                                md::gl::TEXTURE_WRAP_R,
+                                desc.wrap_r as i32,
+                            );
+                        }
+                        if desc.compare_mode != 0 {
+                            (self.gl.sampler_parameter_i)(
+                                name,
+                                md::gl::TEXTURE_COMPARE_MODE,
+                                desc.compare_mode as i32,
+                            );
+                            if md::names::compare_name(desc.compare_func).is_some() {
+                                (self.gl.sampler_parameter_i)(
+                                    name,
+                                    md::gl::TEXTURE_COMPARE_FUNC,
+                                    desc.compare_func as i32,
+                                );
+                            }
+                        }
+                    }
+                    self.sampler.insert(id, name);
+                }
+                md::ResourceKind::Query(_) => {
+                    let mut name = 0u32;
+                    unsafe { (self.gl.gen_queries)(1, &mut name) };
+                    self.query.insert(id, name);
+                }
+                md::ResourceKind::Sync => {}
+            }
+        }
+        self.create_shaders()?;
+        self.create_programs()?;
+        Ok(())
+    }
+
+    fn allocate_texture(
+        &self,
+        desc: &md::TextureDesc,
+        name: u32,
+        content: Option<&[u8]>,
+    ) -> Result<(), GlError> {
+        let target = texture_target_gl(desc.target);
+        let levels = desc.mip_levels.max(1);
+        let extent = desc.base_extent();
+        let gl = &self.gl;
+        unsafe {
+            (gl.bind_texture)(target, name);
+        }
+        reset_unpack(gl);
+        unsafe {
+            match desc.target {
+                md::TextureTarget::Texture1D => {
+                    (gl.tex_storage_1d)(
+                        target,
+                        levels as i32,
+                        desc.internal_format,
+                        extent[0] as i32,
+                    );
+                }
+                md::TextureTarget::Texture2D
+                | md::TextureTarget::TextureRectangle
+                | md::TextureTarget::TextureCubeMap => {
+                    (gl.tex_storage_2d)(
+                        target,
+                        levels as i32,
+                        desc.internal_format,
+                        extent[0] as i32,
+                        extent[1] as i32,
+                    );
+                }
+                md::TextureTarget::Texture3D
+                | md::TextureTarget::Texture1DArray
+                | md::TextureTarget::Texture2DArray
+                | md::TextureTarget::TextureCubeMapArray => {
+                    (gl.tex_storage_3d)(
+                        target,
+                        levels as i32,
+                        desc.internal_format,
+                        extent[0] as i32,
+                        extent[1] as i32,
+                        desc.layers().max(1) as i32,
+                    );
+                }
+                md::TextureTarget::Texture2DMultisample => {
+                    (gl.tex_storage_2d_multisample)(
+                        target,
+                        desc.samples.max(1) as i32,
+                        desc.internal_format,
+                        extent[0] as i32,
+                        extent[1] as i32,
+                        1,
+                    );
+                }
+                md::TextureTarget::Texture2DMultisampleArray => {
+                    (gl.tex_storage_3d_multisample)(
+                        target,
+                        desc.samples.max(1) as i32,
+                        desc.internal_format,
+                        extent[0] as i32,
+                        extent[1] as i32,
+                        desc.layers().max(1) as i32,
+                        1,
+                    );
+                }
+                md::TextureTarget::TextureBuffer => {}
+            }
+        }
+        if let Some(data) = content
+            && desc.samples <= 1
+            && desc.target != md::TextureTarget::TextureBuffer
+        {
+            self.upload_texture_content(desc, data)?;
+        }
+        unsafe {
+            (gl.pixel_store_i)(md::gl::UNPACK_ALIGNMENT, 4);
+            (gl.bind_texture)(target, 0);
+        }
+        Ok(())
+    }
+
+    fn upload_texture_content(
+        &self,
+        desc: &md::TextureDesc,
+        content: &[u8],
+    ) -> Result<(), GlError> {
+        let gl = &self.gl;
+        let layout = texture_layout(desc).map_err(opengl_error)?;
+        let info = md::names::format_info(desc.internal_format).ok_or_else(|| {
+            opengl_error(format!(
+                "internal format {:#x} has no mapping",
+                desc.internal_format
+            ))
+        })?;
+        let target = texture_target_gl(desc.target);
+        for slice in &layout {
+            let start = slice.offset as usize;
+            let end = start + slice.size as usize;
+            let Some(bytes) = content.get(start..end) else {
+                return Err(opengl_error("captured texture content is truncated"));
+            };
+            let plane = info
+                .planes
+                .iter()
+                .find(|plane| plane.aspect == slice.aspect)
+                .copied()
+                .unwrap_or(info.planes[0]);
+            let format = if info.planes.len() > 1 {
+                plane.format
+            } else {
+                info.format
+            };
+            let kind = if info.planes.len() > 1 {
+                plane.kind
+            } else {
+                info.kind
+            };
+            let mip = slice.mip as i32;
+            let width = slice.extent[0].max(1) as i32;
+            let height = slice.extent[1].max(1) as i32;
+            let depth = slice.extent[2].max(1) as i32;
+            unsafe {
+                match desc.target {
+                    md::TextureTarget::Texture1D => {
+                        (gl.tex_sub_image_1d)(
+                            target,
+                            mip,
+                            0,
+                            width,
+                            format,
+                            kind,
+                            bytes.as_ptr().cast(),
+                        );
+                    }
+                    md::TextureTarget::Texture2D | md::TextureTarget::TextureRectangle => {
+                        (gl.tex_sub_image_2d)(
+                            target,
+                            mip,
+                            0,
+                            0,
+                            width,
+                            height,
+                            format,
+                            kind,
+                            bytes.as_ptr().cast(),
+                        );
+                    }
+                    md::TextureTarget::TextureCubeMap => {
+                        let face = md::gl::TEXTURE_CUBE_MAP_POSITIVE_X + slice.layer;
+                        (gl.tex_sub_image_2d)(
+                            face,
+                            mip,
+                            0,
+                            0,
+                            width,
+                            height,
+                            format,
+                            kind,
+                            bytes.as_ptr().cast(),
+                        );
+                    }
+                    md::TextureTarget::Texture3D => {
+                        if info.compressed {
+                            (gl.compressed_tex_sub_image_3d)(
+                                target,
+                                mip,
+                                0,
+                                0,
+                                0,
+                                width,
+                                height,
+                                depth,
+                                desc.internal_format,
+                                slice.size as i32,
+                                bytes.as_ptr().cast(),
+                            );
+                        } else {
+                            (gl.tex_sub_image_3d)(
+                                target,
+                                mip,
+                                0,
+                                0,
+                                0,
+                                width,
+                                height,
+                                depth,
+                                format,
+                                kind,
+                                bytes.as_ptr().cast(),
+                            );
+                        }
+                    }
+                    md::TextureTarget::Texture1DArray => {
+                        (gl.tex_sub_image_2d)(
+                            target,
+                            mip,
+                            0,
+                            slice.layer as i32,
+                            width,
+                            1,
+                            format,
+                            kind,
+                            bytes.as_ptr().cast(),
+                        );
+                    }
+                    md::TextureTarget::Texture2DArray => {
+                        if info.compressed {
+                            (gl.compressed_tex_sub_image_3d)(
+                                target,
+                                mip,
+                                0,
+                                0,
+                                slice.layer as i32,
+                                width,
+                                height,
+                                1,
+                                desc.internal_format,
+                                slice.size as i32,
+                                bytes.as_ptr().cast(),
+                            );
+                        } else {
+                            (gl.tex_sub_image_3d)(
+                                target,
+                                mip,
+                                0,
+                                0,
+                                slice.layer as i32,
+                                width,
+                                height,
+                                1,
+                                format,
+                                kind,
+                                bytes.as_ptr().cast(),
+                            );
+                        }
+                    }
+                    md::TextureTarget::TextureCubeMapArray => {
+                        let layer = slice.layer as i32;
+                        if info.compressed {
+                            (gl.compressed_tex_sub_image_3d)(
+                                target,
+                                mip,
+                                0,
+                                0,
+                                layer,
+                                width,
+                                height,
+                                1,
+                                desc.internal_format,
+                                slice.size as i32,
+                                bytes.as_ptr().cast(),
+                            );
+                        } else {
+                            (gl.tex_sub_image_3d)(
+                                target,
+                                mip,
+                                0,
+                                0,
+                                layer,
+                                width,
+                                height,
+                                1,
+                                format,
+                                kind,
+                                bytes.as_ptr().cast(),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                if info.compressed
+                    && matches!(
+                        desc.target,
+                        md::TextureTarget::Texture2D
+                            | md::TextureTarget::TextureRectangle
+                            | md::TextureTarget::TextureCubeMap
+                    )
+                {
+                    let face_target = match desc.target {
+                        md::TextureTarget::TextureCubeMap => {
+                            md::gl::TEXTURE_CUBE_MAP_POSITIVE_X + slice.layer
+                        }
+                        _ => target,
+                    };
+                    (gl.compressed_tex_sub_image_2d)(
+                        face_target,
+                        mip,
+                        0,
+                        0,
+                        width,
+                        height,
+                        desc.internal_format,
+                        slice.size as i32,
+                        bytes.as_ptr().cast(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn create_shaders(&mut self) -> Result<(), GlError> {
+        let records: Vec<(ObjectId, ShaderRecord)> = self
+            .capture
+            .shaders
+            .iter()
+            .map(|(id, shader)| (*id, shader.clone()))
+            .collect();
+        for (id, shader) in records {
+            let Some(&name) = self.shader.get(&id) else {
+                continue;
+            };
+            let source = String::from_utf8_lossy(&shader.source).into_owned();
+            let length = source.len() as i32;
+            let pointer = source.as_ptr().cast::<i8>();
+            unsafe {
+                (self.gl.shader_source)(name, 1, &pointer, &length);
+                (self.gl.compile_shader)(name);
+            }
+            let mut status = 0i32;
+            unsafe {
+                (self.gl.get_shaderiv)(name, md::gl::COMPILE_STATUS, &mut status);
+            }
+            if status == 0 {
+                let log = self.shader_log(name);
+                return Err(opengl_error(format!(
+                    "shader {} ({}) failed to compile: {log}",
+                    id.raw(),
+                    shader.stage.name()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn shader_log(&self, shader: u32) -> String {
+        self.object_log(shader, false)
+    }
+
+    fn program_log(&self, program: u32) -> String {
+        self.object_log(program, true)
+    }
+
+    fn object_log(&self, name: u32, program: bool) -> String {
+        let mut length = 0i32;
+        unsafe {
+            if program {
+                (self.gl.get_programiv)(name, md::gl::INFO_LOG_LENGTH, &mut length);
+            } else {
+                (self.gl.get_shaderiv)(name, md::gl::INFO_LOG_LENGTH, &mut length);
+            }
+        }
+        if length <= 1 {
+            return String::new();
+        }
+        let mut buffer = vec![0i8; (length + 1) as usize];
+        let mut written = 0i32;
+        unsafe {
+            if program {
+                (self.gl.get_program_info_log)(name, length, &mut written, buffer.as_mut_ptr());
+            } else {
+                (self.gl.get_shader_info_log)(name, length, &mut written, buffer.as_mut_ptr());
+            }
+        }
+        let length = written.clamp(0, length) as usize;
+        String::from_utf8_lossy(unsafe {
+            std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), length)
+        })
+        .into_owned()
+    }
+
+    fn create_programs(&mut self) -> Result<(), GlError> {
+        let programs: Vec<(ObjectId, md::ProgramInfo)> = self
+            .capture
+            .programs
+            .iter()
+            .map(|(id, info)| (*id, info.clone()))
+            .collect();
+        for (id, info) in programs {
+            let Some(&name) = self.program.get(&id) else {
+                continue;
+            };
+            let gl = self.gl;
+            if !info.binary.is_empty() {
+                unsafe {
+                    (gl.program_binary)(
+                        name,
+                        info.binary_format,
+                        info.binary.as_ptr().cast(),
+                        info.binary.len() as i32,
+                    );
+                }
+                let mut status = 0i32;
+                unsafe {
+                    (gl.get_programiv)(name, md::gl::LINK_STATUS, &mut status);
+                }
+                if status == 0 {
+                    let log = self.program_log(name);
+                    return Err(opengl_error(format!(
+                        "program {} binary failed to load: {log}",
+                        id.raw()
+                    )));
+                }
+                continue;
+            }
+            for shader_id in &info.shaders {
+                let shader_name = self.shader_name(*shader_id);
+                if shader_name != 0 {
+                    unsafe { (self.gl.attach_shader)(name, shader_name) };
+                }
+            }
+            for attribute in &info.attributes {
+                if attribute.location < 0 {
+                    continue;
+                }
+                if let Ok(text) = CString::new(attribute.name.as_str()) {
+                    unsafe {
+                        (self.gl.bind_attrib_location)(
+                            name,
+                            attribute.location as u32,
+                            text.as_ptr(),
+                        );
+                    }
+                }
+            }
+            for (attribute_name, location) in &info.attribute_bindings {
+                if let Ok(text) = CString::new(attribute_name.as_str()) {
+                    unsafe {
+                        (self.gl.bind_attrib_location)(name, *location, text.as_ptr());
+                    }
+                }
+            }
+            if !info.transform_feedback_varyings.is_empty() {
+                let texts: Vec<CString> = info
+                    .transform_feedback_varyings
+                    .iter()
+                    .filter_map(|name| CString::new(name.as_str()).ok())
+                    .collect();
+                let pointers: Vec<*const i8> = texts.iter().map(|text| text.as_ptr()).collect();
+                let mode = if info.transform_feedback_mode == 0 {
+                    0x8C8C
+                } else {
+                    info.transform_feedback_mode
+                };
+                unsafe {
+                    (self.gl.transform_feedback_varyings)(
+                        name,
+                        pointers.len() as i32,
+                        pointers.as_ptr(),
+                        mode,
+                    );
+                }
+            }
+            unsafe { (self.gl.link_program)(name) };
+            let mut status = 0i32;
+            unsafe {
+                (self.gl.get_programiv)(name, md::gl::LINK_STATUS, &mut status);
+            }
+            if status == 0 {
+                let log = self.program_log(name);
+                return Err(opengl_error(format!(
+                    "program {} failed to link: {log}",
+                    id.raw()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_texture_for(&self, texture: ObjectId, closure: impl FnOnce(u32)) {
+        let Some(desc) = self.texture_desc(texture) else {
+            return;
+        };
+        let target = texture_target_gl(desc.target);
+        let name = self.texture_name(texture);
+        let gl = &self.gl;
+        let mut previous_active = 0i32;
+        let mut previous_binding = 0i32;
+        let scratch = self.max_texture_units.saturating_sub(1);
+        unsafe {
+            (gl.get_integerv)(md::gl::ACTIVE_TEXTURE, &mut previous_active);
+            (gl.active_texture)(md::gl::TEXTURE0 + scratch);
+            (gl.get_integerv)(texture_binding_pname(target), &mut previous_binding);
+            (gl.bind_texture)(target, name);
+        }
+        closure(target);
+        unsafe {
+            (gl.bind_texture)(target, previous_binding as u32);
+            (gl.active_texture)(previous_active as u32);
+        }
+    }
+
+    fn execute(
+        &mut self,
+        command: &md::Command,
+        report: Option<&mut ValidationReport>,
+    ) -> Result<(), GlError> {
+        let gl = &self.gl;
+        match command {
+            md::Command::BindTexture {
+                unit,
+                target,
+                texture,
+            } => unsafe {
+                (gl.active_texture)(md::gl::TEXTURE0 + *unit);
+                (gl.bind_texture)(*target, self.texture_name(*texture));
+            },
+            md::Command::BindSampler { unit, sampler } => unsafe {
+                (gl.bind_sampler)(*unit, self.sampler_name(*sampler));
+            },
+            md::Command::BindBuffer { target, buffer } => unsafe {
+                (gl.bind_buffer)(*target, self.buffer_name(*buffer));
+            },
+            md::Command::BindBufferBase {
+                target,
+                index,
+                buffer,
+            } => unsafe {
+                (gl.bind_buffer_base)(*target, *index, self.buffer_name(*buffer));
+            },
+            md::Command::BindBufferRange {
+                target,
+                index,
+                buffer,
+                offset,
+                size,
+            } => unsafe {
+                (gl.bind_buffer_range)(
+                    *target,
+                    *index,
+                    self.buffer_name(*buffer),
+                    *offset as isize,
+                    *size as isize,
+                );
+            },
+            md::Command::BindVertexArray { array } => unsafe {
+                (gl.bind_vertex_array)(self.vao_name(*array));
+            },
+            md::Command::BindFramebuffer {
+                target,
+                framebuffer,
+            } => unsafe {
+                (gl.bind_framebuffer)(*target, self.framebuffer_name(*framebuffer));
+            },
+            md::Command::UseProgram { program } => unsafe {
+                (gl.use_program)(self.program_name(*program));
+            },
+            md::Command::BindImageTexture {
+                unit,
+                texture,
+                level,
+                layered,
+                layer,
+                access,
+                format,
+            } => unsafe {
+                (gl.bind_image_texture)(
+                    *unit,
+                    self.texture_name(*texture),
+                    *level,
+                    u8::from(*layered),
+                    *layer,
+                    *access,
+                    *format,
+                );
+            },
+            md::Command::Viewport {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let (x, y, width, height) = match self.state_override.viewport {
+                    Some(viewport) => (viewport.x, viewport.y, viewport.width, viewport.height),
+                    None => (*x, *y, *width, *height),
+                };
+                unsafe { (gl.viewport)(x as i32, y as i32, width as i32, height as i32) };
+            }
+            md::Command::DepthRange { near, far } => {
+                let (near, far) = match self.state_override.viewport {
+                    Some(viewport) => {
+                        (f64::from(viewport.min_depth), f64::from(viewport.max_depth))
+                    }
+                    None => (*near, *far),
+                };
+                unsafe { (gl.depth_range)(near, far) };
+            }
+            md::Command::Scissor {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let (x, y, width, height) = match self.state_override.scissor {
+                    Some(scissor) => (
+                        scissor.left,
+                        scissor.top,
+                        scissor.width() as i32,
+                        scissor.height() as i32,
+                    ),
+                    None => (*x, *y, *width, *height),
+                };
+                unsafe { (gl.scissor)(x, y, width, height) };
+            }
+            md::Command::Enable { cap } => {
+                let enabled = override_cap(&self.state_override, *cap).unwrap_or(true);
+                unsafe {
+                    if enabled {
+                        (gl.enable)(*cap);
+                    } else {
+                        (gl.disable)(*cap);
+                    }
+                }
+            }
+            md::Command::Disable { cap } => {
+                let enabled = override_cap(&self.state_override, *cap).unwrap_or(false);
+                unsafe {
+                    if enabled {
+                        (gl.enable)(*cap);
+                    } else {
+                        (gl.disable)(*cap);
+                    }
+                }
+            }
+            md::Command::DepthFunc { function } => {
+                let function = self
+                    .state_override
+                    .depth_compare
+                    .map(compare_gl)
+                    .unwrap_or(*function);
+                unsafe { (gl.depth_func)(function) };
+            }
+            md::Command::DepthMask { write } => {
+                let write = self.state_override.depth_write.unwrap_or(*write);
+                unsafe { (gl.depth_mask)(u8::from(write)) };
+            }
+            md::Command::ClearColor { rgba } => unsafe {
+                (gl.clear_color)(rgba[0], rgba[1], rgba[2], rgba[3]);
+            },
+            md::Command::ClearDepth { depth } => unsafe {
+                (gl.clear_depth)(*depth);
+            },
+            md::Command::ClearStencil { stencil } => unsafe {
+                (gl.clear_stencil)(*stencil);
+            },
+            md::Command::BlendFuncSeparate {
+                source_rgb,
+                destination_rgb,
+                source_alpha,
+                destination_alpha,
+            } => {
+                let source_rgb = self
+                    .state_override
+                    .blend_src_color
+                    .resolved(0)
+                    .map(blend_factor_gl)
+                    .unwrap_or(*source_rgb);
+                let destination_rgb = self
+                    .state_override
+                    .blend_dst_color
+                    .resolved(0)
+                    .map(blend_factor_gl)
+                    .unwrap_or(*destination_rgb);
+                let source_alpha = self
+                    .state_override
+                    .blend_src_alpha
+                    .resolved(0)
+                    .map(blend_factor_gl)
+                    .unwrap_or(*source_alpha);
+                let destination_alpha = self
+                    .state_override
+                    .blend_dst_alpha
+                    .resolved(0)
+                    .map(blend_factor_gl)
+                    .unwrap_or(*destination_alpha);
+                unsafe {
+                    (gl.blend_func_separate)(
+                        source_rgb,
+                        destination_rgb,
+                        source_alpha,
+                        destination_alpha,
+                    );
+                }
+            }
+            md::Command::BlendEquationSeparate { rgb, alpha } => {
+                let rgb = self
+                    .state_override
+                    .blend_color_op
+                    .resolved(0)
+                    .map(blend_op_gl)
+                    .unwrap_or(*rgb);
+                let alpha = self
+                    .state_override
+                    .blend_alpha_op
+                    .resolved(0)
+                    .map(blend_op_gl)
+                    .unwrap_or(*alpha);
+                unsafe { (gl.blend_equation_separate)(rgb, alpha) };
+            }
+            md::Command::BlendColor { rgba } => {
+                let rgba = self.state_override.blend_constants.unwrap_or(*rgba);
+                unsafe { (gl.blend_color)(rgba[0], rgba[1], rgba[2], rgba[3]) };
+            }
+            md::Command::ColorMask {
+                red,
+                green,
+                blue,
+                alpha,
+            } => {
+                let (red, green, blue, alpha) = match self.state_override.write_mask.resolved(0) {
+                    Some(mask) => (
+                        mask & godray_model::COLOR_MASK_RED != 0,
+                        mask & godray_model::COLOR_MASK_GREEN != 0,
+                        mask & godray_model::COLOR_MASK_BLUE != 0,
+                        mask & godray_model::COLOR_MASK_ALPHA != 0,
+                    ),
+                    None => (*red, *green, *blue, *alpha),
+                };
+                unsafe {
+                    (gl.color_mask)(
+                        u8::from(red),
+                        u8::from(green),
+                        u8::from(blue),
+                        u8::from(alpha),
+                    );
+                }
+            }
+            md::Command::CullFace { mode } => {
+                let mode = match self.state_override.cull {
+                    Some(godray_model::FaceCull::Front) => md::gl::FRONT,
+                    Some(godray_model::FaceCull::Back) => md::gl::BACK,
+                    Some(godray_model::FaceCull::None) | None => *mode,
+                };
+                unsafe { (gl.cull_face)(mode) };
+            }
+            md::Command::FrontFace { mode } => {
+                let mode = self
+                    .state_override
+                    .front_face
+                    .map(|face| match face {
+                        godray_model::FrontFace::Clockwise => md::gl::CW,
+                        godray_model::FrontFace::CounterClockwise => md::gl::CCW,
+                    })
+                    .unwrap_or(*mode);
+                unsafe { (gl.front_face)(mode) };
+            }
+            md::Command::PolygonMode { face, mode } => {
+                let mode = self
+                    .state_override
+                    .fill_mode
+                    .map(|fill| match fill {
+                        godray_model::FillMode::Solid => md::gl::FILL,
+                        godray_model::FillMode::Wireframe => md::gl::LINE,
+                    })
+                    .unwrap_or(*mode);
+                unsafe { (gl.polygon_mode)(*face, mode) };
+            }
+            md::Command::PolygonOffset { factor, units } => {
+                let (factor, units) = match self.state_override.depth_bias {
+                    Some(bias) => (bias.slope, bias.constant),
+                    None => (*factor, *units),
+                };
+                unsafe { (gl.polygon_offset)(factor, units) };
+            }
+            md::Command::LineWidth { width } => unsafe { (gl.line_width)(*width) },
+            md::Command::StencilFuncSeparate {
+                face,
+                function,
+                reference,
+                mask,
+            } => {
+                let reference = self
+                    .state_override
+                    .stencil_reference
+                    .map_or(*reference, |value| value as i32);
+                let mask = self
+                    .state_override
+                    .stencil_read_mask
+                    .map_or(*mask, u32::from);
+                let front = self
+                    .state_override
+                    .stencil_front
+                    .map(|face| compare_gl(face.compare))
+                    .unwrap_or(*function);
+                let back = self
+                    .state_override
+                    .stencil_back
+                    .map(|face| compare_gl(face.compare))
+                    .unwrap_or(*function);
+                unsafe {
+                    match *face {
+                        md::gl::FRONT => {
+                            (gl.stencil_func_separate)(md::gl::FRONT, front, reference, mask)
+                        }
+                        md::gl::BACK => {
+                            (gl.stencil_func_separate)(md::gl::BACK, back, reference, mask)
+                        }
+                        md::gl::FRONT_AND_BACK => {
+                            (gl.stencil_func_separate)(md::gl::FRONT, front, reference, mask);
+                            (gl.stencil_func_separate)(md::gl::BACK, back, reference, mask);
+                        }
+                        other => {
+                            (gl.stencil_func_separate)(other, *function, reference, mask);
+                        }
+                    }
+                }
+            }
+            md::Command::StencilOpSeparate {
+                face,
+                fail,
+                depth_fail,
+                pass,
+            } => {
+                let front = self
+                    .state_override
+                    .stencil_front
+                    .map(stencil_face_ops)
+                    .unwrap_or((*fail, *depth_fail, *pass));
+                let back = self
+                    .state_override
+                    .stencil_back
+                    .map(stencil_face_ops)
+                    .unwrap_or((*fail, *depth_fail, *pass));
+                unsafe {
+                    match *face {
+                        md::gl::FRONT => {
+                            (gl.stencil_op_separate)(md::gl::FRONT, front.0, front.1, front.2);
+                        }
+                        md::gl::BACK => {
+                            (gl.stencil_op_separate)(md::gl::BACK, back.0, back.1, back.2);
+                        }
+                        md::gl::FRONT_AND_BACK => {
+                            (gl.stencil_op_separate)(md::gl::FRONT, front.0, front.1, front.2);
+                            (gl.stencil_op_separate)(md::gl::BACK, back.0, back.1, back.2);
+                        }
+                        other => {
+                            (gl.stencil_op_separate)(other, *fail, *depth_fail, *pass);
+                        }
+                    }
+                }
+            }
+            md::Command::StencilMaskSeparate { face, mask } => {
+                let mask = self
+                    .state_override
+                    .stencil_write_mask
+                    .map_or(*mask, u32::from);
+                unsafe { (gl.stencil_mask_separate)(*face, mask) };
+            }
+            md::Command::LogicOp { op } => {
+                let op = self.state_override.logic_op.map(logic_op_gl).unwrap_or(*op);
+                unsafe { (gl.logic_op)(op) };
+            }
+            md::Command::ClipControl { origin, depth } => unsafe {
+                (gl.clip_control)(*origin, *depth);
+            },
+            md::Command::ProvokingVertex { mode } => unsafe {
+                (gl.provoking_vertex)(*mode);
+            },
+            md::Command::SampleMask { mask } => {
+                let mask = self.state_override.sample_mask.unwrap_or(*mask);
+                if mask == u32::MAX {
+                    return Ok(());
+                }
+                unsafe {
+                    (gl.sample_maski)(0, mask);
+                }
+            }
+            md::Command::SampleCoverage { value, invert } => unsafe {
+                (gl.sample_coverage)(*value, u8::from(*invert));
+            },
+            md::Command::PrimitiveRestartIndex { index } => unsafe {
+                (gl.primitive_restart_index)(*index);
+            },
+            md::Command::PixelStore { pname, param } => unsafe {
+                (gl.pixel_store_i)(*pname, *param);
+            },
+            md::Command::Uniform {
+                program,
+                location,
+                kind,
+                count,
+                data,
+            } => unsafe {
+                let mut previous = 0i32;
+                (gl.get_integerv)(0x8B8D, &mut previous);
+                let target = self.program_name(*program);
+                (gl.use_program)(target);
+                apply_uniform(gl, *location, *kind, *count, data);
+                (gl.use_program)(previous as u32);
+            },
+            md::Command::ShaderSource { shader, source } => {
+                let name = self.shader_name(*shader);
+                if name != 0 {
+                    let text = String::from_utf8_lossy(source);
+                    let length = text.len() as i32;
+                    let pointer = text.as_ptr().cast::<i8>();
+                    unsafe { (gl.shader_source)(name, 1, &pointer, &length) };
+                }
+            }
+            md::Command::AttachShader { program, shader } => {
+                let program = self.program_name(*program);
+                let shader = self.shader_name(*shader);
+                if program != 0 && shader != 0 {
+                    unsafe { (gl.attach_shader)(program, shader) };
+                }
+            }
+            md::Command::LinkProgram { program } => {
+                let name = self.program_name(*program);
+                if name != 0 {
+                    unsafe { (gl.link_program)(name) };
+                    let mut status = 0i32;
+                    unsafe { (gl.get_programiv)(name, md::gl::LINK_STATUS, &mut status) };
+                    if status == 0 {
+                        self.warnings.push(format!(
+                            "replayed program {} failed to link: {}",
+                            program.raw(),
+                            self.program_log(name)
+                        ));
+                    }
+                }
+            }
+            md::Command::VertexAttribPointer {
+                index,
+                size,
+                kind,
+                normalized,
+                stride,
+                offset,
+                buffer,
+            } => unsafe {
+                let buffer_name = self.buffer_name(*buffer);
+                (gl.bind_buffer)(md::gl::ARRAY_BUFFER, buffer_name);
+                (gl.vertex_attrib_pointer)(
+                    *index,
+                    *size,
+                    *kind,
+                    u8::from(*normalized),
+                    *stride,
+                    *offset as usize as *const c_void,
+                );
+            },
+            md::Command::VertexAttribIPointer {
+                index,
+                size,
+                kind,
+                stride,
+                offset,
+                buffer,
+            } => unsafe {
+                let buffer_name = self.buffer_name(*buffer);
+                (gl.bind_buffer)(md::gl::ARRAY_BUFFER, buffer_name);
+                (gl.vertex_attrib_i_pointer)(
+                    *index,
+                    *size,
+                    *kind,
+                    *stride,
+                    *offset as usize as *const c_void,
+                );
+            },
+            md::Command::EnableVertexAttribArray { index } => unsafe {
+                (gl.enable_vertex_attrib_array)(*index);
+            },
+            md::Command::DisableVertexAttribArray { index } => unsafe {
+                (gl.disable_vertex_attrib_array)(*index);
+            },
+            md::Command::VertexAttribDivisor { index, divisor } => unsafe {
+                (gl.vertex_attrib_divisor)(*index, *divisor);
+            },
+            md::Command::VertexAttribFloat { index, values } => unsafe {
+                (gl.vertex_attrib_4f)(*index, values[0], values[1], values[2], values[3]);
+            },
+            md::Command::VertexAttribInt { index, values } => unsafe {
+                (gl.vertex_attrib_i_4i)(*index, values[0], values[1], values[2], values[3]);
+            },
+            md::Command::VertexAttribUint { index, values } => unsafe {
+                (gl.vertex_attrib_i_4ui)(*index, values[0], values[1], values[2], values[3]);
+            },
+            md::Command::VertexAttribFormat {
+                attribute,
+                size,
+                kind,
+                normalized,
+                relative_offset,
+                binding,
+            } => unsafe {
+                (gl.vertex_attrib_format)(
+                    *attribute,
+                    *size,
+                    *kind,
+                    u8::from(*normalized),
+                    if *relative_offset { 1 } else { 0 },
+                );
+                let _ = binding;
+            },
+            md::Command::VertexAttribIFormat {
+                attribute,
+                size,
+                kind,
+                relative_offset,
+                ..
+            } => unsafe {
+                (gl.vertex_attrib_i_format)(
+                    *attribute,
+                    *size,
+                    *kind,
+                    if *relative_offset { 1 } else { 0 },
+                );
+            },
+            md::Command::VertexAttribBinding { attribute, binding } => unsafe {
+                (gl.vertex_attrib_binding)(*attribute, *binding);
+            },
+            md::Command::BindVertexBuffer {
+                binding,
+                buffer,
+                offset,
+                stride,
+            } => unsafe {
+                (gl.bind_vertex_buffer)(
+                    *binding,
+                    self.buffer_name(*buffer),
+                    *offset as isize,
+                    *stride as i32,
+                );
+            },
+            md::Command::VertexBindingDivisor { binding, divisor } => unsafe {
+                (gl.vertex_binding_divisor)(*binding, *divisor);
+            },
+            md::Command::TexStorage { .. } => {}
+            md::Command::TexImage {
+                texture,
+                target,
+                level,
+                internal_format,
+                width,
+                height,
+                depth,
+                format,
+                kind,
+                data,
+                ..
+            } => {
+                self.bind_texture_for(*texture, |_| unsafe {
+                    let (base, is_3d) = match *target {
+                        md::gl::TEXTURE_3D | md::gl::TEXTURE_2D_ARRAY => (true, true),
+                        _ => (false, false),
+                    };
+                    let _ = base;
+                    match data {
+                        md::TexSource::Null => {}
+                        _ => {
+                            if is_3d {
+                                tex_sub_image_source_3d(
+                                    gl,
+                                    *target,
+                                    *level,
+                                    0,
+                                    0,
+                                    0,
+                                    *width as i32,
+                                    *height as i32,
+                                    *depth as i32,
+                                    *format,
+                                    *kind,
+                                    data,
+                                );
+                            } else {
+                                tex_sub_image_source_2d(
+                                    gl,
+                                    *target,
+                                    *level,
+                                    0,
+                                    0,
+                                    *width as i32,
+                                    *height as i32,
+                                    *format,
+                                    *kind,
+                                    data,
+                                );
+                            }
+                        }
+                    }
+                    let _ = internal_format;
+                });
+            }
+            md::Command::TexSubImage {
+                texture,
+                target,
+                level,
+                x,
+                y,
+                z,
+                width,
+                height,
+                depth,
+                format,
+                kind,
+                data,
+            } => {
+                self.bind_texture_for(*texture, |_| unsafe {
+                    if matches!(
+                        *target,
+                        md::gl::TEXTURE_3D
+                            | md::gl::TEXTURE_2D_ARRAY
+                            | md::gl::TEXTURE_CUBE_MAP_ARRAY
+                    ) {
+                        tex_sub_image_source_3d(
+                            gl,
+                            *target,
+                            *level,
+                            *x,
+                            *y,
+                            *z,
+                            *width as i32,
+                            *height as i32,
+                            *depth as i32,
+                            *format,
+                            *kind,
+                            data,
+                        );
+                    } else if *target == md::gl::TEXTURE_1D_ARRAY {
+                        tex_sub_image_source_2d(
+                            gl,
+                            *target,
+                            *level,
+                            *x,
+                            *y,
+                            *width as i32,
+                            1,
+                            *format,
+                            *kind,
+                            data,
+                        );
+                    } else {
+                        tex_sub_image_source_2d(
+                            gl,
+                            *target,
+                            *level,
+                            *x,
+                            *y,
+                            *width as i32,
+                            *height as i32,
+                            *format,
+                            *kind,
+                            data,
+                        );
+                    }
+                });
+            }
+            md::Command::CompressedTexImage {
+                texture,
+                target,
+                level,
+                width,
+                height,
+                depth,
+                data,
+                ..
+            } => {
+                self.bind_texture_for(*texture, |_| unsafe {
+                    let (size, pointer) = source_pointer(data);
+                    if matches!(*target, md::gl::TEXTURE_3D | md::gl::TEXTURE_2D_ARRAY) {
+                        (gl.compressed_tex_sub_image_3d)(
+                            *target,
+                            *level,
+                            0,
+                            0,
+                            0,
+                            *width as i32,
+                            *height as i32,
+                            *depth as i32,
+                            self.capture
+                                .resources
+                                .get(texture)
+                                .and_then(|entry| match &entry.resource.kind {
+                                    md::ResourceKind::Texture(desc) => Some(desc.internal_format),
+                                    _ => None,
+                                })
+                                .unwrap_or(0),
+                            size as i32,
+                            pointer,
+                        );
+                    } else {
+                        (gl.compressed_tex_sub_image_2d)(
+                            *target,
+                            *level,
+                            0,
+                            0,
+                            *width as i32,
+                            *height as i32,
+                            self.capture
+                                .resources
+                                .get(texture)
+                                .and_then(|entry| match &entry.resource.kind {
+                                    md::ResourceKind::Texture(desc) => Some(desc.internal_format),
+                                    _ => None,
+                                })
+                                .unwrap_or(0),
+                            size as i32,
+                            pointer,
+                        );
+                    }
+                });
+            }
+            md::Command::CompressedTexSubImage {
+                texture,
+                target,
+                level,
+                x,
+                y,
+                z,
+                width,
+                height,
+                depth,
+                format,
+                data,
+            } => {
+                self.bind_texture_for(*texture, |_| unsafe {
+                    let (size, pointer) = source_pointer(data);
+                    if matches!(*target, md::gl::TEXTURE_3D | md::gl::TEXTURE_2D_ARRAY) {
+                        (gl.compressed_tex_sub_image_3d)(
+                            *target,
+                            *level,
+                            *x,
+                            *y,
+                            *z,
+                            *width as i32,
+                            *height as i32,
+                            *depth as i32,
+                            *format,
+                            size as i32,
+                            pointer,
+                        );
+                    } else {
+                        (gl.compressed_tex_sub_image_2d)(
+                            *target,
+                            *level,
+                            *x,
+                            *y,
+                            *width as i32,
+                            *height as i32,
+                            *format,
+                            size as i32,
+                            pointer,
+                        );
+                    }
+                });
+            }
+            md::Command::GenerateMipmap { texture } => {
+                self.bind_texture_for(*texture, |target| unsafe {
+                    (gl.generate_mipmap)(target);
+                });
+            }
+            md::Command::TextureParameter {
+                texture,
+                pname,
+                param,
+            } => {
+                self.bind_texture_for(*texture, |target| unsafe {
+                    (gl.tex_parameter_i)(target, *pname, *param as i32);
+                });
+            }
+            md::Command::TextureParameterFloat {
+                texture,
+                pname,
+                value,
+            } => {
+                self.bind_texture_for(*texture, |target| unsafe {
+                    (gl.tex_parameter_f)(target, *pname, *value);
+                });
+            }
+            md::Command::TextureParameterFloats {
+                texture,
+                pname,
+                values,
+            } => {
+                self.bind_texture_for(*texture, |target| unsafe {
+                    (gl.tex_parameter_fv)(target, *pname, values.as_ptr());
+                });
+            }
+            md::Command::TextureBuffer {
+                texture,
+                internal_format,
+                buffer,
+            } => {
+                let buffer_name = self.buffer_name(*buffer);
+                self.bind_texture_for(*texture, |_| unsafe {
+                    (gl.bind_buffer)(md::gl::TEXTURE_BUFFER, buffer_name);
+                    (gl.tex_buffer)(md::gl::TEXTURE_BUFFER, *internal_format, buffer_name);
+                });
+            }
+            md::Command::BufferData {
+                buffer,
+                size,
+                usage,
+                data,
+            } => {
+                let name = self.buffer_name(*buffer);
+                if name != 0 {
+                    unsafe {
+                        (gl.bind_buffer)(md::gl::ARRAY_BUFFER, name);
+                        if let Some(data) = data {
+                            (gl.buffer_data)(
+                                md::gl::ARRAY_BUFFER,
+                                *size as isize,
+                                data.as_ptr().cast(),
+                                *usage,
+                            );
+                        } else {
+                            (gl.buffer_data)(
+                                md::gl::ARRAY_BUFFER,
+                                *size as isize,
+                                std::ptr::null(),
+                                *usage,
+                            );
+                        }
+                    }
+                }
+            }
+            md::Command::BufferSubData {
+                buffer,
+                offset,
+                data,
+            } => {
+                let name = self.buffer_name(*buffer);
+                if name != 0 {
+                    unsafe {
+                        (gl.bind_buffer)(md::gl::ARRAY_BUFFER, name);
+                        (gl.buffer_sub_data)(
+                            md::gl::ARRAY_BUFFER,
+                            *offset as isize,
+                            data.len() as isize,
+                            data.as_ptr().cast(),
+                        );
+                        (gl.bind_buffer)(md::gl::ARRAY_BUFFER, 0);
+                    }
+                }
+            }
+            md::Command::BufferStorage {
+                buffer,
+                size,
+                flags,
+                data,
+            } => {
+                let name = self.buffer_name(*buffer);
+                if name != 0 {
+                    unsafe {
+                        (gl.bind_buffer)(md::gl::ARRAY_BUFFER, name);
+                        if let Some(data) = data {
+                            (gl.buffer_storage)(
+                                md::gl::ARRAY_BUFFER,
+                                *size as isize,
+                                data.as_ptr().cast(),
+                                *flags,
+                            );
+                        } else {
+                            (gl.buffer_storage)(
+                                md::gl::ARRAY_BUFFER,
+                                *size as isize,
+                                std::ptr::null(),
+                                *flags,
+                            );
+                        }
+                        (gl.bind_buffer)(md::gl::ARRAY_BUFFER, 0);
+                    }
+                }
+            }
+            md::Command::RenderbufferStorage {
+                renderbuffer,
+                samples,
+                internal_format,
+                width,
+                height,
+            } => {
+                let name = self.renderbuffer_name(*renderbuffer);
+                if name != 0 {
+                    unsafe {
+                        (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, name);
+                        if *samples > 1 {
+                            (gl.renderbuffer_storage_multisample)(
+                                md::gl::RENDERBUFFER,
+                                *samples as i32,
+                                *internal_format,
+                                *width as i32,
+                                *height as i32,
+                            );
+                        } else {
+                            (gl.renderbuffer_storage)(
+                                md::gl::RENDERBUFFER,
+                                *internal_format,
+                                *width as i32,
+                                *height as i32,
+                            );
+                        }
+                    }
+                }
+            }
+            md::Command::FramebufferTexture {
+                framebuffer,
+                target,
+                attachment,
+                texture,
+                level,
+                layer,
+            } => {
+                let fb = self.framebuffer_name(*framebuffer);
+                let texture_name = self.texture_name(*texture);
+                unsafe {
+                    (gl.bind_framebuffer)(*target, fb);
+                    if texture.is_none() {
+                        (gl.framebuffer_texture_2d)(
+                            *target,
+                            *attachment,
+                            md::gl::TEXTURE_2D,
+                            0,
+                            *level,
+                        );
+                    } else if let Some(layer) = layer {
+                        (gl.framebuffer_texture_layer)(
+                            *target,
+                            *attachment,
+                            texture_name,
+                            *level,
+                            *layer,
+                        );
+                    } else {
+                        let textarget = self
+                            .texture_desc(*texture)
+                            .map(|desc| texture_target_gl(desc.target))
+                            .unwrap_or(md::gl::TEXTURE_2D);
+                        (gl.framebuffer_texture_2d)(
+                            *target,
+                            *attachment,
+                            textarget,
+                            texture_name,
+                            *level,
+                        );
+                    }
+                }
+            }
+            md::Command::FramebufferRenderbuffer {
+                framebuffer,
+                target,
+                attachment,
+                renderbuffer,
+            } => {
+                let fb = self.framebuffer_name(*framebuffer);
+                let rb = self.renderbuffer_name(*renderbuffer);
+                unsafe {
+                    (gl.bind_framebuffer)(*target, fb);
+                    (gl.framebuffer_renderbuffer)(*target, *attachment, md::gl::RENDERBUFFER, rb);
+                }
+            }
+            md::Command::DrawBuffers {
+                framebuffer,
+                buffers,
+            } => {
+                let fb = self.framebuffer_name(*framebuffer);
+                unsafe {
+                    (gl.bind_framebuffer)(md::gl::DRAW_FRAMEBUFFER, fb);
+                    if !buffers.is_empty() {
+                        (gl.draw_buffers)(buffers.len() as i32, buffers.as_ptr());
+                    }
+                }
+            }
+            md::Command::ReadBuffer {
+                framebuffer,
+                buffer,
+            } => {
+                let fb = self.framebuffer_name(*framebuffer);
+                unsafe {
+                    (gl.bind_framebuffer)(md::gl::READ_FRAMEBUFFER, fb);
+                    (gl.read_buffer)(*buffer);
+                }
+            }
+            md::Command::FramebufferParameter {
+                framebuffer,
+                pname,
+                param,
+            } => {
+                let fb = self.framebuffer_name(*framebuffer);
+                unsafe {
+                    (gl.bind_framebuffer)(md::gl::DRAW_FRAMEBUFFER, fb);
+                    (gl.framebuffer_parameter_i)(md::gl::DRAW_FRAMEBUFFER, *pname, *param);
+                }
+            }
+            md::Command::BlitFramebuffer {
+                read_framebuffer,
+                draw_framebuffer,
+                source,
+                destination,
+                mask,
+                filter,
+            } => {
+                let read = self.framebuffer_name(*read_framebuffer);
+                let draw = self.framebuffer_name(*draw_framebuffer);
+                unsafe {
+                    (gl.bind_framebuffer)(md::gl::READ_FRAMEBUFFER, read);
+                    (gl.bind_framebuffer)(md::gl::DRAW_FRAMEBUFFER, draw);
+                    (gl.blit_framebuffer)(
+                        source[0],
+                        source[1],
+                        source[2],
+                        source[3],
+                        destination[0],
+                        destination[1],
+                        destination[2],
+                        destination[3],
+                        *mask,
+                        *filter,
+                    );
+                }
+            }
+            md::Command::Clear { mask } => unsafe { (gl.clear)(*mask) },
+            md::Command::ClearFramebuffer {
+                framebuffer,
+                buffer,
+                drawbuffer,
+                values,
+            } => {
+                let fb = self.framebuffer_name(*framebuffer);
+                unsafe {
+                    (gl.bind_framebuffer)(md::gl::DRAW_FRAMEBUFFER, fb);
+                    match values {
+                        md::ClearValues::Float(values) => {
+                            (gl.clear_buffer_fv)(*buffer, *drawbuffer, values.as_ptr());
+                        }
+                        md::ClearValues::Int(values) => {
+                            (gl.clear_buffer_iv)(*buffer, *drawbuffer, values.as_ptr());
+                        }
+                        md::ClearValues::Uint(values) => {
+                            (gl.clear_buffer_uiv)(*buffer, *drawbuffer, values.as_ptr());
+                        }
+                        md::ClearValues::Depth(value) => {
+                            (gl.clear_buffer_fi)(md::gl::DEPTH, *drawbuffer, *value, 0);
+                        }
+                        md::ClearValues::Stencil(value) => {
+                            (gl.clear_buffer_iv)(md::gl::STENCIL, *drawbuffer, &{ *value });
+                        }
+                    }
+                }
+            }
+            md::Command::DrawArrays {
+                mode,
+                first,
+                count,
+                instance_count,
+                base_instance,
+            } => {
+                let mode = self
+                    .state_override
+                    .topology
+                    .map(topology_gl)
+                    .unwrap_or(*mode);
+                unsafe {
+                    if *instance_count <= 1 && *base_instance == 0 {
+                        (gl.draw_arrays)(mode, *first, *count as i32);
+                    } else if *base_instance == 0 {
+                        (gl.draw_arrays_instanced)(
+                            mode,
+                            *first,
+                            *count as i32,
+                            *instance_count as i32,
+                        );
+                    } else {
+                        (gl.draw_arrays_instanced_base_instance)(
+                            mode,
+                            *first,
+                            *count as i32,
+                            *instance_count as i32,
+                            *base_instance,
+                        );
+                    }
+                }
+            }
+            md::Command::DrawElements {
+                mode,
+                count,
+                kind,
+                indices,
+                instance_count,
+                base_vertex,
+                base_instance,
+            } => {
+                let mode = self
+                    .state_override
+                    .topology
+                    .map(topology_gl)
+                    .unwrap_or(*mode);
+                unsafe {
+                    let pointer = match indices {
+                        md::DrawIndices::Buffer { offset } => *offset as usize as *const c_void,
+                        md::DrawIndices::Client(data) => data.as_ptr().cast(),
+                    };
+                    if *instance_count <= 1 && *base_vertex == 0 && *base_instance == 0 {
+                        (gl.draw_elements)(mode, *count as i32, *kind, pointer);
+                    } else if *base_vertex == 0 && *base_instance == 0 {
+                        (gl.draw_elements_instanced)(
+                            mode,
+                            *count as i32,
+                            *kind,
+                            pointer,
+                            *instance_count as i32,
+                        );
+                    } else if *base_instance == 0 {
+                        (gl.draw_elements_instanced_base_vertex)(
+                            mode,
+                            *count as i32,
+                            *kind,
+                            pointer,
+                            *instance_count as i32,
+                            *base_vertex,
+                        );
+                    } else {
+                        (gl.draw_elements_instanced_base_vertex_base_instance)(
+                            mode,
+                            *count as i32,
+                            *kind,
+                            pointer,
+                            *instance_count as i32,
+                            *base_vertex,
+                            *base_instance,
+                        );
+                    }
+                }
+            }
+            md::Command::DrawArraysIndirect {
+                mode,
+                buffer,
+                offset,
+                ..
+            } => {
+                let mode = self
+                    .state_override
+                    .topology
+                    .map(topology_gl)
+                    .unwrap_or(*mode);
+                let name = self.buffer_name(*buffer);
+                unsafe {
+                    if name != 0 {
+                        (gl.bind_buffer)(md::gl::DRAW_INDIRECT_BUFFER, name);
+                    }
+                    (gl.draw_arrays_indirect)(mode, *offset as usize as *const c_void);
+                }
+            }
+            md::Command::DrawElementsIndirect {
+                mode,
+                kind,
+                buffer,
+                offset,
+                ..
+            } => {
+                let mode = self
+                    .state_override
+                    .topology
+                    .map(topology_gl)
+                    .unwrap_or(*mode);
+                let name = self.buffer_name(*buffer);
+                unsafe {
+                    if name != 0 {
+                        (gl.bind_buffer)(md::gl::DRAW_INDIRECT_BUFFER, name);
+                    }
+                    (gl.draw_elements_indirect)(mode, *kind, *offset as usize as *const c_void);
+                }
+            }
+            md::Command::DispatchCompute { x, y, z } => unsafe {
+                (gl.dispatch_compute)(*x, *y, *z);
+            },
+            md::Command::DispatchComputeIndirect { buffer, offset } => {
+                let name = self.buffer_name(*buffer);
+                unsafe {
+                    if name != 0 {
+                        (gl.bind_buffer)(md::gl::DISPATCH_INDIRECT_BUFFER, name);
+                    }
+                    (gl.dispatch_compute_indirect)(*offset as isize);
+                }
+            }
+            md::Command::CopyBufferSubData {
+                read_buffer,
+                write_buffer,
+                read_offset,
+                write_offset,
+                size,
+            } => {
+                let read = self.buffer_name(*read_buffer);
+                let write = self.buffer_name(*write_buffer);
+                unsafe {
+                    (gl.bind_buffer)(md::gl::COPY_READ_BUFFER, read);
+                    (gl.bind_buffer)(md::gl::COPY_WRITE_BUFFER, write);
+                    (gl.copy_buffer_sub_data)(
+                        md::gl::COPY_READ_BUFFER,
+                        md::gl::COPY_WRITE_BUFFER,
+                        *read_offset as isize,
+                        *write_offset as isize,
+                        *size as isize,
+                    );
+                }
+            }
+            md::Command::CopyImageSubData {
+                source,
+                source_target,
+                source_level,
+                source_x,
+                source_y,
+                source_z,
+                destination,
+                destination_target,
+                destination_level,
+                destination_x,
+                destination_y,
+                destination_z,
+                width,
+                height,
+                depth,
+            } => {
+                let source_gl = if matches!(*source_target, md::gl::TEXTURE_BUFFER) {
+                    self.buffer_name(*source)
+                } else {
+                    self.texture_name(*source)
+                };
+                let destination_gl = if matches!(*destination_target, md::gl::TEXTURE_BUFFER) {
+                    self.buffer_name(*destination)
+                } else {
+                    self.texture_name(*destination)
+                };
+                unsafe {
+                    (gl.copy_image_sub_data)(
+                        source_gl,
+                        *source_target,
+                        *source_level,
+                        *source_x,
+                        *source_y,
+                        *source_z,
+                        destination_gl,
+                        *destination_target,
+                        *destination_level,
+                        *destination_x,
+                        *destination_y,
+                        *destination_z,
+                        *width as i32,
+                        *height as i32,
+                        *depth as i32,
+                    );
+                }
+            }
+            md::Command::CopyTexSubImage {
+                read_framebuffer,
+                texture,
+                target,
+                level,
+                x,
+                y,
+                width,
+                height,
+                source_x,
+                source_y,
+            } => {
+                let fb = self.framebuffer_name(*read_framebuffer);
+                let texture_name = self.texture_name(*texture);
+                self.bind_texture_for(*texture, |_| unsafe {
+                    (gl.bind_framebuffer)(md::gl::READ_FRAMEBUFFER, fb);
+                    let _ = texture_name;
+                    (gl.copy_tex_sub_image_2d)(
+                        *target,
+                        *level,
+                        *x,
+                        *y,
+                        *source_x,
+                        *source_y,
+                        *width as i32,
+                        *height as i32,
+                    );
+                });
+            }
+            md::Command::BeginTransformFeedback { mode } => unsafe {
+                (gl.begin_transform_feedback)(*mode);
+            },
+            md::Command::EndTransformFeedback => unsafe {
+                (gl.end_transform_feedback)();
+            },
+            md::Command::BeginQuery { target, query } => unsafe {
+                (gl.begin_query)(*target, self.query_name(*query));
+            },
+            md::Command::EndQuery { target } => unsafe {
+                (gl.end_query)(*target);
+            },
+            md::Command::QueryCounter { query, target } => unsafe {
+                (gl.query_counter)(self.query_name(*query), *target);
+            },
+            md::Command::MemoryBarrier { barriers } => unsafe {
+                (gl.memory_barrier)(*barriers);
+            },
+            md::Command::TextureBarrier => unsafe {
+                (gl.texture_barrier)();
+            },
+            md::Command::Finish => unsafe {
+                (gl.finish)();
+            },
+            md::Command::FenceSync {
+                sync,
+                condition,
+                flags,
+            } => {
+                let fence = unsafe { (gl.fence_sync)(*condition, *flags) };
+                self.sync.insert(*sync, fence as usize);
+            }
+            md::Command::SamplerParameter {
+                sampler,
+                pname,
+                param,
+            } => unsafe {
+                (gl.sampler_parameter_i)(self.sampler_name(*sampler), *pname, *param as i32);
+            },
+            md::Command::SamplerParameterFloat {
+                sampler,
+                pname,
+                value,
+            } => unsafe {
+                (gl.sampler_parameter_f)(self.sampler_name(*sampler), *pname, *value);
+            },
+            md::Command::SamplerParameterFloats {
+                sampler,
+                pname,
+                values,
+            } => unsafe {
+                (gl.sampler_parameter_fv)(self.sampler_name(*sampler), *pname, values.as_ptr());
+            },
+            md::Command::DebugMarker { .. } => {}
+        }
+        if let Some(report) = report
+            && let Some(error) = gl_error(gl)
+        {
+            let message = format!("event {} glGetError 0x{error:x}", self.current_event);
+            if report.errors < 64 {
+                report.messages.push(message);
+            }
+            report.errors += 1;
+        }
+        Ok(())
+    }
+
+    fn read_resource(&self, id: ObjectId) -> Result<Option<Vec<u8>>, GlError> {
+        if Some(id) == self.present_image {
+            return self.read_present();
+        }
+        let Some(entry) = self.capture.resources.get(&id) else {
+            return Ok(None);
+        };
+        match &entry.resource.kind {
+            md::ResourceKind::Buffer(desc) => {
+                let name = self.buffer_name(id);
+                if name == 0 || desc.size == 0 {
+                    return Ok(None);
+                }
+                let mut data = vec![0u8; desc.size as usize];
+                unsafe {
+                    (self.gl.bind_buffer)(md::gl::COPY_READ_BUFFER, name);
+                    (self.gl.get_buffer_sub_data)(
+                        md::gl::COPY_READ_BUFFER,
+                        0,
+                        desc.size as isize,
+                        data.as_mut_ptr().cast(),
+                    );
+                    (self.gl.bind_buffer)(md::gl::COPY_READ_BUFFER, 0);
+                }
+                Ok(Some(data))
+            }
+            md::ResourceKind::Texture(desc) => {
+                if desc.samples > 1 || desc.pixel_format.is_none() {
+                    return Ok(None);
+                }
+                let name = self.texture_name(id);
+                if name == 0 {
+                    return Ok(None);
+                }
+                let layout = texture_layout(desc).map_err(opengl_error)?;
+                let info = md::names::format_info(desc.internal_format)
+                    .ok_or_else(|| opengl_error("texture internal format has no mapping"))?;
+                let total = layout
+                    .last()
+                    .map_or(0, |slice| (slice.offset + slice.size) as usize);
+                if total == 0 {
+                    return Ok(None);
+                }
+                let target = texture_target_gl(desc.target);
+                let gl = &self.gl;
+                unsafe {
+                    (gl.active_texture)(md::gl::TEXTURE0);
+                    (gl.bind_texture)(target, name);
+                }
+                reset_pack(gl);
+                let mut data = vec![0u8; total];
+                reset_pack(gl);
+                for slice in &layout {
+                    let start = slice.offset as usize;
+                    let end = start + slice.size as usize;
+                    if end > data.len() {
+                        return Err(opengl_error("texture readback layout overflow"));
+                    }
+                    let plane = info
+                        .planes
+                        .iter()
+                        .find(|plane| plane.aspect == slice.aspect)
+                        .copied()
+                        .unwrap_or(info.planes[0]);
+                    let call_target = match desc.target {
+                        md::TextureTarget::TextureCubeMap => {
+                            md::gl::TEXTURE_CUBE_MAP_POSITIVE_X + slice.layer
+                        }
+                        _ => target,
+                    };
+                    let destination = data[start..end].as_mut_ptr().cast();
+                    unsafe {
+                        if info.compressed {
+                            (gl.get_compressed_tex_image)(
+                                call_target,
+                                slice.mip as i32,
+                                destination,
+                            );
+                        } else {
+                            let (format, kind) = if info.planes.len() > 1 {
+                                (plane.format, plane.kind)
+                            } else {
+                                (info.format, info.kind)
+                            };
+                            (gl.get_tex_image)(
+                                call_target,
+                                slice.mip as i32,
+                                format,
+                                kind,
+                                destination,
+                            );
+                        }
+                    }
+                }
+                Ok(Some(data))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn read_present(&self) -> Result<Option<Vec<u8>>, GlError> {
+        let Some(present) = self
+            .capture
+            .frames
+            .get(&self.frame)
+            .and_then(|entry| entry.present)
+        else {
+            return Ok(None);
+        };
+        if present.width == 0 || present.height == 0 {
+            return Ok(None);
+        }
+        let width = present.width;
+        let height = present.height;
+        let gl = &self.gl;
+        unsafe {
+            (gl.bind_framebuffer)(md::gl::READ_FRAMEBUFFER, 0);
+            (gl.read_buffer)(md::gl::BACK);
+            (gl.bind_buffer)(md::gl::PIXEL_PACK_BUFFER, 0);
+            (gl.pixel_store_i)(md::gl::PACK_ALIGNMENT, 1);
+        }
+        let mut data = vec![0u8; width as usize * height as usize * 4];
+        unsafe {
+            (gl.read_pixels)(
+                0,
+                0,
+                width as i32,
+                height as i32,
+                md::gl::RGBA,
+                md::gl::UNSIGNED_BYTE,
+                data.as_mut_ptr().cast(),
+            );
+        }
+        let row = width as usize * 4;
+        let mut flipped = vec![0u8; data.len()];
+        for y in 0..height as usize {
+            let source = y * row;
+            let target = (height as usize - 1 - y) * row;
+            flipped[target..target + row].copy_from_slice(&data[source..source + row]);
+        }
+        Ok(Some(flipped))
+    }
+
+    fn end_content_resources(&self) -> BTreeSet<ObjectId> {
+        let mut ids = BTreeSet::new();
+        for &(frame, resource, stage) in self.capture.contents.keys() {
+            if frame == self.frame && stage == ContentStage::End {
+                ids.insert(resource);
+            }
+        }
+        for &(frame, resource, stage) in self.capture.content_reuses.keys() {
+            if frame == self.frame && stage == ContentStage::End {
+                ids.insert(resource);
+            }
+        }
+        ids
+    }
+
+    fn compare_resource(
+        &mut self,
+        id: ObjectId,
+        captured: &[u8],
+        actual: &[u8],
+        options: Option<godray_image::ImageCompareOptions>,
+        comparison: &mut Comparison,
+    ) {
+        comparison.resources += 1;
+        comparison.bytes += actual.len() as u64;
+        let common = actual.len().min(captured.len());
+        let mut differing = 0u64;
+        let mut max_difference = 0u8;
+        let mut first_difference = None;
+        for index in 0..common {
+            let left = actual[index];
+            let right = captured[index];
+            if left != right {
+                differing += 1;
+                max_difference = max_difference.max(left.abs_diff(right));
+                if first_difference.is_none() {
+                    first_difference = Some(index as u64);
+                }
+            }
+        }
+        let extra = actual.len().abs_diff(captured.len()) as u64;
+        if extra > 0 && first_difference.is_none() {
+            first_difference = Some(common as u64);
+        }
+        differing += extra;
+        let mut tolerance: Option<godray_image::ImageTolerance> = None;
+        if let Some(image_options) = options
+            && let Some(entry) = self.capture.resources.get(&id)
+            && !entry.resource.is_buffer()
+            && Some(id) != self.present_image
+        {
+            match (
+                resource_slices(&entry.resource, captured),
+                resource_slices(&entry.resource, actual),
+            ) {
+                (Ok(left), Ok(right)) => {
+                    match godray_image::compare_resource_slices(
+                        id.raw(),
+                        captured,
+                        actual,
+                        &left,
+                        &right,
+                        image_options,
+                    ) {
+                        Ok(result) => tolerance = Some(result),
+                        Err(error) => self.warnings.push(format!(
+                            "resource #{} image comparison skipped: {error}",
+                            id.raw()
+                        )),
+                    }
+                }
+                (Err(error), _) | (_, Err(error)) => self.warnings.push(format!(
+                    "resource #{} image comparison skipped: {error}",
+                    id.raw()
+                )),
+            }
+        }
+        let raw = godray_image::ByteDifference {
+            differing,
+            max_difference,
+            first_difference,
+        };
+        let settled = tolerance.as_ref().map_or(
+            godray_image::ToleranceApply {
+                unresolved: raw,
+                tolerated: 0,
+            },
+            |image| image.settle(captured, actual, raw),
+        );
+        if let Some(result) = &tolerance {
+            comparison.images.extend(result.images.iter().cloned());
+        }
+        comparison.tolerated += settled.tolerated;
+        if differing > 0 {
+            comparison.differing += differing;
+            if settled.unresolved.differing > 0 {
+                comparison.differing_resources.push(id.raw());
+                comparison.differences.push(ComparisonDifference {
+                    resource: id.raw(),
+                    differing: settled.unresolved.differing,
+                    compared: common as u64,
+                    max_difference: settled.unresolved.max_difference,
+                    within_atomic_tolerance: false,
+                    first_difference: settled.unresolved.first_difference.unwrap_or(0),
+                });
+            }
+        }
+    }
+}
+
+fn gl_error(gl: &Gl) -> Option<u32> {
+    let error = unsafe { (gl.get_error)() };
+    (error != 0).then_some(error)
+}
+
+fn drain_errors(gl: &Gl) {
+    while gl_error(gl).is_some() {}
+}
+
+fn reset_unpack(gl: &Gl) {
+    unsafe {
+        (gl.pixel_store_i)(md::gl::UNPACK_ALIGNMENT, 1);
+        (gl.pixel_store_i)(md::gl::UNPACK_ROW_LENGTH, 0);
+        (gl.pixel_store_i)(md::gl::UNPACK_SKIP_ROWS, 0);
+        (gl.pixel_store_i)(md::gl::UNPACK_SKIP_PIXELS, 0);
+        (gl.pixel_store_i)(md::gl::UNPACK_SKIP_IMAGES, 0);
+        (gl.pixel_store_i)(md::gl::UNPACK_IMAGE_HEIGHT, 0);
+        (gl.pixel_store_i)(md::gl::UNPACK_SWAP_BYTES, 0);
+        (gl.pixel_store_i)(md::gl::UNPACK_LSB_FIRST, 0);
+    }
+}
+
+fn reset_pack(gl: &Gl) {
+    unsafe {
+        (gl.pixel_store_i)(md::gl::PACK_ALIGNMENT, 1);
+        (gl.pixel_store_i)(md::gl::PACK_ROW_LENGTH, 0);
+        (gl.pixel_store_i)(md::gl::PACK_SKIP_ROWS, 0);
+        (gl.pixel_store_i)(md::gl::PACK_SKIP_PIXELS, 0);
+        (gl.pixel_store_i)(md::gl::PACK_SKIP_IMAGES, 0);
+        (gl.pixel_store_i)(md::gl::PACK_IMAGE_HEIGHT, 0);
+        (gl.pixel_store_i)(md::gl::PACK_SWAP_BYTES, 0);
+        (gl.pixel_store_i)(md::gl::PACK_LSB_FIRST, 0);
+        (gl.bind_buffer)(md::gl::PIXEL_PACK_BUFFER, 0);
+    }
+}
+
+fn source_pointer(source: &md::TexSource) -> (usize, *const c_void) {
+    match source {
+        md::TexSource::Null => (0, std::ptr::null()),
+        md::TexSource::Client(data) => (data.len(), data.as_ptr().cast()),
+        md::TexSource::Buffer(offset) => (0, *offset as usize as *const c_void),
+    }
+}
+
+unsafe fn tex_sub_image_source_2d(
+    gl: &Gl,
+    target: u32,
+    level: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    format: u32,
+    kind: u32,
+    data: &md::TexSource,
+) {
+    let (_, pointer) = source_pointer(data);
+    if pointer.is_null() {
+        return;
+    }
+    unsafe {
+        (gl.tex_sub_image_2d)(target, level, x, y, width, height, format, kind, pointer);
+    }
+}
+
+unsafe fn tex_sub_image_source_3d(
+    gl: &Gl,
+    target: u32,
+    level: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    width: i32,
+    height: i32,
+    depth: i32,
+    format: u32,
+    kind: u32,
+    data: &md::TexSource,
+) {
+    let (_, pointer) = source_pointer(data);
+    if pointer.is_null() {
+        return;
+    }
+    unsafe {
+        (gl.tex_sub_image_3d)(
+            target, level, x, y, z, width, height, depth, format, kind, pointer,
+        );
+    }
+}
+
+fn override_cap(state: &godray_model::StateOverride, cap: u32) -> Option<bool> {
+    match cap {
+        md::gl::DEPTH_TEST => state.depth_test,
+        md::gl::CULL_FACE => state
+            .cull
+            .map(|cull| !matches!(cull, godray_model::FaceCull::None)),
+        md::gl::STENCIL_TEST => state.stencil_test,
+        md::gl::BLEND => state.blend.resolved(0),
+        md::gl::SAMPLE_ALPHA_TO_COVERAGE => state.alpha_to_coverage,
+        md::gl::RASTERIZER_DISCARD => state.rasterizer_discard,
+        _ => None,
+    }
+}
+
+fn compare_gl(compare: godray_model::CompareOp) -> u32 {
+    match compare {
+        godray_model::CompareOp::Never => md::gl::NEVER,
+        godray_model::CompareOp::Less => md::gl::LESS,
+        godray_model::CompareOp::Equal => md::gl::EQUAL,
+        godray_model::CompareOp::LessEqual => md::gl::LEQUAL,
+        godray_model::CompareOp::Greater => md::gl::GREATER,
+        godray_model::CompareOp::NotEqual => md::gl::NOTEQUAL,
+        godray_model::CompareOp::GreaterEqual => md::gl::GEQUAL,
+        godray_model::CompareOp::Always => md::gl::ALWAYS,
+    }
+}
+
+fn blend_factor_gl(factor: godray_model::BlendFactor) -> u32 {
+    match factor {
+        godray_model::BlendFactor::Zero => md::gl::ZERO,
+        godray_model::BlendFactor::One => md::gl::ONE,
+        godray_model::BlendFactor::SrcColor => md::gl::SRC_COLOR,
+        godray_model::BlendFactor::OneMinusSrcColor => md::gl::ONE_MINUS_SRC_COLOR,
+        godray_model::BlendFactor::SrcAlpha => md::gl::SRC_ALPHA,
+        godray_model::BlendFactor::OneMinusSrcAlpha => md::gl::ONE_MINUS_SRC_ALPHA,
+        godray_model::BlendFactor::DstColor => md::gl::DST_COLOR,
+        godray_model::BlendFactor::OneMinusDstColor => md::gl::ONE_MINUS_DST_COLOR,
+        godray_model::BlendFactor::DstAlpha => md::gl::DST_ALPHA,
+        godray_model::BlendFactor::OneMinusDstAlpha => md::gl::ONE_MINUS_DST_ALPHA,
+        godray_model::BlendFactor::SrcAlphaSaturate => md::gl::SRC_ALPHA_SATURATE,
+        godray_model::BlendFactor::ConstantColor => md::gl::CONSTANT_COLOR,
+        godray_model::BlendFactor::OneMinusConstantColor => md::gl::ONE_MINUS_CONSTANT_COLOR,
+        godray_model::BlendFactor::ConstantAlpha => md::gl::CONSTANT_ALPHA,
+        godray_model::BlendFactor::OneMinusConstantAlpha => md::gl::ONE_MINUS_CONSTANT_ALPHA,
+        godray_model::BlendFactor::Src1Color => md::gl::SRC1_COLOR,
+        godray_model::BlendFactor::OneMinusSrc1Color => md::gl::ONE_MINUS_SRC1_COLOR,
+        godray_model::BlendFactor::Src1Alpha => md::gl::SRC1_ALPHA,
+        godray_model::BlendFactor::OneMinusSrc1Alpha => md::gl::ONE_MINUS_SRC1_ALPHA,
+    }
+}
+
+fn blend_op_gl(op: godray_model::BlendOp) -> u32 {
+    match op {
+        godray_model::BlendOp::Add => md::gl::FUNC_ADD,
+        godray_model::BlendOp::Subtract => md::gl::FUNC_SUBTRACT,
+        godray_model::BlendOp::ReverseSubtract => md::gl::FUNC_REVERSE_SUBTRACT,
+        godray_model::BlendOp::Min => md::gl::MIN,
+        godray_model::BlendOp::Max => md::gl::MAX,
+    }
+}
+
+fn stencil_op_gl(op: godray_model::StencilOp) -> u32 {
+    match op {
+        godray_model::StencilOp::Keep => md::gl::KEEP,
+        godray_model::StencilOp::Zero => 0,
+        godray_model::StencilOp::Replace => md::gl::REPLACE,
+        godray_model::StencilOp::IncrementClamp => md::gl::INCR,
+        godray_model::StencilOp::DecrementClamp => md::gl::DECR,
+        godray_model::StencilOp::Invert => md::gl::INVERT,
+        godray_model::StencilOp::IncrementWrap => md::gl::INCR_WRAP,
+        godray_model::StencilOp::DecrementWrap => md::gl::DECR_WRAP,
+    }
+}
+
+fn stencil_face_ops(face: godray_model::StencilFaceOverride) -> (u32, u32, u32) {
+    (
+        stencil_op_gl(face.fail),
+        stencil_op_gl(face.zfail),
+        stencil_op_gl(face.pass),
+    )
+}
+
+fn logic_op_gl(op: godray_model::LogicOp) -> u32 {
+    match op {
+        godray_model::LogicOp::Clear => md::gl::CLEAR,
+        godray_model::LogicOp::Set => md::gl::SET,
+        godray_model::LogicOp::Copy => md::gl::COPY,
+        godray_model::LogicOp::CopyInverted => md::gl::COPY_INVERTED,
+        godray_model::LogicOp::NoOp => md::gl::NOOP,
+        godray_model::LogicOp::Invert => md::gl::INVERT,
+        godray_model::LogicOp::And => md::gl::AND,
+        godray_model::LogicOp::AndReverse => md::gl::AND_REVERSE,
+        godray_model::LogicOp::AndInverted => md::gl::AND_INVERTED,
+        godray_model::LogicOp::Xor => md::gl::XOR,
+        godray_model::LogicOp::Or => md::gl::OR,
+        godray_model::LogicOp::Nor => md::gl::NOR,
+        godray_model::LogicOp::Equivalent => md::gl::EQUIV,
+        godray_model::LogicOp::OrReverse => md::gl::OR_REVERSE,
+        godray_model::LogicOp::OrInverted => md::gl::OR_INVERTED,
+        godray_model::LogicOp::Nand => md::gl::NAND,
+    }
+}
+
+fn topology_gl(topology: godray_model::PrimitiveTopology) -> u32 {
+    match topology {
+        godray_model::PrimitiveTopology::PointList => md::gl::POINTS,
+        godray_model::PrimitiveTopology::LineList => md::gl::LINES,
+        godray_model::PrimitiveTopology::LineStrip => md::gl::LINE_STRIP,
+        godray_model::PrimitiveTopology::TriangleList => md::gl::TRIANGLES,
+        godray_model::PrimitiveTopology::TriangleStrip => md::gl::TRIANGLE_STRIP,
+    }
+}
+
+unsafe fn apply_uniform(gl: &Gl, location: i32, kind: md::UniformKind, count: u32, data: &[u8]) {
+    if location < 0 || data.is_empty() {
+        return;
+    }
+    let c = count as i32;
+    let floats = || data.as_ptr().cast::<f32>();
+    let ints = || data.as_ptr().cast::<i32>();
+    let uints = || data.as_ptr().cast::<u32>();
+    unsafe {
+        match kind {
+            md::UniformKind::Float => (gl.uniform_1fv)(location, c, floats()),
+            md::UniformKind::Float2 => (gl.uniform_2fv)(location, c, floats()),
+            md::UniformKind::Float3 => (gl.uniform_3fv)(location, c, floats()),
+            md::UniformKind::Float4 => (gl.uniform_4fv)(location, c, floats()),
+            md::UniformKind::Int => (gl.uniform_1iv)(location, c, ints()),
+            md::UniformKind::Int2 => (gl.uniform_2iv)(location, c, ints()),
+            md::UniformKind::Int3 => (gl.uniform_3iv)(location, c, ints()),
+            md::UniformKind::Int4 => (gl.uniform_4iv)(location, c, ints()),
+            md::UniformKind::Uint => (gl.uniform_1uiv)(location, c, uints()),
+            md::UniformKind::Uint2 => (gl.uniform_2uiv)(location, c, uints()),
+            md::UniformKind::Uint3 => (gl.uniform_3uiv)(location, c, uints()),
+            md::UniformKind::Uint4 => (gl.uniform_4uiv)(location, c, uints()),
+            md::UniformKind::Matrix2 => (gl.uniform_matrix_2fv)(location, c, 0, floats()),
+            md::UniformKind::Matrix3 => (gl.uniform_matrix_3fv)(location, c, 0, floats()),
+            md::UniformKind::Matrix4 => (gl.uniform_matrix_4fv)(location, c, 0, floats()),
+            md::UniformKind::Matrix2x3 => (gl.uniform_matrix_2x3fv)(location, c, 0, floats()),
+            md::UniformKind::Matrix2x4 => (gl.uniform_matrix_2x4fv)(location, c, 0, floats()),
+            md::UniformKind::Matrix3x2 => (gl.uniform_matrix_3x2fv)(location, c, 0, floats()),
+            md::UniformKind::Matrix3x4 => (gl.uniform_matrix_3x4fv)(location, c, 0, floats()),
+            md::UniformKind::Matrix4x2 => (gl.uniform_matrix_4x2fv)(location, c, 0, floats()),
+            md::UniformKind::Matrix4x3 => (gl.uniform_matrix_4x3fv)(location, c, 0, floats()),
+        }
+    }
+}
+
+fn present_size(capture: &Capture, frame: u32) -> (u32, u32) {
+    capture
+        .frames
+        .get(&frame)
+        .and_then(|entry| entry.present)
+        .map_or((256, 256), |present| {
+            (present.width.max(1), present.height.max(1))
+        })
+}
+
+pub fn replay(
+    capture: &Capture,
+    frame: u32,
+    options: &ReplayOptions,
+) -> Result<ReplayOutcome, GlError> {
+    if options.variant.is_some() {
+        return Err(opengl_error("replay variants are not supported"));
+    }
+    let entry = capture.check_replayable(frame)?;
+    let (width, height) = present_size(capture, frame);
+    let desired = requested_context(capture);
+    let _window = WindowContext::create(width, height, desired)?;
+    let gl = unsafe { Gl::load(_window.module_ptr()).map_err(opengl_error)? };
+    let mut engine = Engine::new(capture, frame, gl, (width, height))?;
+    engine.state_override = options.state.clone();
+    drain_errors(&gl);
+    let limit = options
+        .boundary
+        .map(|boundary| (boundary as usize).min(entry.commands.len()))
+        .unwrap_or(entry.commands.len());
+    let mut validation = ValidationReport::default();
+    for (index, command) in entry.commands.iter().take(limit).enumerate() {
+        engine.current_event = index as u32 + 1;
+        engine.execute(command, options.validate.then_some(&mut validation))?;
+    }
+    unsafe { (gl.finish)() };
+    let requested: BTreeSet<ObjectId> = options.readback.iter().copied().collect();
+    let mut comparison = Comparison {
+        identical: true,
+        ..Default::default()
+    };
+    let mut readback = BTreeMap::new();
+    if let Some(boundary) = options.boundary {
+        for id in &requested {
+            if let Some(data) = engine.read_resource(*id)? {
+                readback.insert(*id, data);
+            }
+        }
+        comparison.warnings = engine.warnings.clone();
+        if options.validate {
+            comparison.validation = Some(validation);
+        }
+        let _ = boundary;
+        return Ok(ReplayOutcome {
+            comparison,
+            readback,
+        });
+    }
+    let mut ids: BTreeSet<ObjectId> = requested.clone();
+    if options.compare {
+        ids.extend(engine.end_content_resources());
+    }
+    let mut actual: BTreeMap<ObjectId, Vec<u8>> = BTreeMap::new();
+    for id in &ids {
+        if let Some(data) = engine.read_resource(*id)? {
+            actual.insert(*id, data);
+        }
+    }
+    if options.compare {
+        for id in &ids {
+            let Some(captured) = capture.content(frame, *id, ContentStage::End) else {
+                continue;
+            };
+            let Some(actual_data) = actual.get(id) else {
+                continue;
+            };
+            engine.compare_resource(
+                *id,
+                captured,
+                actual_data,
+                options.image_compare,
+                &mut comparison,
+            );
+        }
+        comparison.proven = comparison.resources > 0 && comparison.bytes > 0;
+        comparison.identical = comparison.proven && comparison.differing == 0;
+    }
+    for id in &requested {
+        if let Some(data) = actual.get(id) {
+            readback.insert(*id, data.clone());
+        }
+    }
+    comparison.warnings = engine.warnings.clone();
+    if options.validate {
+        comparison.validation = Some(validation);
+    }
+    Ok(ReplayOutcome {
+        comparison,
+        readback,
+    })
+}
+
+pub fn profile(
+    capture: &Capture,
+    frame: u32,
+    validate: bool,
+    _counters: bool,
+) -> Result<Profile, GlError> {
+    let entry = capture.check_replayable(frame)?;
+    let (width, height) = present_size(capture, frame);
+    let setup_start = Instant::now();
+    let desired = requested_context(capture);
+    let _window = WindowContext::create(width, height, desired)?;
+    let gl = unsafe { Gl::load(_window.module_ptr()).map_err(opengl_error)? };
+    let mut engine = Engine::new(capture, frame, gl, (width, height))?;
+    drain_errors(&gl);
+    let setup_nanos = setup_start.elapsed().as_nanos() as u64;
+    let mut validation = ValidationReport::default();
+    let mut samples = Vec::with_capacity(entry.commands.len());
+    let replay_start = Instant::now();
+    for (index, command) in entry.commands.iter().enumerate() {
+        let start = Instant::now();
+        engine.current_event = index as u32 + 1;
+        engine.execute(command, validate.then_some(&mut validation))?;
+        let nanos = start.elapsed().as_nanos() as f64;
+        samples.push(ProfileSample {
+            event: index as u32 + 1,
+            nanos: Some(nanos),
+            counters: Vec::new(),
+        });
+    }
+    unsafe { (gl.finish)() };
+    let replay_nanos = replay_start.elapsed().as_nanos() as u64;
+    let readback_start = Instant::now();
+    if validate {
+        while let Some(error) = gl_error(&gl) {
+            validation.messages.push(format!("glGetError 0x{error:x}"));
+            validation.errors += 1;
+        }
+    }
+    let readback_nanos = readback_start.elapsed().as_nanos() as u64;
+    let total_nanos = setup_nanos + replay_nanos + readback_nanos;
+    Ok(Profile {
+        frame,
+        phases: vec![
+            ProfilePhase {
+                name: "setup",
+                nanos: setup_nanos,
+            },
+            ProfilePhase {
+                name: "replay",
+                nanos: replay_nanos,
+            },
+            ProfilePhase {
+                name: "readback",
+                nanos: readback_nanos,
+            },
+        ],
+        commands: entry.commands.len(),
+        resources: capture.resources.len(),
+        submissions: 1,
+        total_nanos,
+        validation: validate.then_some(validation),
+        samples: Some(samples),
+        diagnostics: engine.warnings.clone(),
+    })
+}

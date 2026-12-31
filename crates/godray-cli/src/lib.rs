@@ -24,6 +24,7 @@ mod forward;
 mod image_content;
 mod init;
 mod launcher;
+mod opengl;
 mod output;
 mod overdraw;
 mod remote;

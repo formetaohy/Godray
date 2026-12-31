@@ -3,6 +3,7 @@ pub mod debug;
 pub mod dxdmp;
 pub mod file;
 pub mod layout;
+pub mod opengl;
 pub mod slices;
 pub mod standard_swizzle;
 pub mod subresource;

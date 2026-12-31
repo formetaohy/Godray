@@ -10,6 +10,7 @@ mod history;
 pub mod identity;
 pub mod io;
 mod names;
+pub mod opengl;
 pub mod query_report;
 pub mod selection;
 pub mod shader_access;

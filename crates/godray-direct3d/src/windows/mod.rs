@@ -23,6 +23,8 @@ mod multisample;
 #[cfg(windows)]
 mod native_buffers;
 #[cfg(windows)]
+mod opengl;
+#[cfg(windows)]
 mod reflection;
 #[cfg(windows)]
 mod replay;
@@ -199,6 +201,23 @@ pub fn capture_meshes_d3d11(
     stage: Option<godray_shader::reflect::ShaderStage>,
 ) -> Result<Vec<MeshCapture>, crate::file::Error> {
     backend::Backend::capture_meshes_d3d11(capture, frame, event, validate, stage)
+}
+
+pub fn replay_opengl(
+    capture: &crate::opengl::Capture,
+    frame: u32,
+    options: &ReplayOptions,
+) -> Result<ReplayOutcome, crate::file::Error> {
+    crate::windows::opengl::replay::replay(capture, frame, options)
+}
+
+pub fn profile_opengl(
+    capture: &crate::opengl::Capture,
+    frame: u32,
+    validate: bool,
+    counters: bool,
+) -> Result<Profile, crate::file::Error> {
+    crate::windows::opengl::replay::profile(capture, frame, validate, counters)
 }
 
 pub fn replay_d3d11(

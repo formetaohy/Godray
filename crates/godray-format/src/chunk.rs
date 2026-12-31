@@ -197,8 +197,24 @@ pub mod ids {
     pub const EVENT_STACKS: ChunkId = chunk_id(b"ESTK");
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
     pub const SHADER_DEBUG_FILE: ChunkId = chunk_id(b"SHDB");
+    pub const GL_CAPTURE_INFO: ChunkId = chunk_id(b"GLCI");
+    pub const GL_DEVICE: ChunkId = chunk_id(b"GLDV");
+    pub const GL_RESOURCE: ChunkId = chunk_id(b"GLRS");
+    pub const GL_SHADER: ChunkId = chunk_id(b"GLSH");
+    pub const GL_PROGRAM: ChunkId = chunk_id(b"GLPG");
+    pub const GL_COMMANDS: ChunkId = chunk_id(b"GLCM");
+    pub const GL_FRAME_BEGIN: ChunkId = chunk_id(b"GLFB");
+    pub const GL_FRAME_END: ChunkId = chunk_id(b"GLFE");
+    pub const GL_CONTENT: ChunkId = chunk_id(b"GLDC");
+    pub const GL_CONTENT_BLOCKS: ChunkId = chunk_id(b"GLCB");
+    pub const GL_CONTENT_PART: ChunkId = chunk_id(b"GLCP");
+    pub const GL_CONTENT_PART_BLOCKS: ChunkId = chunk_id(b"GLCQ");
+    pub const GL_PRESENT: ChunkId = chunk_id(b"GLPR");
+    pub const GL_WARNING: ChunkId = chunk_id(b"GLDW");
+    pub const GL_BLOCKER: ChunkId = chunk_id(b"GLDB");
+    pub const GL_QUERY_RESULT: ChunkId = chunk_id(b"GLQR");
 
-    pub const KNOWN: [ChunkId; 155] = [
+    pub const KNOWN: [ChunkId; 171] = [
         CAPTURE_INFO,
         CAPTURE_ENVIRONMENT,
         INSTANCE,
@@ -354,5 +370,21 @@ pub mod ids {
         COMMAND_STACK,
         SHADER_DEBUG_FILE,
         DIAGNOSTIC,
+        GL_CAPTURE_INFO,
+        GL_DEVICE,
+        GL_RESOURCE,
+        GL_SHADER,
+        GL_PROGRAM,
+        GL_COMMANDS,
+        GL_FRAME_BEGIN,
+        GL_FRAME_END,
+        GL_CONTENT,
+        GL_CONTENT_BLOCKS,
+        GL_CONTENT_PART,
+        GL_CONTENT_PART_BLOCKS,
+        GL_PRESENT,
+        GL_WARNING,
+        GL_BLOCKER,
+        GL_QUERY_RESULT,
     ];
 }

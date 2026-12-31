@@ -1626,7 +1626,7 @@ fn vulkan_shader_capability_probes_capture_replay_validate_hardware() {
 
         let replay = support::run_ok(
             &registry,
-            &["replay", &capture_arg, "--frame", "1", "--validate"],
+            &["replay", &capture_arg, "--validate"],
             &format!("{} replay", case.mode),
         );
         assert!(
@@ -1749,7 +1749,7 @@ fn vulkan_ycbcr_image_mipmaps_replay_degrades_with_validation_hardware() {
     );
     let replay = support::run_ok(
         &registry,
-        &["replay", &capture_arg, "--frame", "1", "--validate"],
+        &["replay", &capture_arg, "--validate"],
         "YCbCr mipmaps replay",
     );
     assert!(
@@ -1788,7 +1788,7 @@ fn vulkan_gpa_probe_captures_profile_counters_and_replays_hardware() {
     support::run_ok(&registry, &["validate", &capture_arg], "GPA validation");
     let replay = support::run_ok(
         &registry,
-        &["replay", &capture_arg, "--frame", "1", "--validate"],
+        &["replay", &capture_arg, "--validate"],
         "GPA replay",
     );
     assert!(
@@ -1847,7 +1847,7 @@ fn vulkan_performance_query_probe_captures_profile_counters_and_replays_hardware
     );
     let replay = support::run_ok(
         &registry,
-        &["replay", &capture_arg, "--frame", "1", "--validate"],
+        &["replay", &capture_arg, "--validate"],
         "performance query replay",
     );
     assert!(
@@ -1903,7 +1903,7 @@ fn vulkan_maintenance_probe_captures_replays_and_reports_extended_sync_hardware(
     );
     let replay = support::run_ok(
         &registry,
-        &["replay", &capture_arg, "--frame", "1", "--validate"],
+        &["replay", &capture_arg, "--validate"],
         "maintenance replay",
     );
     assert!(

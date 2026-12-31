@@ -9,6 +9,7 @@ pub(crate) enum DynamicApi {
     Vulkan,
     Direct3D12,
     Direct3D11,
+    OpenGL,
 }
 
 pub(crate) fn dynamic_api(capture: &Path) -> Result<DynamicApi, Error> {
@@ -16,6 +17,7 @@ pub(crate) fn dynamic_api(capture: &Path) -> Result<DynamicApi, Error> {
         GraphicsApi::Vulkan => Ok(DynamicApi::Vulkan),
         GraphicsApi::Direct3D12 => Ok(DynamicApi::Direct3D12),
         GraphicsApi::Direct3D11 => Ok(DynamicApi::Direct3D11),
+        GraphicsApi::OpenGL => Ok(DynamicApi::OpenGL),
     }
 }
 
@@ -59,6 +61,22 @@ pub(crate) fn direct3d11_usage(
         godray_query::adapter::direct3d11::probe_events(&data, index, &candidates)?
     };
     let query = godray_query::adapter::direct3d11::query_frame_with_access(&data, index, &traces);
+    godray_query::usage(&query, id).map_err(|_| Error::MissingResource {
+        path: capture.to_path_buf(),
+        resource,
+    })
+}
+
+pub(crate) fn opengl_usage(
+    capture: &Path,
+    frame: Option<u32>,
+    resource: u32,
+    session: &mut crate::session::Session,
+) -> Result<godray_query::Usage, Error> {
+    let data = session.opengl(capture)?;
+    let index = data.select_frame(frame)?;
+    let id = godray_core::ObjectId::from_raw(resource);
+    let query = godray_query::adapter::opengl::query_frame(&data, index);
     godray_query::usage(&query, id).map_err(|_| Error::MissingResource {
         path: capture.to_path_buf(),
         resource,
@@ -109,6 +127,10 @@ pub(crate) fn dynamic_usage_text(
         }
         DynamicApi::Direct3D11 => {
             let usage = direct3d11_usage(capture, frame, resource, session)?;
+            Ok(godray_query::adapter::query_report::usage_text(&usage))
+        }
+        DynamicApi::OpenGL => {
+            let usage = opengl_usage(capture, frame, resource, session)?;
             Ok(godray_query::adapter::query_report::usage_text(&usage))
         }
     }
@@ -162,6 +184,20 @@ pub(crate) fn dynamic_constants(
             let dynamic =
                 godray_query::adapter::direct3d11::access::probe_event(&data, index, event)?;
             let report = godray_query::adapter::direct3d11::constants_report_with_dynamic(
+                &data,
+                index,
+                event,
+                stage,
+                pdb_dirs,
+                Some(&dynamic),
+            )?;
+            Ok(godray_query::constants::constants_text(&report))
+        }
+        DynamicApi::OpenGL => {
+            let data = session.opengl(capture)?;
+            let index = data.select_frame(frame)?;
+            let dynamic = godray_query::adapter::opengl::access::probe_event(&data, index, event)?;
+            let report = godray_query::adapter::opengl::constants_report_with_dynamic(
                 &data,
                 index,
                 event,
@@ -229,6 +265,22 @@ pub(crate) fn dynamic_history(
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
             Ok(godray_query::adapter::direct3d11::history_text_dynamic(
+                &data,
+                index,
+                x,
+                y,
+                resource,
+                aspect,
+                mip,
+                layer,
+                events_limit,
+                validate,
+            )?)
+        }
+        DynamicApi::OpenGL => {
+            let data = session.opengl(capture)?;
+            let index = data.select_frame(frame)?;
+            Ok(godray_query::adapter::opengl::history_text_dynamic(
                 &data,
                 index,
                 x,
@@ -358,6 +410,28 @@ pub(crate) fn flow_view(
                     godray_query::adapter::direct3d11::probe_events(&data, index, &candidates)?
                 };
                 godray_query::adapter::direct3d11::query_frame_with_access(&data, index, &traces)
+            }
+            DynamicApi::OpenGL => {
+                let data = session.opengl(capture)?;
+                let index = data.select_frame(frame)?;
+                let static_query = godray_query::adapter::opengl::query_frame(&data, index);
+                let static_flow = compute_flow(&static_query, event, resource, depth)
+                    .map_err(|error| map_flow_error(capture, error))?;
+                let candidates: Vec<u32> = static_flow
+                    .candidate_events()
+                    .into_iter()
+                    .filter(|id| {
+                        static_query
+                            .event(*id)
+                            .is_some_and(|candidate| godray_query::view::is_draw(candidate.kind))
+                    })
+                    .collect();
+                let traces = if candidates.is_empty() {
+                    Default::default()
+                } else {
+                    godray_query::adapter::opengl::probe_events(&data, index, &candidates)?
+                };
+                godray_query::adapter::opengl::query_frame_with_access(&data, index, &traces)
             }
         }
     } else {

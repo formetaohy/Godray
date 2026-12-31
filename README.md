@@ -12,7 +12,7 @@ Frame-capture graphics debugging for AI agents: capture a frame, inspect it, and
 
 ## Features
 
-- Vulkan, D3D12 and D3D11
+- Vulkan, D3D12, D3D11 and OpenGL
 - Concise, token-efficient output
 - Low-overhead frame capture
 - Full frame inspection

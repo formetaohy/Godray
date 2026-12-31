@@ -413,6 +413,71 @@ fn direct3d11(parameters: &Parameters<'_>, session: &mut Session) -> Result<Stri
     render(&view, &parameters.output)
 }
 
+fn opengl(parameters: &Parameters<'_>, session: &mut Session) -> Result<String, Error> {
+    let data = session.opengl(parameters.capture)?;
+    let index = data.select_frame(parameters.frame)?;
+    let resource = ObjectId::from_raw(parameters.resource);
+    let entry = data.resource(resource)?;
+    let kind = entry.resource.kind_name();
+    if kind != "buffer" {
+        return Err(Error::NotBuffer {
+            id: parameters.resource,
+            kind: kind.to_owned(),
+        });
+    }
+    let name = data.names.get(&resource).cloned().unwrap_or_default();
+    let layout = match parameters.layout_explicit() {
+        Some(layout) => layout,
+        None => {
+            let shaders = godray_query::adapter::opengl::reflection::reflection(&data);
+            parameters.reflection(&shaders)?
+        }
+    };
+    let bytes = if let Some(event_id) = parameters.event {
+        crate::replay_target::ensure_local(parameters.capture)?;
+        let query = godray_query::adapter::opengl::query_frame(&data, index);
+        if query.event(event_id).is_none() {
+            return Err(Error::MissingEvent {
+                path: parameters.capture.to_path_buf(),
+                event: event_id,
+            });
+        }
+        let boundary = match parameters.stage {
+            ContentStage::Start => event_id.checked_sub(1).ok_or(Error::MissingEvent {
+                path: parameters.capture.to_path_buf(),
+                event: event_id,
+            })?,
+            ContentStage::End => event_id,
+        };
+        let outcome = godray_direct3d::windows::replay_opengl(
+            &data,
+            index,
+            &godray_direct3d::windows::ReplayOptions {
+                compare: false,
+                validate: parameters.validate,
+                boundary: Some(boundary),
+                readback: vec![resource],
+                variant: None,
+                state: Default::default(),
+                image_compare: None,
+            },
+        )?;
+        outcome.readback.get(&resource).cloned().ok_or_else(|| {
+            Error::Adapter(godray_query::adapter::Error::UnsupportedQuery(format!(
+                "OpenGL replay produced no content for resource {} at event {event_id}",
+                parameters.resource
+            )))
+        })?
+    } else {
+        data.content(index, resource, parameters.stage)
+            .ok_or(Error::MissingContent(parameters.resource, parameters.stage))?
+            .to_vec()
+    };
+    let request = parameters.request(index, "buffer".to_owned(), name, layout, bytes);
+    let view = BufferView::build(request)?;
+    render(&view, &parameters.output)
+}
+
 pub(crate) fn dispatch(
     command: &Command,
     frame: Option<u32>,
@@ -475,6 +540,7 @@ pub(crate) fn dispatch(
         GraphicsApi::Vulkan => vulkan(&parameters, session)?,
         GraphicsApi::Direct3D12 => direct3d(&parameters, session)?,
         GraphicsApi::Direct3D11 => direct3d11(&parameters, session)?,
+        GraphicsApi::OpenGL => opengl(&parameters, session)?,
     };
     Ok(Some(text))
 }
