@@ -116,6 +116,20 @@ const fn compressed(internal_format: u32, pixel_format: PixelFormat) -> FormatIn
 }
 
 const FORMATS: &[FormatInfo] = &[
+    color(gl::RED, PixelFormat::R8Unorm, gl::RED, gl::UNSIGNED_BYTE),
+    color(gl::RG, PixelFormat::R8G8Unorm, gl::RG, gl::UNSIGNED_BYTE),
+    color(
+        gl::RGB,
+        PixelFormat::R8G8B8Unorm,
+        gl::RGB,
+        gl::UNSIGNED_BYTE,
+    ),
+    color(
+        gl::RGBA,
+        PixelFormat::R8G8B8A8Unorm,
+        gl::RGBA,
+        gl::UNSIGNED_BYTE,
+    ),
     color(gl::R8, PixelFormat::R8Unorm, gl::RED, gl::UNSIGNED_BYTE),
     color(gl::R8_SNORM, PixelFormat::R8Snorm, gl::RED, gl::BYTE),
     color(gl::R8I, PixelFormat::R8Sint, gl::RED_INTEGER, gl::BYTE),
@@ -411,6 +425,16 @@ pub fn format_info(internal_format: u32) -> Option<&'static FormatInfo> {
     FORMATS
         .iter()
         .find(|info| info.internal_format == internal_format)
+}
+
+pub fn storage_internal_format(internal_format: u32) -> u32 {
+    match internal_format {
+        gl::RED => gl::R8,
+        gl::RG => gl::RG8,
+        gl::RGB => gl::RGB8,
+        gl::RGBA => gl::RGBA8,
+        other => other,
+    }
 }
 
 pub fn gl_texture_target_name(target: TextureTarget) -> &'static str {

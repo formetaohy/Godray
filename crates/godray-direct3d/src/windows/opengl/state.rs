@@ -482,6 +482,10 @@ pub fn write_now(state: &mut CaptureState) -> Result<(), String> {
     }
     for (&id, resource) in &state.resources {
         let include = resource.alive
+            || matches!(
+                resource.desc.kind,
+                md::ResourceKind::Shader(_) | md::ResourceKind::Program
+            )
             || resource.created_frame.is_some()
             || id == state.present_image
             || id == state.default_framebuffer;
@@ -1780,7 +1784,6 @@ impl CaptureState {
                 if let Some(resource) = self.resources.get_mut(&id) {
                     resource.alive = false;
                 }
-                self.program_states.remove(&id);
                 if self.shadow.current_program == id {
                     self.shadow.current_program = ObjectId::NONE;
                 }
@@ -1790,11 +1793,10 @@ impl CaptureState {
 
     pub fn delete_shaders(&mut self, names: &[u32]) {
         for &name in names {
-            if let Some(id) = self.shaders.remove(&name) {
-                if let Some(resource) = self.resources.get_mut(&id) {
-                    resource.alive = false;
-                }
-                self.shader_states.remove(&id);
+            if let Some(id) = self.shaders.remove(&name)
+                && let Some(resource) = self.resources.get_mut(&id)
+            {
+                resource.alive = false;
             }
         }
     }
@@ -2589,32 +2591,32 @@ impl CaptureState {
                 .program_states
                 .get(&self.shadow.current_program)
                 .and_then(|state| state.info.as_ref());
-            let sampler_types: BTreeMap<i32, u32> = info
+            let units: BTreeSet<u32> = info
                 .map(|info| {
                     info.uniforms
                         .iter()
-                        .map(|uniform| (uniform.location, uniform.kind))
+                        .filter(|uniform| md::names::is_sampler_type(uniform.kind))
+                        .filter_map(|uniform| {
+                            let unit = match program.uniforms.get(&uniform.location) {
+                                Some(value)
+                                    if value.kind == md::UniformKind::Int
+                                        && value.data.len() >= 4 =>
+                                {
+                                    i32::from_le_bytes([
+                                        value.data[0],
+                                        value.data[1],
+                                        value.data[2],
+                                        value.data[3],
+                                    ])
+                                }
+                                Some(_) => return None,
+                                None => 0,
+                            };
+                            (unit >= 0).then_some(unit as u32)
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
-            let mut units = BTreeSet::new();
-            for (&location, uniform) in &program.uniforms {
-                let kind = sampler_types.get(&location).copied();
-                if kind.is_some_and(md::names::is_sampler_type)
-                    && uniform.kind == md::UniformKind::Int
-                    && uniform.data.len() >= 4
-                {
-                    let unit = i32::from_le_bytes([
-                        uniform.data[0],
-                        uniform.data[1],
-                        uniform.data[2],
-                        uniform.data[3],
-                    ]);
-                    if unit >= 0 {
-                        units.insert(unit as u32);
-                    }
-                }
-            }
             if !units.is_empty() {
                 for ((unit, _target), texture) in &self.shadow.bound_textures {
                     if units.contains(unit) && !texture.is_none() {

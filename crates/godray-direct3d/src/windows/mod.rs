@@ -203,6 +203,7 @@ pub fn capture_meshes_d3d11(
     backend::Backend::capture_meshes_d3d11(capture, frame, event, validate, stage)
 }
 
+#[cfg(windows)]
 pub fn replay_opengl(
     capture: &crate::opengl::Capture,
     frame: u32,
@@ -211,6 +212,18 @@ pub fn replay_opengl(
     crate::windows::opengl::replay::replay(capture, frame, options)
 }
 
+#[cfg(not(windows))]
+pub fn replay_opengl(
+    _capture: &crate::opengl::Capture,
+    _frame: u32,
+    _options: &ReplayOptions,
+) -> Result<ReplayOutcome, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "OpenGL replay is only available on Windows".to_owned(),
+    ))
+}
+
+#[cfg(windows)]
 pub fn profile_opengl(
     capture: &crate::opengl::Capture,
     frame: u32,
@@ -218,6 +231,18 @@ pub fn profile_opengl(
     counters: bool,
 ) -> Result<Profile, crate::file::Error> {
     crate::windows::opengl::replay::profile(capture, frame, validate, counters)
+}
+
+#[cfg(not(windows))]
+pub fn profile_opengl(
+    _capture: &crate::opengl::Capture,
+    _frame: u32,
+    _validate: bool,
+    _counters: bool,
+) -> Result<Profile, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "OpenGL replay is only available on Windows".to_owned(),
+    ))
 }
 
 pub fn replay_d3d11(

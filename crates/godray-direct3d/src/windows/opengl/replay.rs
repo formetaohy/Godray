@@ -567,6 +567,7 @@ impl<'a> Engine<'a> {
         content: Option<&[u8]>,
     ) -> Result<(), GlError> {
         let target = texture_target_gl(desc.target);
+        let internal_format = md::names::storage_internal_format(desc.internal_format);
         let levels = desc.mip_levels.max(1);
         let extent = desc.base_extent();
         let gl = &self.gl;
@@ -577,12 +578,7 @@ impl<'a> Engine<'a> {
         unsafe {
             match desc.target {
                 md::TextureTarget::Texture1D => {
-                    (gl.tex_storage_1d)(
-                        target,
-                        levels as i32,
-                        desc.internal_format,
-                        extent[0] as i32,
-                    );
+                    (gl.tex_storage_1d)(target, levels as i32, internal_format, extent[0] as i32);
                 }
                 md::TextureTarget::Texture2D
                 | md::TextureTarget::TextureRectangle
@@ -590,7 +586,7 @@ impl<'a> Engine<'a> {
                     (gl.tex_storage_2d)(
                         target,
                         levels as i32,
-                        desc.internal_format,
+                        internal_format,
                         extent[0] as i32,
                         extent[1] as i32,
                     );
@@ -602,7 +598,7 @@ impl<'a> Engine<'a> {
                     (gl.tex_storage_3d)(
                         target,
                         levels as i32,
-                        desc.internal_format,
+                        internal_format,
                         extent[0] as i32,
                         extent[1] as i32,
                         desc.layers().max(1) as i32,
@@ -612,7 +608,7 @@ impl<'a> Engine<'a> {
                     (gl.tex_storage_2d_multisample)(
                         target,
                         desc.samples.max(1) as i32,
-                        desc.internal_format,
+                        internal_format,
                         extent[0] as i32,
                         extent[1] as i32,
                         1,
@@ -622,7 +618,7 @@ impl<'a> Engine<'a> {
                     (gl.tex_storage_3d_multisample)(
                         target,
                         desc.samples.max(1) as i32,
-                        desc.internal_format,
+                        internal_format,
                         extent[0] as i32,
                         extent[1] as i32,
                         desc.layers().max(1) as i32,

@@ -630,6 +630,7 @@ pub struct Scene {
     pub events: HashMap<ObjectId, vk::Event>,
     pub start_contents: BTreeMap<ObjectId, ContentSnapshot>,
     pub layouts: HashMap<ObjectId, SubresourceLayouts>,
+    image_compat_depth: HashSet<ObjectId>,
     pub concurrent_resources: HashSet<ObjectId>,
     memories: HashMap<ObjectId, CapturedMemory>,
     timelines: HashSet<ObjectId>,
@@ -886,6 +887,7 @@ impl Scene {
             events: HashMap::new(),
             start_contents: BTreeMap::new(),
             layouts: HashMap::new(),
+            image_compat_depth: HashSet::new(),
             concurrent_resources: HashSet::new(),
             memories: HashMap::new(),
             timelines: HashSet::new(),
@@ -4700,6 +4702,9 @@ impl Scene {
         let joint = !context.separate_depth_stencil_layouts
             && godray_image::PixelFormat::from_vulkan_raw(format.as_raw() as u32)
                 .is_some_and(godray_image::PixelFormat::combines_depth_stencil);
+        if image.layout_layers() != image.array_layers.max(1) {
+            self.image_compat_depth.insert(id);
+        }
         self.layouts.insert(
             id,
             SubresourceLayouts::new(
@@ -6539,6 +6544,20 @@ impl Scene {
         Some(clamped)
     }
 
+    pub fn native_range(&self, image: ObjectId, range: &SubresourceRange) -> SubresourceRange {
+        if self.image_compat_depth.contains(&image) {
+            SubresourceRange {
+                aspect: range.aspect,
+                base_mip_level: range.base_mip_level,
+                level_count: range.level_count,
+                base_array_layer: 0,
+                layer_count: godray_model::vulkan::layout::REMAINING_ARRAY_LAYERS,
+            }
+        } else {
+            *range
+        }
+    }
+
     pub fn ensure_layout(
         &mut self,
         device: &ash::Device,
@@ -6561,13 +6580,14 @@ impl Scene {
         let transitions = self.transitions(image, range, layout)?;
         let target = image_layout(layout);
         for transition in &transitions {
+            let native = self.native_range(image, &transition.range);
             barrier(
                 device,
                 command_buffer,
                 handle,
                 image_layout(transition.from),
                 target,
-                &transition.range,
+                &native,
             );
         }
         if let Some(layouts) = self.layouts.get_mut(&image) {

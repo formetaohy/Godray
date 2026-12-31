@@ -5645,6 +5645,19 @@ pub fn unregister_swapchain_shared(swapchain: vk::SwapchainKHR) -> Vec<ObjectId>
         .unwrap_or_default()
 }
 
+pub fn swapchain_has_image_shared(swapchain: vk::SwapchainKHR, image: ObjectId) -> bool {
+    tables()
+        .swapchains
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&(swapchain.as_raw() as usize))
+        .is_some_and(|entry| entry.1.contains(&image))
+}
+
+pub fn replace_resource_entry_shared(id: ObjectId, entry: ResourceEntry) {
+    tables().resources_write().insert(id, entry);
+}
+
 pub fn register_swapchain_image_shared(swapchain: vk::SwapchainKHR, image: ObjectId) {
     if image.raw() == 0 && !tables().resources_read().contains_key(&image) {
         return;

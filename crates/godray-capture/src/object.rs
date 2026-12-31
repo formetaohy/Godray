@@ -3452,11 +3452,6 @@ pub unsafe extern "system" fn get_swapchain_images(
     let created = unsafe { std::slice::from_raw_parts(images, *count as usize) };
     for image in created {
         let handle = handle_of(*image);
-        if state::object_known_shared(ObjectKind::Image, handle) {
-            let id = state::object_id_of(ObjectKind::Image, handle);
-            state::register_swapchain_image_shared(swapchain, id);
-            continue;
-        }
         let object = Object::Image(godray_model::vulkan::Image {
             extent: [template.extent[0], template.extent[1], 1],
             format: template.format,
@@ -3522,6 +3517,16 @@ pub unsafe extern "system" fn get_swapchain_images(
             android: None,
             sampled_migration: None,
         };
+        if state::object_known_shared(ObjectKind::Image, handle) {
+            let id = state::object_id_of(ObjectKind::Image, handle);
+            if state::swapchain_has_image_shared(swapchain, id) {
+                continue;
+            }
+            state::update_object_shared(id, |existing| *existing = object);
+            state::replace_resource_entry_shared(id, entry);
+            state::register_swapchain_image_shared(swapchain, id);
+            continue;
+        }
         let id = state::register_object_shared(device, ObjectKind::Image, handle, object, entry);
         state::register_swapchain_image_shared(swapchain, id);
     }

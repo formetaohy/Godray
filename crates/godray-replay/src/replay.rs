@@ -7458,7 +7458,9 @@ impl Replayer {
                                         barrier.destination_queue_family
                                     })
                                     .image(handle)
-                                    .subresource_range(subresource_range(&transition.range)),
+                                    .subresource_range(subresource_range(
+                                        &self.scene.native_range(image, &transition.range),
+                                    )),
                             );
                             updates.push((image, transition.range, barrier.new_layout));
                         }
@@ -9976,6 +9978,7 @@ impl Replayer {
             let Some(image) = barrier.image else {
                 continue;
             };
+            let range = self.scene.native_range(image, &barrier.range);
             let concurrent = self.scene.sharing_is_concurrent(image);
             let runs = self
                 .scene
@@ -9993,8 +9996,7 @@ impl Replayer {
                 .unwrap_or_default();
             let recorded_old = self.recorded_image_layout(barrier.old_layout);
             if runs.is_empty() {
-                let entry =
-                    self.image_barrier(barrier, &barrier.range, recorded_old, concurrent)?;
+                let entry = self.image_barrier(barrier, &range, recorded_old, concurrent)?;
                 image_pending.push(access3_pending(
                     barrier.source_access_3,
                     barrier.destination_access_3,
@@ -10115,7 +10117,7 @@ impl Replayer {
                 barrier.destination_queue_family
             })
             .image(handle)
-            .subresource_range(subresource_range(range)))
+            .subresource_range(subresource_range(&self.scene.native_range(image, range))))
     }
 
     fn mark_host_descriptor_spans(&mut self, capture: &Capture, frame: u32) {

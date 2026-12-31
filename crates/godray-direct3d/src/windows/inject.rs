@@ -34,7 +34,32 @@ const ATTACH_EXPORT: &[u8] = b"godray_direct3d_attach";
 const INFINITE_WAIT: u32 = 30_000;
 const CHILD_WATCH_INTERVAL: Duration = Duration::from_millis(15);
 
+fn executable_is_32bit(program: &std::ffi::OsStr) -> bool {
+    let path = Path::new(program);
+    let bytes = std::fs::read(path).or_else(|_| {
+        if path.extension().is_none() {
+            std::fs::read(path.with_extension("exe"))
+        } else {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+        }
+    });
+    let Ok(bytes) = bytes else {
+        return false;
+    };
+    let Some(offset) = read_u32(&bytes, 0x3c) else {
+        return false;
+    };
+    let pe = offset as usize;
+    bytes.get(pe..pe + 4) == Some(b"PE\0\0") && read_u16(&bytes, pe + 4) == Some(0x014c)
+}
+
 pub fn spawn_captured(command: &mut Command, library: &Path) -> Result<Child, Error> {
+    if executable_is_32bit(command.get_program()) {
+        return Err(Error::Windows(format!(
+            "{} is a 32-bit executable; only 64-bit processes can be captured",
+            Path::new(command.get_program()).display()
+        )));
+    }
     use std::os::windows::process::CommandExt;
     command.creation_flags(CREATE_SUSPENDED.0);
     let mut child = command.spawn()?;
