@@ -5242,121 +5242,13 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
     Ok(crate::adapter::query_report::draw_text(&report))
 }
 
-struct ShaderEntry<'a> {
-    file_stem: String,
-    owner: String,
-    stage: &'static str,
-    bytes: &'a [u8],
-    detail: String,
-}
-
-fn push_shader<'a>(
-    entries: &mut Vec<ShaderEntry<'a>>,
-    id: ObjectId,
-    stage: &'static str,
-    bytes: &'a [u8],
-) {
-    if !bytes.is_empty() {
-        entries.push(ShaderEntry {
-            file_stem: format!("pipeline-{}-{stage}", id.raw()),
-            owner: format!("pipeline:{}", id.raw()),
-            stage,
-            bytes,
-            detail: "-".to_owned(),
-        });
-    }
-}
-
-fn shader_entries(capture: &Capture) -> Vec<ShaderEntry<'_>> {
-    let mut entries = Vec::new();
-    for (id, pipeline) in &capture.pipelines {
-        match pipeline {
-            md::PipelineDesc::Graphics(graphics) => {
-                push_shader(&mut entries, *id, "vs", &graphics.vs);
-                push_shader(&mut entries, *id, "ps", &graphics.ps);
-                push_shader(&mut entries, *id, "ds", &graphics.ds);
-                push_shader(&mut entries, *id, "hs", &graphics.hs);
-                push_shader(&mut entries, *id, "gs", &graphics.gs);
-            }
-            md::PipelineDesc::Compute(compute) => {
-                push_shader(&mut entries, *id, "cs", &compute.cs);
-            }
-            md::PipelineDesc::Stream(stream) => {
-                for subobject in &stream.subobjects {
-                    match subobject {
-                        md::PipelineSubobject::VertexShader(bytes) => {
-                            push_shader(&mut entries, *id, "vs", bytes);
-                        }
-                        md::PipelineSubobject::PixelShader(bytes) => {
-                            push_shader(&mut entries, *id, "ps", bytes);
-                        }
-                        md::PipelineSubobject::DomainShader(bytes) => {
-                            push_shader(&mut entries, *id, "ds", bytes);
-                        }
-                        md::PipelineSubobject::HullShader(bytes) => {
-                            push_shader(&mut entries, *id, "hs", bytes);
-                        }
-                        md::PipelineSubobject::GeometryShader(bytes) => {
-                            push_shader(&mut entries, *id, "gs", bytes);
-                        }
-                        md::PipelineSubobject::ComputeShader(bytes) => {
-                            push_shader(&mut entries, *id, "cs", bytes);
-                        }
-                        md::PipelineSubobject::AmplificationShader(bytes) => {
-                            push_shader(&mut entries, *id, "as", bytes);
-                        }
-                        md::PipelineSubobject::MeshShader(bytes) => {
-                            push_shader(&mut entries, *id, "ms", bytes);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-    for (id, state_object) in &capture.state_objects {
-        let mut library_index = 0usize;
-        for subobject in &state_object.desc.subobjects {
-            if let md::StateSubobject::DxilLibrary { library, exports } = subobject
-                && !library.is_empty()
-            {
-                let detail = if exports.is_empty() {
-                    "-".to_owned()
-                } else {
-                    exports
-                        .iter()
-                        .map(|export| export.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                };
-                entries.push(ShaderEntry {
-                    file_stem: format!("state-{}-library-{library_index}", id.raw()),
-                    owner: format!("state:{}", id.raw()),
-                    stage: "library",
-                    bytes: library,
-                    detail,
-                });
-                library_index += 1;
-            }
-        }
-    }
-    entries
-}
-
 pub fn shader_disassembly(capture: &Capture) -> Result<Vec<crate::adapter::ShaderText>, Error> {
-    let entries = shader_entries(capture);
+    let entries = super::shader::modules(capture);
     let mut shaders = Vec::with_capacity(entries.len());
     for entry in &entries {
-        let stages: Vec<godray_shader::ShaderStage> = match entry.stage {
-            "vs" => vec![godray_shader::ShaderStage::Vertex],
-            "hs" => vec![godray_shader::ShaderStage::TessellationControl],
-            "ds" => vec![godray_shader::ShaderStage::TessellationEvaluation],
-            "gs" => vec![godray_shader::ShaderStage::Geometry],
-            "ps" => vec![godray_shader::ShaderStage::Fragment],
-            "cs" => vec![godray_shader::ShaderStage::Compute],
-            "as" => vec![godray_shader::ShaderStage::Task],
-            "ms" => vec![godray_shader::ShaderStage::Mesh],
-            _ => Vec::new(),
+        let stages: Vec<godray_shader::ShaderStage> = match entry.stage.shader_stage() {
+            Some(stage) => vec![stage],
+            None => Vec::new(),
         };
         let text = godray_direct3d::windows::disassemble_dxil(entry.bytes).map_err(|message| {
             Error::Direct3D(FileError::Windows(format!(
@@ -5364,14 +5256,9 @@ pub fn shader_disassembly(capture: &Capture) -> Result<Vec<crate::adapter::Shade
                 entry.file_stem
             )))
         })?;
-        let label = if entry.stage == "library" {
-            entry.file_stem.replace('-', ":")
-        } else {
-            format!("{}:{}", entry.owner, entry.stage)
-        };
         shaders.push(crate::adapter::ShaderText {
-            label,
-            stage: entry.stage.to_owned(),
+            label: entry.label.clone(),
+            stage: entry.stage.name().to_owned(),
             stages,
             text,
         });
@@ -5396,13 +5283,14 @@ pub fn shader_debug_info(
 }
 
 pub fn shaders_view(capture: &Capture) -> crate::view::ShadersView {
-    let shaders = shader_entries(capture)
+    let shaders = super::shader::modules(capture)
         .into_iter()
         .map(|entry| {
+            let stage = entry.stage.name();
             let view = crate::view::ShaderView {
                 id: None,
                 owner: entry.owner.clone(),
-                stage: Some(entry.stage.to_owned()),
+                stage: Some(stage.to_owned()),
                 bytes: entry.bytes.len() as u64,
                 detail: Some(entry.detail.clone()),
                 words: None,
@@ -5413,7 +5301,7 @@ pub fn shaders_view(capture: &Capture) -> crate::view::ShadersView {
                 push_constant_bytes: None,
                 used_by: Vec::new(),
                 functions: Vec::new(),
-                exports: if entry.stage == "library" && entry.detail != "-" {
+                exports: if stage == "library" && entry.detail != "-" {
                     entry.detail.split(',').map(str::to_owned).collect()
                 } else {
                     Vec::new()
@@ -5439,19 +5327,20 @@ pub fn shaders_text(
     force: bool,
     limit: Option<usize>,
 ) -> Result<String, Error> {
-    let entries = shader_entries(capture);
+    let entries = super::shader::modules(capture);
     let mut listing =
         crate::listing::Listing::new("shaders", "owner stage bytes detail language source lines")
             .limit(limit);
     for entry in &entries {
+        let stage = entry.stage.name();
         let debug_info = shader_debug_info(capture, entry.bytes);
-        let owner = format!("{}:{}", entry.owner, entry.stage);
+        let owner = format!("{}:{}", entry.owner, stage);
         listing.row_with(
             || {
                 format!(
                     "{} {} {} {} {}",
                     entry.owner,
-                    entry.stage,
+                    stage,
                     entry.bytes.len(),
                     entry.detail,
                     crate::view::debug_columns(debug_info.as_ref())

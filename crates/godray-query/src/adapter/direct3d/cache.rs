@@ -16,8 +16,7 @@ use crate::view::GeometryStageView;
 
 use super::stateobject::{GenericProgramGraphics, StateGraph, state_graph};
 
-type BytecodeKey = (usize, usize);
-type ShaderKey = (usize, usize, ShaderStage);
+type ReflectionCache = HashMap<Vec<u8>, Result<Option<Rc<Reflection>>, String>>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum StageSource {
@@ -31,17 +30,13 @@ pub(crate) enum StageSource {
 pub struct Cache<'a> {
     capture: &'a Capture,
     search: DebugSearch<'a>,
-    reflections: HashMap<ShaderKey, Result<Option<Rc<Reflection>>, String>>,
-    accesses: HashMap<BytecodeKey, Option<Rc<AccessSet>>>,
-    heap_bindings: HashMap<BytecodeKey, Rc<Vec<HeapBindingInfo>>>,
-    root_signatures: HashMap<BytecodeKey, Result<Rc<RootSignatureDesc>, String>>,
+    reflections: HashMap<ShaderStage, ReflectionCache>,
+    accesses: HashMap<Vec<u8>, Option<Rc<AccessSet>>>,
+    heap_bindings: HashMap<Vec<u8>, Rc<Vec<HeapBindingInfo>>>,
+    root_signatures: HashMap<Vec<u8>, Result<Rc<RootSignatureDesc>, String>>,
     state_graphs: HashMap<ObjectId, Rc<StateGraph>>,
     generic_programs: HashMap<(ObjectId, String), Rc<GenericProgramGraphics>>,
     stage_views: HashMap<StageSource, Rc<Vec<GeometryStageView>>>,
-}
-
-fn bytecode_key(bytecode: &[u8]) -> BytecodeKey {
-    (bytecode.as_ptr() as usize, bytecode.len())
 }
 
 impl<'a> Cache<'a> {
@@ -68,33 +63,38 @@ impl<'a> Cache<'a> {
         bytecode: &[u8],
         stage: ShaderStage,
     ) -> Result<Option<Rc<Reflection>>, String> {
-        let key = (bytecode_key(bytecode).0, bytecode_key(bytecode).1, stage);
-        if let Some(entry) = self.reflections.get(&key) {
+        if let Some(entry) = self
+            .reflections
+            .get(&stage)
+            .and_then(|entries| entries.get(bytecode))
+        {
             return entry.clone();
         }
         let value = super::reflect_bytecode(bytecode, stage, &self.search);
         let value = value.map(|reflection| reflection.map(Rc::new));
-        self.reflections.insert(key, value.clone());
+        self.reflections
+            .entry(stage)
+            .or_default()
+            .insert(bytecode.to_vec(), value.clone());
         value
     }
 
     pub(crate) fn access(&mut self, bytecode: &[u8]) -> Option<Rc<AccessSet>> {
-        let key = bytecode_key(bytecode);
-        if let Some(entry) = self.accesses.get(&key) {
+        if let Some(entry) = self.accesses.get(bytecode) {
             return entry.clone();
         }
         let value = super::super::shader_access::direct3d(bytecode).map(Rc::new);
-        self.accesses.insert(key, value.clone());
+        self.accesses.insert(bytecode.to_vec(), value.clone());
         value
     }
 
     pub(crate) fn heap_bindings(&mut self, bytecode: &[u8]) -> Rc<Vec<HeapBindingInfo>> {
-        let key = bytecode_key(bytecode);
-        if let Some(entry) = self.heap_bindings.get(&key) {
+        if let Some(entry) = self.heap_bindings.get(bytecode) {
             return Rc::clone(entry);
         }
         let value = Rc::new(godray_direct3d::windows::dxil_heap_bindings(bytecode));
-        self.heap_bindings.insert(key, Rc::clone(&value));
+        self.heap_bindings
+            .insert(bytecode.to_vec(), Rc::clone(&value));
         value
     }
 
@@ -103,12 +103,11 @@ impl<'a> Cache<'a> {
     }
 
     fn signature_result(&mut self, blob: &[u8]) -> Result<Rc<RootSignatureDesc>, String> {
-        let key = bytecode_key(blob);
-        if let Some(entry) = self.root_signatures.get(&key) {
+        if let Some(entry) = self.root_signatures.get(blob) {
             return entry.clone();
         }
         let value = parse_root_signature(blob).map(Rc::new);
-        self.root_signatures.insert(key, value.clone());
+        self.root_signatures.insert(blob.to_vec(), value.clone());
         value
     }
 

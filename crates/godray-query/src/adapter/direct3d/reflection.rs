@@ -1,5 +1,4 @@
 use godray_direct3d::file::Capture;
-use godray_model::direct3d as md;
 use godray_shader::BindingKind;
 use godray_shader::dxbc::reflect::Reflection;
 use godray_shader::dxil::reflect::stage_for_kind as function_stage;
@@ -203,188 +202,26 @@ fn heap_bindings(bytecode: &[u8]) -> Vec<HeapBindingReflection> {
         .collect()
 }
 
-fn push_shader(
-    shaders: &mut Vec<ShaderReflection>,
-    owner: &str,
-    stage_name: &str,
-    stage: ShaderStage,
-    bytecode: &[u8],
-    search: &DebugSearch,
-) {
-    if bytecode.is_empty() {
-        return;
-    }
-    let label = format!("{owner}:{stage_name}");
-    let mut shader = convert(
-        label,
-        stage,
-        bytecode,
-        reflect_bytecode(bytecode, stage, search),
-    );
-    shader.heap_bindings = heap_bindings(bytecode);
-    shaders.push(shader);
+fn reflect_module(module: &super::shader::ShaderModule, search: &DebugSearch) -> ShaderReflection {
+    let mut shader = match module.stage.shader_stage() {
+        Some(stage) => convert(
+            module.label.clone(),
+            stage,
+            module.bytes,
+            reflect_bytecode(module.bytes, stage, search),
+        ),
+        None => library_shader_reflection(module.label.clone(), module.bytes, search),
+    };
+    shader.heap_bindings = heap_bindings(module.bytes);
+    shader
 }
 
 pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<ShaderReflection> {
     let search = DebugSearch::new(&capture.path, &capture.debug_files, pdb_dirs);
-    let mut shaders = Vec::new();
-    for (id, pipeline) in &capture.pipelines {
-        let owner = format!("pipeline:{}", id.raw());
-        match pipeline {
-            md::PipelineDesc::Graphics(graphics) => {
-                push_shader(
-                    &mut shaders,
-                    &owner,
-                    "vs",
-                    ShaderStage::Vertex,
-                    &graphics.vs,
-                    &search,
-                );
-                push_shader(
-                    &mut shaders,
-                    &owner,
-                    "hs",
-                    ShaderStage::TessellationControl,
-                    &graphics.hs,
-                    &search,
-                );
-                push_shader(
-                    &mut shaders,
-                    &owner,
-                    "ds",
-                    ShaderStage::TessellationEvaluation,
-                    &graphics.ds,
-                    &search,
-                );
-                push_shader(
-                    &mut shaders,
-                    &owner,
-                    "gs",
-                    ShaderStage::Geometry,
-                    &graphics.gs,
-                    &search,
-                );
-                push_shader(
-                    &mut shaders,
-                    &owner,
-                    "ps",
-                    ShaderStage::Fragment,
-                    &graphics.ps,
-                    &search,
-                );
-            }
-            md::PipelineDesc::Compute(compute) => {
-                push_shader(
-                    &mut shaders,
-                    &owner,
-                    "cs",
-                    ShaderStage::Compute,
-                    &compute.cs,
-                    &search,
-                );
-            }
-            md::PipelineDesc::Stream(stream) => {
-                for subobject in &stream.subobjects {
-                    match subobject {
-                        md::PipelineSubobject::VertexShader(bytes) => {
-                            push_shader(
-                                &mut shaders,
-                                &owner,
-                                "vs",
-                                ShaderStage::Vertex,
-                                bytes,
-                                &search,
-                            );
-                        }
-                        md::PipelineSubobject::PixelShader(bytes) => {
-                            push_shader(
-                                &mut shaders,
-                                &owner,
-                                "ps",
-                                ShaderStage::Fragment,
-                                bytes,
-                                &search,
-                            );
-                        }
-                        md::PipelineSubobject::DomainShader(bytes) => {
-                            push_shader(
-                                &mut shaders,
-                                &owner,
-                                "ds",
-                                ShaderStage::TessellationEvaluation,
-                                bytes,
-                                &search,
-                            );
-                        }
-                        md::PipelineSubobject::HullShader(bytes) => {
-                            push_shader(
-                                &mut shaders,
-                                &owner,
-                                "hs",
-                                ShaderStage::TessellationControl,
-                                bytes,
-                                &search,
-                            );
-                        }
-                        md::PipelineSubobject::GeometryShader(bytes) => {
-                            push_shader(
-                                &mut shaders,
-                                &owner,
-                                "gs",
-                                ShaderStage::Geometry,
-                                bytes,
-                                &search,
-                            );
-                        }
-                        md::PipelineSubobject::ComputeShader(bytes) => {
-                            push_shader(
-                                &mut shaders,
-                                &owner,
-                                "cs",
-                                ShaderStage::Compute,
-                                bytes,
-                                &search,
-                            );
-                        }
-                        md::PipelineSubobject::AmplificationShader(bytes) => {
-                            push_shader(
-                                &mut shaders,
-                                &owner,
-                                "as",
-                                ShaderStage::Task,
-                                bytes,
-                                &search,
-                            );
-                        }
-                        md::PipelineSubobject::MeshShader(bytes) => {
-                            push_shader(
-                                &mut shaders,
-                                &owner,
-                                "ms",
-                                ShaderStage::Mesh,
-                                bytes,
-                                &search,
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-    for (id, state_object) in &capture.state_objects {
-        let mut index = 0usize;
-        for subobject in &state_object.desc.subobjects {
-            if let md::StateSubobject::DxilLibrary { library, .. } = subobject {
-                let label = format!("state:{}:library:{index}", id.raw());
-                let mut shader = library_shader_reflection(label, library, &search);
-                shader.heap_bindings = heap_bindings(library);
-                shaders.push(shader);
-                index += 1;
-            }
-        }
-    }
-    shaders
+    super::shader::modules(capture)
+        .iter()
+        .map(|module| reflect_module(module, &search))
+        .collect()
 }
 
 fn library_shader_reflection(
@@ -571,6 +408,28 @@ pub fn reflection_text(
     pdb_dirs: &[std::path::PathBuf],
     limit: Option<usize>,
 ) -> Result<String, crate::listing::UnknownKind> {
-    let shaders = crate::reflection::filtered(reflection(capture, pdb_dirs), filter)?;
+    let search = DebugSearch::new(&capture.path, &capture.debug_files, pdb_dirs);
+    let modules = super::shader::modules(capture);
+    let selected: Vec<&super::shader::ShaderModule> = match filter {
+        Some(filter) => {
+            let selected: Vec<&super::shader::ShaderModule> = modules
+                .iter()
+                .filter(|module| module.matches_filter(filter))
+                .collect();
+            if selected.is_empty() {
+                return Err(crate::listing::UnknownKind::new(
+                    "shader",
+                    filter,
+                    modules.iter().map(|module| module.label.clone()),
+                ));
+            }
+            selected
+        }
+        None => modules.iter().collect(),
+    };
+    let shaders: Vec<ShaderReflection> = selected
+        .into_iter()
+        .map(|module| reflect_module(module, &search))
+        .collect();
     Ok(crate::reflection::reflection_text(&shaders, limit))
 }

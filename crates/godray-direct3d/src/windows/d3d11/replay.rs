@@ -472,7 +472,7 @@ pub(super) struct SceneProbe {
 }
 
 pub(super) struct SceneOverdrawBatchProbe {
-    pub(super) shader: ObjectId,
+    pub(super) shader: Option<ObjectId>,
     pub(super) alternate: *mut c_void,
     pub(super) slot: u32,
 }
@@ -4535,8 +4535,15 @@ impl Scene {
                         std::ptr::null(),
                     );
                 }
-                let original_shader = self.shader_raw(shader, md::ShaderStage::Pixel)?;
-                let pixel_instances = self.bound.instances(md::ShaderStage::Pixel).to_vec();
+                let original_shader = match shader {
+                    Some(shader) => self.shader_raw(shader, md::ShaderStage::Pixel)?,
+                    None => std::ptr::null_mut(),
+                };
+                let pixel_instances = if shader.is_some() {
+                    self.bound.instances(md::ShaderStage::Pixel).to_vec()
+                } else {
+                    Vec::new()
+                };
                 let mut instance_pointers = Vec::with_capacity(pixel_instances.len());
                 for instance in &pixel_instances {
                     instance_pointers.push(match instance {

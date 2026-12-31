@@ -16,8 +16,9 @@ use super::replay::{
     Scene, SceneOverdrawBatch, SceneOverdrawBatchProbe, SceneProbe, SceneStatistics, windows_error,
 };
 use super::shader::{
-    create_instrumented_shader, create_log_probe_buffer, create_probe_buffer,
-    read_log_probe_buffer, read_probe_buffer, resolve_stage_shader, scan_bound_shader, trace_stage,
+    create_instrumented_pixel_shader, create_instrumented_shader, create_log_probe_buffer,
+    create_probe_buffer, read_log_probe_buffer, read_probe_buffer, resolve_stage_shader,
+    scan_bound_shader, trace_stage,
 };
 
 fn instrumentation_kind(command: &md::Command) -> Option<&'static str> {
@@ -134,7 +135,7 @@ struct OverdrawCandidate {
     event: u32,
     width: u32,
     height: u32,
-    shader: ObjectId,
+    shader: Option<ObjectId>,
 }
 
 struct OverdrawBatchProbe {
@@ -143,7 +144,7 @@ struct OverdrawBatchProbe {
     width: u32,
     height: u32,
     tag: u32,
-    shader: ObjectId,
+    shader: Option<ObjectId>,
     bytecode: Vec<u8>,
     slot: u32,
 }
@@ -209,27 +210,22 @@ pub fn overdraw_batch(
             )));
             continue;
         }
-        let Some(shader_id) = bound else {
-            results[request_index] = Some(Err(format!(
-                "Direct3D 11 event {} has no bound pixel shader",
-                request.event
-            )));
-            continue;
-        };
-        let Some(shader) = capture.shaders.get(&shader_id) else {
-            results[request_index] = Some(Err(format!(
-                "Direct3D 11 shader {} is missing",
-                shader_id.raw()
-            )));
-            continue;
-        };
-        if shader.stage != md::ShaderStage::Pixel {
-            results[request_index] = Some(Err(format!(
-                "Direct3D 11 shader {} is a {} shader, not pixel",
-                shader_id.raw(),
-                shader.stage.name()
-            )));
-            continue;
+        if let Some(shader_id) = bound {
+            let Some(shader) = capture.shaders.get(&shader_id) else {
+                results[request_index] = Some(Err(format!(
+                    "Direct3D 11 shader {} is missing",
+                    shader_id.raw()
+                )));
+                continue;
+            };
+            if shader.stage != md::ShaderStage::Pixel {
+                results[request_index] = Some(Err(format!(
+                    "Direct3D 11 shader {} is a {} shader, not pixel",
+                    shader_id.raw(),
+                    shader.stage.name()
+                )));
+                continue;
+            }
         }
         if let Err(error) = godray_shader::overdraw::buffer_bytes(request.width, request.height) {
             results[request_index] = Some(Err(format!("Direct3D 11 overdraw buffer: {error}")));
@@ -249,7 +245,7 @@ pub fn overdraw_batch(
             event: request.event,
             width: request.width,
             height: request.height,
-            shader: shader_id,
+            shader: bound,
         });
     }
     if candidates.is_empty() {
@@ -270,13 +266,6 @@ pub fn overdraw_batch(
         let mut probes = Vec::with_capacity(chunk.len());
         for (tag, &candidate_index) in chunk.iter().enumerate() {
             let candidate = &candidates[candidate_index];
-            let Some(shader) = capture.shaders.get(&candidate.shader) else {
-                results[candidate.index] = Some(Err(format!(
-                    "Direct3D 11 shader {} is missing",
-                    candidate.shader.raw()
-                )));
-                continue;
-            };
             let tag = match u32::try_from(tag) {
                 Ok(tag) => tag,
                 Err(_) => {
@@ -286,14 +275,32 @@ pub fn overdraw_batch(
                     continue;
                 }
             };
-            let instrumented = match godray_shader::dxbc::overdraw::instrument_log(
-                &shader.bytecode,
-                candidate.width,
-                candidate.height,
-                0,
-                capacity,
-                tag,
-            ) {
+            let instrumented = if let Some(shader_id) = candidate.shader {
+                let Some(shader) = capture.shaders.get(&shader_id) else {
+                    results[candidate.index] = Some(Err(format!(
+                        "Direct3D 11 shader {} is missing",
+                        shader_id.raw()
+                    )));
+                    continue;
+                };
+                godray_shader::dxbc::overdraw::instrument_log(
+                    &shader.bytecode,
+                    candidate.width,
+                    candidate.height,
+                    0,
+                    capacity,
+                    tag,
+                )
+            } else {
+                godray_shader::dxbc::overdraw::instrument_log_empty(
+                    candidate.width,
+                    candidate.height,
+                    0,
+                    capacity,
+                    tag,
+                )
+            };
+            let instrumented = match instrumented {
                 Ok(instrumented) => instrumented,
                 Err(error) => {
                     results[candidate.index] = Some(Err(format!(
@@ -373,18 +380,24 @@ fn run_overdraw_batch(
     let mut alternates = Vec::with_capacity(probes.len());
     let mut pending = BTreeMap::new();
     for probe in probes {
-        let shader = capture.shaders.get(&probe.shader).ok_or_else(|| {
-            windows_error(format!(
-                "Direct3D 11 shader {} is missing",
-                probe.shader.raw()
-            ))
-        })?;
-        let linkage = match shader.class_linkage {
-            Some(id) => Some(scene.class_linkage(id)?),
-            None => None,
+        let alternate = match probe.shader {
+            Some(shader_id) => {
+                let shader = capture.shaders.get(&shader_id).ok_or_else(|| {
+                    windows_error(format!("Direct3D 11 shader {} is missing", shader_id.raw()))
+                })?;
+                let linkage = match shader.class_linkage {
+                    Some(id) => Some(scene.class_linkage(id)?),
+                    None => None,
+                };
+                create_instrumented_shader(
+                    &scene.device,
+                    shader,
+                    &probe.bytecode,
+                    linkage.as_ref(),
+                )?
+            }
+            None => create_instrumented_pixel_shader(&scene.device, &probe.bytecode, None)?,
         };
-        let alternate =
-            create_instrumented_shader(&scene.device, shader, &probe.bytecode, linkage.as_ref())?;
         pending.insert(
             probe.event,
             SceneOverdrawBatchProbe {

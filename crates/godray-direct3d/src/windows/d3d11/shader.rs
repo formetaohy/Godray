@@ -211,6 +211,31 @@ pub(super) fn resolve_stage_shader<'a>(
     Ok((shader_id, shader))
 }
 
+pub(super) fn create_instrumented_pixel_shader(
+    device: &ID3D11Device,
+    bytecode: &[u8],
+    linkage: Option<&ID3D11ClassLinkage>,
+) -> Result<InstrumentedShader, Error> {
+    let sanitized = godray_shader::dxbc::message::sanitize(bytecode).map_err(|error| {
+        windows_error(format!(
+            "Direct3D 11 shader message stripping failed: {error}"
+        ))
+    })?;
+    let mut out: Option<ID3D11PixelShader> = None;
+    unsafe {
+        device
+            .CreatePixelShader(sanitized.as_slice(), linkage, Some(&mut out))
+            .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 instrumented pixel shader creation failed: {error}"
+                ))
+            })?;
+    }
+    Ok(InstrumentedShader::Pixel(out.ok_or_else(|| {
+        windows_error("Direct3D 11 created no instrumented pixel shader")
+    })?))
+}
+
 pub(super) fn create_instrumented_shader(
     device: &ID3D11Device,
     shader: &md::Shader,

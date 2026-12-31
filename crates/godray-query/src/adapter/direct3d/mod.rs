@@ -18,6 +18,7 @@ pub mod report;
 pub mod sampling;
 pub mod sbt;
 pub(crate) mod scope;
+pub mod shader;
 pub mod state;
 pub mod stateobject;
 pub mod sync;
