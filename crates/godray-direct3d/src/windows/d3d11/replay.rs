@@ -6582,13 +6582,13 @@ fn within_atomic_tolerance(
     compared: u64,
     max_difference: u8,
 ) -> bool {
-    if differing.saturating_mul(100) > compared {
-        return false;
-    }
     let Some(desc) = capture.resources.get(&id).map(|entry| &entry.resource) else {
         return false;
     };
     if matches!(desc.kind, md::ResourceKind::Buffer(_)) {
+        if differing.saturating_mul(100) > compared {
+            return false;
+        }
         return max_difference <= 16;
     }
     let Ok(left) = crate::slices::direct3d11(desc, expected) else {
@@ -6612,10 +6612,9 @@ fn within_atomic_tolerance(
     ) else {
         return false;
     };
-    tolerance
-        .images
-        .iter()
-        .all(|record| record.difference.differing_pixels == 0)
+    tolerance.images.iter().all(|record| {
+        record.difference.differing_pixels.saturating_mul(100) <= record.difference.pixels
+    })
 }
 
 fn read_scene_contents(

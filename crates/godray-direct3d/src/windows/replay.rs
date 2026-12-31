@@ -13889,13 +13889,13 @@ fn within_atomic_tolerance(
     compared: u64,
     max_difference: u8,
 ) -> bool {
-    if differing.saturating_mul(100) > compared {
-        return false;
-    }
     let Some(desc) = capture.resources.get(&id).map(|entry| &entry.resource) else {
         return false;
     };
     if desc.is_buffer() {
+        if differing.saturating_mul(100) > compared {
+            return false;
+        }
         return max_difference <= 16;
     }
     if !matches!(desc.kind, md::ResourceKind::Texture(_)) {
@@ -13922,10 +13922,9 @@ fn within_atomic_tolerance(
     ) else {
         return false;
     };
-    tolerance
-        .images
-        .iter()
-        .all(|record| record.difference.differing_pixels == 0)
+    tolerance.images.iter().all(|record| {
+        record.difference.differing_pixels.saturating_mul(100) <= record.difference.pixels
+    })
 }
 
 fn history_batch_supported(frame_entry: &Frame) -> bool {

@@ -625,7 +625,7 @@ pub(crate) fn dispatch(
                         .tolerated
                         .saturating_add(tolerated_derived);
                     outcome.comparison.warnings.push(format!(
-                        "tolerated {tolerated_derived} differing byte(s) in resources depending on data written using atomic operations whose ordering can change between capture and replay, within 16 levels or 1/255 relative error and 1% of compared bytes"
+                        "tolerated {tolerated_derived} differing byte(s) in resources depending on data written using atomic operations whose ordering can change between capture and replay, within 16 levels or 1/255 relative error on at least 99% of compared data"
                     ));
                 }
                 if !unordered.is_empty() {

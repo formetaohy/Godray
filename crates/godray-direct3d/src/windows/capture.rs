@@ -602,7 +602,7 @@ fn boost_readback_residency(
 }
 
 const MAX_RESOURCE_CONTENT_BYTES: u64 = 1 << 30;
-const MAX_FRAME_CONTENT_BYTES: u64 = 4 << 30;
+const MAX_FRAME_CONTENT_BYTES: u64 = 8 << 30;
 const MAX_SMALL_RESOURCE_BYTES: u64 = 1 << 20;
 const MAX_SMALL_FRAME_CONTENT_BYTES: u64 = 256 << 20;
 
