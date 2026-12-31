@@ -1859,10 +1859,6 @@ unsafe fn wrap_created_device(
     out: *mut *mut c_void,
 ) {
     let _ = riid;
-    if !crate::windows::claim_capture_api(crate::windows::CAPTURE_API_DIRECT3D12) {
-        unsafe { crate::windows::d3d11::register_foreign_device(raw) };
-        return;
-    }
     if let Some(wrapper) = unsafe { wrap_device(raw, level) } {
         unsafe { *out = wrapper };
     }

@@ -828,10 +828,6 @@ pub(crate) unsafe extern "system" fn create_device_hook(
     } else {
         unsafe { *feature_level }
     };
-    if !crate::windows::claim_capture_api(crate::windows::CAPTURE_API_DIRECT3D11) {
-        unsafe { register_foreign_device(raw_device) };
-        return result;
-    }
     let Some(wrapped_device) = (unsafe { wrap_device(raw_device, level) }) else {
         return result;
     };
@@ -932,10 +928,6 @@ pub(crate) unsafe extern "system" fn create_device_and_swap_chain_hook(
     } else {
         unsafe { *feature_level }
     };
-    if !crate::windows::claim_capture_api(crate::windows::CAPTURE_API_DIRECT3D11) {
-        unsafe { register_foreign_device(raw_device) };
-        return result;
-    }
     let Some(wrapped_device) = (unsafe { wrap_device(raw_device, level) }) else {
         return result;
     };

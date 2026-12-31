@@ -18,7 +18,6 @@ pub use access::{dynamic_access, dynamic_access_frame, dynamic_access_frame_even
 pub(crate) use capture::{
     DeviceOwner, ORIGINAL_CREATE_DEVICE, ORIGINAL_CREATE_DEVICE_AND_SWAP_CHAIN, attach,
     create_device_and_swap_chain_hook, create_device_hook, device_owner, is_foreign_device,
-    register_foreign_device,
 };
 pub use instrumentation::{instrumentation, overdraw, overdraw_batch, shader_instrumentation};
 pub use mesh::{capture_mesh, capture_meshes};

@@ -3078,21 +3078,25 @@ impl<'a> Walker<'a> {
     }
 
     fn begin_command_buffer(&mut self) {
-        if !self.stack.is_empty() {
+        if self
+            .stack
+            .iter()
+            .any(|(_, kind)| *kind != EventKind::Marker)
+        {
             self.warning(
                 "a command buffer begins while marker, pass or condition events are still open, so they were closed"
                     .to_owned(),
             );
+            self.stack.clear();
         }
         self.state_serial = self.state_serial.wrapping_add(1);
         self.state = DrawState::default();
         self.saved.clear();
         self.clear_pass();
-        self.stack.clear();
     }
 
     fn enter_queue(&mut self, queue: u32, submission: u64) {
-        if !self.stack.is_empty() {
+        if queue != self.queue && !self.stack.is_empty() {
             self.warning(
                 "the frame leaves marker or pass events open across submissions, so they were closed"
                     .to_owned(),
