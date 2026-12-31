@@ -722,7 +722,9 @@ impl Default for StencilRef {
 #[derive(Clone)]
 struct RenderPassRecord {
     render_targets: Vec<md::RenderPassRenderTarget>,
+    render_target_resources: Vec<Option<ObjectId>>,
     depth_stencil: Option<md::RenderPassDepthStencil>,
+    depth_resource: Option<ObjectId>,
     flags: u32,
 }
 
@@ -1038,6 +1040,8 @@ struct ReplayState {
     synthetic_vertex: u64,
     synthetic_instances: u64,
     aliased: BTreeSet<ObjectId>,
+    discarded: BTreeSet<ObjectId>,
+    view_resources: BTreeMap<md::DescriptorRef, ObjectId>,
     needs_synthetic_tlas: bool,
     descriptor_heaps: BTreeMap<ObjectId, ReplayHeap>,
     scratch_descriptors: ScratchDescriptors,
@@ -1060,6 +1064,116 @@ struct ReplayState {
     capabilities: Vec<CapabilityDiagnostic>,
     state_override: godray_model::StateOverride,
     _runtime_factory: Option<agility::DeviceFactory>,
+}
+
+fn view_descriptor_resource(descriptor: &md::Descriptor) -> Option<ObjectId> {
+    match descriptor {
+        md::Descriptor::RenderTargetView {
+            resource: Some(resource),
+            ..
+        }
+        | md::Descriptor::DepthStencilView {
+            resource: Some(resource),
+            ..
+        } => Some(*resource),
+        _ => None,
+    }
+}
+
+fn view_resources_for_frame(
+    capture: &Capture,
+    frame: u32,
+) -> BTreeMap<md::DescriptorRef, ObjectId> {
+    capture
+        .descriptors_for_frame(frame)
+        .into_iter()
+        .filter_map(|(reference, descriptor)| {
+            view_descriptor_resource(descriptor).map(|resource| (reference, resource))
+        })
+        .collect()
+}
+
+fn apply_render_pass_begin(
+    state: &mut ReplayState,
+    render_targets: &[md::RenderPassRenderTarget],
+    render_target_resources: &[Option<ObjectId>],
+    depth_stencil: Option<&md::RenderPassDepthStencil>,
+    depth_resource: Option<ObjectId>,
+) {
+    for (target, resource) in render_targets.iter().zip(render_target_resources) {
+        let Some(resource) = *resource else {
+            continue;
+        };
+        match target.beginning {
+            md::RenderPassBeginningAccess::Clear(_) => {
+                state.discarded.remove(&resource);
+            }
+            md::RenderPassBeginningAccess::Discard => {
+                state.discarded.insert(resource);
+            }
+            _ => {}
+        }
+    }
+    if let (Some(depth), Some(resource)) = (depth_stencil, depth_resource) {
+        let beginnings = [&depth.depth_beginning, &depth.stencil_beginning];
+        if beginnings
+            .iter()
+            .any(|beginning| matches!(beginning, md::RenderPassBeginningAccess::Discard))
+        {
+            state.discarded.insert(resource);
+        } else if beginnings
+            .iter()
+            .any(|beginning| matches!(beginning, md::RenderPassBeginningAccess::Clear(_)))
+        {
+            state.discarded.remove(&resource);
+        }
+    }
+}
+
+fn apply_render_pass_end(state: &mut ReplayState, pass: &RenderPassRecord) {
+    for (target, resource) in pass
+        .render_targets
+        .iter()
+        .zip(&pass.render_target_resources)
+    {
+        let Some(resource) = *resource else {
+            continue;
+        };
+        match &target.ending {
+            md::RenderPassEndingAccess::Discard => {
+                state.discarded.insert(resource);
+            }
+            md::RenderPassEndingAccess::NoAccess => {}
+            md::RenderPassEndingAccess::Resolve(resolve) => {
+                state.discarded.remove(&resource);
+                state.discarded.remove(&resolve.destination);
+            }
+            _ => {
+                state.discarded.remove(&resource);
+            }
+        }
+    }
+    if let (Some(depth), Some(resource)) = (&pass.depth_stencil, pass.depth_resource) {
+        let endings = [&depth.depth_ending, &depth.stencil_ending];
+        if endings
+            .iter()
+            .any(|ending| matches!(ending, md::RenderPassEndingAccess::Discard))
+        {
+            state.discarded.insert(resource);
+        } else {
+            for ending in endings {
+                if let md::RenderPassEndingAccess::Resolve(resolve) = ending {
+                    state.discarded.remove(&resolve.destination);
+                }
+            }
+            if endings
+                .iter()
+                .all(|ending| !matches!(ending, md::RenderPassEndingAccess::NoAccess))
+            {
+                state.discarded.remove(&resource);
+            }
+        }
+    }
 }
 
 fn windows_error(operation: &'static str) -> impl Fn(windows::core::Error) -> Error {
@@ -2174,6 +2288,8 @@ impl ReplayState {
             synthetic_vertex: 0,
             synthetic_instances: 0,
             aliased: BTreeSet::new(),
+            discarded: BTreeSet::new(),
+            view_resources: view_resources_for_frame(capture, frame),
             needs_synthetic_tlas: false,
             descriptor_heaps: BTreeMap::new(),
             scratch_descriptors,
@@ -4362,8 +4478,21 @@ fn apply_descriptor_writes(
 ) -> Result<(), Error> {
     for write in writes {
         match &write.descriptor {
-            Some(descriptor) => create_descriptor(state, write.reference, descriptor)?,
-            None => clear_descriptor(state, write.reference)?,
+            Some(descriptor) => {
+                create_descriptor(state, write.reference, descriptor)?;
+                match view_descriptor_resource(descriptor) {
+                    Some(resource) => {
+                        state.view_resources.insert(write.reference, resource);
+                    }
+                    None => {
+                        state.view_resources.remove(&write.reference);
+                    }
+                }
+            }
+            None => {
+                clear_descriptor(state, write.reference)?;
+                state.view_resources.remove(&write.reference);
+            }
         }
     }
     Ok(())
@@ -6188,12 +6317,22 @@ fn emit_suspended_pass_end(
     list: &ID3D12GraphicsCommandList4,
     pass: &RenderPassRecord,
 ) -> Result<(), Error> {
+    let resume_beginning = |ending: &md::RenderPassEndingAccess| match ending {
+        md::RenderPassEndingAccess::PreserveLocalRender {
+            additional_width,
+            additional_height,
+        } => md::RenderPassBeginningAccess::PreserveLocalRender {
+            additional_width: *additional_width,
+            additional_height: *additional_height,
+        },
+        _ => md::RenderPassBeginningAccess::Preserve,
+    };
     let mut targets = Vec::with_capacity(pass.render_targets.len());
     let mut storage = Vec::new();
     for target in &pass.render_targets {
         targets.push(D3D12_RENDER_PASS_RENDER_TARGET_DESC {
             cpuDescriptor: state.cpu_handle(target.view)?,
-            BeginningAccess: replay_beginning_access(&md::RenderPassBeginningAccess::Preserve),
+            BeginningAccess: replay_beginning_access(&resume_beginning(&target.ending)),
             EndingAccess: replay_ending_access(
                 state,
                 &md::RenderPassEndingAccess::Preserve,
@@ -6204,10 +6343,10 @@ fn emit_suspended_pass_end(
     let depth = match &pass.depth_stencil {
         Some(depth) => Some(D3D12_RENDER_PASS_DEPTH_STENCIL_DESC {
             cpuDescriptor: state.cpu_handle(depth.view)?,
-            DepthBeginningAccess: replay_beginning_access(&md::RenderPassBeginningAccess::Preserve),
-            StencilBeginningAccess: replay_beginning_access(
-                &md::RenderPassBeginningAccess::Preserve,
-            ),
+            DepthBeginningAccess: replay_beginning_access(&resume_beginning(&depth.depth_ending)),
+            StencilBeginningAccess: replay_beginning_access(&resume_beginning(
+                &depth.stencil_ending,
+            )),
             DepthEndingAccess: replay_ending_access(
                 state,
                 &md::RenderPassEndingAccess::Preserve,
@@ -9646,9 +9785,9 @@ fn record_command(
         md::Command::Barrier(md::ResourceBarrier::Transition {
             resource,
             subresource,
+            before: captured_before,
             after,
             flags,
-            ..
         }) => {
             let entry = state
                 .resources
@@ -9658,15 +9797,20 @@ fn record_command(
                 })?;
             let raw = Interface::as_raw(&entry.resource);
             let count = entry.states.len();
+            let use_captured_before =
+                entry.desc.is_buffer() && !entry.desc.is_acceleration_structure_buffer();
             if *subresource == u32::MAX {
                 for (index, current) in entry.states.iter_mut().enumerate() {
-                    let before = *current;
+                    let before = if use_captured_before {
+                        *captured_before
+                    } else {
+                        *current
+                    };
                     entry.layouts[index] = None;
-                    if before == *after {
-                        continue;
+                    if before != *after {
+                        let barrier = transition_barrier(raw, index as u32, before, *after, *flags);
+                        unsafe { list.ResourceBarrier(&[barrier]) };
                     }
-                    let barrier = transition_barrier(raw, index as u32, before, *after, *flags);
-                    unsafe { list.ResourceBarrier(&[barrier]) };
                     *current = *after;
                 }
             } else {
@@ -9677,13 +9821,17 @@ fn record_command(
                         resource.raw()
                     )));
                 }
-                let before = entry.states[index];
+                let before = if use_captured_before {
+                    *captured_before
+                } else {
+                    entry.states[index]
+                };
                 entry.layouts[index] = None;
                 if before != *after {
                     let barrier = transition_barrier(raw, *subresource, before, *after, *flags);
                     unsafe { list.ResourceBarrier(&[barrier]) };
-                    entry.states[index] = *after;
                 }
+                entry.states[index] = *after;
             }
         }
         md::Command::Barrier(md::ResourceBarrier::Uav { resource }) => {
@@ -10205,6 +10353,11 @@ fn record_command(
                     },
                 )
             };
+            if rects.is_empty()
+                && let Some(resource) = state.view_resources.get(view).copied()
+            {
+                state.discarded.remove(&resource);
+            }
         }
         md::Command::ClearRenderTargetView { view, color, rects } => {
             let handle = state.cpu_handle(*view)?;
@@ -10220,6 +10373,11 @@ fn record_command(
                     },
                 )
             };
+            if rects.is_empty()
+                && let Some(resource) = state.view_resources.get(view).copied()
+            {
+                state.discarded.remove(&resource);
+            }
         }
         md::Command::ClearUnorderedAccessViewUint {
             gpu_view,
@@ -10242,6 +10400,9 @@ fn record_command(
                 list.ClearUnorderedAccessViewUint(gpu, cpu, &entry.resource, values, &converted)
             };
             restore_clear_uav_heaps(list, restore);
+            if rects.is_empty() {
+                state.discarded.remove(resource);
+            }
         }
         md::Command::ClearUnorderedAccessViewFloat {
             gpu_view,
@@ -10264,6 +10425,9 @@ fn record_command(
                 list.ClearUnorderedAccessViewFloat(gpu, cpu, &entry.resource, values, &converted)
             };
             restore_clear_uav_heaps(list, restore);
+            if rects.is_empty() {
+                state.discarded.remove(resource);
+            }
         }
         md::Command::ResolveSubresource {
             destination,
@@ -11127,6 +11291,26 @@ fn record_command(
                 );
                 agility::release(native);
             }
+            for range in ranges {
+                for offset in 0..range.num_descriptors {
+                    let source = md::DescriptorRef {
+                        heap: range.source.heap,
+                        index: range.source.index.wrapping_add(offset),
+                    };
+                    let destination = md::DescriptorRef {
+                        heap: range.destination.heap,
+                        index: range.destination.index.wrapping_add(offset),
+                    };
+                    match state.view_resources.get(&source).copied() {
+                        Some(resource) => {
+                            state.view_resources.insert(destination, resource);
+                        }
+                        None => {
+                            state.view_resources.remove(&destination);
+                        }
+                    }
+                }
+            }
         }
         md::Command::ExecuteIndirectRtasOperations { operations, flags } => {
             let list_raw = Interface::as_raw(list);
@@ -11201,9 +11385,25 @@ fn record_command(
                     D3D12_RENDER_PASS_FLAGS(*flags as i32),
                 )
             };
+            let render_target_resources: Vec<Option<ObjectId>> = render_targets
+                .iter()
+                .map(|target| state.view_resources.get(&target.view).copied())
+                .collect();
+            let depth_resource = depth_stencil
+                .as_ref()
+                .and_then(|depth| state.view_resources.get(&depth.view).copied());
+            apply_render_pass_begin(
+                state,
+                render_targets,
+                &render_target_resources,
+                depth_stencil.as_ref(),
+                depth_resource,
+            );
             state.graphics.active_render_pass = Some(RenderPassRecord {
                 render_targets: render_targets.clone(),
+                render_target_resources,
                 depth_stencil: depth_stencil.clone(),
+                depth_resource,
                 flags: *flags,
             });
             state.graphics.suspended_render_pass = None;
@@ -11215,6 +11415,9 @@ fn record_command(
             })?;
             unsafe { list4.EndRenderPass() };
             let record = state.graphics.active_render_pass.take();
+            if let Some(record) = &record {
+                apply_render_pass_end(state, record);
+            }
             state.graphics.suspended_render_pass = record.filter(|record| record.flags & 2 != 0);
             state.graphics.in_render_pass = false;
         }
@@ -11302,6 +11505,7 @@ fn record_command(
                 }
                 None => unsafe { list.DiscardResource(&entry.resource, None) },
             }
+            state.discarded.insert(*resource);
         }
         md::Command::InitializeMetaCommand {
             meta_command,
@@ -14170,6 +14374,8 @@ pub fn replay(
             let mut excluded_spans = 0usize;
             let mut aliased_skipped = 0usize;
             let mut aliased_bytes = 0u64;
+            let mut discarded_skipped = 0usize;
+            let mut discarded_bytes = 0u64;
             for id in ids {
                 if driver_scratch.contains(&id) {
                     continue;
@@ -14180,6 +14386,11 @@ pub fn replay(
                 let Some(actual_data) = actual.get(&id) else {
                     continue;
                 };
+                if state.discarded.contains(&id) {
+                    discarded_skipped += 1;
+                    discarded_bytes += actual_data.len() as u64;
+                    continue;
+                }
                 if aliased.contains(&id) {
                     aliased_skipped += 1;
                     aliased_bytes += actual_data.len() as u64;
@@ -14281,6 +14492,11 @@ pub fn replay(
             if aliased_skipped > 0 {
                 state.warnings.push(format!(
                     "excluded {aliased_skipped} resource(s) holding {aliased_bytes} byte(s) from content comparison because they are placed in aliased heaps whose shared memory cannot be preserved independently across lifetimes"
+                ));
+            }
+            if discarded_skipped > 0 {
+                state.warnings.push(format!(
+                    "excluded {discarded_skipped} resource(s) holding {discarded_bytes} byte(s) from content comparison because their content was discarded before the end of the frame"
                 ));
             }
         }

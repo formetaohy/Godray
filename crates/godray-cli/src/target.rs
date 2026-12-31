@@ -149,6 +149,11 @@ pub fn launch(args: LaunchArgs) -> Result<String, Error> {
     cleanup_stale_spools();
     let program = args.program.split_first().ok_or(Error::MissingProgram)?;
     let executable = PathBuf::from(program.0);
+    let executable = if executable.is_relative() && executable.components().count() > 1 {
+        crate::launcher::absolute(&executable)?
+    } else {
+        executable
+    };
     let registry = godray_control::registry_directory();
     std::fs::create_dir_all(&registry)?;
     let name = match args.name {
@@ -219,6 +224,12 @@ pub fn launch(args: LaunchArgs) -> Result<String, Error> {
     };
     let mut command = ProcessCommand::new(&executable);
     command.args(program.1);
+    if let Some(directory) = executable
+        .parent()
+        .filter(|directory| !directory.as_os_str().is_empty())
+    {
+        command.current_dir(directory);
+    }
     command.stdin(Stdio::null());
     command.stdout(Stdio::from(log_file));
     command.stderr(Stdio::from(stderr_file));

@@ -585,9 +585,7 @@ pub(crate) enum Command {
         #[arg(
             required = true,
             num_args = 1..,
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            help = "Program to run, followed by its arguments"
+            help = "Program to run, followed by its arguments; use -- before arguments that start with -"
         )]
         program: Vec<OsString>,
     },
