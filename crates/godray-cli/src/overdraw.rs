@@ -502,10 +502,23 @@ pub(crate) fn dispatch(
                     let data = session.direct3d11(capture)?;
                     godray_direct3d::overdraw_d3d11_batch(&data, index, &requests, *validate)
                 }
-                GraphicsApi::OpenGL => requests
-                    .iter()
-                    .map(|_| Err("OpenGL overdraw replay is not available yet".to_owned()))
-                    .collect(),
+                GraphicsApi::OpenGL => {
+                    let data = session.opengl(capture)?;
+                    requests
+                        .iter()
+                        .map(|request| {
+                            godray_opengl::overdraw(
+                                &data,
+                                index,
+                                request.event,
+                                request.width,
+                                request.height,
+                                *validate,
+                            )
+                            .map_err(|error| error.to_string())
+                        })
+                        .collect()
+                }
                 GraphicsApi::Vulkan => unreachable!("Vulkan overdraw uses the log probe batch"),
             };
             for (entry, outcome) in prepared.iter().zip(outcomes) {
@@ -632,9 +645,11 @@ fn replay_overdraw(
                 &data, frame, event, width, height, validate,
             )?)
         }
-        GraphicsApi::OpenGL => Err(Error::UnsupportedCommand {
-            command: "overdraw",
-            api: "OpenGL",
-        }),
+        GraphicsApi::OpenGL => {
+            let data = session.opengl(capture)?;
+            Ok(godray_opengl::overdraw(
+                &data, frame, event, width, height, validate,
+            )?)
+        }
     }
 }

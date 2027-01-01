@@ -1138,6 +1138,7 @@ dependencies = [
  "godray-direct3d",
  "godray-format",
  "godray-model",
+ "godray-opengl",
  "godray-query",
  "godray-vulkan",
  "thiserror 2.0.21",

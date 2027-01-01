@@ -880,6 +880,16 @@ pub fn command_description(command: &md::Command) -> String {
             f32_text(values[2]),
             f32_text(values[3])
         ),
+        md::Command::UniformBlockBinding {
+            program,
+            index,
+            binding,
+        } => format!(
+            "uniform-block-binding {} index {} binding {}",
+            reference(*program),
+            index,
+            binding
+        ),
         md::Command::DebugMarker { label } => format!("debug-marker {}", quote(label)),
     }
 }

@@ -11,9 +11,9 @@ name = "godray_hook"
 crate-type = ["cdylib"]
 
 [dependencies]
-godray-windows = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+godray-windows = { workspace = true }
 godray-direct3d = { workspace = true }
 godray-opengl = { workspace = true }
 

@@ -59,6 +59,32 @@ pub fn profile(
     ))
 }
 
+#[cfg(windows)]
+pub fn overdraw(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    width: u32,
+    height: u32,
+    validate: bool,
+) -> Result<godray_model::OverdrawSamples, Error> {
+    replay::overdraw(capture, frame, event, width, height, validate)
+}
+
+#[cfg(not(windows))]
+pub fn overdraw(
+    _capture: &Capture,
+    _frame: u32,
+    _event: u32,
+    _width: u32,
+    _height: u32,
+    _validate: bool,
+) -> Result<godray_model::OverdrawSamples, Error> {
+    Err(Error::Windows(
+        "OpenGL overdraw is only available on Windows".to_owned(),
+    ))
+}
+
 #[cfg(not(windows))]
 pub fn attach() -> Result<(), String> {
     Ok(())

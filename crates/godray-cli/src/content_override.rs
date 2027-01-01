@@ -631,6 +631,61 @@ pub fn d3d11_shape(entry: &godray_direct3d::d3d11::Resource) -> Result<ContentSh
     })
 }
 
+pub fn opengl_shape(entry: &godray_opengl::Resource) -> Result<ContentShape, String> {
+    use godray_model::opengl::ResourceKind;
+    match &entry.resource.kind {
+        ResourceKind::Buffer(desc) => Ok(ContentShape::Buffer { size: desc.size }),
+        ResourceKind::Texture(desc) => {
+            let format = desc
+                .pixel_format
+                .ok_or_else(|| format!("OpenGL texture {} has no pixel layout", entry.id.raw()))?;
+            let size = godray_opengl::canonical_size(&entry.resource).map_err(|message| {
+                format!(
+                    "resource {} has no editable content shape: {message}",
+                    entry.id.raw()
+                )
+            })?;
+            let extent = desc.base_extent();
+            let samples = desc.samples.max(1);
+            let mip_levels = desc.mip_levels.max(1);
+            let array_layers = desc.layers();
+            let mut targets = Vec::new();
+            if samples == 1 && !format.is_multiplanar() {
+                let layout = godray_opengl::texture_layout(desc).map_err(|message| {
+                    format!(
+                        "resource {} has no editable content shape: {message}",
+                        entry.id.raw()
+                    )
+                })?;
+                if format.aspect_layout(ImageAspect::Color).is_some() {
+                    for slice in &layout {
+                        if slice.aspect == ImageAspect::Color {
+                            targets.push(TargetSurface::new(
+                                slice.aspect,
+                                slice.mip,
+                                slice.layer,
+                                0,
+                                slice.offset,
+                                slice.row_bytes,
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(ContentShape::Image {
+                format,
+                extent,
+                mip_levels,
+                array_layers,
+                samples,
+                size,
+                targets,
+            })
+        }
+        _ => Err("resource is not a buffer or texture".to_owned()),
+    }
+}
+
 pub fn base_slice(content: Option<&[u8]>, fallback: Option<&[u8]>) -> Option<Vec<u8>> {
     content.or(fallback).map(|bytes| bytes.to_vec())
 }

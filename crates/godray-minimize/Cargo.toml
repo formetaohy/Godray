@@ -12,6 +12,7 @@ godray-direct3d = { workspace = true }
 godray-format = { workspace = true }
 godray-vulkan = { workspace = true }
 godray-model = { workspace = true }
+godray-opengl = { workspace = true }
 godray-query = { workspace = true }
 thiserror = { workspace = true }
 

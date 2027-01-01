@@ -136,10 +136,32 @@ impl ProgramUniform {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramUniformBlock {
+    pub name: String,
+    pub binding: u32,
+}
+
+impl ProgramUniformBlock {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.string(&self.name)?;
+        writer.u32(self.binding);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            name: reader.string()?,
+            binding: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramInfo {
     pub shaders: Vec<ObjectId>,
     pub attributes: Vec<ProgramAttribute>,
     pub uniforms: Vec<ProgramUniform>,
+    pub uniform_blocks: Vec<ProgramUniformBlock>,
     pub attribute_bindings: Vec<(String, u32)>,
     pub transform_feedback_varyings: Vec<String>,
     pub transform_feedback_mode: u32,
@@ -158,6 +180,9 @@ impl ProgramInfo {
         })?;
         put_vec(writer, &self.uniforms, |writer, uniform| {
             uniform.encode(writer)
+        })?;
+        put_vec(writer, &self.uniform_blocks, |writer, block| {
+            block.encode(writer)
         })?;
         writer.count(self.attribute_bindings.len())?;
         for (name, location) in &self.attribute_bindings {
@@ -180,6 +205,7 @@ impl ProgramInfo {
         }
         let attributes = get_vec(reader, ProgramAttribute::decode)?;
         let uniforms = get_vec(reader, ProgramUniform::decode)?;
+        let uniform_blocks = get_vec(reader, ProgramUniformBlock::decode)?;
         let binding_count = reader.count()?;
         let mut attribute_bindings = Vec::with_capacity(binding_count.min(1 << 16));
         for _ in 0..binding_count {
@@ -191,6 +217,7 @@ impl ProgramInfo {
             shaders,
             attributes,
             uniforms,
+            uniform_blocks,
             attribute_bindings,
             transform_feedback_varyings: get_strings(reader)?,
             transform_feedback_mode: reader.u32()?,

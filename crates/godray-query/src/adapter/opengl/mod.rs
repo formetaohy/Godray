@@ -2,6 +2,7 @@ pub mod access;
 pub mod capability;
 pub mod constants;
 pub mod diagnostics;
+pub mod geometry;
 pub mod history;
 pub mod memory;
 pub mod model;
@@ -17,6 +18,7 @@ pub use constants::{
     constants_report, constants_report_with_dynamic, constants_text, constants_text_with_dynamic,
 };
 pub use diagnostics::diagnostics_report;
+pub use geometry::{geometry_input, geometry_text};
 pub use history::{history_json, history_json_dynamic, history_text, history_text_dynamic};
 pub use memory::memory_report;
 pub use model::{command_description, is_draw_command, visit_expanded};

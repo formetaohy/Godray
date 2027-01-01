@@ -31,6 +31,7 @@ jobs:
         run: |
           mkdir -p site/linux
           cp packaging/linux/install.sh site/linux/install.sh
+          cp packaging/linux/install.sh site/install.sh
           cp packaging/windows/install.ps1 site/install.ps1
 
       - name: Configure Pages

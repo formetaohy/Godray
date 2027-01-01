@@ -1,0 +1,453 @@
+use std::collections::BTreeMap;
+
+use godray_core::ObjectId;
+use godray_image::PixelFormat;
+
+use super::report::{GlState, apply_state_command};
+use crate::adapter::Error;
+use crate::frame::DrawParameters;
+use crate::geometry::{Attribute, Binding, IndexBinding, IndexFormat, Input, Selection, Topology};
+use godray_model::opengl as md;
+use godray_opengl::Capture;
+
+fn geometry_error(message: impl Into<String>) -> Error {
+    Error::UnsupportedQuery(message.into())
+}
+
+fn topology(mode: u32) -> Option<Topology> {
+    match mode {
+        0x0000 => Some(Topology::PointList),
+        0x0001 => Some(Topology::LineList),
+        0x0003 => Some(Topology::LineStrip),
+        0x0004 => Some(Topology::TriangleList),
+        0x0005 => Some(Topology::TriangleStrip),
+        0x0006 => Some(Topology::TriangleFan),
+        0x000A => Some(Topology::LineListAdjacency),
+        0x000B => Some(Topology::LineStripAdjacency),
+        0x000C => Some(Topology::TriangleListAdjacency),
+        0x000D => Some(Topology::TriangleStripAdjacency),
+        0x000E => Some(Topology::PatchList),
+        _ => None,
+    }
+}
+
+fn index_format(kind: u32) -> Option<IndexFormat> {
+    match kind {
+        md::gl::UNSIGNED_BYTE => Some(IndexFormat::U8),
+        md::gl::UNSIGNED_SHORT => Some(IndexFormat::U16),
+        md::gl::UNSIGNED_INT => Some(IndexFormat::U32),
+        _ => None,
+    }
+}
+
+fn component_format(components: i32, formats: [PixelFormat; 4]) -> Option<PixelFormat> {
+    match components {
+        1 => Some(formats[0]),
+        2 => Some(formats[1]),
+        3 => Some(formats[2]),
+        4 => Some(formats[3]),
+        _ => None,
+    }
+}
+
+fn vertex_format(
+    kind: u32,
+    components: i32,
+    normalized: bool,
+    integer: bool,
+) -> Option<PixelFormat> {
+    let generic = |float: [PixelFormat; 4],
+                   uint: [PixelFormat; 4],
+                   sint: [PixelFormat; 4],
+                   unorm: [PixelFormat; 4],
+                   snorm: [PixelFormat; 4]| {
+        if integer {
+            let formats = if kind == md::gl::INT { sint } else { uint };
+            component_format(components, formats)
+        } else if normalized && kind == md::gl::BYTE {
+            component_format(components, snorm)
+        } else if normalized {
+            component_format(components, unorm)
+        } else {
+            component_format(components, float)
+        }
+    };
+    match kind {
+        md::gl::FLOAT => component_format(
+            components,
+            [
+                PixelFormat::R32Sfloat,
+                PixelFormat::R32G32Sfloat,
+                PixelFormat::R32G32B32Sfloat,
+                PixelFormat::R32G32B32A32Sfloat,
+            ],
+        ),
+        md::gl::HALF_FLOAT => component_format(
+            components,
+            [
+                PixelFormat::R16Sfloat,
+                PixelFormat::R16G16Sfloat,
+                PixelFormat::R16G16B16Sfloat,
+                PixelFormat::R16G16B16A16Sfloat,
+            ],
+        ),
+        md::gl::UNSIGNED_BYTE => generic(
+            [
+                PixelFormat::R8Unorm,
+                PixelFormat::R8G8Unorm,
+                PixelFormat::R8G8B8Unorm,
+                PixelFormat::R8G8B8A8Unorm,
+            ],
+            [
+                PixelFormat::R8Uint,
+                PixelFormat::R8G8Uint,
+                PixelFormat::R8G8B8Uint,
+                PixelFormat::R8G8B8A8Uint,
+            ],
+            [
+                PixelFormat::R8Sint,
+                PixelFormat::R8G8Sint,
+                PixelFormat::R8G8B8Sint,
+                PixelFormat::R8G8B8A8Sint,
+            ],
+            [
+                PixelFormat::R8Unorm,
+                PixelFormat::R8G8Unorm,
+                PixelFormat::R8G8B8Unorm,
+                PixelFormat::R8G8B8A8Unorm,
+            ],
+            [
+                PixelFormat::R8Snorm,
+                PixelFormat::R8G8Snorm,
+                PixelFormat::R8G8B8Snorm,
+                PixelFormat::R8G8B8A8Snorm,
+            ],
+        ),
+        md::gl::BYTE => generic(
+            [
+                PixelFormat::R8Snorm,
+                PixelFormat::R8G8Snorm,
+                PixelFormat::R8G8B8Snorm,
+                PixelFormat::R8G8B8A8Snorm,
+            ],
+            [
+                PixelFormat::R8Uint,
+                PixelFormat::R8G8Uint,
+                PixelFormat::R8G8B8Uint,
+                PixelFormat::R8G8B8A8Uint,
+            ],
+            [
+                PixelFormat::R8Sint,
+                PixelFormat::R8G8Sint,
+                PixelFormat::R8G8B8Sint,
+                PixelFormat::R8G8B8A8Sint,
+            ],
+            [
+                PixelFormat::R8Unorm,
+                PixelFormat::R8G8Unorm,
+                PixelFormat::R8G8B8Unorm,
+                PixelFormat::R8G8B8A8Unorm,
+            ],
+            [
+                PixelFormat::R8Snorm,
+                PixelFormat::R8G8Snorm,
+                PixelFormat::R8G8B8Snorm,
+                PixelFormat::R8G8B8A8Snorm,
+            ],
+        ),
+        md::gl::UNSIGNED_SHORT => generic(
+            [
+                PixelFormat::R16Unorm,
+                PixelFormat::R16G16Unorm,
+                PixelFormat::R16G16B16Unorm,
+                PixelFormat::R16G16B16A16Unorm,
+            ],
+            [
+                PixelFormat::R16Uint,
+                PixelFormat::R16G16Uint,
+                PixelFormat::R16G16B16Uint,
+                PixelFormat::R16G16B16A16Uint,
+            ],
+            [
+                PixelFormat::R16Sint,
+                PixelFormat::R16G16Sint,
+                PixelFormat::R16G16B16Sint,
+                PixelFormat::R16G16B16A16Sint,
+            ],
+            [
+                PixelFormat::R16Unorm,
+                PixelFormat::R16G16Unorm,
+                PixelFormat::R16G16B16Unorm,
+                PixelFormat::R16G16B16A16Unorm,
+            ],
+            [
+                PixelFormat::R16Snorm,
+                PixelFormat::R16G16Snorm,
+                PixelFormat::R16G16B16Snorm,
+                PixelFormat::R16G16B16A16Snorm,
+            ],
+        ),
+        md::gl::SHORT => generic(
+            [
+                PixelFormat::R16Snorm,
+                PixelFormat::R16G16Snorm,
+                PixelFormat::R16G16B16Snorm,
+                PixelFormat::R16G16B16A16Snorm,
+            ],
+            [
+                PixelFormat::R16Uint,
+                PixelFormat::R16G16Uint,
+                PixelFormat::R16G16B16Uint,
+                PixelFormat::R16G16B16A16Uint,
+            ],
+            [
+                PixelFormat::R16Sint,
+                PixelFormat::R16G16Sint,
+                PixelFormat::R16G16B16Sint,
+                PixelFormat::R16G16B16A16Sint,
+            ],
+            [
+                PixelFormat::R16Unorm,
+                PixelFormat::R16G16Unorm,
+                PixelFormat::R16G16B16Unorm,
+                PixelFormat::R16G16B16A16Unorm,
+            ],
+            [
+                PixelFormat::R16Snorm,
+                PixelFormat::R16G16Snorm,
+                PixelFormat::R16G16B16Snorm,
+                PixelFormat::R16G16B16A16Snorm,
+            ],
+        ),
+        md::gl::UNSIGNED_INT => component_format(
+            components,
+            [
+                PixelFormat::R32Uint,
+                PixelFormat::R32G32Uint,
+                PixelFormat::R32G32B32Uint,
+                PixelFormat::R32G32B32A32Uint,
+            ],
+        ),
+        md::gl::INT => component_format(
+            components,
+            [
+                PixelFormat::R32Sint,
+                PixelFormat::R32G32Sint,
+                PixelFormat::R32G32B32Sint,
+                PixelFormat::R32G32B32A32Sint,
+            ],
+        ),
+        _ => None,
+    }
+}
+
+pub fn geometry_input(capture: &Capture, frame: u32, event: u32) -> Result<Input, Error> {
+    let entry = capture
+        .frames
+        .get(&frame)
+        .ok_or_else(|| geometry_error(format!("frame {frame} is missing")))?;
+    let position = event
+        .checked_sub(1)
+        .and_then(|index| entry.commands.get(index as usize))
+        .ok_or_else(|| geometry_error(format!("event {event} is missing")))?;
+    let label = super::command_description(position);
+    let mut state = GlState::new(capture);
+    for command in &entry.commands[..event as usize - 1] {
+        apply_state_command(capture, &mut state, command);
+    }
+    let topology = match position {
+        md::Command::DrawArrays { mode, .. } | md::Command::DrawElements { mode, .. } => {
+            topology(*mode)
+        }
+        _ => {
+            return Err(geometry_error(format!(
+                "event {event} is not an OpenGL draw that geometry can decode"
+            )));
+        }
+    };
+    let indexed = matches!(position, md::Command::DrawElements { .. });
+    let (draw, index) = match position {
+        md::Command::DrawArrays {
+            first,
+            count,
+            instance_count,
+            base_instance,
+            ..
+        } => (
+            DrawParameters::direct(
+                *count,
+                0,
+                *instance_count,
+                u32::try_from(*first).map_err(|_| {
+                    geometry_error(format!("event {event} draws from negative vertex {first}"))
+                })?,
+                0,
+                0,
+                *base_instance,
+            ),
+            None,
+        ),
+        md::Command::DrawElements {
+            count,
+            instance_count,
+            kind,
+            indices,
+            base_vertex,
+            base_instance,
+            ..
+        } => {
+            let format = index_format(*kind).ok_or_else(|| {
+                geometry_error(format!(
+                    "event {event} uses index type 0x{kind:x} which geometry cannot decode"
+                ))
+            })?;
+            let offset = match indices {
+                md::DrawIndices::Buffer { offset } => *offset,
+                md::DrawIndices::Client(_) => {
+                    return Err(geometry_error(format!(
+                        "event {event} uses client-side indices which OpenGL geometry cannot read"
+                    )));
+                }
+            };
+            let buffer = state
+                .vaos
+                .get(&state.current_vao)
+                .map(|vao| vao.element_buffer)
+                .filter(|buffer| !buffer.is_none())
+                .ok_or_else(|| {
+                    geometry_error(format!("event {event} has no element array buffer"))
+                })?;
+            (
+                DrawParameters::direct(
+                    0,
+                    *count,
+                    *instance_count,
+                    0,
+                    0,
+                    *base_vertex,
+                    *base_instance,
+                ),
+                Some(IndexBinding {
+                    buffer,
+                    offset,
+                    format,
+                }),
+            )
+        }
+        _ => unreachable!("draw command checked above"),
+    };
+    let vao = state
+        .vaos
+        .get(&state.current_vao)
+        .cloned()
+        .unwrap_or_default();
+    let mut attributes = Vec::new();
+    let mut binding_map: BTreeMap<u32, Binding> = BTreeMap::new();
+    for (&location, attrib) in &vao.attribs {
+        if !attrib.enabled {
+            continue;
+        }
+        let (binding_index, buffer, binding_offset, stride, divisor) = if attrib.bound_storage {
+            let Some(bound) = vao.bindings.get(&attrib.binding) else {
+                continue;
+            };
+            if bound.buffer.is_none() {
+                continue;
+            }
+            (
+                attrib.binding,
+                bound.buffer,
+                bound.offset,
+                u64::from(bound.stride),
+                bound.divisor,
+            )
+        } else {
+            if attrib.buffer.is_none() {
+                continue;
+            }
+            (
+                location,
+                attrib.buffer,
+                0,
+                u64::try_from(attrib.stride.max(0)).map_err(|_| {
+                    geometry_error(format!(
+                        "event {event} attribute {location} has invalid stride"
+                    ))
+                })?,
+                attrib.divisor,
+            )
+        };
+        let format = vertex_format(attrib.kind, attrib.size, attrib.normalized, attrib.integer)
+            .ok_or_else(|| {
+                geometry_error(format!(
+                    "event {event} attribute {location} uses unsupported type 0x{:x} size {}",
+                    attrib.kind, attrib.size
+                ))
+            })?;
+        attributes.push(Attribute {
+            location,
+            binding: binding_index,
+            offset: attrib.offset,
+            format,
+        });
+        binding_map.entry(binding_index).or_insert(Binding {
+            binding: binding_index,
+            buffer,
+            offset: binding_offset,
+            stride,
+            per_instance: divisor > 0,
+            divisor,
+        });
+    }
+    let restart = if let Some(index) = &index {
+        if state.enabled(md::gl::PRIMITIVE_RESTART_FIXED_INDEX) {
+            Some(index.format.default_restart())
+        } else if state.enabled(md::gl::PRIMITIVE_RESTART) {
+            Some(state.primitive_restart_index)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok(Input {
+        event,
+        label,
+        indexed,
+        indirect: false,
+        draws: vec![draw],
+        attributes,
+        bindings: binding_map.into_values().collect(),
+        index,
+        restart,
+        topology,
+        draw_states: BTreeMap::new(),
+    })
+}
+
+pub fn geometry_text(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    contents: &BTreeMap<ObjectId, Vec<u8>>,
+    instance: u32,
+    sub: Option<u32>,
+    first: u32,
+    count: Option<u32>,
+) -> Result<String, Error> {
+    let input = geometry_input(capture, frame, event)?;
+    let selection = Selection {
+        instance,
+        sub: sub.unwrap_or(0),
+        first,
+        count,
+    };
+    let geometry = input.decode_with(|id| contents.get(&id).map(Vec::as_slice), selection)?;
+    if input.draws.len() > 1 && sub.is_none() {
+        let list = input.draw_list();
+        let mut text = crate::adapter::query_report::geometry_draws_text(&list);
+        text.push_str(&crate::adapter::query_report::geometry_text(&geometry));
+        return Ok(text);
+    }
+    Ok(crate::adapter::query_report::geometry_text(&geometry))
+}

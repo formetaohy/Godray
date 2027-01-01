@@ -36,6 +36,12 @@ pub struct Frame {
 }
 
 #[derive(Clone, Debug)]
+pub struct ContentEdit {
+    pub resource: ObjectId,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Capture {
     pub info: Option<md::CaptureInfo>,
     pub environment: CaptureEnvironment,
@@ -50,6 +56,7 @@ pub struct Capture {
     pub content_reuses: godray_model::ContentReuseMap,
     pub content_part_reuses: godray_model::ContentPartReuseMap,
     pub content_stats: BTreeMap<u32, ContentCaptureStats>,
+    pub edits: BTreeMap<u32, Vec<ContentEdit>>,
     pub stacks: BTreeMap<u32, CallStack>,
     pub resource_stacks: BTreeMap<ObjectId, u32>,
     pub annotations: Annotations,
@@ -99,6 +106,7 @@ impl Capture {
             content_reuses: godray_model::ContentReuseMap::new(),
             content_part_reuses: BTreeMap::new(),
             content_stats: BTreeMap::new(),
+            edits: BTreeMap::new(),
             stacks: BTreeMap::new(),
             resource_stacks: BTreeMap::new(),
             annotations: Annotations::default(),

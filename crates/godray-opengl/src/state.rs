@@ -2475,6 +2475,7 @@ impl CaptureState {
             shaders: state.map(|state| state.shaders.clone()).unwrap_or_default(),
             attributes: Vec::new(),
             uniforms: Vec::new(),
+            uniform_blocks: Vec::new(),
             attribute_bindings: state
                 .map(|state| {
                     state
@@ -2497,6 +2498,26 @@ impl CaptureState {
         let id = self.program(name);
         self.shadow.current_program = id;
         self.push(md::Command::UseProgram { program: id });
+    }
+
+    pub fn uniform_block_binding(&mut self, program: u32, index: u32, binding: u32) {
+        let id = self.program(program);
+        if id.is_none() {
+            return;
+        }
+        if let Some(info) = self
+            .program_states
+            .get_mut(&id)
+            .and_then(|state| state.info.as_mut())
+            && let Some(block) = info.uniform_blocks.get_mut(index as usize)
+        {
+            block.binding = binding;
+        }
+        self.push(md::Command::UniformBlockBinding {
+            program: id,
+            index,
+            binding,
+        });
     }
 
     pub fn uniform(&mut self, location: i32, kind: md::UniformKind, count: u32, data: Vec<u8>) {
@@ -3707,6 +3728,15 @@ impl CaptureState {
                     data: uniform.data.clone(),
                 });
             }
+            if let Some(info) = &state.info {
+                for (index, block) in info.uniform_blocks.iter().enumerate() {
+                    commands.push(md::Command::UniformBlockBinding {
+                        program,
+                        index: index as u32,
+                        binding: block.binding,
+                    });
+                }
+            }
         }
         commands
     }
@@ -3971,6 +4001,41 @@ fn query_program_layout(gl: &Gl, name: u32, info: &mut md::ProgramInfo) {
             location,
             size,
             kind,
+        });
+    }
+    let mut uniform_block_count = 0i32;
+    unsafe {
+        (gl.get_programiv)(
+            name,
+            md::gl::ACTIVE_UNIFORM_BLOCKS,
+            &mut uniform_block_count,
+        )
+    };
+    for index in 0..uniform_block_count.max(0) as u32 {
+        let mut length = 0i32;
+        name_buffer.fill(0);
+        unsafe {
+            (gl.get_active_uniform_block_name)(
+                name,
+                index,
+                name_buffer.len() as i32,
+                &mut length,
+                name_buffer.as_mut_ptr(),
+            );
+        }
+        let block_name = c_char_string(&name_buffer);
+        let mut binding = 0i32;
+        unsafe {
+            (gl.get_active_uniform_block_iv)(
+                name,
+                index,
+                md::gl::UNIFORM_BLOCK_BINDING,
+                &mut binding,
+            );
+        }
+        info.uniform_blocks.push(md::ProgramUniformBlock {
+            name: block_name,
+            binding: binding.max(0) as u32,
         });
     }
     let mut attribute_count = 0i32;

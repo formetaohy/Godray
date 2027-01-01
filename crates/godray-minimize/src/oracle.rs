@@ -12,6 +12,8 @@ pub enum Error {
     Frame(#[from] godray_vulkan::frame::Error),
     #[error("direct3d: {0}")]
     Direct3D(#[from] godray_direct3d::Error),
+    #[error("opengl: {0}")]
+    OpenGL(#[from] godray_opengl::Error),
     #[error("query: {0}")]
     Query(#[from] godray_query::adapter::Error),
     #[error("capture names graphics API {actual}, expected {expected}")]

@@ -720,6 +720,9 @@ gl_hooks! {
             s.uniform(location, md::UniformKind::Matrix4x3, count as u32, f32_bytes(value, count as usize * 12));
         }
     }
+    "glUniformBlockBinding": ORIG_UNIFORM_BLOCK_BINDING, hook_uniform_block_binding : fn(program: u32, index: u32, binding: u32) -> () {
+        |s| s.uniform_block_binding(program, index, binding)
+    }
     "glBindImageTexture": ORIG_BIND_IMAGE_TEXTURE, hook_bind_image_texture : fn(unit: u32, texture: u32, level: i32, layered: u8, layer: i32, access: u32, format: u32) -> () {
         |s| s.bind_image_texture(unit, texture, level, layered != 0, layer, access, format)
     }

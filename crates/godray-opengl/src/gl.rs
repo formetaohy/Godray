@@ -71,9 +71,16 @@ gl_table! {
     get_buffer_sub_data => "glGetBufferSubData" : fn(u32, isize, isize, *mut c_void) -> ();
     get_programiv => "glGetProgramiv" : fn(u32, u32, *mut i32) -> ();
     get_shaderiv => "glGetShaderiv" : fn(u32, u32, *mut i32) -> ();
+    get_attached_shaders => "glGetAttachedShaders" : fn(u32, i32, *mut i32, *mut u32) -> ();
+    detach_shader => "glDetachShader" : fn(u32, u32) -> ();
+    get_framebuffer_attachment_parameter_iv => "glGetFramebufferAttachmentParameteriv" : fn(u32, u32, u32, *mut i32) -> ();
+    check_framebuffer_status => "glCheckFramebufferStatus" : fn(u32) -> u32;
     get_shader_info_log => "glGetShaderInfoLog" : fn(u32, i32, *mut i32, *mut i8) -> ();
     get_program_info_log => "glGetProgramInfoLog" : fn(u32, i32, *mut i32, *mut i8) -> ();
     get_active_uniform => "glGetActiveUniform" : fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut i8) -> ();
+    get_active_uniform_block_name => "glGetActiveUniformBlockName" : fn(u32, u32, i32, *mut i32, *mut i8) -> ();
+    get_active_uniform_block_iv => "glGetActiveUniformBlockiv" : fn(u32, u32, u32, *mut i32) -> ();
+    uniform_block_binding => "glUniformBlockBinding" : fn(u32, u32, u32) -> ();
     get_active_attrib => "glGetActiveAttrib" : fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut i8) -> ();
     get_uniform_location => "glGetUniformLocation" : fn(u32, *const i8) -> i32;
     get_attrib_location => "glGetAttribLocation" : fn(u32, *const i8) -> i32;

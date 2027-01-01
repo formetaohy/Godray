@@ -473,6 +473,11 @@ pub enum Command {
         count: u32,
         data: Vec<u8>,
     },
+    UniformBlockBinding {
+        program: ObjectId,
+        index: u32,
+        binding: u32,
+    },
     ShaderSource {
         shader: ObjectId,
         source: Vec<u8>,
@@ -1740,6 +1745,16 @@ impl Command {
                 writer.u8(95);
                 writer.string(label)?;
             }
+            Self::UniformBlockBinding {
+                program,
+                index,
+                binding,
+            } => {
+                writer.u8(99);
+                put_object(writer, *program);
+                writer.u32(*index);
+                writer.u32(*binding);
+            }
         }
         Ok(())
     }
@@ -2267,6 +2282,11 @@ impl Command {
             },
             95 => Self::DebugMarker {
                 label: reader.string()?,
+            },
+            99 => Self::UniformBlockBinding {
+                program: get_object(reader)?,
+                index: reader.u32()?,
+                binding: reader.u32()?,
             },
             value => {
                 return Err(Error::UnknownTag {

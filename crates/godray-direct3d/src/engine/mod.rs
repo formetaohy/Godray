@@ -40,12 +40,16 @@ mod video_encode;
 mod write;
 
 use backend::Runtime as _;
+#[cfg(windows)]
 pub(crate) use godray_windows::{
-    Comparison, ComparisonDifference, D3D11ShaderInstrumentationReport, InstrumentationEvent,
-    InstrumentationReport, MeshCapture, PixelProbeEvent, PixelProbeOutcome, PixelProbeTarget,
-    PixelVariantPixels, Profile, ProfilePhase, ReplayOptions, ReplayOutcome, ReplayReadbacks,
-    ReplayVariant, ReplayVariantKind, ShaderInstrumentationReport, ShaderMessages, StreamPrimitive,
-    StreamPrimitiveKind, ValidationReport,
+    Comparison, ComparisonDifference, InstrumentationEvent, PixelProbeTarget, PixelVariantPixels,
+    ProfilePhase, ReplayVariant, ReplayVariantKind, StreamPrimitive, StreamPrimitiveKind,
+    ValidationReport,
+};
+pub(crate) use godray_windows::{
+    D3D11ShaderInstrumentationReport, InstrumentationReport, MeshCapture, PixelProbeEvent,
+    PixelProbeOutcome, Profile, ReplayOptions, ReplayOutcome, ReplayReadbacks,
+    ShaderInstrumentationReport, ShaderMessages,
 };
 
 #[cfg(windows)]

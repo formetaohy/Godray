@@ -384,15 +384,6 @@ pub(crate) fn dispatch(
             if !crate::is_api(capture, GraphicsApi::OpenGL)? {
                 return Ok(None);
             }
-            if !shader.is_empty()
-                || !shader_source.is_empty()
-                || !content.is_empty()
-                || !edit.is_empty()
-            {
-                return Err(Error::Replay(godray_vulkan::Error::InvalidOverride(
-                    "OpenGL replay overrides are not supported yet".to_owned(),
-                )));
-            }
             let image_compare_options = image_compare.resolved()?;
             let state_override = crate::parse_state_overrides(state)
                 .map_err(|message| Error::Replay(godray_vulkan::Error::InvalidOverride(message)))?;
@@ -414,54 +405,211 @@ pub(crate) fn dispatch(
                     "OpenGL replay does not support depth-bias clamp overrides".to_owned(),
                 )));
             }
-            let override_lines: Vec<String> = state_override
+            let invalid_override =
+                |message: String| Error::Replay(godray_vulkan::Error::InvalidOverride(message));
+            let content_inputs =
+                crate::content_override::parse_content_inputs(content).map_err(invalid_override)?;
+            let edit_inputs =
+                crate::content_override::parse_edit_inputs(edit).map_err(invalid_override)?;
+            let has_overrides = !shader.is_empty()
+                || !shader_source.is_empty()
+                || !content_inputs.is_empty()
+                || !edit_inputs.is_empty();
+            let mut loaded = if has_overrides {
+                Some(godray_opengl::Capture::load(
+                    capture,
+                    godray_format::Verification::Complete,
+                )?)
+            } else {
+                None
+            };
+            let cached = if has_overrides {
+                None
+            } else {
+                Some(session.opengl(capture)?)
+            };
+            let (index, boundary, target) = {
+                let data = loaded
+                    .as_ref()
+                    .or(cached.as_deref())
+                    .expect("godray session holds the OpenGL capture or its fresh load");
+                let index = data.select_frame(frame)?;
+                let query = godray_query::adapter::opengl::query_frame(data, index);
+                let boundary = match event {
+                    Some(event) => {
+                        if query.event(*event).is_none() {
+                            return Err(Error::MissingEvent {
+                                path: capture.clone(),
+                                event: *event,
+                            });
+                        }
+                        if !edit.is_empty() {
+                            return Err(invalid_override(
+                                "content edits by event cannot be combined with a replay boundary"
+                                    .to_owned(),
+                            ));
+                        }
+                        Some(*event)
+                    }
+                    None => None,
+                };
+                let target = match image {
+                    Some(id) => {
+                        let resource = ObjectId::from_raw(*id);
+                        if !data.resources.contains_key(&resource) {
+                            return Err(Error::MissingResource {
+                                path: capture.clone(),
+                                resource: *id,
+                            });
+                        }
+                        Some(resource)
+                    }
+                    None => match boundary {
+                        Some(event) => query
+                            .written_image(event)
+                            .or_else(|| data.presented_image(index)),
+                        None if out.is_some() => data.presented_image(index),
+                        None => None,
+                    },
+                };
+                if out.is_some() && target.is_none() {
+                    return Err(match boundary {
+                        Some(event) => Error::MissingEventTarget { event },
+                        None => Error::NoPresentedImage(capture.clone()),
+                    });
+                }
+                (index, boundary, target)
+            };
+            let mut override_lines: Vec<String> = state_override
                 .summary()
                 .into_iter()
                 .map(|line| format!("override state {line}\n"))
                 .collect();
-            let data = session.opengl(capture)?;
-            let index = data.select_frame(frame)?;
-            let query = godray_query::adapter::opengl::query_frame(&data, index);
-            let boundary = match event {
-                Some(event) => {
-                    if query.event(*event).is_none() {
+            if let Some(data) = loaded.as_mut() {
+                for spec in shader {
+                    let (id, path) =
+                        crate::parse_id_file("--shader", spec).map_err(invalid_override)?;
+                    let bytes = std::fs::read(&path)?;
+                    let length = bytes.len();
+                    apply_shader_override(data, id, bytes).map_err(invalid_override)?;
+                    override_lines.push(format!("override shader {} bytes={length}\n", id.raw()));
+                }
+                for spec in shader_source {
+                    let parsed = crate::shader_source::parse_spec("--shader-source", spec)
+                        .map_err(invalid_override)?;
+                    if parsed.entry.is_some() {
+                        return Err(invalid_override(format!(
+                            "OpenGL shader source override for {} does not take an entry point",
+                            parsed.target
+                        )));
+                    }
+                    let id = parsed.target.parse::<u32>().map_err(|_| {
+                        invalid_override(format!(
+                            "--shader-source target {:?} is not an OpenGL shader id",
+                            parsed.target
+                        ))
+                    })?;
+                    let bytes = std::fs::read(&parsed.path)?;
+                    let length = bytes.len();
+                    apply_shader_override(data, ObjectId::from_raw(id), bytes)
+                        .map_err(invalid_override)?;
+                    override_lines.push(format!("override shader-source {id} bytes={length}\n"));
+                }
+                for input in &content_inputs {
+                    let entry = data.resource(input.id)?;
+                    let shape =
+                        crate::content_override::opengl_shape(entry).map_err(invalid_override)?;
+                    let bytes = if input.needs_shape() {
+                        let base = crate::content_override::base_slice(
+                            data.content(index, input.id, ContentStage::Start),
+                            None,
+                        );
+                        crate::content_override::resolve_content(
+                            input,
+                            base.as_deref(),
+                            &shape,
+                            &format!("--content {}", input.id.raw()),
+                        )
+                        .map_err(invalid_override)?
+                    } else {
+                        input.bytes.clone()
+                    };
+                    if bytes.len() as u64 != shape.size() {
+                        return Err(invalid_override(format!(
+                            "--content {} holds {} bytes, expected {}",
+                            input.id.raw(),
+                            bytes.len(),
+                            shape.size()
+                        )));
+                    }
+                    let length = bytes.len();
+                    data.contents
+                        .insert((index, input.id, ContentStage::Start), bytes);
+                    override_lines.push(format!(
+                        "override content {} bytes={length}\n",
+                        input.id.raw()
+                    ));
+                }
+                for input in &edit_inputs {
+                    let count = data
+                        .frames
+                        .get(&index)
+                        .map_or(0, |entry| entry.commands.len() as u32);
+                    if input.event == 0 || input.event > count {
                         return Err(Error::MissingEvent {
                             path: capture.clone(),
-                            event: *event,
+                            event: input.event,
                         });
                     }
-                    Some(*event)
-                }
-                None => None,
-            };
-            let target = match image {
-                Some(id) => {
-                    let resource = ObjectId::from_raw(*id);
-                    if !data.resources.contains_key(&resource) {
-                        return Err(Error::MissingResource {
-                            path: capture.clone(),
-                            resource: *id,
-                        });
+                    let entry = data.resource(input.id)?;
+                    let shape =
+                        crate::content_override::opengl_shape(entry).map_err(invalid_override)?;
+                    let bytes = if input.needs_shape() {
+                        let base = crate::content_override::base_slice(
+                            data.content(index, input.id, ContentStage::Start),
+                            data.content(index, input.id, ContentStage::End),
+                        );
+                        crate::content_override::resolve_edit(
+                            input,
+                            base.as_deref(),
+                            &shape,
+                            &format!("--edit event {} resource {}", input.event, input.id.raw()),
+                        )
+                        .map_err(invalid_override)?
+                    } else {
+                        input.bytes.clone()
+                    };
+                    if bytes.len() as u64 != shape.size() {
+                        return Err(invalid_override(format!(
+                            "--edit event {} resource {} holds {} bytes, expected {}",
+                            input.event,
+                            input.id.raw(),
+                            bytes.len(),
+                            shape.size()
+                        )));
                     }
-                    Some(resource)
+                    let length = bytes.len();
+                    data.edits
+                        .entry(input.event)
+                        .or_default()
+                        .push(godray_opengl::ContentEdit {
+                            resource: input.id,
+                            data: bytes,
+                        });
+                    override_lines.push(format!(
+                        "override edit event {} resource {} bytes={length}\n",
+                        input.event,
+                        input.id.raw()
+                    ));
                 }
-                None => match boundary {
-                    Some(event) => query
-                        .written_image(event)
-                        .or_else(|| data.presented_image(index)),
-                    None if out.is_some() => data.presented_image(index),
-                    None => None,
-                },
-            };
-            if out.is_some() && target.is_none() {
-                return Err(match boundary {
-                    Some(event) => Error::MissingEventTarget { event },
-                    None => Error::NoPresentedImage(capture.clone()),
-                });
             }
+            let data = loaded
+                .as_ref()
+                .or(cached.as_deref())
+                .expect("godray session holds the OpenGL capture or its fresh load");
             let compare = boundary.is_none() && !*no_compare && override_lines.is_empty();
             let outcome = godray_opengl::replay(
-                &data,
+                data,
                 index,
                 &godray_windows::ReplayOptions {
                     compare,
@@ -711,14 +859,60 @@ pub(crate) fn dispatch(
             )?;
             Ok(Some(output))
         }
-        Command::Geometry { capture, .. } => {
+        Command::Geometry {
+            capture,
+            event,
+            validate,
+            instance,
+            sub,
+            first,
+            count,
+            out,
+            cage,
+            stage,
+            ..
+        } => {
             if !crate::is_api(capture, GraphicsApi::OpenGL)? {
                 return Ok(None);
             }
-            Err(Error::UnsupportedCommand {
-                command: "geometry",
-                api: "OpenGL",
-            })
+            if *cage
+                || out.is_some()
+                || !matches!(
+                    stage,
+                    None | Some(crate::GeometryStageArg::PreRasterization)
+                )
+            {
+                return Err(opengl_error(
+                    "OpenGL geometry supports only the default pre-rasterization stage without --out",
+                ));
+            }
+            let data = session.opengl(capture)?;
+            let index = data.select_frame(frame)?;
+            let input = godray_query::adapter::opengl::geometry_input(&data, index, *event)?;
+            let outcome = godray_opengl::replay(
+                &data,
+                index,
+                &godray_windows::ReplayOptions {
+                    compare: false,
+                    validate: *validate,
+                    boundary: Some(*event),
+                    readback: input.ranges(),
+                    variant: None,
+                    state: Default::default(),
+                    image_compare: None,
+                },
+            )?;
+            let text = godray_query::adapter::opengl::geometry_text(
+                &data,
+                index,
+                *event,
+                &outcome.readback,
+                *instance,
+                *sub,
+                *first,
+                *count,
+            )?;
+            Ok(Some(text))
         }
         Command::Pipelines { capture, limit } => {
             if !crate::is_api(capture, GraphicsApi::OpenGL)? {
@@ -818,6 +1012,36 @@ pub(crate) fn dispatch(
         | Command::StateDiff { .. }
         | Command::Overdraw { .. } => Ok(None),
     }
+}
+
+fn apply_shader_override(
+    capture: &mut godray_opengl::Capture,
+    id: ObjectId,
+    source: Vec<u8>,
+) -> Result<(), String> {
+    let Some(shader) = capture.shaders.get_mut(&id) else {
+        return Err(format!("OpenGL shader {} is missing", id.raw()));
+    };
+    shader.source = source.clone();
+    for info in capture.programs.values_mut() {
+        if info.shaders.contains(&id) {
+            info.binary.clear();
+            info.binary_format = 0;
+        }
+    }
+    for frame in capture.frames.values_mut() {
+        for command in &mut frame.commands {
+            if let md::Command::ShaderSource {
+                shader,
+                source: existing,
+            } = command
+                && *shader == id
+            {
+                *existing = source.clone();
+            }
+        }
+    }
+    Ok(())
 }
 
 fn shader_sources(capture: &godray_opengl::Capture) -> Vec<godray_query::adapter::ShaderText> {

@@ -2,6 +2,7 @@ pub mod backend;
 pub mod d3d11;
 pub mod d3d12;
 pub mod ddmin;
+pub mod opengl;
 pub mod oracle;
 pub mod records;
 pub mod run;
@@ -22,8 +23,6 @@ pub fn load_plan(path: &std::path::Path, frame: Option<u32>) -> Result<Box<dyn P
         godray_core::GraphicsApi::Vulkan => Ok(Box::new(scan::CapturePlan::load(path, frame)?)),
         godray_core::GraphicsApi::Direct3D12 => Ok(Box::new(d3d12::load(path, frame)?)),
         godray_core::GraphicsApi::Direct3D11 => Ok(Box::new(d3d11::load(path, frame)?)),
-        godray_core::GraphicsApi::OpenGL => {
-            Err(Error::UnsupportedApi(godray_core::GraphicsApi::OpenGL))
-        }
+        godray_core::GraphicsApi::OpenGL => Ok(Box::new(opengl::load(path, frame)?)),
     }
 }
