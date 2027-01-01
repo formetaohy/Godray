@@ -70,7 +70,7 @@ pub fn attach() -> Result<(), String> {
                 );
             }
         }
-        let export_hooks: Vec<godray_windows::hooks::ExportHook> = hooks
+        let export_hooks: Vec<godray_core::hook::ExportHook> = hooks
             .iter()
             .filter(|&&(library, name, _, _)| {
                 let module = if library == "opengl32.dll" {
@@ -84,7 +84,7 @@ pub fn attach() -> Result<(), String> {
                 resolve_export(module, name).is_some()
             })
             .map(
-                |&(library, name, replacement, original)| godray_windows::hooks::ExportHook {
+                |&(library, name, replacement, original)| godray_core::hook::ExportHook {
                     library,
                     name,
                     replacement,
@@ -98,7 +98,7 @@ pub fn attach() -> Result<(), String> {
             return;
         }
         for hook in export_hooks {
-            godray_windows::hooks::register(hook);
+            godray_core::hook::register(hook);
         }
     });
     result

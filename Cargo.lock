@@ -957,7 +957,6 @@ dependencies = [
  "godray-direct3d",
  "godray-environment",
  "godray-format",
- "godray-layer",
  "godray-model",
  "godray-opengl",
  "godray-provision",
@@ -1005,7 +1004,6 @@ dependencies = [
  "godray-environment",
  "godray-format",
  "godray-image",
- "godray-layer",
  "godray-minimize",
  "godray-model",
  "godray-opengl",
@@ -1053,6 +1051,7 @@ version = "0.4.1"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
+ "windows",
  "windows-sys 0.61.2",
 ]
 
@@ -1067,7 +1066,6 @@ dependencies = [
  "godray-image",
  "godray-model",
  "godray-shader",
- "godray-windows",
  "thiserror 2.0.21",
  "windows",
 ]
@@ -1092,15 +1090,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "godray-hook"
-version = "0.4.1"
-dependencies = [
- "godray-direct3d",
- "godray-opengl",
- "godray-windows",
-]
-
-[[package]]
 name = "godray-image"
 version = "0.4.1"
 dependencies = [
@@ -1110,24 +1099,6 @@ dependencies = [
  "rusty_dds",
  "texture2ddecoder",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "godray-layer"
-version = "0.4.1"
-dependencies = [
- "ash",
- "godray-control",
- "godray-core",
- "godray-format",
- "godray-image",
- "godray-model",
- "godray-multisample",
- "godray-shader",
- "libc",
- "thiserror 2.0.21",
- "windows-sys 0.61.2",
- "xxhash-rust",
 ]
 
 [[package]]
@@ -1151,6 +1122,7 @@ dependencies = [
  "godray-core",
  "godray-format",
  "godray-image",
+ "godray-shader",
  "thiserror 2.0.21",
 ]
 
@@ -1173,7 +1145,6 @@ dependencies = [
  "godray-image",
  "godray-model",
  "godray-shader",
- "godray-windows",
  "thiserror 2.0.21",
  "windows",
 ]
@@ -1203,7 +1174,6 @@ dependencies = [
  "godray-opengl",
  "godray-shader",
  "godray-vulkan",
- "godray-windows",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1234,7 +1204,7 @@ name = "godray-update"
 version = "0.4.1"
 dependencies = [
  "flate2",
- "godray-layer",
+ "godray-vulkan",
  "godray-windows",
  "semver",
  "serde",
@@ -1250,13 +1220,16 @@ name = "godray-vulkan"
 version = "0.4.1"
 dependencies = [
  "ash",
+ "godray-control",
  "godray-core",
  "godray-format",
  "godray-image",
  "godray-model",
  "godray-multisample",
  "godray-shader",
+ "libc",
  "thiserror 2.0.21",
+ "windows-sys 0.61.2",
  "xxhash-rust",
 ]
 
@@ -1265,9 +1238,8 @@ name = "godray-windows"
 version = "0.4.1"
 dependencies = [
  "godray-core",
- "godray-image",
- "godray-model",
- "godray-shader",
+ "godray-direct3d",
+ "godray-opengl",
  "thiserror 2.0.21",
  "windows",
 ]

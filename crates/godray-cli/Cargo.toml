@@ -18,7 +18,6 @@ godray-vulkan = { workspace = true }
 godray-image = { workspace = true }
 godray-model = { workspace = true }
 godray-shader = { workspace = true }
-godray-layer = { workspace = true }
 godray-direct3d = { workspace = true }
 godray-windows = { workspace = true }
 godray-opengl = { workspace = true }

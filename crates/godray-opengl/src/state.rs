@@ -184,6 +184,32 @@ pub struct Mapping {
     pub offset: i64,
     pub length: i64,
     pub pointer: usize,
+    pub access: u32,
+    pub snapshot: Option<Vec<u8>>,
+}
+
+fn changed_spans(previous: &[u8], current: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let length = previous.len().min(current.len());
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < length {
+        while index < length && previous[index] == current[index] {
+            index += 1;
+        }
+        if index >= length {
+            break;
+        }
+        let start = index;
+        let mut last = index;
+        while index < length && index - last <= 16 {
+            if previous[index] != current[index] {
+                last = index;
+            }
+            index += 1;
+        }
+        spans.push(start..last + 1);
+    }
+    spans
 }
 
 #[derive(Clone, Copy)]
@@ -927,17 +953,78 @@ impl CaptureState {
             }
             _ => false,
         };
-        if let Some(active) = self.active.as_mut() {
-            active.touched.insert(id);
-            if !snapshotable || !active.attempted.insert(id) {
-                return;
+        let first_touch = match self.active.as_mut() {
+            Some(active) => {
+                active.touched.insert(id);
+                snapshotable && active.attempted.insert(id)
+            }
+            None => false,
+        };
+        if first_touch {
+            let data = self.capture_content(id);
+            if let Some(data) = data
+                && let Some(active) = self.active.as_mut()
+            {
+                active.start.insert(id, data);
             }
         }
-        let data = self.capture_content(id);
-        if let Some(data) = data
-            && let Some(active) = self.active.as_mut()
-        {
-            active.start.insert(id, data);
+        self.sync_mapped_buffer(id);
+    }
+
+    fn sync_mapped_buffer(&mut self, id: ObjectId) {
+        let auto_sync = |mapping: &Mapping| {
+            mapping.buffer == id
+                && mapping.access & (md::gl::MAP_COHERENT_BIT | md::gl::MAP_FLUSH_EXPLICIT_BIT)
+                    == md::gl::MAP_COHERENT_BIT
+        };
+        if !self.mappings.iter().any(auto_sync) {
+            return;
+        }
+        let mut commands = Vec::new();
+        for mapping in &mut self.mappings {
+            if !auto_sync(mapping) || mapping.length <= 0 || mapping.pointer == 0 {
+                continue;
+            }
+            let Ok(offset) = usize::try_from(mapping.offset) else {
+                continue;
+            };
+            let length = mapping.length as usize;
+            let current =
+                unsafe { std::slice::from_raw_parts(mapping.pointer as *const u8, length) };
+            match mapping.snapshot.as_mut() {
+                Some(previous) if previous.len() == length => {
+                    for span in changed_spans(previous, current) {
+                        let data = current[span.clone()].to_vec();
+                        let offset = mapping.offset + span.start as i64;
+                        previous[span].copy_from_slice(&data);
+                        commands.push(md::Command::BufferSubData {
+                            buffer: mapping.buffer,
+                            offset,
+                            data,
+                        });
+                    }
+                }
+                _ => {
+                    if let Some(start) = self
+                        .active
+                        .as_ref()
+                        .and_then(|active| active.start.get(&id))
+                        && let Some(gpu) = start.get(offset..offset.saturating_add(length))
+                    {
+                        for span in changed_spans(gpu, current) {
+                            commands.push(md::Command::BufferSubData {
+                                buffer: mapping.buffer,
+                                offset: mapping.offset + span.start as i64,
+                                data: current[span].to_vec(),
+                            });
+                        }
+                    }
+                    mapping.snapshot = Some(current.to_vec());
+                }
+            }
+        }
+        for command in commands {
+            self.push(command);
         }
     }
 
@@ -1676,6 +1763,8 @@ impl CaptureState {
             offset: 0,
             length,
             pointer: pointer as usize,
+            access,
+            snapshot: None,
         });
     }
 
@@ -1699,6 +1788,8 @@ impl CaptureState {
             offset,
             length,
             pointer: pointer as usize,
+            access,
+            snapshot: None,
         });
     }
 
@@ -1749,12 +1840,12 @@ impl CaptureState {
         if id.is_none() {
             return;
         }
-        let Some(mapping) = self.mappings.iter().rev().find(|entry| entry.buffer == id) else {
+        let Some(index) = self.mappings.iter().rposition(|entry| entry.buffer == id) else {
             return;
         };
-        let mapping_offset = mapping.offset;
-        let mapping_length = mapping.length;
-        let pointer = mapping.pointer;
+        let mapping_offset = self.mappings[index].offset;
+        let mapping_length = self.mappings[index].length;
+        let pointer = self.mappings[index].pointer;
         if offset
             .checked_add(length)
             .is_none_or(|end| end > mapping_length)
@@ -1769,6 +1860,12 @@ impl CaptureState {
                 data.as_mut_ptr(),
                 length as usize,
             );
+        }
+        if let Some(snapshot) = self.mappings[index].snapshot.as_mut()
+            && snapshot.len() == mapping_length as usize
+        {
+            let begin = offset as usize;
+            snapshot[begin..begin + length as usize].copy_from_slice(&data);
         }
         self.touch(id);
         self.push(md::Command::BufferSubData {
@@ -1821,6 +1918,7 @@ impl CaptureState {
                 if let Some(resource) = self.resources.get_mut(&id) {
                     resource.alive = false;
                 }
+                self.mappings.retain(|mapping| mapping.buffer != id);
                 for bound in self.shadow.bound_buffers.values_mut() {
                     if bound.0 == id {
                         bound.0 = ObjectId::NONE;

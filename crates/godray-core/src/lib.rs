@@ -1,6 +1,8 @@
 pub mod api;
 pub mod binary;
 pub mod environment;
+#[cfg(windows)]
+pub mod hook;
 pub mod id;
 pub mod overdraw;
 pub mod stack;

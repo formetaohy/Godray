@@ -15,7 +15,7 @@ pub enum Error {
     #[error("{0}")]
     MeshGeometry(#[from] godray_vulkan::frame::meshgeom::Error),
     #[error("{0}")]
-    Vulkan(#[from] godray_layer::Error),
+    Vulkan(#[from] godray_vulkan::layer::Error),
     #[error("{0}")]
     Replay(#[from] godray_vulkan::Error),
     #[error("{0}")]

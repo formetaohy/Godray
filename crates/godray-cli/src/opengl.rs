@@ -210,7 +210,7 @@ pub(crate) fn dispatch(
                 let outcome = godray_opengl::replay(
                     &data,
                     index,
-                    &godray_windows::ReplayOptions {
+                    &godray_model::replay::ReplayOptions {
                         compare: false,
                         validate: *validate,
                         boundary: Some(*event),
@@ -332,7 +332,7 @@ pub(crate) fn dispatch(
                 let outcome = godray_opengl::replay(
                     &data,
                     index,
-                    &godray_windows::ReplayOptions {
+                    &godray_model::replay::ReplayOptions {
                         compare: false,
                         validate: *validate,
                         boundary: Some(*event),
@@ -611,7 +611,7 @@ pub(crate) fn dispatch(
             let outcome = godray_opengl::replay(
                 data,
                 index,
-                &godray_windows::ReplayOptions {
+                &godray_model::replay::ReplayOptions {
                     compare,
                     validate: *validate,
                     boundary,
@@ -892,7 +892,7 @@ pub(crate) fn dispatch(
             let outcome = godray_opengl::replay(
                 &data,
                 index,
-                &godray_windows::ReplayOptions {
+                &godray_model::replay::ReplayOptions {
                     compare: false,
                     validate: *validate,
                     boundary: Some(*event),

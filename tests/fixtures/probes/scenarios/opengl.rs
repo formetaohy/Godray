@@ -20,9 +20,11 @@ struct Gl {
     create_shader: unsafe extern "system" fn(u32) -> u32,
     shader_source: unsafe extern "system" fn(u32, i32, *const *const i8, *const i32),
     compile_shader: unsafe extern "system" fn(u32),
+    get_shaderiv: unsafe extern "system" fn(u32, u32, *mut i32),
     create_program: unsafe extern "system" fn() -> u32,
     attach_shader: unsafe extern "system" fn(u32, u32),
     link_program: unsafe extern "system" fn(u32),
+    get_programiv: unsafe extern "system" fn(u32, u32, *mut i32),
     use_program: unsafe extern "system" fn(u32),
     get_uniform_location: unsafe extern "system" fn(u32, *const i8) -> i32,
     uniform1f: unsafe extern "system" fn(i32, f32),
@@ -32,7 +34,8 @@ struct Gl {
     bind_vertex_array: unsafe extern "system" fn(u32),
     gen_buffers: unsafe extern "system" fn(i32, *mut u32),
     bind_buffer: unsafe extern "system" fn(u32, u32),
-    buffer_data: unsafe extern "system" fn(u32, isize, *const c_void, u32),
+    buffer_storage: unsafe extern "system" fn(u32, isize, *const c_void, u32),
+    map_buffer_range: unsafe extern "system" fn(u32, isize, isize, u32) -> *mut c_void,
     enable_vertex_attrib_array: unsafe extern "system" fn(u32),
     vertex_attrib_pointer: unsafe extern "system" fn(u32, i32, u32, u8, i32, *const c_void),
     gen_textures: unsafe extern "system" fn(i32, *mut u32),
@@ -78,9 +81,11 @@ impl Gl {
                 create_shader => "glCreateShader",
                 shader_source => "glShaderSource",
                 compile_shader => "glCompileShader",
+                get_shaderiv => "glGetShaderiv",
                 create_program => "glCreateProgram",
                 attach_shader => "glAttachShader",
                 link_program => "glLinkProgram",
+                get_programiv => "glGetProgramiv",
                 use_program => "glUseProgram",
                 get_uniform_location => "glGetUniformLocation",
                 uniform1f => "glUniform1f",
@@ -90,7 +95,8 @@ impl Gl {
                 bind_vertex_array => "glBindVertexArray",
                 gen_buffers => "glGenBuffers",
                 bind_buffer => "glBindBuffer",
-                buffer_data => "glBufferData",
+                buffer_storage => "glBufferStorage",
+                map_buffer_range => "glMapBufferRange",
                 enable_vertex_attrib_array => "glEnableVertexAttribArray",
                 vertex_attrib_pointer => "glVertexAttribPointer",
                 gen_textures => "glGenTextures",
@@ -184,8 +190,8 @@ fn run_probe() -> Result<(), String> {
         .into_owned();
     eprintln!("probe opengl renderer: {renderer}");
 
-    const WIDTH: i32 = 256;
-    const HEIGHT: i32 = 256;
+    const WIDTH: i32 = 64;
+    const HEIGHT: i32 = 64;
     let vertex_source = CString::new(
         "#version 330 core\n\
          layout(location=0) in vec2 position;\n\
@@ -215,6 +221,11 @@ fn run_probe() -> Result<(), String> {
         unsafe {
             (gl.shader_source)(shader, 1, &pointer, &length);
             (gl.compile_shader)(shader);
+            let mut status = 0;
+            (gl.get_shaderiv)(shader, 0x8B81, &mut status);
+            if status == 0 {
+                return Err(format!("shader compile failed: {status}"));
+            }
         }
     }
     let program = unsafe { (gl.create_program)() };
@@ -222,33 +233,47 @@ fn run_probe() -> Result<(), String> {
         (gl.attach_shader)(program, vertex_shader);
         (gl.attach_shader)(program, fragment_shader);
         (gl.link_program)(program);
+        let mut status = 0;
+        (gl.get_programiv)(program, 0x8B82, &mut status);
+        if status == 0 {
+            return Err(format!("program link failed: {status}"));
+        }
     }
     let offset_location = unsafe { (gl.get_uniform_location)(program, c"offset".as_ptr().cast()) };
     let brightness_location =
         unsafe { (gl.get_uniform_location)(program, c"brightness".as_ptr().cast()) };
     let texture_location = unsafe { (gl.get_uniform_location)(program, c"tex".as_ptr().cast()) };
 
-    let vertices: [f32; 15] = [
-        -0.8, -0.8, 1.0, 0.0, 0.0, 0.8, -0.8, 0.0, 1.0, 0.0, 0.0, 0.8, 0.0, 0.0, 1.0,
-    ];
+    const TRIANGLE_BYTES: usize = 3 * 5 * size_of::<f32>();
+    const REGION: usize = 64;
+    const STORAGE_BYTES: usize = REGION * 2;
     let mut vao = 0u32;
     let mut vbo = 0u32;
+    let mapped;
     unsafe {
         (gl.gen_vertex_arrays)(1, &mut vao);
         (gl.bind_vertex_array)(vao);
         (gl.gen_buffers)(1, &mut vbo);
         (gl.bind_buffer)(0x8892, vbo);
-        (gl.buffer_data)(
+        (gl.buffer_storage)(
             0x8892,
-            size_of_val(&vertices) as isize,
-            vertices.as_ptr().cast(),
-            0x88E4,
+            STORAGE_BYTES as isize,
+            std::ptr::null(),
+            0x0002 | 0x0100 | 0x0040 | 0x0080,
         );
         (gl.enable_vertex_attrib_array)(0);
-        (gl.vertex_attrib_pointer)(0, 2, 0x1406, 0, 20, std::ptr::null());
         (gl.enable_vertex_attrib_array)(1);
-        (gl.vertex_attrib_pointer)(1, 3, 0x1406, 0, 20, 8 as *const c_void);
+        mapped = (gl.map_buffer_range)(0x8892, 0, STORAGE_BYTES as isize, 0x0002 | 0x0040 | 0x0080);
+        if mapped.is_null() {
+            return Err("glMapBufferRange returned null".to_owned());
+        }
     }
+    let first: [f32; 15] = [
+        -0.9, -0.8, 1.0, 0.2, 0.2, -0.1, -0.8, 0.2, 1.0, 0.2, -0.5, -0.1, 0.2, 0.2, 1.0,
+    ];
+    let second: [f32; 15] = [
+        0.2, 0.2, 1.0, 1.0, 0.1, 0.9, 0.2, 1.0, 0.2, 0.1, 0.5, 0.9, 0.1, 1.0, 0.2,
+    ];
     let mut texels = [0u8; 4 * 4 * 4];
     for y in 0..4 {
         for x in 0..4 {
@@ -302,6 +327,22 @@ fn run_probe() -> Result<(), String> {
             (gl.uniform1f)(brightness_location, 0.8 + phase.sin() * 0.1);
             (gl.uniform1i)(texture_location, 0);
             (gl.bind_vertex_array)(vao);
+            (gl.bind_buffer)(0x8892, vbo);
+            std::ptr::copy_nonoverlapping(
+                first.as_ptr().cast::<u8>(),
+                mapped.cast::<u8>(),
+                TRIANGLE_BYTES,
+            );
+            (gl.vertex_attrib_pointer)(0, 2, 0x1406, 0, 20, std::ptr::null());
+            (gl.vertex_attrib_pointer)(1, 3, 0x1406, 0, 20, 8 as *const c_void);
+            (gl.draw_arrays)(0x0004, 0, 3);
+            std::ptr::copy_nonoverlapping(
+                second.as_ptr().cast::<u8>(),
+                mapped.cast::<u8>().add(REGION),
+                TRIANGLE_BYTES,
+            );
+            (gl.vertex_attrib_pointer)(0, 2, 0x1406, 0, 20, REGION as *const c_void);
+            (gl.vertex_attrib_pointer)(1, 3, 0x1406, 0, 20, (REGION + 8) as *const c_void);
             (gl.draw_arrays)(0x0004, 0, 3);
         }
         let mut error = unsafe { (gl.get_error)() };

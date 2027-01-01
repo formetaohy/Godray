@@ -124,7 +124,7 @@ fn history_output(
         let outcome = godray_opengl::replay(
             capture,
             frame,
-            &godray_windows::ReplayOptions {
+            &godray_model::replay::ReplayOptions {
                 compare: false,
                 validate: true,
                 boundary: None,

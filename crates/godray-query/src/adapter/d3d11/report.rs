@@ -29,7 +29,7 @@ use crate::view::{AttachmentView, EventsView, FrameView, FramesView, PassView, P
 pub fn shader_instrumentation_text(
     frame: u32,
     event: u32,
-    report: &godray_windows::D3D11ShaderInstrumentationReport,
+    report: &godray_model::replay::D3D11ShaderInstrumentationReport,
 ) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -48,7 +48,7 @@ pub fn shader_instrumentation_text(
 pub fn shader_instrumentation_view(
     frame: u32,
     event: u32,
-    report: &godray_windows::D3D11ShaderInstrumentationReport,
+    report: &godray_model::replay::D3D11ShaderInstrumentationReport,
 ) -> crate::view::ShaderInstrumentationView {
     crate::view::ShaderInstrumentationView::new(
         frame,
@@ -3678,7 +3678,7 @@ pub fn shaders_view(capture: &Capture) -> crate::view::ShadersView {
 pub fn profile_view(
     capture: &Capture,
     frame: u32,
-    profile: &godray_windows::Profile,
+    profile: &godray_model::replay::Profile,
 ) -> crate::view::ProfileView {
     crate::adapter::query_report::replay_profile_view(
         profile.frame,
@@ -3698,7 +3698,11 @@ pub fn profile_view(
     )
 }
 
-pub fn profile_text(capture: &Capture, frame: u32, profile: &godray_windows::Profile) -> String {
+pub fn profile_text(
+    capture: &Capture,
+    frame: u32,
+    profile: &godray_model::replay::Profile,
+) -> String {
     crate::adapter::query_report::replay_profile_text_from(
         profile.frame,
         profile.phases.iter().map(|phase| (phase.name, phase.nanos)),

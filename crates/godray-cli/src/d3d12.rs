@@ -156,7 +156,7 @@ pub(crate) fn dispatch(
                 let outcome = godray_direct3d::replay(
                     &data,
                     index,
-                    &godray_windows::ReplayOptions {
+                    &godray_model::replay::ReplayOptions {
                         compare: false,
                         validate: *validate,
                         boundary: Some(*event),
@@ -313,7 +313,7 @@ pub(crate) fn dispatch(
                 let outcome = godray_direct3d::replay(
                     &data,
                     index,
-                    &godray_windows::ReplayOptions {
+                    &godray_model::replay::ReplayOptions {
                         compare: false,
                         validate: *validate,
                         boundary: Some(*event),
@@ -541,7 +541,7 @@ pub(crate) fn dispatch(
             let mut outcome = godray_direct3d::replay(
                 data,
                 index,
-                &godray_windows::ReplayOptions {
+                &godray_model::replay::ReplayOptions {
                     compare,
                     validate: *validate,
                     boundary,
@@ -1714,7 +1714,7 @@ fn rtas_replay_buffers(
         let outcome = godray_direct3d::replay(
             data,
             frame,
-            &godray_windows::ReplayOptions {
+            &godray_model::replay::ReplayOptions {
                 compare: false,
                 validate: false,
                 boundary: Some(boundary),

@@ -417,9 +417,9 @@ fn batch_supported(capture: &Capture, resource: ObjectId, mip: u32, layer: u32) 
 }
 
 fn merge_probe_target(
-    map: &mut BTreeMap<u32, Vec<godray_windows::PixelProbeTarget>>,
+    map: &mut BTreeMap<u32, Vec<godray_model::replay::PixelProbeTarget>>,
     event: u32,
-    targets: &[godray_windows::PixelProbeTarget],
+    targets: &[godray_model::replay::PixelProbeTarget],
 ) {
     let entry = map.entry(event).or_default();
     for target in targets {
@@ -639,7 +639,8 @@ fn history_output(
                 })
         })
         .collect();
-    let mut batch_probes: BTreeMap<u32, Vec<godray_windows::PixelProbeTarget>> = BTreeMap::new();
+    let mut batch_probes: BTreeMap<u32, Vec<godray_model::replay::PixelProbeTarget>> =
+        BTreeMap::new();
     let mut batch_supported_for_all = true;
     let mut before_needed = initial_snapshot.is_none();
     for (index, entry) in history.entries.iter().enumerate() {
@@ -668,7 +669,7 @@ fn history_output(
                 batch_supported_for_all = false;
                 break;
             };
-            targets.push(godray_windows::PixelProbeTarget {
+            targets.push(godray_model::replay::PixelProbeTarget {
                 resource: target_resource,
                 subresource,
                 x,
@@ -686,9 +687,9 @@ fn history_output(
         merge_probe_target(&mut batch_probes, event, &targets);
     }
     let batch_normal = if batch_supported_for_all && !batch_probes.is_empty() {
-        let requests: Vec<godray_windows::PixelProbeEvent> = batch_probes
+        let requests: Vec<godray_model::replay::PixelProbeEvent> = batch_probes
             .into_iter()
-            .map(|(event, targets)| godray_windows::PixelProbeEvent {
+            .map(|(event, targets)| godray_model::replay::PixelProbeEvent {
                 event,
                 targets,
                 variants: Vec::new(),
@@ -729,7 +730,7 @@ fn history_output(
             let outcome = godray_direct3d::replay_d3d11(
                 capture,
                 frame,
-                &godray_windows::ReplayOptions {
+                &godray_model::replay::ReplayOptions {
                     compare: false,
                     validate: false,
                     boundary: Some(event),
@@ -801,11 +802,11 @@ fn history_output(
         subresource_index(capture, resource, mip, layer)
             .filter(|_| batch_supported(capture, resource, mip, layer))
             .and_then(|subresource| {
-                let requests: Vec<godray_windows::PixelProbeEvent> = variant_requests
+                let requests: Vec<godray_model::replay::PixelProbeEvent> = variant_requests
                     .iter()
-                    .map(|(index, variants)| godray_windows::PixelProbeEvent {
+                    .map(|(index, variants)| godray_model::replay::PixelProbeEvent {
                         event: history.entries[*index].writer.event,
-                        targets: vec![godray_windows::PixelProbeTarget {
+                        targets: vec![godray_model::replay::PixelProbeTarget {
                             resource,
                             subresource,
                             x,
@@ -855,12 +856,12 @@ fn history_output(
                 let outcome = match godray_direct3d::replay_d3d11(
                     capture,
                     frame,
-                    &godray_windows::ReplayOptions {
+                    &godray_model::replay::ReplayOptions {
                         compare: false,
                         validate: false,
                         boundary: Some(entry.writer.event),
                         readback: vec![resource],
-                        variant: Some(godray_windows::ReplayVariant {
+                        variant: Some(godray_model::replay::ReplayVariant {
                             event: entry.writer.event,
                             kind: kind.replay_kind(),
                         }),
@@ -926,7 +927,7 @@ fn history_output(
         let outcome = godray_direct3d::replay_d3d11(
             capture,
             frame,
-            &godray_windows::ReplayOptions {
+            &godray_model::replay::ReplayOptions {
                 compare: false,
                 validate: true,
                 boundary: None,

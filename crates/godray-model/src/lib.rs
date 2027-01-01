@@ -10,6 +10,7 @@ pub mod opengl;
 pub mod overdraw;
 pub mod profile;
 pub mod record;
+pub mod replay;
 pub mod stage;
 pub mod state_override;
 pub mod vulkan;

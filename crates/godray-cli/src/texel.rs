@@ -185,7 +185,7 @@ fn direct3d(
             let outcome = godray_direct3d::replay(
                 &data,
                 index,
-                &godray_windows::ReplayOptions {
+                &godray_model::replay::ReplayOptions {
                     compare: false,
                     validate,
                     boundary: Some(boundary),
@@ -270,7 +270,7 @@ fn direct3d11(
             let outcome = godray_direct3d::replay_d3d11(
                 &data,
                 index,
-                &godray_windows::ReplayOptions {
+                &godray_model::replay::ReplayOptions {
                     compare: false,
                     validate,
                     boundary: Some(boundary),
@@ -355,7 +355,7 @@ fn opengl(
             let outcome = godray_opengl::replay(
                 &data,
                 index,
-                &godray_windows::ReplayOptions {
+                &godray_model::replay::ReplayOptions {
                     compare: false,
                     validate,
                     boundary: Some(boundary),

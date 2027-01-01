@@ -6,10 +6,10 @@ use godray_direct3d::d3d11::Capture;
 use super::super::Error;
 
 fn stream_topology(
-    primitive: godray_windows::StreamPrimitiveKind,
+    primitive: godray_model::replay::StreamPrimitiveKind,
 ) -> godray_vulkan::frame::streamgeom::StreamTopology {
+    use godray_model::replay::StreamPrimitiveKind;
     use godray_vulkan::frame::streamgeom::StreamTopology;
-    use godray_windows::StreamPrimitiveKind;
     match primitive {
         StreamPrimitiveKind::Point => StreamTopology::PointList,
         StreamPrimitiveKind::Line => StreamTopology::LineList,
@@ -44,7 +44,7 @@ pub fn export_obj_text(
     }
     let draw_count = extractions.len();
     let mut merged: Option<godray_vulkan::frame::vsgeom::ExportMesh> = None;
-    let mut kind: Option<godray_windows::StreamPrimitiveKind> = None;
+    let mut kind: Option<godray_model::replay::StreamPrimitiveKind> = None;
     let mut mixed = false;
     let mut instances = 0u32;
     let mut export_stage: Option<&'static str> = None;
@@ -112,9 +112,9 @@ pub fn export_obj_text(
         "mixed"
     } else {
         match kind.expect("mesh captures carry a primitive kind") {
-            godray_windows::StreamPrimitiveKind::Point => "point",
-            godray_windows::StreamPrimitiveKind::Line => "line",
-            godray_windows::StreamPrimitiveKind::Triangle => "triangle",
+            godray_model::replay::StreamPrimitiveKind::Point => "point",
+            godray_model::replay::StreamPrimitiveKind::Line => "line",
+            godray_model::replay::StreamPrimitiveKind::Triangle => "triangle",
         }
     };
     let mode = if cage { "cage" } else { "mesh" };

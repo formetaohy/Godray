@@ -30,7 +30,7 @@ impl GeometryCapture for godray_direct3d::d3d12::Capture {
         let outcome = godray_direct3d::replay(
             self,
             frame,
-            &godray_windows::ReplayOptions {
+            &godray_model::replay::ReplayOptions {
                 compare: false,
                 validate: false,
                 boundary: Some(event.saturating_sub(1)),
@@ -58,7 +58,7 @@ impl GeometryCapture for godray_direct3d::d3d11::Capture {
         let outcome = godray_direct3d::replay_d3d11(
             self,
             frame,
-            &godray_windows::ReplayOptions {
+            &godray_model::replay::ReplayOptions {
                 compare: false,
                 validate: false,
                 boundary: Some(event.saturating_sub(1)),

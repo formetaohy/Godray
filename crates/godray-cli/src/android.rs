@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use godray_layer::{
+use godray_vulkan::layer::{
     ANDROID_ACTIVE_PROPERTY, ANDROID_APP_PROPERTY, ANDROID_CAPTURE_RELATIVE_PATH,
     ANDROID_FRAME_PROPERTY, ANDROID_LAYER_FILE_NAME, ANDROID_MAX_BYTES_PROPERTY,
     ANDROID_PATH_PROPERTY, ANDROID_PROCESS_PROPERTY, LAYER_NAME,
@@ -65,9 +65,9 @@ pub(crate) fn run_with_transport<T: AdbTransport + ?Sized>(
             byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':')
         })?;
     }
-    let (first_frame, last_frame) = godray_layer::host::parse_frame_range(&args.frames)
+    let (first_frame, last_frame) = godray_vulkan::layer::host::parse_frame_range(&args.frames)
         .ok_or_else(|| Error::Android(format!("invalid capture frame range {:?}", args.frames)))?;
-    let request = godray_layer::CaptureRequest::new(
+    let request = godray_vulkan::layer::CaptureRequest::new(
         PathBuf::from("android-capture.godray"),
         first_frame,
         last_frame,

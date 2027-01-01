@@ -21,8 +21,8 @@ pub use attach::attach;
 pub fn replay(
     capture: &Capture,
     frame: u32,
-    options: &godray_windows::ReplayOptions,
-) -> Result<godray_windows::ReplayOutcome, Error> {
+    options: &godray_model::replay::ReplayOptions,
+) -> Result<godray_model::replay::ReplayOutcome, Error> {
     replay::replay(capture, frame, options)
 }
 
@@ -30,8 +30,8 @@ pub fn replay(
 pub fn replay(
     _capture: &Capture,
     _frame: u32,
-    _options: &godray_windows::ReplayOptions,
-) -> Result<godray_windows::ReplayOutcome, Error> {
+    _options: &godray_model::replay::ReplayOptions,
+) -> Result<godray_model::replay::ReplayOutcome, Error> {
     Err(Error::Windows(
         "OpenGL replay is only available on Windows".to_owned(),
     ))
@@ -43,7 +43,7 @@ pub fn profile(
     frame: u32,
     validate: bool,
     counters: bool,
-) -> Result<godray_windows::Profile, Error> {
+) -> Result<godray_model::replay::Profile, Error> {
     replay::profile(capture, frame, validate, counters)
 }
 
@@ -53,7 +53,7 @@ pub fn profile(
     _frame: u32,
     _validate: bool,
     _counters: bool,
-) -> Result<godray_windows::Profile, Error> {
+) -> Result<godray_model::replay::Profile, Error> {
     Err(Error::Windows(
         "OpenGL profiling is only available on Windows".to_owned(),
     ))

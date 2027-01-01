@@ -9,7 +9,6 @@ repository.workspace = true
 [dependencies]
 godray-core = { workspace = true }
 godray-direct3d = { workspace = true }
-godray-windows = { workspace = true }
 godray-opengl = { workspace = true }
 godray-vulkan = { workspace = true }
 godray-image = { workspace = true }

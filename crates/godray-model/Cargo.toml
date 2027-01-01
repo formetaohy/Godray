@@ -10,6 +10,7 @@ repository.workspace = true
 godray-core = { workspace = true }
 godray-format = { workspace = true }
 godray-image = { workspace = true }
+godray-shader = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

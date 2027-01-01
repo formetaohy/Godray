@@ -204,7 +204,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                     return Err(error);
                 }
             };
-            godray_layer::clear_failure(&out);
+            godray_vulkan::layer::clear_failure(&out);
             crate::launcher::confirm_capture(&out)?;
             if !pdb_dir.is_empty() {
                 godray_direct3d::debug::embed_in_capture(&out, &pdb_dir)?;

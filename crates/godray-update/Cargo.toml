@@ -8,7 +8,7 @@ repository.workspace = true
 
 [dependencies]
 flate2 = { workspace = true }
-godray-layer = { workspace = true }
+godray-vulkan = { workspace = true }
 godray-windows = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }

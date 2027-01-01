@@ -121,15 +121,15 @@ impl VariantKind {
         }
     }
 
-    pub(crate) const fn replay_kind(self) -> godray_windows::ReplayVariantKind {
+    pub(crate) const fn replay_kind(self) -> godray_model::replay::ReplayVariantKind {
         match self {
-            Self::DepthTest => godray_windows::ReplayVariantKind::DepthTestDisabled,
-            Self::StencilTest => godray_windows::ReplayVariantKind::StencilTestDisabled,
-            Self::Culling => godray_windows::ReplayVariantKind::CullingDisabled,
+            Self::DepthTest => godray_model::replay::ReplayVariantKind::DepthTestDisabled,
+            Self::StencilTest => godray_model::replay::ReplayVariantKind::StencilTestDisabled,
+            Self::Culling => godray_model::replay::ReplayVariantKind::CullingDisabled,
             Self::WriteMask { slot } => {
-                godray_windows::ReplayVariantKind::WriteMaskDisabled { slot }
+                godray_model::replay::ReplayVariantKind::WriteMaskDisabled { slot }
             }
-            Self::Blend { slot } => godray_windows::ReplayVariantKind::BlendDisabled { slot },
+            Self::Blend { slot } => godray_model::replay::ReplayVariantKind::BlendDisabled { slot },
         }
     }
 }

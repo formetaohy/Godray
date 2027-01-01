@@ -21,7 +21,7 @@ use windows::core::w;
 
 use crate::Error;
 use crate::capture::{Capture, ShaderRecord, resource_slices, texture_layout};
-use godray_windows::{
+use godray_model::replay::{
     Comparison, ComparisonDifference, Profile, ProfilePhase, ReplayOptions, ReplayOutcome,
     ValidationReport,
 };

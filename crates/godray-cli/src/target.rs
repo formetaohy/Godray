@@ -190,7 +190,7 @@ pub fn launch(args: LaunchArgs) -> Result<String, Error> {
         let _ = std::fs::remove_dir_all(directory);
     };
     let executable_dir = crate::launcher::executable_directory()?;
-    let layer_library = match godray_layer::resolve_library(&executable_dir) {
+    let layer_library = match godray_vulkan::layer::resolve_library(&executable_dir) {
         Ok(library) => library,
         Err(error) => {
             cleanup(&directory);
@@ -198,7 +198,7 @@ pub fn launch(args: LaunchArgs) -> Result<String, Error> {
         }
     };
     let layer_directory = directory.join("layer");
-    if let Err(error) = godray_layer::write_manifest(&layer_directory, &layer_library) {
+    if let Err(error) = godray_vulkan::layer::write_manifest(&layer_directory, &layer_library) {
         cleanup(&directory);
         return Err(error.into());
     }
@@ -235,11 +235,25 @@ pub fn launch(args: LaunchArgs) -> Result<String, Error> {
     command.stdout(Stdio::from(log_file));
     command.stderr(Stdio::from(stderr_file));
     let vulkan = args.apis.contains(&Api::Vulkan);
-    for (key, value) in
-        godray_layer::live_environment(&layer_directory, &directory, vulkan, args.validation)
-    {
+    for (key, value) in godray_vulkan::layer::live_environment(
+        &layer_directory,
+        &directory,
+        vulkan,
+        args.validation,
+    ) {
         command.env(key, value);
     }
+    let apis = args
+        .apis
+        .iter()
+        .map(|api| match api {
+            Api::Vulkan => "vulkan",
+            Api::Direct3d => "direct3d",
+            Api::Opengl => "opengl",
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    command.env(godray_windows::APIS_ENV, apis);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -335,7 +349,7 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
     if out.exists() {
         return Err(Error::DestinationExists { path: out });
     }
-    godray_layer::clear_failure(&out);
+    godray_vulkan::layer::clear_failure(&out);
     let id = godray_control::fresh_id();
     let trigger = Trigger {
         id,
@@ -351,7 +365,7 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
     };
     godray_control::write_trigger(&directory, &trigger).map_err(control_error)?;
     let finish_capture = |path: &Path| -> Result<String, Error> {
-        godray_layer::clear_failure(&out);
+        godray_vulkan::layer::clear_failure(&out);
         crate::launcher::confirm_capture(path)?;
         if !args.pdb_dir.is_empty() {
             godray_direct3d::debug::embed_in_capture(path, &args.pdb_dir)?;
@@ -367,21 +381,21 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
             }
             Ok(Some(Err(message))) => {
                 godray_control::remove_result(&directory, id);
-                godray_layer::clear_failure(&out);
+                godray_vulkan::layer::clear_failure(&out);
                 return Err(Error::CaptureFailed { path: out, message });
             }
             Ok(None) => {}
             Err(error) => return Err(control_error(error)),
         }
-        if let Some(message) = godray_layer::read_failure(&out)? {
+        if let Some(message) = godray_vulkan::layer::read_failure(&out)? {
             godray_control::cancel_trigger(&directory, id);
-            godray_layer::clear_failure(&out);
+            godray_vulkan::layer::clear_failure(&out);
             return Err(Error::CaptureFailed { path: out, message });
         }
         match godray_control::read_status(&directory) {
             TargetState::Failed(message) => {
                 godray_control::cancel_trigger(&directory, id);
-                godray_layer::clear_failure(&out);
+                godray_vulkan::layer::clear_failure(&out);
                 return Err(Error::CaptureFailed { path: out, message });
             }
             TargetState::Captured => {
@@ -398,8 +412,8 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
                 return finish_capture(&path);
             }
             godray_control::cancel_trigger(&directory, id);
-            let message = godray_layer::read_failure(&out)?;
-            godray_layer::clear_failure(&out);
+            let message = godray_vulkan::layer::read_failure(&out)?;
+            godray_vulkan::layer::clear_failure(&out);
             if let Some(message) = message {
                 return Err(Error::CaptureFailed { path: out, message });
             }
@@ -410,8 +424,8 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
         }
         if Instant::now() >= deadline {
             godray_control::cancel_trigger(&directory, id);
-            let message = godray_layer::read_failure(&out)?;
-            godray_layer::clear_failure(&out);
+            let message = godray_vulkan::layer::read_failure(&out)?;
+            godray_vulkan::layer::clear_failure(&out);
             if let Some(message) = message {
                 return Err(Error::CaptureFailed { path: out, message });
             }

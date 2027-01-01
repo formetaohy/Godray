@@ -1337,7 +1337,7 @@ pub fn attach() -> Result<(), String> {
 }
 
 fn register_export_hooks() -> Result<(), String> {
-    use godray_windows::hooks::ExportHook;
+    use godray_core::hook::ExportHook;
     let hooks = [
         ExportHook {
             library: "d3d12.dll",
@@ -1390,7 +1390,7 @@ fn register_export_hooks() -> Result<(), String> {
         },
     ];
     for hook in hooks {
-        godray_windows::hooks::register(hook);
+        godray_core::hook::register(hook);
     }
     Ok(())
 }

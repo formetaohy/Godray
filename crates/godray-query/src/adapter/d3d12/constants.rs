@@ -927,7 +927,7 @@ fn load_resource_contents(
         let outcome = godray_direct3d::replay(
             capture,
             frame,
-            &godray_windows::ReplayOptions {
+            &godray_model::replay::ReplayOptions {
                 compare: false,
                 validate: false,
                 boundary: Some(event.saturating_sub(1)),

@@ -984,10 +984,10 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             let directory = executable
                 .parent()
                 .ok_or(Error::MissingExecutableDirectory)?;
-            let library = godray_layer::resolve_library(directory)?;
+            let library = godray_vulkan::layer::resolve_library(directory)?;
             let path = match manifest {
                 None => library,
-                Some(directory) => godray_layer::write_manifest(&directory, &library)?,
+                Some(directory) => godray_vulkan::layer::write_manifest(&directory, &library)?,
             };
             format!("{}\n", path.display())
         }

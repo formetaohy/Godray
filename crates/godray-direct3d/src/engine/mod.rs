@@ -41,12 +41,12 @@ mod write;
 
 use backend::Runtime as _;
 #[cfg(windows)]
-pub(crate) use godray_windows::{
+pub(crate) use godray_model::replay::{
     Comparison, ComparisonDifference, InstrumentationEvent, PixelProbeTarget, PixelVariantPixels,
     ProfilePhase, ReplayVariant, ReplayVariantKind, StreamPrimitive, StreamPrimitiveKind,
     ValidationReport,
 };
-pub(crate) use godray_windows::{
+pub(crate) use godray_model::replay::{
     D3D11ShaderInstrumentationReport, InstrumentationReport, MeshCapture, PixelProbeEvent,
     PixelProbeOutcome, Profile, ReplayOptions, ReplayOutcome, ReplayReadbacks,
     ShaderInstrumentationReport, ShaderMessages,

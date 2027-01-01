@@ -17,7 +17,7 @@ use godray_image::PixelFormat;
 use godray_model::ContentStage;
 use godray_model::d3d12 as md;
 use godray_model::profile::{GpuProfile, ProfileCommand, ProfileKind, ProfileSample, ProfileSpan};
-use godray_windows::{INSTRUMENTATION_METRICS, InstrumentationReport};
+use godray_model::replay::{INSTRUMENTATION_METRICS, InstrumentationReport};
 
 use super::scope::{
     BindingScope, RootArgumentValue, local_record_argument, local_record_offsets,
@@ -6026,7 +6026,7 @@ pub fn shader_counters_text(
 pub fn shader_instrumentation_text(
     frame: u32,
     event: u32,
-    report: &godray_windows::ShaderInstrumentationReport,
+    report: &godray_model::replay::ShaderInstrumentationReport,
 ) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -6128,7 +6128,7 @@ pub fn instrumentation_view(
 pub fn shader_instrumentation_view(
     frame: u32,
     event: u32,
-    report: &godray_windows::ShaderInstrumentationReport,
+    report: &godray_model::replay::ShaderInstrumentationReport,
 ) -> crate::view::ShaderInstrumentationView {
     crate::view::ShaderInstrumentationView::new(
         frame,
@@ -6146,7 +6146,7 @@ pub fn shader_instrumentation_view(
 pub fn profile_view(
     capture: &Capture,
     frame: u32,
-    profile: &godray_windows::Profile,
+    profile: &godray_model::replay::Profile,
 ) -> crate::view::ProfileView {
     crate::adapter::query_report::replay_profile_view(
         profile.frame,
@@ -6166,7 +6166,11 @@ pub fn profile_view(
     )
 }
 
-pub fn profile_text(capture: &Capture, frame: u32, profile: &godray_windows::Profile) -> String {
+pub fn profile_text(
+    capture: &Capture,
+    frame: u32,
+    profile: &godray_model::replay::Profile,
+) -> String {
     crate::adapter::query_report::replay_profile_text_from(
         profile.frame,
         profile.phases.iter().map(|phase| (phase.name, phase.nanos)),

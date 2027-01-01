@@ -98,7 +98,7 @@ case "$(uname -s)" in
       x86_64|amd64) platform=linux-x64 ;;
       *) fail "x86_64 is required" ;;
     esac
-    files="godray libgodray_layer.so libgodray_hook.so"
+    files="godray libgodray_vulkan.so libgodray_windows.so"
     ;;
   *)
     fail "Linux is required"

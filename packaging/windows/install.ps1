@@ -174,7 +174,7 @@ try {
 
     $installDir = Join-Path $env:LOCALAPPDATA 'Godray'
     New-Item -ItemType Directory -Force $installDir | Out-Null
-    $files = @('godray.exe', 'godray_layer.dll', 'godray_hook.dll')
+    $files = @('godray.exe', 'godray_vulkan.dll', 'godray_windows.dll')
     foreach ($file in $files) {
         $source = Join-Path $unpack $file
         if (-not (Test-Path -PathType Leaf $source)) {

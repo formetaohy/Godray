@@ -15,7 +15,6 @@ godray-format = { workspace = true }
 godray-image = { workspace = true }
 godray-model = { workspace = true }
 godray-shader = { workspace = true }
-godray-windows = { workspace = true }
 thiserror = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

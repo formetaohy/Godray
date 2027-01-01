@@ -2044,7 +2044,7 @@ pub fn shaders_view(capture: &Capture) -> ShadersView {
 pub fn profile_view(
     capture: &Capture,
     frame: u32,
-    profile: &godray_windows::Profile,
+    profile: &godray_model::replay::Profile,
 ) -> crate::view::ProfileView {
     crate::adapter::query_report::replay_profile_view(
         profile.frame,
@@ -2064,7 +2064,11 @@ pub fn profile_view(
     )
 }
 
-pub fn profile_text(capture: &Capture, frame: u32, profile: &godray_windows::Profile) -> String {
+pub fn profile_text(
+    capture: &Capture,
+    frame: u32,
+    profile: &godray_model::replay::Profile,
+) -> String {
     crate::adapter::query_report::replay_profile_text_from(
         profile.frame,
         profile.phases.iter().map(|phase| (phase.name, phase.nanos)),

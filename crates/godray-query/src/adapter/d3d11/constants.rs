@@ -334,7 +334,7 @@ pub fn constants_report_with_dynamic(
         let outcome = godray_direct3d::replay_d3d11(
             capture,
             frame,
-            &godray_windows::ReplayOptions {
+            &godray_model::replay::ReplayOptions {
                 compare: false,
                 validate: false,
                 boundary: Some(event.saturating_sub(1)),

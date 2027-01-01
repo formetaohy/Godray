@@ -48,9 +48,15 @@ pub const MAX_FRAMES: usize = 32;
 fn internal_module(module: &str) -> bool {
     let lower = module.to_ascii_lowercase();
     let lower = lower.strip_prefix("lib").unwrap_or(&lower);
-    ["godray_core", "godray_layer", "godray_direct3d"]
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
+    [
+        "godray_core",
+        "godray_vulkan",
+        "godray_windows",
+        "godray_direct3d",
+        "godray_opengl",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
 }
 
 fn push_frame(frames: &mut Vec<StackFrame>, module: &str, offset: u64) {

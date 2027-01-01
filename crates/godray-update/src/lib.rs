@@ -105,7 +105,7 @@ fn platform() -> Result<&'static str, Error> {
 
 fn installed_files() -> [String; 3] {
     [
-        godray_layer::library_file_name().to_owned(),
+        godray_vulkan::layer::library_file_name().to_owned(),
         godray_windows::hook_library_file_name().to_owned(),
         format!("godray{}", std::env::consts::EXE_SUFFIX),
     ]

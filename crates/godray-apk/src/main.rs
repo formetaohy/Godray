@@ -94,7 +94,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         build_target(&repo, &cargo, &ndk, &clang, &ar, target.triple)?;
         let release = repo.join("target").join(target.triple).join("release");
-        let layer = release.join("libgodray_layer.so");
+        let layer = release.join("libgodray_vulkan.so");
         let native = release.join("libgodray_replay.so");
         let abi_output = output.join(target.abi_dir);
         fs::create_dir_all(&abi_output)?;
@@ -214,7 +214,7 @@ fn build_target(
         .arg("--target")
         .arg(triple)
         .arg("-p")
-        .arg("godray-layer")
+        .arg("godray-vulkan")
         .arg("-p")
         .arg("godray-android")
         .env(format!("CARGO_TARGET_{upper}_LINKER"), clang)

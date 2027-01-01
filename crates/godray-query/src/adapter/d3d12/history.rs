@@ -654,7 +654,7 @@ fn history_output(
                                 let result = godray_direct3d::replay(
                                     capture,
                                     frame,
-                                    &godray_windows::ReplayOptions {
+                                    &godray_model::replay::ReplayOptions {
                                         compare: false,
                                         validate: false,
                                         boundary: Some(*event),
@@ -689,7 +689,7 @@ fn history_output(
         let outcome = godray_direct3d::replay(
             capture,
             frame,
-            &godray_windows::ReplayOptions {
+            &godray_model::replay::ReplayOptions {
                 compare: false,
                 validate: false,
                 boundary: Some(event),
@@ -798,12 +798,12 @@ fn history_output(
                         let result = godray_direct3d::replay(
                             capture,
                             frame,
-                            &godray_windows::ReplayOptions {
+                            &godray_model::replay::ReplayOptions {
                                 compare: false,
                                 validate: false,
                                 boundary: Some(*event),
                                 readback: vec![resource],
-                                variant: Some(godray_windows::ReplayVariant {
+                                variant: Some(godray_model::replay::ReplayVariant {
                                     event: *event,
                                     kind: kind.replay_kind(),
                                 }),
@@ -895,7 +895,7 @@ fn history_output(
         let outcome = godray_direct3d::replay(
             capture,
             frame,
-            &godray_windows::ReplayOptions {
+            &godray_model::replay::ReplayOptions {
                 compare: false,
                 validate: true,
                 boundary: None,

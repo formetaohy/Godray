@@ -38,7 +38,6 @@ zip = { version = "9.9", default-features = false, features = ["deflate-flate2-z
 zstd = "0.14"
 godray-cli = { version = "0.4.1", path = "crates/godray-cli" }
 godray-compile = { version = "0.4.1", path = "crates/godray-compile" }
-godray-layer = { version = "0.4.1", path = "crates/godray-layer" }
 godray-core = { version = "0.4.1", path = "crates/godray-core" }
 godray-control = { version = "0.4.1", path = "crates/godray-control" }
 godray-direct3d = { version = "0.4.1", path = "crates/godray-direct3d" }
@@ -107,7 +106,6 @@ godray-direct3d = { workspace = true }
 godray-environment = { workspace = true }
 godray-format = { workspace = true }
 godray-vulkan = { workspace = true }
-godray-layer = { workspace = true }
 godray-windows = { workspace = true }
 godray-opengl = { workspace = true }
 godray-model = { workspace = true }

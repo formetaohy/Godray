@@ -1,4 +1,5 @@
 pub mod frame;
+pub mod layer;
 
 pub mod acceleration;
 pub mod access;
