@@ -10,6 +10,7 @@ use crate::adapter::format::quote;
 use crate::reflection::{BindingReflection, ShaderReflection};
 
 const MAX_COLUMN_ARRAY: u32 = 64;
+const MAX_TABLE_COLUMNS: usize = 32;
 const COMPONENT_NAMES: [&str; 4] = ["x", "y", "z", "w"];
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -601,6 +602,125 @@ fn flatten(layout: &LayoutType, value: &LayoutValue, prefix: &str, cells: &mut V
     }
 }
 
+fn type_expression(layout: &LayoutType) -> String {
+    match layout {
+        LayoutType::Scalar(_)
+        | LayoutType::Vector { .. }
+        | LayoutType::BlockScaled { .. }
+        | LayoutType::Matrix { .. }
+        | LayoutType::Opaque { .. } => layout.type_name(),
+        LayoutType::Array {
+            element, length, ..
+        } => match length {
+            Some(length) => format!("{}[{length}]", type_expression(element)),
+            None => format!("{}[]", type_expression(element)),
+        },
+        LayoutType::Struct { members, .. } => {
+            let fields: Vec<String> = members
+                .iter()
+                .enumerate()
+                .map(|(index, member)| {
+                    format!(
+                        "{}:{}",
+                        member_name(&member.name, index),
+                        type_expression(&member.ty)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        LayoutType::Padded { inner, .. } => type_expression(inner),
+    }
+}
+
+fn schema_text(layout: &LayoutType) -> String {
+    match layout {
+        LayoutType::Struct { members, .. } => members
+            .iter()
+            .enumerate()
+            .map(|(index, member)| {
+                format!(
+                    "{}:{}",
+                    member_name(&member.name, index),
+                    type_expression(&member.ty)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        LayoutType::Padded { inner, .. } => schema_text(inner),
+        other => type_expression(other),
+    }
+}
+
+fn compact_value(layout: &LayoutType, value: &LayoutValue) -> String {
+    match layout {
+        LayoutType::Padded { inner, .. } => compact_value(inner, value),
+        LayoutType::Scalar(_)
+        | LayoutType::Opaque { .. }
+        | LayoutType::Vector { .. }
+        | LayoutType::BlockScaled { .. }
+        | LayoutType::Matrix { .. } => value.render(),
+        LayoutType::Array {
+            element, length, ..
+        } => match (value, length) {
+            (LayoutValue::Array { values, total }, _) => {
+                let mut parts: Vec<String> = values
+                    .iter()
+                    .map(|item| compact_value(element, item))
+                    .collect();
+                if values.len() < *total as usize {
+                    parts.push(format!("...{total}"));
+                }
+                format!("[{}]", parts.join(","))
+            }
+            (other, _) => other.render(),
+        },
+        LayoutType::Struct { members, .. } => compact_struct_value(members, value, true),
+    }
+}
+
+fn compact_struct_value(
+    members: &[godray_shader::layout::LayoutMember],
+    value: &LayoutValue,
+    braces: bool,
+) -> String {
+    let unavailable = LayoutValue::Unavailable;
+    let values = match value {
+        LayoutValue::Struct(values) => Some(values.as_slice()),
+        _ => None,
+    };
+    let parts: Vec<String> = members
+        .iter()
+        .enumerate()
+        .map(|(index, member)| {
+            let name = member_name(&member.name, index);
+            let member_value = values
+                .and_then(|values| {
+                    values
+                        .iter()
+                        .find(|(member_value_name, _)| *member_value_name == name)
+                        .or_else(|| values.get(index))
+                        .map(|(_, value)| value)
+                })
+                .unwrap_or(&unavailable);
+            compact_value(&member.ty, member_value)
+        })
+        .collect();
+    if braces {
+        format!("{{{}}}", parts.join(","))
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn compact_row(layout: &LayoutType, value: &LayoutValue) -> String {
+    match layout {
+        LayoutType::Padded { inner, .. } => compact_row(inner, value),
+        LayoutType::Struct { members, .. } => compact_struct_value(members, value, false),
+        other => compact_value(other, value),
+    }
+}
+
 fn value_json(value: &LayoutValue) -> Value {
     match value {
         LayoutValue::Bool(value) => Value::Bool(*value),
@@ -675,6 +795,10 @@ pub struct BufferView {
     pub shown: usize,
     pub columns: Vec<String>,
     pub rows: Vec<BufferRowView>,
+    #[serde(skip)]
+    schema: Option<String>,
+    #[serde(skip)]
+    compact_rows: Vec<String>,
 }
 
 impl BufferView {
@@ -781,6 +905,9 @@ impl BufferView {
             collect_columns(&request.layout, "", &mut columns);
             columns
         };
+        let compact = !runtime_tail && columns.len() > MAX_TABLE_COLUMNS;
+        let schema = compact.then(|| schema_text(&request.layout));
+        let mut compact_rows = Vec::with_capacity(shown as usize);
         let mut rows = Vec::with_capacity(shown as usize);
         for offset_row in 0..shown {
             let index = first + offset_row;
@@ -815,6 +942,9 @@ impl BufferView {
                     columns.len()
                 )));
             }
+            if compact {
+                compact_rows.push(compact_row(&request.layout, &value));
+            }
             rows.push(BufferRowView {
                 index,
                 offset: byte_offset,
@@ -841,6 +971,8 @@ impl BufferView {
             shown: rows.len(),
             columns,
             rows,
+            schema,
+            compact_rows,
         })
     }
 
@@ -867,6 +999,13 @@ impl BufferView {
             let _ = write!(out, " page={page} pageSize={page_size}");
         }
         out.push('\n');
+        if let Some(schema) = &self.schema {
+            let _ = writeln!(out, "schema {schema}");
+            for (row, compact) in self.rows.iter().zip(&self.compact_rows) {
+                let _ = writeln!(out, "{} {} {compact}", row.index, row.offset);
+            }
+            return out;
+        }
         out.push_str("columns index offset");
         for column in &self.columns {
             out.push(' ');

@@ -183,6 +183,7 @@ gl_table! {
     renderbuffer_storage_multisample => "glRenderbufferStorageMultisample" : fn(u32, i32, u32, i32, i32) -> ();
     blit_framebuffer => "glBlitFramebuffer" : fn(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32) -> ();
     create_shader => "glCreateShader" : fn(u32) -> u32;
+    delete_shader => "glDeleteShader" : fn(u32) -> ();
     shader_source => "glShaderSource" : fn(u32, i32, *const *const i8, *const i32) -> ();
     compile_shader => "glCompileShader" : fn(u32) -> ();
     create_program => "glCreateProgram" : fn() -> u32;

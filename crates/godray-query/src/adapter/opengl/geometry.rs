@@ -244,6 +244,108 @@ fn vertex_format(
 pub struct GeometryInput {
     pub input: Input,
     pub inline: BTreeMap<ObjectId, Vec<u8>>,
+    indirect: Option<IndirectDraw>,
+}
+
+struct IndirectDraw {
+    buffer: ObjectId,
+    offset: u64,
+    count: u32,
+    indexed: bool,
+}
+
+impl GeometryInput {
+    pub fn readback(&self) -> Vec<ObjectId> {
+        let mut resources = self.input.ranges();
+        if let Some(indirect) = &self.indirect
+            && !resources.contains(&indirect.buffer)
+        {
+            resources.push(indirect.buffer);
+        }
+        resources
+    }
+
+    pub fn resolve(&mut self, contents: &BTreeMap<ObjectId, Vec<u8>>) -> Result<(), Error> {
+        let Some(indirect) = &self.indirect else {
+            return Ok(());
+        };
+        let data = contents.get(&indirect.buffer).ok_or_else(|| {
+            geometry_error(format!(
+                "indirect draw buffer {} has no content",
+                indirect.buffer.raw()
+            ))
+        })?;
+        let stride = if indirect.indexed { 20u64 } else { 16u64 };
+        let mut draws = Vec::with_capacity(indirect.count as usize);
+        for index in 0..indirect.count {
+            let start = indirect
+                .offset
+                .checked_add(u64::from(index) * stride)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .ok_or_else(|| geometry_error("indirect draw offset overflows"))?;
+            let end = start
+                .checked_add(stride as usize)
+                .ok_or_else(|| geometry_error("indirect draw range overflows"))?;
+            let bytes = data.get(start..end).ok_or_else(|| {
+                geometry_error(format!(
+                    "indirect draw {} at offset {} exceeds buffer size {}",
+                    index,
+                    indirect.offset,
+                    data.len()
+                ))
+            })?;
+            let word = |slot: usize| -> u32 {
+                let offset = slot * 4;
+                u32::from_le_bytes([
+                    bytes[offset],
+                    bytes[offset + 1],
+                    bytes[offset + 2],
+                    bytes[offset + 3],
+                ])
+            };
+            let draw = if indirect.indexed {
+                DrawParameters::direct(0, word(0), word(1), 0, word(2), word(3) as i32, word(4))
+            } else {
+                DrawParameters::direct(word(0), 0, word(1), word(2), 0, 0, word(3))
+            };
+            draws.push(draw);
+        }
+        self.input.draws = draws;
+        Ok(())
+    }
+
+    pub fn text(
+        &self,
+        contents: &BTreeMap<ObjectId, Vec<u8>>,
+        instance: u32,
+        sub: Option<u32>,
+        first: u32,
+        count: Option<u32>,
+    ) -> Result<String, Error> {
+        let selection = Selection {
+            instance,
+            sub: sub.unwrap_or(0),
+            first,
+            count,
+        };
+        let input = &self.input;
+        let geometry = input.decode_with(
+            |id| {
+                self.inline
+                    .get(&id)
+                    .map(Vec::as_slice)
+                    .or_else(|| contents.get(&id).map(Vec::as_slice))
+            },
+            selection,
+        )?;
+        if input.draws.len() > 1 && sub.is_none() {
+            let list = input.draw_list();
+            let mut text = crate::adapter::query_report::geometry_draws_text(&list);
+            text.push_str(&crate::adapter::query_report::geometry_text(&geometry));
+            return Ok(text);
+        }
+        Ok(crate::adapter::query_report::geometry_text(&geometry))
+    }
 }
 
 pub fn geometry_input(capture: &Capture, frame: u32, event: u32) -> Result<GeometryInput, Error> {
@@ -260,17 +362,22 @@ pub fn geometry_input(capture: &Capture, frame: u32, event: u32) -> Result<Geome
     for command in &entry.commands[..event as usize - 1] {
         apply_state_command(capture, &mut state, command);
     }
-    let topology = match position {
-        md::Command::DrawArrays { mode, .. } | md::Command::DrawElements { mode, .. } => {
-            topology(*mode)
-        }
+    let mode = match position {
+        md::Command::DrawArrays { mode, .. }
+        | md::Command::DrawElements { mode, .. }
+        | md::Command::DrawArraysIndirect { mode, .. }
+        | md::Command::DrawElementsIndirect { mode, .. } => *mode,
         _ => {
             return Err(geometry_error(format!(
                 "event {event} is not an OpenGL draw that geometry can decode"
             )));
         }
     };
-    let indexed = matches!(position, md::Command::DrawElements { .. });
+    let topology = topology(mode);
+    let indexed = matches!(
+        position,
+        md::Command::DrawElements { .. } | md::Command::DrawElementsIndirect { .. }
+    );
     let mut inline = BTreeMap::new();
     let mut next_synthetic = 0x8000_0000u32;
     let mut synthetic = |data: &[u8]| {
@@ -279,6 +386,7 @@ pub fn geometry_input(capture: &Capture, frame: u32, event: u32) -> Result<Geome
         inline.insert(id, data.to_vec());
         id
     };
+    let mut indirect = None;
     let (draw, index) = match position {
         md::Command::DrawArrays {
             first,
@@ -345,11 +453,61 @@ pub fn geometry_input(capture: &Capture, frame: u32, event: u32) -> Result<Geome
                 }),
             )
         }
+        md::Command::DrawArraysIndirect {
+            buffer,
+            offset,
+            count,
+            ..
+        } => {
+            indirect = Some(IndirectDraw {
+                buffer: *buffer,
+                offset: *offset,
+                count: *count,
+                indexed: false,
+            });
+            (DrawParameters::direct(0, 0, 0, 0, 0, 0, 0), None)
+        }
+        md::Command::DrawElementsIndirect {
+            kind,
+            buffer,
+            offset,
+            count,
+            ..
+        } => {
+            let format = index_format(*kind).ok_or_else(|| {
+                geometry_error(format!(
+                    "event {event} uses index type 0x{kind:x} which geometry cannot decode"
+                ))
+            })?;
+            let index_buffer = state
+                .vaos
+                .get(&state.current_vao)
+                .map(|vao| vao.element_buffer)
+                .filter(|buffer| !buffer.is_none())
+                .ok_or_else(|| {
+                    geometry_error(format!("event {event} has no element array buffer"))
+                })?;
+            indirect = Some(IndirectDraw {
+                buffer: *buffer,
+                offset: *offset,
+                count: *count,
+                indexed: true,
+            });
+            (
+                DrawParameters::direct(0, 0, 0, 0, 0, 0, 0),
+                Some(IndexBinding {
+                    buffer: index_buffer,
+                    offset: 0,
+                    format,
+                }),
+            )
+        }
         _ => unreachable!("draw command checked above"),
     };
-    let client_arrays = match position {
+    let client_arrays: &[md::ClientArray] = match position {
         md::Command::DrawArrays { client_arrays, .. }
         | md::Command::DrawElements { client_arrays, .. } => client_arrays,
+        md::Command::DrawArraysIndirect { .. } | md::Command::DrawElementsIndirect { .. } => &[],
         _ => unreachable!("draw command checked above"),
     };
     let vao = state
@@ -445,8 +603,12 @@ pub fn geometry_input(capture: &Capture, frame: u32, event: u32) -> Result<Geome
             event,
             label,
             indexed,
-            indirect: false,
-            draws: vec![draw],
+            indirect: indirect.is_some(),
+            draws: if indirect.is_some() {
+                Vec::new()
+            } else {
+                vec![draw]
+            },
             attributes,
             bindings: binding_map.into_values().collect(),
             index,
@@ -455,42 +617,6 @@ pub fn geometry_input(capture: &Capture, frame: u32, event: u32) -> Result<Geome
             draw_states: BTreeMap::new(),
         },
         inline,
+        indirect,
     })
-}
-
-pub fn geometry_text(
-    capture: &Capture,
-    frame: u32,
-    event: u32,
-    contents: &BTreeMap<ObjectId, Vec<u8>>,
-    instance: u32,
-    sub: Option<u32>,
-    first: u32,
-    count: Option<u32>,
-) -> Result<String, Error> {
-    let geometry = geometry_input(capture, frame, event)?;
-    let selection = Selection {
-        instance,
-        sub: sub.unwrap_or(0),
-        first,
-        count,
-    };
-    let input = &geometry.input;
-    let geometry = input.decode_with(
-        |id| {
-            geometry
-                .inline
-                .get(&id)
-                .map(Vec::as_slice)
-                .or_else(|| contents.get(&id).map(Vec::as_slice))
-        },
-        selection,
-    )?;
-    if input.draws.len() > 1 && sub.is_none() {
-        let list = input.draw_list();
-        let mut text = crate::adapter::query_report::geometry_draws_text(&list);
-        text.push_str(&crate::adapter::query_report::geometry_text(&geometry));
-        return Ok(text);
-    }
-    Ok(crate::adapter::query_report::geometry_text(&geometry))
 }

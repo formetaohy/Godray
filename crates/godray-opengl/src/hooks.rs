@@ -865,6 +865,7 @@ static ORIG_CREATE_PROGRAM: AtomicUsize = AtomicUsize::new(0);
 static ORIG_LINK_PROGRAM: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PROGRAM_BINARY: AtomicUsize = AtomicUsize::new(0);
 static ORIG_FENCE_SYNC: AtomicUsize = AtomicUsize::new(0);
+static ORIG_DELETE_SYNC: AtomicUsize = AtomicUsize::new(0);
 static ORIG_MAP_BUFFER: AtomicUsize = AtomicUsize::new(0);
 static ORIG_MAP_BUFFER_RANGE: AtomicUsize = AtomicUsize::new(0);
 
@@ -990,6 +991,16 @@ pub(crate) unsafe extern "system" fn hook_fence_sync(condition: u32, flags: u32)
     let sync = unsafe { original(condition, flags) };
     record(|state| state.fence_sync(sync, condition, flags));
     sync
+}
+
+#[allow(non_snake_case)]
+pub(crate) unsafe extern "system" fn hook_delete_sync(sync: *mut c_void) {
+    let original: unsafe extern "system" fn(*mut c_void) =
+        unsafe { std::mem::transmute(ORIG_DELETE_SYNC.load(Ordering::Acquire)) };
+    if !internal() {
+        record(|state| state.delete_sync(sync));
+    }
+    unsafe { original(sync) };
 }
 
 #[allow(non_snake_case)]
@@ -1296,6 +1307,7 @@ pub(crate) fn extra_lookup(name: &[u8]) -> Option<(usize, &'static AtomicUsize)>
             &ORIG_PROGRAM_BINARY,
         )),
         b"glFenceSync" => Some((hook_fence_sync as *const () as usize, &ORIG_FENCE_SYNC)),
+        b"glDeleteSync" => Some((hook_delete_sync as *const () as usize, &ORIG_DELETE_SYNC)),
         b"glMapBuffer" => Some((hook_map_buffer as *const () as usize, &ORIG_MAP_BUFFER)),
         b"glMapBufferRange" => Some((
             hook_map_buffer_range as *const () as usize,

@@ -3218,6 +3218,60 @@ unsafe fn apply_uniform(gl: &Gl, location: i32, kind: md::UniformKind, count: u3
     }
 }
 
+fn discard_fragment_source(source: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(source).ok()?;
+    let mut offset = 0usize;
+    let mut version_end = None;
+    for line in text.split_inclusive('\n') {
+        let next = offset + line.len();
+        if line.trim_start().starts_with("#version") {
+            version_end = Some(next);
+            break;
+        }
+        offset = next;
+    }
+    let version_end = version_end?;
+    let mut out = String::with_capacity(text.len() + 320);
+    out.push_str(&text[..version_end]);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("#extension GL_ARB_shader_image_load_store : require\n");
+    out.push_str("#define main godray_overdraw_original_main\n");
+    out.push_str(&text[version_end..]);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(
+        "#undef main\n\
+         layout(r32ui) uniform highp uimage2D godray_overdraw_image;\n\
+         void main() {\n\
+             godray_overdraw_original_main();\n\
+             imageAtomicAdd(godray_overdraw_image, ivec2(gl_FragCoord.xy), 1u);\n\
+         }\n",
+    );
+    Some(out.into_bytes())
+}
+
+fn compile_overdraw_fragment(gl: &Gl, engine: &Engine, source: &[u8]) -> Result<u32, Error> {
+    let fragment = unsafe { (gl.create_shader)(md::gl::FRAGMENT_SHADER) };
+    let pointer = source.as_ptr().cast::<i8>();
+    let length = source.len() as i32;
+    unsafe {
+        (gl.shader_source)(fragment, 1, &pointer, &length);
+        (gl.compile_shader)(fragment);
+    }
+    let mut compiled = 0i32;
+    unsafe { (gl.get_shaderiv)(fragment, md::gl::COMPILE_STATUS, &mut compiled) };
+    if compiled == 0 {
+        let log = engine.shader_log(fragment);
+        return Err(opengl_error(format!(
+            "OpenGL overdraw shader failed to compile: {log}"
+        )));
+    }
+    Ok(fragment)
+}
+
 pub fn overdraw(
     capture: &Capture,
     frame: u32,
@@ -3349,22 +3403,25 @@ pub fn overdraw(
             "OpenGL overdraw requires captured shader sources because this program has no attached stages",
         ));
     }
-    let fragment = unsafe { (gl.create_shader)(md::gl::FRAGMENT_SHADER) };
-    let source = b"#version 330\nlayout(location = 0) out vec4 frag_color;\nvoid main() {\n    frag_color = vec4(1.0, 0.0, 0.0, 0.0);\n}\n";
-    let pointer = source.as_ptr().cast::<i8>();
-    let length = source.len() as i32;
-    unsafe {
-        (gl.shader_source)(fragment, 1, &pointer, &length);
-        (gl.compile_shader)(fragment);
-    }
-    let mut compiled = 0i32;
-    unsafe { (gl.get_shaderiv)(fragment, md::gl::COMPILE_STATUS, &mut compiled) };
-    if compiled == 0 {
-        let log = engine.shader_log(fragment);
-        return Err(opengl_error(format!(
-            "OpenGL overdraw shader failed to compile: {log}"
-        )));
-    }
+    let discard_source = info.shaders.iter().find_map(|shader_id| {
+        let record = capture.shaders.get(shader_id)?;
+        (record.stage == md::ShaderStage::Fragment
+            && record.source.windows(7).any(|window| window == b"discard"))
+        .then(|| discard_fragment_source(&record.source))
+        .flatten()
+    });
+    let simple_source = b"#version 330\nlayout(location = 0) out vec4 frag_color;\nvoid main() {\n    frag_color = vec4(1.0, 0.0, 0.0, 0.0);\n}\n";
+    let mut instrumented = discard_source.is_some();
+    let mut fragment = match discard_source.as_deref() {
+        Some(source) => match compile_overdraw_fragment(&gl, &engine, source) {
+            Ok(fragment) => fragment,
+            Err(_) => {
+                instrumented = false;
+                compile_overdraw_fragment(&gl, &engine, simple_source)?
+            }
+        },
+        None => compile_overdraw_fragment(&gl, &engine, simple_source)?,
+    };
     unsafe { (gl.attach_shader)(program_name, fragment) };
     for attribute in &info.attributes {
         if attribute.location < 0 {
@@ -3405,6 +3462,19 @@ pub fn overdraw(
     unsafe { (gl.link_program)(program_name) };
     let mut linked = 0i32;
     unsafe { (gl.get_programiv)(program_name, md::gl::LINK_STATUS, &mut linked) };
+    if linked == 0 && instrumented {
+        unsafe {
+            (gl.detach_shader)(program_name, fragment);
+            (gl.delete_shader)(fragment);
+        }
+        fragment = compile_overdraw_fragment(&gl, &engine, simple_source)?;
+        unsafe {
+            (gl.attach_shader)(program_name, fragment);
+            (gl.link_program)(program_name);
+            (gl.get_programiv)(program_name, md::gl::LINK_STATUS, &mut linked);
+        }
+        instrumented = false;
+    }
     if linked == 0 {
         let log = engine.program_log(program_name);
         return Err(opengl_error(format!(
@@ -3437,6 +3507,65 @@ pub fn overdraw(
             unsafe { apply_uniform(&gl, current, *kind, *count, data) };
         }
     }
+    let counter_texture = if instrumented {
+        let mut max_image_units = 0i32;
+        unsafe { (gl.get_integerv)(0x8F38, &mut max_image_units) };
+        if max_image_units <= 0 {
+            return Err(opengl_error(
+                "OpenGL overdraw shader image counters are unavailable",
+            ));
+        }
+        let image_unit = max_image_units - 1;
+        let uniform = CString::new("godray_overdraw_image").expect("constant uniform name");
+        let location = unsafe { (gl.get_uniform_location)(program_name, uniform.as_ptr()) };
+        if location < 0 {
+            return Err(opengl_error(
+                "OpenGL overdraw shader image counter uniform is missing",
+            ));
+        }
+        unsafe { (gl.uniform_1iv)(location, 1, &image_unit) };
+        let pixels = (width as usize) * (height as usize);
+        let zeros = vec![0u32; pixels];
+        let mut counter_texture = 0u32;
+        let mut previous = 0i32;
+        unsafe {
+            (gl.get_integerv)(md::gl::TEXTURE_BINDING_2D, &mut previous);
+            (gl.gen_textures)(1, &mut counter_texture);
+            (gl.bind_texture)(md::gl::TEXTURE_2D, counter_texture);
+            (gl.tex_storage_2d)(
+                md::gl::TEXTURE_2D,
+                1,
+                md::gl::R32UI,
+                width as i32,
+                height as i32,
+            );
+            (gl.pixel_store_i)(md::gl::UNPACK_ALIGNMENT, 4);
+            (gl.tex_sub_image_2d)(
+                md::gl::TEXTURE_2D,
+                0,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                md::gl::RED_INTEGER,
+                md::gl::UNSIGNED_INT,
+                zeros.as_ptr().cast(),
+            );
+            (gl.bind_texture)(md::gl::TEXTURE_2D, previous as u32);
+            (gl.bind_image_texture)(
+                image_unit as u32,
+                counter_texture,
+                0,
+                0,
+                0,
+                md::gl::WRITE_ONLY,
+                md::gl::R32UI,
+            );
+        }
+        counter_texture
+    } else {
+        0
+    };
     if let Some(error) = gl_error(&gl) {
         return Err(opengl_error(format!(
             "OpenGL overdraw program setup failed with glGetError 0x{error:x}"
@@ -3527,35 +3656,82 @@ pub fn overdraw(
         (gl.disable)(md::gl::COLOR_LOGIC_OP);
         (gl.disable)(md::gl::SAMPLE_ALPHA_TO_COVERAGE);
         (gl.disable)(md::gl::SAMPLE_COVERAGE);
-        (gl.enable)(md::gl::BLEND);
-        (gl.blend_equation_separate)(md::gl::FUNC_ADD, md::gl::FUNC_ADD);
-        (gl.blend_func_separate)(md::gl::ONE, md::gl::ONE, md::gl::ONE, md::gl::ONE);
-        (gl.color_mask)(1, 1, 1, 1);
+        if instrumented {
+            (gl.disable)(md::gl::BLEND);
+            (gl.color_mask)(0, 0, 0, 0);
+        } else {
+            (gl.enable)(md::gl::BLEND);
+            (gl.blend_equation_separate)(md::gl::FUNC_ADD, md::gl::FUNC_ADD);
+            (gl.blend_func_separate)(md::gl::ONE, md::gl::ONE, md::gl::ONE, md::gl::ONE);
+            (gl.color_mask)(1, 1, 1, 1);
+        }
     }
     gl_error_now(&gl)?;
     engine.current_event = event;
     engine.execute(command, validate.then_some(&mut validation))?;
     unsafe { (gl.finish)() };
-    let mut packed = vec![0f32; (width as usize) * (height as usize)];
-    unsafe {
-        (gl.bind_framebuffer)(md::gl::READ_FRAMEBUFFER, probe_fbo);
-        (gl.read_buffer)(md::gl::COLOR_ATTACHMENT0);
-        (gl.bind_buffer)(md::gl::PIXEL_PACK_BUFFER, 0);
-        (gl.pixel_store_i)(md::gl::PACK_ALIGNMENT, 4);
-        (gl.read_pixels)(
-            0,
-            0,
-            width as i32,
-            height as i32,
-            md::gl::RED,
-            md::gl::FLOAT,
-            packed.as_mut_ptr().cast(),
-        );
-    }
-    if let Some(error) = gl_error(&gl) {
-        return Err(opengl_error(format!(
-            "OpenGL overdraw readback failed with glGetError 0x{error:x}"
-        )));
+    let mut counts = vec![0u32; (width as usize) * (height as usize)];
+    if instrumented {
+        let mut packed = vec![0u32; (width as usize) * (height as usize)];
+        unsafe {
+            let mut previous = 0i32;
+            (gl.get_integerv)(md::gl::TEXTURE_BINDING_2D, &mut previous);
+            (gl.bind_texture)(md::gl::TEXTURE_2D, counter_texture);
+            (gl.pixel_store_i)(md::gl::PACK_ALIGNMENT, 4);
+            (gl.get_tex_image)(
+                md::gl::TEXTURE_2D,
+                0,
+                md::gl::RED_INTEGER,
+                md::gl::UNSIGNED_INT,
+                packed.as_mut_ptr().cast(),
+            );
+            (gl.bind_texture)(md::gl::TEXTURE_2D, previous as u32);
+        }
+        if let Some(error) = gl_error(&gl) {
+            return Err(opengl_error(format!(
+                "OpenGL overdraw readback failed with glGetError 0x{error:x}"
+            )));
+        }
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let flipped = (height as usize - 1 - y) * width as usize + x;
+                counts[flipped] = packed[y * width as usize + x];
+            }
+        }
+    } else {
+        let mut packed = vec![0f32; (width as usize) * (height as usize)];
+        unsafe {
+            (gl.bind_framebuffer)(md::gl::READ_FRAMEBUFFER, probe_fbo);
+            (gl.read_buffer)(md::gl::COLOR_ATTACHMENT0);
+            (gl.bind_buffer)(md::gl::PIXEL_PACK_BUFFER, 0);
+            (gl.pixel_store_i)(md::gl::PACK_ALIGNMENT, 4);
+            (gl.read_pixels)(
+                0,
+                0,
+                width as i32,
+                height as i32,
+                md::gl::RED,
+                md::gl::FLOAT,
+                packed.as_mut_ptr().cast(),
+            );
+        }
+        if let Some(error) = gl_error(&gl) {
+            return Err(opengl_error(format!(
+                "OpenGL overdraw readback failed with glGetError 0x{error:x}"
+            )));
+        }
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let value = packed[y * width as usize + x];
+                let count = if value.is_finite() && value > 0.0 {
+                    value.round() as u32
+                } else {
+                    0
+                };
+                let flipped = (height as usize - 1 - y) * width as usize + x;
+                counts[flipped] = count;
+            }
+        }
     }
     if validate && validation.errors > 0 {
         let detail = validation.messages.first().cloned().unwrap_or_default();
@@ -3563,19 +3739,6 @@ pub fn overdraw(
             "OpenGL overdraw validation reported {} error(s): {detail}",
             validation.errors
         )));
-    }
-    let mut counts = vec![0u32; (width as usize) * (height as usize)];
-    for y in 0..height as usize {
-        for x in 0..width as usize {
-            let value = packed[y * width as usize + x];
-            let count = if value.is_finite() && value > 0.0 {
-                value.round() as u32
-            } else {
-                0
-            };
-            let flipped = (height as usize - 1 - y) * width as usize + x;
-            counts[flipped] = count;
-        }
     }
     let pixels = u64::from(width) * u64::from(height);
     if pixels <= 4 * 1024 * 1024 {

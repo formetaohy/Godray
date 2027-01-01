@@ -44,7 +44,12 @@ struct Gl {
     tex_image_2d: unsafe extern "system" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
     tex_parameter_i: unsafe extern "system" fn(u32, u32, i32),
     generate_mipmap: unsafe extern "system" fn(u32),
+    gen_framebuffers: unsafe extern "system" fn(i32, *mut u32),
+    bind_framebuffer: unsafe extern "system" fn(u32, u32),
+    framebuffer_texture_2d: unsafe extern "system" fn(u32, u32, u32, u32, i32),
     draw_arrays: unsafe extern "system" fn(u32, i32, i32),
+    draw_arrays_indirect: unsafe extern "system" fn(u32, *const c_void),
+    draw_elements_indirect: unsafe extern "system" fn(u32, u32, *const c_void),
     read_pixels: unsafe extern "system" fn(i32, i32, i32, i32, u32, u32, *mut c_void),
     get_error: unsafe extern "system" fn() -> u32,
     get_string: unsafe extern "system" fn(u32) -> *const i8,
@@ -105,7 +110,12 @@ impl Gl {
                 tex_image_2d => "glTexImage2D",
                 tex_parameter_i => "glTexParameteri",
                 generate_mipmap => "glGenerateMipmap",
+                gen_framebuffers => "glGenFramebuffers",
+                bind_framebuffer => "glBindFramebuffer",
+                framebuffer_texture_2d => "glFramebufferTexture2D",
                 draw_arrays => "glDrawArrays",
+                draw_arrays_indirect => "glDrawArraysIndirect",
+                draw_elements_indirect => "glDrawElementsIndirect",
                 read_pixels => "glReadPixels",
             get_error => "glGetError",
             get_string => "glGetString",
@@ -207,7 +217,7 @@ fn run_probe() -> Result<(), String> {
          out vec4 color;\n\
          uniform sampler2D tex;\n\
          uniform float brightness;\n\
-         void main() { color = texture(tex, gl_FragCoord.xy / 256.0) * vec4(vcolor * brightness, 1.0); }\n",
+         void main() { if (gl_FragCoord.x < 16.0) discard; color = texture(tex, gl_FragCoord.xy / 256.0) * vec4(vcolor * brightness, 1.0); }\n",
     )
     .unwrap();
     let vertex_shader = unsafe { (gl.create_shader)(0x8B31) };
@@ -249,7 +259,11 @@ fn run_probe() -> Result<(), String> {
     const STORAGE_BYTES: usize = REGION * 2;
     let mut vao = 0u32;
     let mut vbo = 0u32;
+    let mut indirect = 0u32;
+    let mut index_buffer = 0u32;
     let mapped;
+    let indirect_mapped;
+    let elements_mapped;
     unsafe {
         (gl.gen_vertex_arrays)(1, &mut vao);
         (gl.bind_vertex_array)(vao);
@@ -267,6 +281,42 @@ fn run_probe() -> Result<(), String> {
         if mapped.is_null() {
             return Err("glMapBufferRange returned null".to_owned());
         }
+        (gl.gen_buffers)(1, &mut indirect);
+        (gl.bind_buffer)(0x8F3F, indirect);
+        (gl.buffer_storage)(
+            0x8F3F,
+            20,
+            std::ptr::null(),
+            0x0002 | 0x0100 | 0x0040 | 0x0080,
+        );
+        indirect_mapped = (gl.map_buffer_range)(0x8F3F, 0, 20, 0x0002 | 0x0040 | 0x0080);
+        if indirect_mapped.is_null() {
+            return Err("indirect glMapBufferRange returned null".to_owned());
+        }
+        let command = [3u32, 1, 0, 0];
+        std::ptr::copy_nonoverlapping(
+            command.as_ptr().cast::<u8>(),
+            indirect_mapped.cast::<u8>(),
+            16,
+        );
+        (gl.gen_buffers)(1, &mut index_buffer);
+        (gl.bind_buffer)(0x8893, index_buffer);
+        (gl.buffer_storage)(
+            0x8893,
+            6,
+            std::ptr::null(),
+            0x0002 | 0x0100 | 0x0040 | 0x0080,
+        );
+        elements_mapped = (gl.map_buffer_range)(0x8893, 0, 6, 0x0002 | 0x0040 | 0x0080);
+        if elements_mapped.is_null() {
+            return Err("element glMapBufferRange returned null".to_owned());
+        }
+        let indices = [0u16, 1, 2];
+        std::ptr::copy_nonoverlapping(
+            indices.as_ptr().cast::<u8>(),
+            elements_mapped.cast::<u8>(),
+            6,
+        );
     }
     let first: [f32; 15] = [
         -0.9, -0.8, 1.0, 0.2, 0.2, -0.1, -0.8, 0.2, 1.0, 0.2, -0.5, -0.1, 0.2, 0.2, 1.0,
@@ -306,6 +356,29 @@ fn run_probe() -> Result<(), String> {
         );
         (gl.generate_mipmap)(0x0DE1);
     }
+    let mut target_texture = 0u32;
+    let mut target_framebuffer = 0u32;
+    unsafe {
+        (gl.gen_textures)(1, &mut target_texture);
+        (gl.bind_texture)(0x0DE1, target_texture);
+        (gl.tex_parameter_i)(0x0DE1, 0x2801, 0x2600);
+        (gl.tex_parameter_i)(0x0DE1, 0x2800, 0x2600);
+        (gl.tex_image_2d)(
+            0x0DE1,
+            0,
+            0x8058,
+            WIDTH,
+            HEIGHT,
+            0,
+            0x1908,
+            0x1401,
+            std::ptr::null(),
+        );
+        (gl.gen_framebuffers)(1, &mut target_framebuffer);
+        (gl.bind_framebuffer)(0x8D40, target_framebuffer);
+        (gl.framebuffer_texture_2d)(0x8D40, 0x8CE0, 0x0DE1, target_texture, 0);
+        (gl.bind_framebuffer)(0x8D40, 0);
+    }
     let limit = frame_limit();
     let mut frame = 0u32;
     loop {
@@ -313,6 +386,7 @@ fn run_probe() -> Result<(), String> {
         frame += 1;
         let phase = frame as f32 * 0.05;
         unsafe {
+            (gl.bind_framebuffer)(0x8D40, target_framebuffer);
             (gl.viewport)(0, 0, WIDTH, HEIGHT);
             (gl.clear_color)(0.1, 0.15 + phase.sin() * 0.02, 0.2, 1.0);
             (gl.clear)(0x4000 | 0x100);
@@ -344,6 +418,21 @@ fn run_probe() -> Result<(), String> {
             (gl.vertex_attrib_pointer)(0, 2, 0x1406, 0, 20, REGION as *const c_void);
             (gl.vertex_attrib_pointer)(1, 3, 0x1406, 0, 20, (REGION + 8) as *const c_void);
             (gl.draw_arrays)(0x0004, 0, 3);
+            (gl.vertex_attrib_pointer)(0, 2, 0x1406, 0, 20, std::ptr::null());
+            (gl.vertex_attrib_pointer)(1, 3, 0x1406, 0, 20, 8 as *const c_void);
+            (gl.bind_buffer)(0x8F3F, indirect);
+            (gl.draw_arrays_indirect)(0x0004, std::ptr::null());
+            let command = [3u32, 1, 0, 0, 0];
+            std::ptr::copy_nonoverlapping(
+                command.as_ptr().cast::<u8>(),
+                indirect_mapped.cast::<u8>(),
+                20,
+            );
+            (gl.draw_elements_indirect)(0x0004, 0x1403, std::ptr::null());
+            (gl.bind_buffer)(0x8892, vbo);
+            (gl.bind_framebuffer)(0x8D40, 0);
+            (gl.clear_color)(0.1, 0.2, 0.3, 1.0);
+            (gl.clear)(0x4000);
         }
         let mut error = unsafe { (gl.get_error)() };
         if error != 0 {

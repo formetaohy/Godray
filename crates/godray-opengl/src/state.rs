@@ -506,14 +506,16 @@ pub fn write_now(state: &mut CaptureState) -> Result<(), String> {
         records.push(md::Record::Device(info.clone()));
     }
     for (&id, resource) in &state.resources {
-        let include = resource.alive
-            || matches!(
-                resource.desc.kind,
-                md::ResourceKind::Shader(_) | md::ResourceKind::Program
-            )
-            || resource.created_frame.is_some()
-            || id == state.present_image
-            || id == state.default_framebuffer;
+        let include = match resource.desc.kind {
+            md::ResourceKind::Sync => resource.created_frame.is_some(),
+            md::ResourceKind::Shader(_) | md::ResourceKind::Program => true,
+            _ => {
+                resource.alive
+                    || resource.created_frame.is_some()
+                    || id == state.present_image
+                    || id == state.default_framebuffer
+            }
+        };
         if include {
             records.push(md::Record::Resource {
                 id,
@@ -3101,6 +3103,17 @@ impl CaptureState {
             condition,
             flags,
         });
+    }
+
+    pub fn delete_sync(&mut self, sync: *mut std::ffi::c_void) {
+        if sync.is_null() {
+            return;
+        }
+        if let Some(id) = self.syncs.remove(&(sync as usize))
+            && let Some(resource) = self.resources.get_mut(&id)
+        {
+            resource.alive = false;
+        }
     }
 
     pub fn begin_transform_feedback(&mut self, mode: u32) {
