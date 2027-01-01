@@ -1,7 +1,7 @@
 use godray_core::ObjectId;
-use godray_frame::Capture;
 use godray_model::vulkan::{Object, SHADER_CODE_TYPE_SPIRV, ShaderObject};
 use godray_shader::{ArrayShape, Binding, Reflection};
+use godray_vulkan::frame::Capture;
 
 use crate::reflection::{
     BindingReflection, ConstantDataReflection, EntryReflection, HeapBindingReflection,

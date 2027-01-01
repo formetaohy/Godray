@@ -126,7 +126,7 @@ impl GeometryColumnView {
         }
     }
 
-    pub fn from_mesh(column: &godray_frame::meshgeom::MeshColumn) -> Self {
+    pub fn from_mesh(column: &godray_vulkan::frame::meshgeom::MeshColumn) -> Self {
         Self {
             name: Some(column.name.clone()),
             location: column.location,
@@ -137,7 +137,7 @@ impl GeometryColumnView {
         }
     }
 
-    pub fn from_vertex(column: &godray_frame::vsgeom::VertexColumn) -> Self {
+    pub fn from_vertex(column: &godray_vulkan::frame::vsgeom::VertexColumn) -> Self {
         Self {
             name: Some(column.name.clone()),
             location: column.location,
@@ -374,8 +374,8 @@ pub struct MeshAnalysisView {
     pub columns: Vec<MeshColumnAnalysisView>,
 }
 
-impl From<&godray_frame::meshgeom::MeshAnalysis> for MeshAnalysisView {
-    fn from(value: &godray_frame::meshgeom::MeshAnalysis) -> Self {
+impl From<&godray_vulkan::frame::meshgeom::MeshAnalysis> for MeshAnalysisView {
+    fn from(value: &godray_vulkan::frame::meshgeom::MeshAnalysis) -> Self {
         Self {
             topology: value.topology.map(str::to_owned),
             meshlets: value.meshlets,
@@ -412,8 +412,8 @@ pub struct MeshGeometryView {
     pub primitive_columns: Vec<GeometryColumnView>,
 }
 
-impl From<&godray_frame::meshgeom::MeshGeometry> for MeshGeometryView {
-    fn from(geometry: &godray_frame::meshgeom::MeshGeometry) -> Self {
+impl From<&godray_vulkan::frame::meshgeom::MeshGeometry> for MeshGeometryView {
+    fn from(geometry: &godray_vulkan::frame::meshgeom::MeshGeometry) -> Self {
         Self {
             event: geometry.event,
             analysis: MeshAnalysisView::from(&geometry.analysis()),
@@ -543,7 +543,7 @@ impl GeometryView {
         }
     }
 
-    pub fn mesh(event: u32, geometry: &godray_frame::meshgeom::MeshGeometry) -> Self {
+    pub fn mesh(event: u32, geometry: &godray_vulkan::frame::meshgeom::MeshGeometry) -> Self {
         let mut mesh = MeshGeometryView::from(geometry);
         mesh.event = event;
         Self {

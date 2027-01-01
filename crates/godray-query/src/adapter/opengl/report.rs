@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use godray_core::ObjectId;
-use godray_direct3d::opengl::Capture;
-use godray_direct3d::opengl::canonical_size;
 use godray_image::PixelFormat;
 use godray_model::opengl as md;
+use godray_opengl::Capture;
+use godray_opengl::canonical_size;
 
 use crate::adapter::Error;
 use crate::adapter::opengl::command_description;
@@ -48,7 +48,6 @@ pub struct GlAttrib {
     pub offset: u64,
     pub buffer: ObjectId,
     pub divisor: u32,
-    pub relative_offset: bool,
     pub binding: u32,
     pub bound_storage: bool,
 }
@@ -65,7 +64,6 @@ impl Default for GlAttrib {
             offset: 0,
             buffer: ObjectId::NONE,
             divisor: 0,
-            relative_offset: false,
             binding: 0,
             bound_storage: false,
         }
@@ -605,7 +603,7 @@ pub fn apply_state_command(_capture: &Capture, state: &mut GlState, command: &md
             size,
             kind,
             normalized,
-            relative_offset,
+            offset,
             binding,
         } => {
             let attrib = state.vao_mut().attribs.entry(*attribute).or_default();
@@ -613,7 +611,7 @@ pub fn apply_state_command(_capture: &Capture, state: &mut GlState, command: &md
             attrib.kind = *kind;
             attrib.normalized = *normalized;
             attrib.integer = false;
-            attrib.relative_offset = *relative_offset;
+            attrib.offset = u64::from(*offset);
             attrib.binding = *binding;
             attrib.bound_storage = true;
         }
@@ -621,7 +619,7 @@ pub fn apply_state_command(_capture: &Capture, state: &mut GlState, command: &md
             attribute,
             size,
             kind,
-            relative_offset,
+            offset,
             binding,
         } => {
             let attrib = state.vao_mut().attribs.entry(*attribute).or_default();
@@ -629,7 +627,7 @@ pub fn apply_state_command(_capture: &Capture, state: &mut GlState, command: &md
             attrib.kind = *kind;
             attrib.normalized = false;
             attrib.integer = true;
-            attrib.relative_offset = *relative_offset;
+            attrib.offset = u64::from(*offset);
             attrib.binding = *binding;
             attrib.bound_storage = true;
         }
@@ -2046,7 +2044,7 @@ pub fn shaders_view(capture: &Capture) -> ShadersView {
 pub fn profile_view(
     capture: &Capture,
     frame: u32,
-    profile: &godray_direct3d::windows::Profile,
+    profile: &godray_windows::Profile,
 ) -> crate::view::ProfileView {
     crate::adapter::query_report::replay_profile_view(
         profile.frame,
@@ -2066,11 +2064,7 @@ pub fn profile_view(
     )
 }
 
-pub fn profile_text(
-    capture: &Capture,
-    frame: u32,
-    profile: &godray_direct3d::windows::Profile,
-) -> String {
+pub fn profile_text(capture: &Capture, frame: u32, profile: &godray_windows::Profile) -> String {
     crate::adapter::query_report::replay_profile_text_from(
         profile.frame,
         profile.phases.iter().map(|phase| (phase.name, phase.nanos)),

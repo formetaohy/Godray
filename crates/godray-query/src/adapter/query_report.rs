@@ -1314,7 +1314,9 @@ pub(crate) fn geometry_analysis_text(analysis: &geometry::GeometryAnalysis) -> S
     out
 }
 
-pub(crate) fn mesh_analysis_text(analysis: &godray_frame::meshgeom::MeshAnalysis) -> String {
+pub(crate) fn mesh_analysis_text(
+    analysis: &godray_vulkan::frame::meshgeom::MeshAnalysis,
+) -> String {
     let component_list = |values: &[Option<f64>; 4], components: u8| {
         values[..usize::from(components).min(4)]
             .iter()
@@ -1349,7 +1351,9 @@ pub(crate) fn mesh_analysis_text(analysis: &godray_frame::meshgeom::MeshAnalysis
     out
 }
 
-pub(crate) fn mesh_geometry_text(geometry: &godray_frame::meshgeom::MeshGeometry) -> String {
+pub(crate) fn mesh_geometry_text(
+    geometry: &godray_vulkan::frame::meshgeom::MeshGeometry,
+) -> String {
     let mut out = format!(
         "event {} meshlets={}\n",
         geometry.event,

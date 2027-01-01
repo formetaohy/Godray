@@ -1,9 +1,9 @@
 use std::path::Path;
 
 use godray_core::GraphicsApi;
-use godray_frame::diff::Catalog;
 use godray_query::view::{FramesView, PassesView};
 use godray_query::{DrawReport, Frame as QueryFrame, SyncReport};
+use godray_vulkan::frame::diff::Catalog;
 
 use crate::{Error, capture_api, select_frame};
 
@@ -25,11 +25,11 @@ pub(crate) fn frames(
         }
         GraphicsApi::Direct3D12 => {
             let data = session.direct3d(capture)?;
-            Ok(godray_query::adapter::direct3d::view::frames_view(&data))
+            Ok(godray_query::adapter::d3d12::view::frames_view(&data))
         }
         GraphicsApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
-            Ok(godray_query::adapter::direct3d11::frames_view(&data))
+            Ok(godray_query::adapter::d3d11::frames_view(&data))
         }
         GraphicsApi::OpenGL => {
             let data = session.opengl(capture)?;
@@ -54,14 +54,14 @@ pub(crate) fn passes(
         GraphicsApi::Direct3D12 => {
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(godray_query::adapter::direct3d::view::passes_view(
+            Ok(godray_query::adapter::d3d12::view::passes_view(
                 &data, index,
             ))
         }
         GraphicsApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(godray_query::adapter::direct3d11::passes_view(&data, index))
+            Ok(godray_query::adapter::d3d11::passes_view(&data, index))
         }
         GraphicsApi::OpenGL => {
             let data = session.opengl(capture)?;
@@ -91,16 +91,16 @@ pub(crate) fn passes_and_query(
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             Ok((
-                godray_query::adapter::direct3d::view::passes_view(&data, index),
-                godray_query::adapter::direct3d::query_frame(&data, index),
+                godray_query::adapter::d3d12::view::passes_view(&data, index),
+                godray_query::adapter::d3d12::query_frame(&data, index),
             ))
         }
         GraphicsApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
             Ok((
-                godray_query::adapter::direct3d11::passes_view(&data, index),
-                godray_query::adapter::direct3d11::query_frame(&data, index),
+                godray_query::adapter::d3d11::passes_view(&data, index),
+                godray_query::adapter::d3d11::query_frame(&data, index),
             ))
         }
         GraphicsApi::OpenGL => {
@@ -149,12 +149,12 @@ pub(crate) fn diagnostics(
         GraphicsApi::Direct3D12 => {
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            godray_query::adapter::direct3d::diagnostics_report(&data, index, filter)
+            godray_query::adapter::d3d12::diagnostics_report(&data, index, filter)
         }
         GraphicsApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
-            godray_query::adapter::direct3d11::diagnostics_report(&data, index, filter)
+            godray_query::adapter::d3d11::diagnostics_report(&data, index, filter)
         }
         GraphicsApi::OpenGL => {
             let data = session.opengl(capture)?;
@@ -207,7 +207,7 @@ pub(crate) fn sync(
                     })
                 },
             )?;
-            godray_query::adapter::direct3d::sync_report(&data, index)
+            godray_query::adapter::d3d12::sync_report(&data, index)
         }
         GraphicsApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
@@ -225,7 +225,7 @@ pub(crate) fn sync(
                         .is_some_and(|entry| event > 0 && event as usize <= entry.commands.len())
                 },
             )?;
-            godray_query::adapter::direct3d11::sync_report(&data, index)
+            godray_query::adapter::d3d11::sync_report(&data, index)
         }
         GraphicsApi::OpenGL => {
             let data = session.opengl(capture)?;
@@ -264,14 +264,12 @@ pub(crate) fn memory(
         GraphicsApi::Direct3D12 => {
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(godray_query::adapter::direct3d::memory_report(&data, index))
+            Ok(godray_query::adapter::d3d12::memory_report(&data, index))
         }
         GraphicsApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(godray_query::adapter::direct3d11::memory_report(
-                &data, index,
-            ))
+            Ok(godray_query::adapter::d3d11::memory_report(&data, index))
         }
         GraphicsApi::OpenGL => {
             let data = session.opengl(capture)?;
@@ -377,25 +375,24 @@ pub(crate) fn audit_report(
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             let diagnostics =
-                godray_query::adapter::direct3d::diagnostics_report(&data, index, &filter);
-            let sync = godray_query::adapter::direct3d::sync_report(&data, index);
-            let passes = godray_query::adapter::direct3d::view::passes_view(&data, index);
-            let capabilities = godray_query::adapter::direct3d::capability_risks(&data);
-            let mut cache = godray_query::adapter::direct3d::Cache::new(&data);
-            let query = godray_query::adapter::direct3d::query_frame_cached(
+                godray_query::adapter::d3d12::diagnostics_report(&data, index, &filter);
+            let sync = godray_query::adapter::d3d12::sync_report(&data, index);
+            let passes = godray_query::adapter::d3d12::view::passes_view(&data, index);
+            let capabilities = godray_query::adapter::d3d12::capability_risks(&data);
+            let mut cache = godray_query::adapter::d3d12::Cache::new(&data);
+            let query = godray_query::adapter::d3d12::query_frame_cached(
                 &data,
                 index,
                 &std::collections::BTreeMap::new(),
                 &mut cache,
             );
-            let interfaces = godray_query::adapter::direct3d::interface_findings_cached(
-                &data, index, &mut cache,
-            );
-            let geometry = godray_query::adapter::direct3d::geometry_issues_with_query(
+            let interfaces =
+                godray_query::adapter::d3d12::interface_findings_cached(&data, index, &mut cache);
+            let geometry = godray_query::adapter::d3d12::geometry_issues_with_query(
                 &data, index, &query, &mut cache,
             )?;
             let pipeline =
-                godray_query::adapter::direct3d::pipeline_issues_cached(&data, index, &mut cache);
+                godray_query::adapter::d3d12::pipeline_issues_cached(&data, index, &mut cache);
             Ok(finish_audit(
                 index,
                 &diagnostics,
@@ -415,25 +412,23 @@ pub(crate) fn audit_report(
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
             let diagnostics =
-                godray_query::adapter::direct3d11::diagnostics_report(&data, index, &filter);
-            let sync = godray_query::adapter::direct3d11::sync_report(&data, index);
-            let passes = godray_query::adapter::direct3d11::passes_view(&data, index);
-            let capabilities = godray_query::adapter::direct3d11::capability_risks(&data);
-            let mut cache = godray_query::adapter::direct3d11::Cache::new(&data);
-            let query = godray_query::adapter::direct3d11::query_frame_cached(
+                godray_query::adapter::d3d11::diagnostics_report(&data, index, &filter);
+            let sync = godray_query::adapter::d3d11::sync_report(&data, index);
+            let passes = godray_query::adapter::d3d11::passes_view(&data, index);
+            let capabilities = godray_query::adapter::d3d11::capability_risks(&data);
+            let mut cache = godray_query::adapter::d3d11::Cache::new(&data);
+            let query = godray_query::adapter::d3d11::query_frame_cached(
                 &data,
                 index,
                 &std::collections::BTreeMap::new(),
                 &mut cache,
             );
-            let interfaces = godray_query::adapter::direct3d11::interface_findings_cached(
-                &data, index, &mut cache,
-            );
-            let geometry = godray_query::adapter::direct3d11::geometry_issues_with_query(
-                &data, index, &query,
-            )?;
+            let interfaces =
+                godray_query::adapter::d3d11::interface_findings_cached(&data, index, &mut cache);
+            let geometry =
+                godray_query::adapter::d3d11::geometry_issues_with_query(&data, index, &query)?;
             let pipeline =
-                godray_query::adapter::direct3d11::pipeline_issues_cached(&data, index, &mut cache);
+                godray_query::adapter::d3d11::pipeline_issues_cached(&data, index, &mut cache);
             Ok(finish_audit(
                 index,
                 &diagnostics,
@@ -505,13 +500,13 @@ pub(crate) fn query_frame(
         GraphicsApi::Direct3D12 => {
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            let query = godray_query::adapter::direct3d::query_frame(&data, index);
+            let query = godray_query::adapter::d3d12::query_frame(&data, index);
             Ok((api, index, query))
         }
         GraphicsApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
-            let query = godray_query::adapter::direct3d11::query_frame(&data, index);
+            let query = godray_query::adapter::d3d11::query_frame(&data, index);
             Ok((api, index, query))
         }
         GraphicsApi::OpenGL => {
@@ -613,14 +608,14 @@ pub(crate) fn draw_view(
         GraphicsApi::Direct3D12 => {
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(godray_query::adapter::direct3d::draw_report(
+            Ok(godray_query::adapter::d3d12::draw_report(
                 &data, index, event,
             )?)
         }
         GraphicsApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(godray_query::adapter::direct3d11::draw_report(
+            Ok(godray_query::adapter::d3d11::draw_report(
                 &data, index, event,
             )?)
         }

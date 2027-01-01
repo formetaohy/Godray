@@ -8,8 +8,8 @@ repository.workspace = true
 
 [dependencies]
 flate2 = { workspace = true }
-godray-capture = { workspace = true }
-godray-direct3d = { workspace = true }
+godray-layer = { workspace = true }
+godray-windows = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }

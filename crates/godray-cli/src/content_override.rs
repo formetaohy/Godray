@@ -352,7 +352,7 @@ pub fn resolve_edit(
 }
 
 fn snapshot_bytes_from_start(
-    capture: &godray_frame::Capture,
+    capture: &godray_vulkan::frame::Capture,
     frame: u32,
     id: ObjectId,
     allow_end: bool,
@@ -389,7 +389,7 @@ fn snapshot_bytes_from_start(
 }
 
 pub fn vulkan_shape(
-    capture: &godray_frame::Capture,
+    capture: &godray_vulkan::frame::Capture,
     frame: u32,
     id: ObjectId,
     allow_end: bool,
@@ -451,12 +451,12 @@ pub fn vulkan_shape(
     }
 }
 
-pub fn d3d12_shape(entry: &godray_direct3d::file::Resource) -> Result<ContentShape, String> {
+pub fn d3d12_shape(entry: &godray_direct3d::d3d12::Resource) -> Result<ContentShape, String> {
     let desc = &entry.resource;
     if let Some(size) = desc.buffer_size() {
         return Ok(ContentShape::Buffer { size });
     }
-    let godray_model::direct3d::ResourceKind::Texture(texture) = &desc.kind else {
+    let godray_model::d3d12::ResourceKind::Texture(texture) = &desc.kind else {
         return Err("resource is not a buffer or texture".to_owned());
     };
     let format = desc.pixel_format().ok_or_else(|| {
@@ -468,7 +468,7 @@ pub fn d3d12_shape(entry: &godray_direct3d::file::Resource) -> Result<ContentSha
     let width = u32::try_from(texture.width)
         .map_err(|_| "Direct3D 12 texture width exceeds u32".to_owned())?;
     let extent = match texture.dimension {
-        godray_model::direct3d::TextureDimension::Texture3D => [
+        godray_model::d3d12::TextureDimension::Texture3D => [
             width,
             texture.height,
             u32::from(texture.depth_or_array_size.max(1)),
@@ -477,7 +477,7 @@ pub fn d3d12_shape(entry: &godray_direct3d::file::Resource) -> Result<ContentSha
     };
     let mip_levels = u32::from(texture.mip_levels.max(1));
     let array_layers = match texture.dimension {
-        godray_model::direct3d::TextureDimension::Texture3D => 1,
+        godray_model::d3d12::TextureDimension::Texture3D => 1,
         _ => u32::from(texture.depth_or_array_size.max(1)),
     };
     let samples = texture.sample_count.max(1);
@@ -504,7 +504,7 @@ pub fn d3d12_shape(entry: &godray_direct3d::file::Resource) -> Result<ContentSha
                 .and_then(|value| value.checked_mul(u64::from(layout.depth)))
                 .ok_or_else(|| "Direct3D 12 subresource size overflow".to_owned())?;
             let (mip, layer) = match texture.dimension {
-                godray_model::direct3d::TextureDimension::Texture3D => (subresource, 0),
+                godray_model::d3d12::TextureDimension::Texture3D => (subresource, 0),
                 _ => (
                     subresource % mip_levels,
                     (subresource / mip_levels) % array_layers,
@@ -542,7 +542,7 @@ fn mip_count(width: u32, height: u32, depth: u32) -> u32 {
 }
 
 pub fn d3d11_shape(entry: &godray_direct3d::d3d11::Resource) -> Result<ContentShape, String> {
-    use godray_model::direct3d11::ResourceKind;
+    use godray_model::d3d11::ResourceKind;
     let resource = &entry.resource;
     let (width, height, depth, declared_mips, array_layers, samples, format) = match &resource.kind
     {

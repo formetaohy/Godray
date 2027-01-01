@@ -18,8 +18,8 @@ fn rank(stage: ShaderStage) -> Option<u8> {
 }
 
 fn collect_stages(
-    capture: &godray_frame::Capture,
-    frame: &godray_frame::Frame,
+    capture: &godray_vulkan::frame::Capture,
+    frame: &godray_vulkan::frame::Frame,
     event: u32,
     fragment: bool,
     cache: &mut Cache,
@@ -51,16 +51,16 @@ fn collect_stages(
 
 pub(super) fn event_stages_cached(
     cache: &mut Cache,
-    capture: &godray_frame::Capture,
-    frame: &godray_frame::Frame,
+    capture: &godray_vulkan::frame::Capture,
+    frame: &godray_vulkan::frame::Frame,
     event: u32,
 ) -> Vec<GeometryStageView> {
     collect_stages(capture, frame, event, false, cache)
 }
 
 pub(super) fn event_stages(
-    capture: &godray_frame::Capture,
-    frame: &godray_frame::Frame,
+    capture: &godray_vulkan::frame::Capture,
+    frame: &godray_vulkan::frame::Frame,
     event: u32,
 ) -> Vec<GeometryStageView> {
     let mut cache = Cache::new();
@@ -69,16 +69,16 @@ pub(super) fn event_stages(
 
 pub fn interface_stages_cached(
     cache: &mut Cache,
-    capture: &godray_frame::Capture,
-    frame: &godray_frame::Frame,
+    capture: &godray_vulkan::frame::Capture,
+    frame: &godray_vulkan::frame::Frame,
     event: u32,
 ) -> Vec<GeometryStageView> {
     collect_stages(capture, frame, event, true, cache)
 }
 
 pub fn interface_stages(
-    capture: &godray_frame::Capture,
-    frame: &godray_frame::Frame,
+    capture: &godray_vulkan::frame::Capture,
+    frame: &godray_vulkan::frame::Frame,
     event: u32,
 ) -> Vec<GeometryStageView> {
     let mut cache = Cache::new();
@@ -87,13 +87,13 @@ pub fn interface_stages(
 
 pub fn interface_findings_cached(
     cache: &mut Cache,
-    capture: &godray_frame::Capture,
-    frame: &godray_frame::Frame,
+    capture: &godray_vulkan::frame::Capture,
+    frame: &godray_vulkan::frame::Frame,
 ) -> Vec<crate::shader_interface::InterfaceFinding> {
     let findings = frame
         .events
         .iter()
-        .filter(|event| event.kind == godray_frame::EventKind::Draw)
+        .filter(|event| event.kind == godray_vulkan::frame::EventKind::Draw)
         .flat_map(|event| {
             crate::shader_interface::interface_findings(
                 event.id.raw(),

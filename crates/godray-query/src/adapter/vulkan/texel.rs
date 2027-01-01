@@ -158,7 +158,7 @@ pub fn texel_data(
             .get(start..end)
             .ok_or(Error::IncompleteContent(resource.raw()))?;
         let reading =
-            godray_frame::history::Reading::of(resource, element, *format, aspect, window)
+            godray_vulkan::frame::history::Reading::of(resource, element, *format, aspect, window)
                 .map_err(|error| vulkan_error(format!("Vulkan texel read failed: {error}")))?;
         let reading = HistoryReading::new(reading.bytes(), reading.value(), reading.channels());
         samples.push(TexelSample::new(x, y, aspect, &reading));

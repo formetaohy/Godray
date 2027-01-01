@@ -21,17 +21,19 @@ pub enum Error {
     )]
     AccelerationInstanceDepth { id: u32, offset: u64 },
     #[error("{0}")]
-    VulkanGeometry(#[from] godray_frame::geometry::Error),
+    VulkanGeometry(#[from] godray_vulkan::frame::geometry::Error),
     #[error("{0}")]
-    MeshGeometry(#[from] godray_frame::meshgeom::Error),
+    MeshGeometry(#[from] godray_vulkan::frame::meshgeom::Error),
     #[error("{0}")]
-    Frame(#[from] godray_frame::Error),
+    Frame(#[from] godray_vulkan::frame::Error),
     #[error("{0}")]
-    Replay(#[from] godray_replay::Error),
+    Replay(#[from] godray_vulkan::Error),
     #[error("{0}")]
     UnsupportedQuery(String),
     #[error("{0}")]
-    Direct3D(#[from] godray_direct3d::file::Error),
+    Direct3D(#[from] godray_direct3d::Error),
+    #[error("{0}")]
+    OpenGL(#[from] godray_opengl::Error),
     #[error("json encoding failure: {0}")]
     Json(#[from] serde_json::Error),
     #[error("{0}")]

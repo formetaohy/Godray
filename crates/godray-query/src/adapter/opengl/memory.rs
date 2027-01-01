@@ -1,5 +1,5 @@
-use godray_direct3d::opengl::Capture;
 use godray_model::opengl as md;
+use godray_opengl::Capture;
 
 use crate::memory::{MemoryPlacement, MemoryReport, MemoryResource};
 
@@ -23,7 +23,7 @@ pub fn memory_report(capture: &Capture, frame: u32) -> MemoryReport {
             let (bytes, format, extent) = match &desc.kind {
                 md::ResourceKind::Buffer(buffer) => (Some(buffer.size), None, None),
                 md::ResourceKind::Texture(texture) => (
-                    godray_direct3d::opengl::canonical_size(desc).ok(),
+                    godray_opengl::canonical_size(desc).ok(),
                     texture
                         .pixel_format
                         .map(|format| format.bare_name().to_owned()),

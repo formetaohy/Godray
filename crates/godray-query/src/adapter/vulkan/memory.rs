@@ -1,6 +1,6 @@
-use godray_frame::Capture;
 use godray_image::{ImageAspect, PixelFormat};
 use godray_model::vulkan::{Image, MemoryBinding, Object, names};
+use godray_vulkan::frame::Capture;
 
 use crate::memory::{MemoryAllocation, MemoryPlacement, MemoryReport, MemoryResource};
 

@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::path::Path;
 
-pub use godray_direct3d::file::Error as Direct3DFileError;
+pub use godray_direct3d::Error as Direct3DFileError;
 
 use crate::adapter::Error;
 

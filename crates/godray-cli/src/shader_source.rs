@@ -112,7 +112,10 @@ struct VulkanUsage {
     name: String,
 }
 
-fn vulkan_module_entries(capture: &godray_frame::Capture, module: ObjectId) -> Vec<VulkanUsage> {
+fn vulkan_module_entries(
+    capture: &godray_vulkan::frame::Capture,
+    module: ObjectId,
+) -> Vec<VulkanUsage> {
     let mut entries: Vec<VulkanUsage> = Vec::new();
     let mut add = |owner: String, stage_flag: u32, entry_point: &str| {
         let Some(stage) = ShaderStage::from_vulkan_flag(stage_flag) else {
@@ -189,9 +192,9 @@ fn entry_list(entries: &[godray_shader::reflect::EntryPoint]) -> String {
 }
 
 pub(crate) fn apply_vulkan_overrides(
-    capture: &godray_frame::Capture,
+    capture: &godray_vulkan::frame::Capture,
     specs: &[String],
-    overrides: &mut godray_replay::Overrides,
+    overrides: &mut godray_vulkan::Overrides,
 ) -> Result<(), Error> {
     const OPTION: &str = "--shader-source";
     for text in specs {
@@ -423,8 +426,8 @@ pub(crate) fn apply_vulkan_overrides(
     Ok(())
 }
 
-fn d3d12_stage(stage: godray_direct3d::file::ShaderStage) -> ShaderStage {
-    use godray_direct3d::file::ShaderStage as Stage;
+fn d3d12_stage(stage: godray_direct3d::d3d12::ShaderStage) -> ShaderStage {
+    use godray_direct3d::d3d12::ShaderStage as Stage;
     match stage {
         Stage::Vertex => ShaderStage::Vertex,
         Stage::Pixel => ShaderStage::Fragment,
@@ -437,8 +440,8 @@ fn d3d12_stage(stage: godray_direct3d::file::ShaderStage) -> ShaderStage {
     }
 }
 
-fn d3d11_stage(stage: godray_model::direct3d11::ShaderStage) -> ShaderStage {
-    use godray_model::direct3d11::ShaderStage as Stage;
+fn d3d11_stage(stage: godray_model::d3d11::ShaderStage) -> ShaderStage {
+    use godray_model::d3d11::ShaderStage as Stage;
     match stage {
         Stage::Vertex => ShaderStage::Vertex,
         Stage::Pixel => ShaderStage::Fragment,
@@ -474,10 +477,10 @@ fn default_pipeline_entry(
 }
 
 pub(crate) fn apply_direct3d_overrides(
-    capture: &mut godray_direct3d::file::Capture,
+    capture: &mut godray_direct3d::d3d12::Capture,
     specs: &[String],
 ) -> Result<Vec<String>, Error> {
-    use godray_direct3d::file::ShaderTarget;
+    use godray_direct3d::d3d12::ShaderTarget;
     const OPTION: &str = "--shader-source";
     let mut lines = Vec::new();
     for text in specs {

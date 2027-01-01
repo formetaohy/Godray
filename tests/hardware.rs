@@ -3,11 +3,11 @@
 mod support;
 
 use godray_core::ObjectId;
-use godray_frame::Capture;
 use godray_model::ContentStage;
-use godray_model::direct3d as md;
-use godray_model::direct3d11 as md11;
+use godray_model::d3d11 as md11;
+use godray_model::d3d12 as md;
 use godray_model::vulkan::{Command, Content, Object};
+use godray_vulkan::frame::Capture;
 use std::fs;
 
 fn event_id<'a>(events: &'a str, kind: &str) -> Option<&'a str> {
@@ -106,7 +106,7 @@ fn direct3d12_pipeline_library_unbind_and_enhanced_barrier_range_hardware() {
     }
     drop(target);
     let capture =
-        godray_direct3d::file::Capture::load(&capture_path, godray_format::Verification::Complete)
+        godray_direct3d::d3d12::Capture::load(&capture_path, godray_format::Verification::Complete)
             .expect("compat capture loads");
     assert!(
         capture.frame_indices().len() >= 2,
@@ -453,7 +453,7 @@ fn direct3d12_persistent_mapped_buffer_changes_between_frames_replay_identically
     }
     drop(target);
     let capture =
-        godray_direct3d::file::Capture::load(&capture_path, godray_format::Verification::Complete)
+        godray_direct3d::d3d12::Capture::load(&capture_path, godray_format::Verification::Complete)
             .expect("mapped capture loads");
     let frames: Vec<u32> = capture.frame_indices().into_iter().collect();
     assert!(frames.len() >= 2, "mapped capture holds two frames");
@@ -599,7 +599,7 @@ fn video_decode_p_frame_capture_start_replays_identically_hardware() {
     drop(target);
 
     let capture =
-        godray_direct3d::file::Capture::load(&capture_path, godray_format::Verification::Complete)
+        godray_direct3d::d3d12::Capture::load(&capture_path, godray_format::Verification::Complete)
             .expect("video decode capture loads");
     let frames: Vec<u32> = capture.frame_indices();
     assert_eq!(frames.len(), 4, "capture must hold four frames");
@@ -2071,7 +2071,9 @@ fn vulkan_state_capability_scenarios_capture_replay_hardware() {
             .frame_ops
             .iter()
             .find_map(|operation| match operation {
-                godray_frame::FrameOp::Submit(submission) => submission.frame_boundary.as_ref(),
+                godray_vulkan::frame::FrameOp::Submit(submission) => {
+                    submission.frame_boundary.as_ref()
+                }
                 _ => None,
             })
             .expect("modern capture preserves frame boundary metadata");
@@ -3194,13 +3196,13 @@ fn verify_vulkan_access_frame_batch(capture_path: &std::path::Path) -> usize {
     capture
         .attach_content(capture_path, |candidate, _, _| candidate == frame)
         .unwrap();
-    let model = godray_frame::Frame::build(&capture, frame).unwrap();
-    let batch = godray_replay::access::probe_frame(
+    let model = godray_vulkan::frame::Frame::build(&capture, frame).unwrap();
+    let batch = godray_vulkan::access::probe_frame(
         &capture,
         frame,
         &model,
         false,
-        godray_replay::access::DEFAULT_CAPACITY,
+        godray_vulkan::access::DEFAULT_CAPACITY,
     )
     .expect("Vulkan frame access batch");
     let first_event = model
@@ -3209,18 +3211,18 @@ fn verify_vulkan_access_frame_batch(capture_path: &std::path::Path) -> usize {
         .find(|event| {
             matches!(
                 event.kind,
-                godray_frame::EventKind::Draw | godray_frame::EventKind::Dispatch
+                godray_vulkan::frame::EventKind::Draw | godray_vulkan::frame::EventKind::Dispatch
             )
         })
         .map(|event| event.id.raw())
         .expect("Vulkan capture holds a shader event");
-    let selected = godray_replay::access::probe_frame_events(
+    let selected = godray_vulkan::access::probe_frame_events(
         &capture,
         frame,
         &model,
         &[first_event],
         false,
-        godray_replay::access::DEFAULT_CAPACITY,
+        godray_vulkan::access::DEFAULT_CAPACITY,
     )
     .expect("Vulkan selected frame access batch");
     assert_eq!(selected.len(), 1, "selected access batch event count");
@@ -3233,17 +3235,17 @@ fn verify_vulkan_access_frame_batch(capture_path: &std::path::Path) -> usize {
     for event in &model.events {
         if !matches!(
             event.kind,
-            godray_frame::EventKind::Draw | godray_frame::EventKind::Dispatch
+            godray_vulkan::frame::EventKind::Draw | godray_vulkan::frame::EventKind::Dispatch
         ) {
             continue;
         }
         events += 1;
-        let single = godray_replay::access::probe(
+        let single = godray_vulkan::access::probe(
             &capture,
             frame,
             event.id.raw(),
             false,
-            godray_replay::access::DEFAULT_CAPACITY,
+            godray_vulkan::access::DEFAULT_CAPACITY,
         )
         .expect("Vulkan single event access")
         .value
@@ -3357,13 +3359,13 @@ fn vulkan_access_frame_batch_chunks_large_captures_hardware() {
     capture
         .attach_content(&capture_path, |candidate, _, _| candidate == frame)
         .unwrap();
-    let model = godray_frame::Frame::build(&capture, frame).unwrap();
-    let batch = godray_replay::access::probe_frame(
+    let model = godray_vulkan::frame::Frame::build(&capture, frame).unwrap();
+    let batch = godray_vulkan::access::probe_frame(
         &capture,
         frame,
         &model,
         false,
-        godray_replay::access::DEFAULT_CAPACITY,
+        godray_vulkan::access::DEFAULT_CAPACITY,
     )
     .expect("bulk Vulkan frame access batch");
     let events: Vec<u32> = model
@@ -3372,7 +3374,7 @@ fn vulkan_access_frame_batch_chunks_large_captures_hardware() {
         .filter(|event| {
             matches!(
                 event.kind,
-                godray_frame::EventKind::Draw | godray_frame::EventKind::Dispatch
+                godray_vulkan::frame::EventKind::Draw | godray_vulkan::frame::EventKind::Dispatch
             )
         })
         .map(|event| event.id.raw())
@@ -3384,12 +3386,12 @@ fn vulkan_access_frame_batch_chunks_large_captures_hardware() {
     );
     for index in [0usize, 127, 128, 255, 256, 383, 384, 511, 512, 525] {
         let event = events[index];
-        let single = godray_replay::access::probe(
+        let single = godray_vulkan::access::probe(
             &capture,
             frame,
             event,
             false,
-            godray_replay::access::DEFAULT_CAPACITY,
+            godray_vulkan::access::DEFAULT_CAPACITY,
         )
         .expect("bulk Vulkan single access")
         .value
@@ -3438,7 +3440,7 @@ fn direct3d12_probes_capture_replay_and_query_hardware() {
                     >= 2,
                 "d3d12_access capture omits clear UAV events:\n{events}"
             );
-            let capture = godray_direct3d::file::Capture::load(
+            let capture = godray_direct3d::d3d12::Capture::load(
                 &capture_path,
                 godray_format::Verification::Complete,
             )
@@ -3448,7 +3450,7 @@ fn direct3d12_probes_capture_replay_and_query_hardware() {
                 .first()
                 .expect("d3d12_access capture holds a frame");
             let frame_access =
-                godray_direct3d::windows::dynamic_access_frame(&capture, frame, true, 1 << 12)
+                godray_direct3d::dynamic_access_frame(&capture, frame, true, 1 << 12)
                     .expect("d3d12_access frame dynamic access");
             let commands: Vec<_> = capture.frames[&frame].commands().collect();
             let dispatches: Vec<u32> = commands
@@ -3459,9 +3461,8 @@ fn direct3d12_probes_capture_replay_and_query_hardware() {
                 .collect();
             assert_eq!(dispatches.len(), 3, "d3d12_access dispatch events");
             for &event in &dispatches {
-                let single =
-                    godray_direct3d::windows::dynamic_access(&capture, frame, event, true, 1 << 12)
-                        .expect("d3d12_access single event dynamic access");
+                let single = godray_direct3d::dynamic_access(&capture, frame, event, true, 1 << 12)
+                    .expect("d3d12_access single event dynamic access");
                 assert_eq!(
                     frame_access.get(&event),
                     Some(&single),
@@ -3469,7 +3470,7 @@ fn direct3d12_probes_capture_replay_and_query_hardware() {
                 );
             }
             let selected = vec![dispatches[0], dispatches[2]];
-            let subset = godray_direct3d::windows::dynamic_access_frame_events(
+            let subset = godray_direct3d::dynamic_access_frame_events(
                 &capture,
                 frame,
                 &selected,
@@ -3646,9 +3647,8 @@ fn direct3d11_access_and_trace_probes_capture_replay_and_query_hardware() {
         let first = dispatches[0];
         let second = dispatches[1];
 
-        let first_access =
-            godray_direct3d::windows::dynamic_access_d3d11(&capture, frame, first, true)
-                .expect("first dispatch dynamic access");
+        let first_access = godray_direct3d::dynamic_access_d3d11(&capture, frame, first, true)
+            .expect("first dispatch dynamic access");
         let first_stage = first_access
             .stage(godray_shader::ShaderStage::Compute)
             .expect("first dispatch compute stage");
@@ -3687,9 +3687,8 @@ fn direct3d11_access_and_trace_probes_capture_replay_and_query_hardware() {
         assert_eq!(first_stage.binding_access(uav(0), 0), None);
         assert_eq!(first_stage.binding_access(uav(1), 0), Some(write));
 
-        let second_access =
-            godray_direct3d::windows::dynamic_access_d3d11(&capture, frame, second, true)
-                .expect("second dispatch dynamic access");
+        let second_access = godray_direct3d::dynamic_access_d3d11(&capture, frame, second, true)
+            .expect("second dispatch dynamic access");
         let second_stage = second_access
             .stage(godray_shader::ShaderStage::Compute)
             .expect("second dispatch compute stage");
@@ -3705,9 +3704,8 @@ fn direct3d11_access_and_trace_probes_capture_replay_and_query_hardware() {
         assert_eq!(second_stage.binding_access(uav(0), 0), Some(write));
         assert_eq!(second_stage.binding_access(uav(1), 0), Some(write));
 
-        let frame_access =
-            godray_direct3d::windows::dynamic_access_frame_d3d11(&capture, frame, true)
-                .expect("frame dynamic access");
+        let frame_access = godray_direct3d::dynamic_access_frame_d3d11(&capture, frame, true)
+            .expect("frame dynamic access");
         assert_eq!(
             frame_access.get(&first),
             Some(&first_access),
@@ -3718,13 +3716,9 @@ fn direct3d11_access_and_trace_probes_capture_replay_and_query_hardware() {
             Some(&second_access),
             "batched dynamic access diverged for event {second}"
         );
-        let selected = godray_direct3d::windows::dynamic_access_frame_events_d3d11(
-            &capture,
-            frame,
-            &[second],
-            true,
-        )
-        .expect("selected dynamic access");
+        let selected =
+            godray_direct3d::dynamic_access_frame_events_d3d11(&capture, frame, &[second], true)
+                .expect("selected dynamic access");
         assert_eq!(
             selected.get(&second),
             Some(&second_access),
@@ -4677,10 +4671,10 @@ fn direct3d11_state_probe_overrides_state_diff_and_msaa_hardware() {
         .map(|(index, _)| index as u32 + 1)
         .collect();
     assert_eq!(draws.len(), 6, "state probe draw events: {draws:?}");
-    let frame_access = godray_direct3d::windows::dynamic_access_frame_d3d11(&capture, frame, true)
+    let frame_access = godray_direct3d::dynamic_access_frame_d3d11(&capture, frame, true)
         .expect("state frame dynamic access");
     for event in &draws {
-        let single = godray_direct3d::windows::dynamic_access_d3d11(&capture, frame, *event, true)
+        let single = godray_direct3d::dynamic_access_d3d11(&capture, frame, *event, true)
             .expect("state single event dynamic access");
         assert_eq!(
             frame_access.get(event),
@@ -4821,7 +4815,7 @@ fn direct3d12_video_encoder_probe_capture_replay_hardware() {
         "video encode events:\n{events}"
     );
     let capture =
-        godray_direct3d::file::Capture::load(&capture_path, godray_format::Verification::Complete)
+        godray_direct3d::d3d12::Capture::load(&capture_path, godray_format::Verification::Complete)
             .expect("video encode capture loads");
     let frames: Vec<u32> = capture.frame_indices();
     assert!(
@@ -5068,7 +5062,7 @@ fn direct3d12_dynamic_access_frame_batch_matches_single_hardware() {
             continue;
         }
         drop(target);
-        let capture = godray_direct3d::file::Capture::load(
+        let capture = godray_direct3d::d3d12::Capture::load(
             &capture_path,
             godray_format::Verification::Complete,
         )
@@ -5077,9 +5071,8 @@ fn direct3d12_dynamic_access_frame_batch_matches_single_hardware() {
             .frame_indices()
             .first()
             .expect("dynamic access capture holds a frame");
-        let batched =
-            godray_direct3d::windows::dynamic_access_frame(&capture, frame, false, 1 << 12)
-                .expect("frame dynamic access batch");
+        let batched = godray_direct3d::dynamic_access_frame(&capture, frame, false, 1 << 12)
+            .expect("frame dynamic access batch");
         let commands: Vec<u32> = capture.frames[&frame]
             .commands()
             .enumerate()
@@ -5099,8 +5092,7 @@ fn direct3d12_dynamic_access_frame_batch_matches_single_hardware() {
             .collect();
         let mut traced = 0usize;
         for &event in &commands {
-            let single =
-                godray_direct3d::windows::dynamic_access(&capture, frame, event, false, 1 << 12);
+            let single = godray_direct3d::dynamic_access(&capture, frame, event, false, 1 << 12);
             let Ok(single) = single else {
                 continue;
             };
@@ -5117,7 +5109,7 @@ fn direct3d12_dynamic_access_frame_batch_matches_single_hardware() {
         );
         if let Some(&selected) = commands.iter().find(|event| batched.contains_key(event)) {
             let selected_events = [selected];
-            let subset = godray_direct3d::windows::dynamic_access_frame_events(
+            let subset = godray_direct3d::dynamic_access_frame_events(
                 &capture,
                 frame,
                 &selected_events,

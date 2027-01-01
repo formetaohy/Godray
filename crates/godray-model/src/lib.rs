@@ -1,9 +1,10 @@
 pub mod annotation;
 pub mod capability;
 pub mod codec;
+pub mod d3d11;
+pub mod d3d12;
 pub mod diagnostic;
 pub mod direct3d;
-pub mod direct3d11;
 pub mod error;
 pub mod opengl;
 pub mod overdraw;

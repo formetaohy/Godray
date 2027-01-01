@@ -5,9 +5,11 @@ use crate::{
     HistorySnapshot, HistoryTests, HistoryVariantResult, HistoryWriter,
 };
 use godray_core::ObjectId;
-use godray_frame::Capture;
-use godray_frame::history::{Entry, History as FrameHistory, Reading, Resolution, Snapshot, Tests};
 use godray_image::ImageAspect;
+use godray_vulkan::frame::Capture;
+use godray_vulkan::frame::history::{
+    Entry, History as FrameHistory, Reading, Resolution, Snapshot, Tests,
+};
 
 use crate::adapter::Error;
 
@@ -162,7 +164,7 @@ pub fn history_text(
     events_limit: usize,
     validate: bool,
     dynamic: bool,
-) -> Result<godray_replay::ProbeResult<String>, Error> {
+) -> Result<godray_vulkan::ProbeResult<String>, Error> {
     history_output(
         capture,
         path,
@@ -193,7 +195,7 @@ pub fn history_json(
     events_limit: usize,
     validate: bool,
     dynamic: bool,
-) -> Result<godray_replay::ProbeResult<String>, Error> {
+) -> Result<godray_vulkan::ProbeResult<String>, Error> {
     history_output(
         capture,
         path,
@@ -225,7 +227,7 @@ fn history_output(
     validate: bool,
     dynamic: bool,
     json: bool,
-) -> Result<godray_replay::ProbeResult<String>, Error> {
+) -> Result<godray_vulkan::ProbeResult<String>, Error> {
     let image = match id {
         Some(id) => ObjectId::from_raw(id),
         None => capture
@@ -239,10 +241,10 @@ fn history_output(
         });
     }
     capture.attach_content(path, |candidate, _, _| candidate == frame)?;
-    let report = godray_replay::history::history(
+    let report = godray_vulkan::history::history(
         capture,
-        godray_replay::history::Args {
-            request: godray_frame::history::Request {
+        godray_vulkan::history::Args {
+            request: godray_vulkan::frame::history::Request {
                 image,
                 x,
                 y,
@@ -257,13 +259,13 @@ fn history_output(
     )?;
     let mut history = convert(&report.history);
     if dynamic {
-        let model = godray_frame::Frame::build(capture, frame)?;
+        let model = godray_vulkan::frame::Frame::build(capture, frame)?;
         let mut writer_events = std::collections::BTreeSet::new();
         for writer in &report.history.plan.writers {
             if matches!(
                 writer.kind,
-                godray_frame::history::WriterKind::Draw
-                    | godray_frame::history::WriterKind::Dispatch
+                godray_vulkan::frame::history::WriterKind::Draw
+                    | godray_vulkan::frame::history::WriterKind::Dispatch
             ) && writer.attachment.is_none()
             {
                 writer_events.insert(writer.event);
@@ -284,8 +286,8 @@ fn history_output(
         for writer in &report.history.plan.writers {
             if !matches!(
                 writer.kind,
-                godray_frame::history::WriterKind::Draw
-                    | godray_frame::history::WriterKind::Dispatch
+                godray_vulkan::frame::history::WriterKind::Draw
+                    | godray_vulkan::frame::history::WriterKind::Dispatch
             ) || writer.attachment.is_some()
             {
                 continue;
@@ -341,7 +343,7 @@ fn history_output(
     } else {
         crate::adapter::query_report::history_text(&history)
     };
-    Ok(godray_replay::ProbeResult {
+    Ok(godray_vulkan::ProbeResult {
         value,
         validation: report.validation,
     })

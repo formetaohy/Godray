@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use godray_core::ObjectId;
-use godray_frame::diff::Catalog;
+use godray_vulkan::frame::diff::Catalog;
 
 use crate::frame::normalize_resource_kind;
 
@@ -20,7 +20,7 @@ fn dedup(entries: Vec<(ObjectId, String, String)>) -> Vec<(ObjectId, String, Str
         .collect()
 }
 
-pub fn vulkan_entries(capture: &godray_frame::Capture) -> Vec<(ObjectId, String, String)> {
+pub fn vulkan_entries(capture: &godray_vulkan::frame::Capture) -> Vec<(ObjectId, String, String)> {
     capture
         .objects
         .iter()
@@ -35,7 +35,7 @@ pub fn vulkan_entries(capture: &godray_frame::Capture) -> Vec<(ObjectId, String,
 }
 
 pub fn direct3d_entries(
-    capture: &godray_direct3d::file::Capture,
+    capture: &godray_direct3d::d3d12::Capture,
 ) -> Vec<(ObjectId, String, String)> {
     let mut entries = Vec::new();
     for resource in capture.resources.values() {
@@ -276,11 +276,11 @@ fn normalized(entries: Vec<(ObjectId, String, String)>, presented: Option<Object
     Catalog::build(entries, presented)
 }
 
-pub fn vulkan(capture: &godray_frame::Capture, presented: Option<ObjectId>) -> Catalog {
+pub fn vulkan(capture: &godray_vulkan::frame::Capture, presented: Option<ObjectId>) -> Catalog {
     normalized(vulkan_entries(capture), presented)
 }
 
-pub fn direct3d(capture: &godray_direct3d::file::Capture, presented: Option<ObjectId>) -> Catalog {
+pub fn direct3d(capture: &godray_direct3d::d3d12::Capture, presented: Option<ObjectId>) -> Catalog {
     normalized(direct3d_entries(capture), presented)
 }
 
@@ -291,7 +291,7 @@ pub fn direct3d11(
     normalized(direct3d11_entries(capture), presented)
 }
 
-pub fn opengl(capture: &godray_direct3d::opengl::Capture, presented: Option<ObjectId>) -> Catalog {
+pub fn opengl(capture: &godray_opengl::Capture, presented: Option<ObjectId>) -> Catalog {
     normalized(
         capture
             .resources

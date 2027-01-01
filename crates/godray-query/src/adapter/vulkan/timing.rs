@@ -1,10 +1,10 @@
 use crate::{TimingCounter, TimingElapsed, TimingInfo, TimingMarker, TimingPoint, TimingSpan};
-use godray_frame::{Capture, Frame, FrameOp};
 use godray_model::vulkan::PresentTimingRequest;
 use godray_model::vulkan::present_timing::{
     PresentTimingEvent, anti_lag_mode_name, anti_lag_stage_name, latency_marker_name,
     out_of_band_queue_name,
 };
+use godray_vulkan::frame::{Capture, Frame, FrameOp};
 
 use crate::adapter::format::{decimal, quote, short};
 
@@ -257,7 +257,7 @@ fn present_timing_text(capture: &Capture, frame: &Frame) -> String {
 }
 
 pub fn timing(capture: &Capture, frame: &Frame) -> Option<TimingInfo> {
-    let source = godray_frame::Timing::measure(capture, frame)?;
+    let source = godray_vulkan::frame::Timing::measure(capture, frame)?;
     Some(TimingInfo {
         device: source.device,
         period_nanoseconds: source.period,

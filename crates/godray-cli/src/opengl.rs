@@ -1,7 +1,6 @@
 use std::path::Path;
 
 use godray_core::{GraphicsApi, ObjectId};
-use godray_direct3d::opengl;
 use godray_model::ContentStage;
 use godray_model::opengl as md;
 
@@ -52,7 +51,7 @@ pub(crate) fn dispatch(
             let index = data.select_frame(frame)?;
             Ok(Some(format!(
                 "{}{}",
-                opengl::summary(&data),
+                godray_opengl::summary(&data),
                 godray_query::adapter::opengl::memory_report(&data, index)
                     .totals
                     .summary_line()
@@ -208,10 +207,10 @@ pub(crate) fn dispatch(
                         event: *event,
                     });
                 }
-                let outcome = godray_direct3d::windows::replay_opengl(
+                let outcome = godray_opengl::replay(
                     &data,
                     index,
-                    &godray_direct3d::windows::ReplayOptions {
+                    &godray_windows::ReplayOptions {
                         compare: false,
                         validate: *validate,
                         boundary: Some(*event),
@@ -330,10 +329,10 @@ pub(crate) fn dispatch(
                         event: *event,
                     });
                 }
-                let outcome = godray_direct3d::windows::replay_opengl(
+                let outcome = godray_opengl::replay(
                     &data,
                     index,
-                    &godray_direct3d::windows::ReplayOptions {
+                    &godray_windows::ReplayOptions {
                         compare: false,
                         validate: *validate,
                         boundary: Some(*event),
@@ -390,20 +389,20 @@ pub(crate) fn dispatch(
                 || !content.is_empty()
                 || !edit.is_empty()
             {
-                return Err(Error::Replay(godray_replay::Error::InvalidOverride(
+                return Err(Error::Replay(godray_vulkan::Error::InvalidOverride(
                     "OpenGL replay overrides are not supported yet".to_owned(),
                 )));
             }
             let image_compare_options = image_compare.resolved()?;
             let state_override = crate::parse_state_overrides(state)
-                .map_err(|message| Error::Replay(godray_replay::Error::InvalidOverride(message)))?;
+                .map_err(|message| Error::Replay(godray_vulkan::Error::InvalidOverride(message)))?;
             if state_override.has_slot_specific() {
-                return Err(Error::Replay(godray_replay::Error::InvalidOverride(
+                return Err(Error::Replay(godray_vulkan::Error::InvalidOverride(
                     "OpenGL replay does not support per-target state overrides".to_owned(),
                 )));
             }
             if state_override.depth_bounds.is_some() {
-                return Err(Error::Replay(godray_replay::Error::InvalidOverride(
+                return Err(Error::Replay(godray_vulkan::Error::InvalidOverride(
                     "OpenGL replay does not support depth-bounds overrides".to_owned(),
                 )));
             }
@@ -411,7 +410,7 @@ pub(crate) fn dispatch(
                 .depth_bias
                 .is_some_and(|bias| bias.clamp != 0.0)
             {
-                return Err(Error::Replay(godray_replay::Error::InvalidOverride(
+                return Err(Error::Replay(godray_vulkan::Error::InvalidOverride(
                     "OpenGL replay does not support depth-bias clamp overrides".to_owned(),
                 )));
             }
@@ -461,10 +460,10 @@ pub(crate) fn dispatch(
                 });
             }
             let compare = boundary.is_none() && !*no_compare && override_lines.is_empty();
-            let outcome = godray_direct3d::windows::replay_opengl(
+            let outcome = godray_opengl::replay(
                 &data,
                 index,
-                &godray_direct3d::windows::ReplayOptions {
+                &godray_windows::ReplayOptions {
                     compare,
                     validate: *validate,
                     boundary,
@@ -546,7 +545,7 @@ pub(crate) fn dispatch(
             let index = data.frames.keys().next_back().copied().unwrap_or(0);
             Ok(Some(format!(
                 "{}{}",
-                opengl::validate_text(&data),
+                godray_opengl::validate_text(&data),
                 godray_query::adapter::opengl::memory_report(&data, index)
                     .totals
                     .summary_line()
@@ -563,8 +562,7 @@ pub(crate) fn dispatch(
             }
             let data = session.opengl(capture)?;
             let index = data.select_frame(frame)?;
-            let profile =
-                godray_direct3d::windows::profile_opengl(&data, index, *validate, *counters)?;
+            let profile = godray_opengl::profile(&data, index, *validate, *counters)?;
             let text = godray_query::adapter::opengl::profile_text(&data, index, &profile);
             if let Some(validation) = &profile.validation
                 && validation.errors > 0
@@ -822,7 +820,7 @@ pub(crate) fn dispatch(
     }
 }
 
-fn shader_sources(capture: &opengl::Capture) -> Vec<godray_query::adapter::ShaderText> {
+fn shader_sources(capture: &godray_opengl::Capture) -> Vec<godray_query::adapter::ShaderText> {
     capture
         .shaders
         .iter()
@@ -836,7 +834,7 @@ fn shader_sources(capture: &opengl::Capture) -> Vec<godray_query::adapter::Shade
 }
 
 fn shaders_text(
-    capture: &opengl::Capture,
+    capture: &godray_opengl::Capture,
     dump: Option<&Path>,
     disassemble: Option<&Path>,
     force: bool,
@@ -886,7 +884,7 @@ fn shaders_text(
     Ok(text)
 }
 
-fn calls_view(capture: &opengl::Capture, frame: u32) -> godray_query::view::CallsView {
+fn calls_view(capture: &godray_opengl::Capture, frame: u32) -> godray_query::view::CallsView {
     let mut view = godray_query::view::CallsView::new(frame);
     if let Some(entry) = capture.frames.get(&frame) {
         for (index, command) in entry.commands.iter().enumerate() {
@@ -900,7 +898,7 @@ fn calls_view(capture: &opengl::Capture, frame: u32) -> godray_query::view::Call
 }
 
 fn resources_text(
-    capture: &opengl::Capture,
+    capture: &godray_opengl::Capture,
     frame: u32,
     kind: &[String],
     used_by: Option<u32>,
@@ -1017,7 +1015,7 @@ fn resources_text(
 }
 
 fn describe_data(
-    entry: &opengl::Resource,
+    entry: &godray_opengl::Resource,
     resource: u32,
     data: &[u8],
     selection: Selection,
@@ -1032,7 +1030,7 @@ fn describe_data(
 }
 
 fn export_data(
-    entry: &opengl::Resource,
+    entry: &godray_opengl::Resource,
     resource: u32,
     data: &[u8],
     selection: Selection,
@@ -1074,7 +1072,7 @@ fn export_data(
 }
 
 fn statistics(
-    capture: &opengl::Capture,
+    capture: &godray_opengl::Capture,
     resource: ObjectId,
     stage: ContentStage,
     frame: u32,
@@ -1095,7 +1093,7 @@ fn statistics(
 }
 
 fn statistics_data(
-    capture: &opengl::Capture,
+    capture: &godray_opengl::Capture,
     resource: ObjectId,
     data: &[u8],
     stage: ContentStage,
@@ -1152,7 +1150,7 @@ fn statistics_data(
 }
 
 fn export(
-    capture: &opengl::Capture,
+    capture: &godray_opengl::Capture,
     resource: ObjectId,
     stage: ContentStage,
     frame: u32,
@@ -1175,7 +1173,7 @@ fn export(
 }
 
 fn export_all(
-    capture: &opengl::Capture,
+    capture: &godray_opengl::Capture,
     resource: ObjectId,
     stage: ContentStage,
     frame: u32,
@@ -1197,7 +1195,7 @@ fn export_all(
 }
 
 fn export_all_data(
-    capture: &opengl::Capture,
+    capture: &godray_opengl::Capture,
     resource: ObjectId,
     data: &[u8],
     aspect: Option<AspectChoice>,

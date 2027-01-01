@@ -1,6 +1,6 @@
 use godray_image::{ImageAspect, PixelFormat};
 use godray_model::ContentRange;
-use godray_model::direct3d::{Box3D, ResourceDesc, ResourceKind, TextureDimension};
+use godray_model::d3d12::{Box3D, ResourceDesc, ResourceKind, TextureDimension};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SubresourceWriteLayout {

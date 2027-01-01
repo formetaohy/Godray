@@ -1,6 +1,6 @@
-use godray_frame::Capture;
 use godray_model::vulkan::fault::{QUERY_EXT_INFO, QUERY_KHR_DEBUG_INFO, QUERY_KHR_REPORTS};
 use godray_model::vulkan::{DeviceFaultEvent, FaultAddress, FaultReport, FaultVendorInfo};
+use godray_vulkan::frame::Capture;
 use serde::Serialize;
 
 use crate::adapter::format::quote;

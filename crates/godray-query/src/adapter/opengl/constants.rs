@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use godray_direct3d::opengl::Capture;
 use godray_model::opengl as md;
+use godray_opengl::Capture;
 use godray_shader::ShaderStage;
 
 use crate::adapter::Error;

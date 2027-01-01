@@ -1,8 +1,8 @@
 pub mod acceleration;
 pub mod content;
+pub mod d3d11;
+pub mod d3d12;
 pub(crate) mod debug;
-pub mod direct3d;
-pub mod direct3d11;
 pub mod error;
 pub mod format;
 pub(crate) mod geometry_contents;
@@ -41,7 +41,7 @@ pub(crate) fn written_before(
 }
 
 pub(crate) fn d3d_diagnostics_report(
-    faults: &[godray_model::direct3d::D3dFaultReport],
+    faults: &[godray_model::d3d12::D3dFaultReport],
     diagnostics: &[godray_model::DiagnosticMessage],
     frame: u32,
     filter: &crate::diagnostics::DiagnosticFilter,
@@ -56,7 +56,7 @@ pub(crate) fn d3d_diagnostics_report(
             operation: fault.operation.clone(),
             description: format!(
                 "{} 0x{:08x}",
-                crate::adapter::direct3d::fault::reason_name(fault.reason),
+                crate::adapter::d3d12::fault::reason_name(fault.reason),
                 fault.reason as u32
             ),
         })

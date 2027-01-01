@@ -1,6 +1,6 @@
 use godray_image::{ImageAspect, ImageSlice, PixelFormat, SliceData, SliceRange, mip_extent};
-use godray_model::direct3d as md12;
-use godray_model::direct3d11 as md11;
+use godray_model::d3d11 as md11;
+use godray_model::d3d12 as md12;
 
 pub fn direct3d12<'a>(
     desc: &md12::ResourceDesc,

@@ -1,4 +1,4 @@
-use godray_direct3d::opengl::Capture;
+use godray_opengl::Capture;
 
 use crate::diagnostics::{DiagnosticFilter, DiagnosticsView};
 

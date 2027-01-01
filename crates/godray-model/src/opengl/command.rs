@@ -528,14 +528,14 @@ pub enum Command {
         size: i32,
         kind: u32,
         normalized: bool,
-        relative_offset: bool,
+        offset: u32,
         binding: u32,
     },
     VertexAttribIFormat {
         attribute: u32,
         size: i32,
         kind: u32,
-        relative_offset: bool,
+        offset: u32,
         binding: u32,
     },
     VertexAttribBinding {
@@ -1176,7 +1176,7 @@ impl Command {
                 size,
                 kind,
                 normalized,
-                relative_offset,
+                offset,
                 binding,
             } => {
                 writer.u8(47);
@@ -1184,21 +1184,21 @@ impl Command {
                 writer.i32(*size);
                 writer.u32(*kind);
                 writer.bool(*normalized);
-                writer.bool(*relative_offset);
+                writer.u32(*offset);
                 writer.u32(*binding);
             }
             Self::VertexAttribIFormat {
                 attribute,
                 size,
                 kind,
-                relative_offset,
+                offset,
                 binding,
             } => {
                 writer.u8(48);
                 writer.u32(*attribute);
                 writer.i32(*size);
                 writer.u32(*kind);
-                writer.bool(*relative_offset);
+                writer.u32(*offset);
                 writer.u32(*binding);
             }
             Self::VertexAttribBinding { attribute, binding } => {
@@ -1965,14 +1965,14 @@ impl Command {
                 size: reader.i32()?,
                 kind: reader.u32()?,
                 normalized: reader.bool()?,
-                relative_offset: reader.bool()?,
+                offset: reader.u32()?,
                 binding: reader.u32()?,
             },
             48 => Self::VertexAttribIFormat {
                 attribute: reader.u32()?,
                 size: reader.i32()?,
                 kind: reader.u32()?,
-                relative_offset: reader.bool()?,
+                offset: reader.u32()?,
                 binding: reader.u32()?,
             },
             49 => Self::VertexAttribBinding {

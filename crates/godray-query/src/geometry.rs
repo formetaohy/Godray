@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use godray_core::ObjectId;
-use godray_frame::meshgeom::MeshAnalysis;
 use godray_image::{Channel, ImageAspect, PixelFormat};
+use godray_vulkan::frame::meshgeom::MeshAnalysis;
 use thiserror::Error;
 
 use crate::DrawParameters;

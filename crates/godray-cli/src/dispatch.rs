@@ -1,13 +1,13 @@
 use std::collections::BTreeSet;
 
-use godray_frame::{Capture, Frame};
 use godray_model::vulkan::ContentStage;
+use godray_vulkan::frame::{Capture, Frame};
 
 use crate::args::*;
 use crate::{
-    Error, android, annotations, buffer, content, diff, direct3d, direct3d11, init, note, opengl,
-    overdraw, replay_image, replay_target, report, search, select_frame, session, shader,
-    shader_source, target, texel, views, vulkan,
+    Error, android, annotations, buffer, content, d3d11, d3d12, diff, init, note, opengl, overdraw,
+    replay_image, replay_target, report, search, select_frame, session, shader, shader_source,
+    target, texel, views, vulkan,
 };
 fn replay_minimize_oracle(
     property: godray_minimize::Property,
@@ -73,10 +73,10 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
     if let Some(text) = buffer::dispatch(&command, frame, session)? {
         return Ok(text);
     }
-    if let Some(text) = direct3d::dispatch(&command, frame, session)? {
+    if let Some(text) = d3d12::dispatch(&command, frame, session)? {
         return Ok(text);
     }
-    if let Some(text) = direct3d11::dispatch(&command, frame, session)? {
+    if let Some(text) = d3d11::dispatch(&command, frame, session)? {
         return Ok(text);
     }
     if let Some(text) = opengl::dispatch(&command, frame, session)? {
@@ -370,13 +370,13 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         } => {
             let image_compare_options = image_compare.resolved()?;
             let content_inputs = crate::content_override::parse_content_inputs(&content)
-                .map_err(|message| Error::Replay(godray_replay::Error::InvalidOverride(message)))?;
+                .map_err(|message| Error::Replay(godray_vulkan::Error::InvalidOverride(message)))?;
             let edit_inputs = crate::content_override::parse_edit_inputs(&edit)
-                .map_err(|message| Error::Replay(godray_replay::Error::InvalidOverride(message)))?;
+                .map_err(|message| Error::Replay(godray_vulkan::Error::InvalidOverride(message)))?;
             let has_override_inputs = !content_inputs.is_empty() || !edit_inputs.is_empty();
             let mut overrides = parse_shader_overrides(&shader)?;
             let state_override = parse_state_overrides(&state)
-                .map_err(|message| Error::Replay(godray_replay::Error::InvalidOverride(message)))?;
+                .map_err(|message| Error::Replay(godray_vulkan::Error::InvalidOverride(message)))?;
             let entry = session.load(&capture)?;
             let index = select_frame(&entry.borrow(), &capture, frame)?;
             let frame = session.frame(&capture, index)?;
@@ -396,7 +396,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                         .map(godray_core::ObjectId::from_raw)
                         .or_else(|| entry.targets.first().copied().or(entry.depth_target))
                         .filter(|id| !id.is_none());
-                    Some(godray_replay::Boundary {
+                    Some(godray_vulkan::Boundary {
                         event,
                         depth: entry.depth,
                         resource,
@@ -428,7 +428,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                         let (shape, base) =
                             crate::content_override::vulkan_shape(&data, index, input.id, false)
                                 .map_err(|message| {
-                                    Error::Replay(godray_replay::Error::InvalidOverride(message))
+                                    Error::Replay(godray_vulkan::Error::InvalidOverride(message))
                                 })?;
                         crate::content_override::resolve_content(
                             input,
@@ -437,7 +437,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                             &format!("--content {}", input.id.raw()),
                         )
                         .map_err(|message| {
-                            Error::Replay(godray_replay::Error::InvalidOverride(message))
+                            Error::Replay(godray_vulkan::Error::InvalidOverride(message))
                         })?
                     } else {
                         input.bytes.clone()
@@ -449,7 +449,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                         let (shape, base) =
                             crate::content_override::vulkan_shape(&data, index, input.id, true)
                                 .map_err(|message| {
-                                    Error::Replay(godray_replay::Error::InvalidOverride(message))
+                                    Error::Replay(godray_vulkan::Error::InvalidOverride(message))
                                 })?;
                         crate::content_override::resolve_edit(
                             input,
@@ -458,7 +458,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                             &format!("--edit event {} resource {}", input.event, input.id.raw()),
                         )
                         .map_err(|message| {
-                            Error::Replay(godray_replay::Error::InvalidOverride(message))
+                            Error::Replay(godray_vulkan::Error::InvalidOverride(message))
                         })?
                     } else {
                         input.bytes.clone()
@@ -466,17 +466,17 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     overrides.insert_edit(input.event, input.id, bytes)?;
                 }
             }
-            let plans: Vec<godray_replay::DevicePlan> = (0..data.devices.len())
-                .map(|device_index| godray_replay::DevicePlan::of(&data, device_index))
+            let plans: Vec<godray_vulkan::DevicePlan> = (0..data.devices.len())
+                .map(|device_index| godray_vulkan::DevicePlan::of(&data, device_index))
                 .collect::<Result<_, _>>()?;
-            let requirements = godray_replay::Requirements {
+            let requirements = godray_vulkan::Requirements {
                 logic_op: state_override.logic_op.is_some(),
                 depth_bounds: state_override.depth_bounds.is_some()
                     && state_override.depth_test != Some(false),
                 rasterizer_discard: state_override.rasterizer_discard.is_some(),
                 ..Default::default()
             };
-            let options = godray_replay::Options {
+            let options = godray_vulkan::Options {
                 compare: !no_compare,
                 validate,
                 profile: false,
@@ -489,13 +489,13 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 state: state_override,
                 image_compare: image_compare_options,
             };
-            let active = godray_replay::used_devices(&data, frame.as_ref());
+            let active = godray_vulkan::used_devices(&data, frame.as_ref());
             let federation =
-                std::thread::scope(|scope| -> Result<godray_replay::Federation, Error> {
+                std::thread::scope(|scope| -> Result<godray_vulkan::Federation, Error> {
                     let plans_ref = &plans;
                     let active_ref = &active;
                     let federation_thread = scope.spawn(|| {
-                        godray_replay::Federation::create_planned(
+                        godray_vulkan::Federation::create_planned(
                             plans_ref,
                             validate,
                             requirements,
@@ -519,7 +519,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     attach_result?;
                     Ok(federation_result?)
                 })?;
-            let mut report = godray_replay::replay_with_federation(&data, &options, federation)?;
+            let mut report = godray_vulkan::replay_with_federation(&data, &options, federation)?;
             if let Some(comparison) = report.comparison.as_mut() {
                 let candidates: BTreeSet<_> = comparison
                     .differences
@@ -634,7 +634,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 let image = report
                     .image
                     .as_ref()
-                    .ok_or(Error::Replay(godray_replay::Error::NoPresentedImage))?;
+                    .ok_or(Error::Replay(godray_vulkan::Error::NoPresentedImage))?;
                 content::write_image(
                     image.width,
                     image.height,
@@ -726,9 +726,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             let index = select_frame(&entry.borrow(), &capture, frame)?;
             let mut data = entry.borrow_mut();
             data.attach_content(&capture, |frame, _, _| frame == index)?;
-            let (profile, validation) = godray_replay::profile_frame(
+            let (profile, validation) = godray_vulkan::profile_frame(
                 &data,
-                &godray_replay::Options {
+                &godray_vulkan::Options {
                     compare: false,
                     validate,
                     profile: true,
@@ -824,7 +824,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             let mut data = entry.borrow_mut();
             data.attach_content(&capture, |frame_id, _, _| frame_id == index)?;
             let trace =
-                godray_replay::trace::trace(&data, index, event, scope, group, validate, records)?;
+                godray_vulkan::trace::trace(&data, index, event, scope, group, validate, records)?;
             let view =
                 godray_query::view::ShaderTraceView::new(&trace.value, trace.validation.as_ref())
                     .with_source_filter(&filters);
@@ -984,10 +984,10 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             let directory = executable
                 .parent()
                 .ok_or(Error::MissingExecutableDirectory)?;
-            let library = godray_capture::resolve_library(directory)?;
+            let library = godray_layer::resolve_library(directory)?;
             let path = match manifest {
                 None => library,
-                Some(directory) => godray_capture::write_manifest(&directory, &library)?,
+                Some(directory) => godray_layer::write_manifest(&directory, &library)?,
             };
             format!("{}\n", path.display())
         }
@@ -1011,7 +1011,7 @@ pub(crate) fn parse_override_spec(
     spec: &str,
 ) -> Result<(godray_core::ObjectId, std::path::PathBuf), Error> {
     parse_id_file(option, spec)
-        .map_err(|message| Error::Replay(godray_replay::Error::InvalidOverride(message)))
+        .map_err(|message| Error::Replay(godray_vulkan::Error::InvalidOverride(message)))
 }
 
 pub(crate) fn parse_id_file(
@@ -1061,20 +1061,20 @@ pub(crate) fn parse_state_overrides(
     Ok(state)
 }
 
-fn parse_shader_overrides(shaders: &[String]) -> Result<godray_replay::Overrides, Error> {
-    let mut overrides = godray_replay::Overrides::default();
+fn parse_shader_overrides(shaders: &[String]) -> Result<godray_vulkan::Overrides, Error> {
+    let mut overrides = godray_vulkan::Overrides::default();
     for spec in shaders {
         let (id, path) = parse_override_spec("--shader", spec)?;
         let bytes = std::fs::read(&path)?;
         let length = u32::try_from(bytes.len()).map_err(|_| {
-            Error::Replay(godray_replay::Error::InvalidOverride(format!(
+            Error::Replay(godray_vulkan::Error::InvalidOverride(format!(
                 "--shader {} file {} is too large",
                 id.raw(),
                 path.display()
             )))
         })?;
         if bytes.len() % 4 != 0 {
-            return Err(Error::Replay(godray_replay::Error::InvalidOverride(
+            return Err(Error::Replay(godray_vulkan::Error::InvalidOverride(
                 format!(
                     "--shader {} file {} carries {length} bytes, which is not a multiple of 4",
                     id.raw(),

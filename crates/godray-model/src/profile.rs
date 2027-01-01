@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use crate::direct3d;
-use crate::direct3d11;
+use crate::d3d11;
+use crate::d3d12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileKind {
@@ -31,74 +31,75 @@ pub enum ProfileCommand {
     PassEnd,
 }
 
-pub fn direct3d_command(command: &direct3d::Command) -> Option<ProfileCommand> {
+pub fn direct3d_command(command: &d3d12::Command) -> Option<ProfileCommand> {
     let kind = match command {
-        direct3d::Command::DrawInstanced { .. }
-        | direct3d::Command::DrawIndexedInstanced { .. } => ProfileKind::Draw,
-        direct3d::Command::Dispatch { .. }
-        | direct3d::Command::DispatchMesh { .. }
-        | direct3d::Command::DispatchRays { .. }
-        | direct3d::Command::DispatchGraph { .. } => ProfileKind::Dispatch,
-        direct3d::Command::ClearDepthStencilView { .. }
-        | direct3d::Command::ClearRenderTargetView { .. }
-        | direct3d::Command::ClearUnorderedAccessViewUint { .. }
-        | direct3d::Command::ClearUnorderedAccessViewFloat { .. }
-        | direct3d::Command::ClearBoundDepthStencilView { .. }
-        | direct3d::Command::ClearBoundRenderTargetViews { .. }
-        | direct3d::Command::ClearTextureSubresources { .. } => ProfileKind::Clear,
-        direct3d::Command::CopyBufferRegion { .. }
-        | direct3d::Command::CopyResource { .. }
-        | direct3d::Command::CopyTextureRegion { .. }
-        | direct3d::Command::CopyTiles { .. }
-        | direct3d::Command::ResolveSubresource { .. }
-        | direct3d::Command::ResolveQueryData { .. }
-        | direct3d::Command::ResolveSubresourceRegion { .. }
-        | direct3d::Command::AtomicCopyBuffer { .. }
-        | direct3d::Command::DiscardResource { .. }
-        | direct3d::Command::CopyBufferRegions { .. }
-        | direct3d::Command::CopyTextureRegions { .. }
-        | direct3d::Command::CopyResources { .. }
-        | direct3d::Command::CopyTilesAsync { .. }
-        | direct3d::Command::ResolveSubresourceRegionAsync { .. }
-        | direct3d::Command::ResolveQueryDataAsync { .. }
-        | direct3d::Command::FillBuffers { .. }
-        | direct3d::Command::CopyDescriptors { .. } => ProfileKind::Copy,
-        direct3d::Command::BeginRenderPass { .. } => return Some(ProfileCommand::PassBegin),
-        direct3d::Command::EndRenderPass => return Some(ProfileCommand::PassEnd),
+        d3d12::Command::DrawInstanced { .. } | d3d12::Command::DrawIndexedInstanced { .. } => {
+            ProfileKind::Draw
+        }
+        d3d12::Command::Dispatch { .. }
+        | d3d12::Command::DispatchMesh { .. }
+        | d3d12::Command::DispatchRays { .. }
+        | d3d12::Command::DispatchGraph { .. } => ProfileKind::Dispatch,
+        d3d12::Command::ClearDepthStencilView { .. }
+        | d3d12::Command::ClearRenderTargetView { .. }
+        | d3d12::Command::ClearUnorderedAccessViewUint { .. }
+        | d3d12::Command::ClearUnorderedAccessViewFloat { .. }
+        | d3d12::Command::ClearBoundDepthStencilView { .. }
+        | d3d12::Command::ClearBoundRenderTargetViews { .. }
+        | d3d12::Command::ClearTextureSubresources { .. } => ProfileKind::Clear,
+        d3d12::Command::CopyBufferRegion { .. }
+        | d3d12::Command::CopyResource { .. }
+        | d3d12::Command::CopyTextureRegion { .. }
+        | d3d12::Command::CopyTiles { .. }
+        | d3d12::Command::ResolveSubresource { .. }
+        | d3d12::Command::ResolveQueryData { .. }
+        | d3d12::Command::ResolveSubresourceRegion { .. }
+        | d3d12::Command::AtomicCopyBuffer { .. }
+        | d3d12::Command::DiscardResource { .. }
+        | d3d12::Command::CopyBufferRegions { .. }
+        | d3d12::Command::CopyTextureRegions { .. }
+        | d3d12::Command::CopyResources { .. }
+        | d3d12::Command::CopyTilesAsync { .. }
+        | d3d12::Command::ResolveSubresourceRegionAsync { .. }
+        | d3d12::Command::ResolveQueryDataAsync { .. }
+        | d3d12::Command::FillBuffers { .. }
+        | d3d12::Command::CopyDescriptors { .. } => ProfileKind::Copy,
+        d3d12::Command::BeginRenderPass { .. } => return Some(ProfileCommand::PassBegin),
+        d3d12::Command::EndRenderPass => return Some(ProfileCommand::PassEnd),
         _ => return None,
     };
     Some(ProfileCommand::Action(kind))
 }
 
-pub fn direct3d11_command(command: &direct3d11::Command) -> Option<ProfileKind> {
+pub fn direct3d11_command(command: &d3d11::Command) -> Option<ProfileKind> {
     let kind = match command {
-        direct3d11::Command::Draw { .. }
-        | direct3d11::Command::DrawIndexed { .. }
-        | direct3d11::Command::DrawInstanced { .. }
-        | direct3d11::Command::DrawIndexedInstanced { .. }
-        | direct3d11::Command::DrawAuto
-        | direct3d11::Command::DrawInstancedIndirect { .. }
-        | direct3d11::Command::DrawIndexedInstancedIndirect { .. } => ProfileKind::Draw,
-        direct3d11::Command::Dispatch { .. } | direct3d11::Command::DispatchIndirect { .. } => {
+        d3d11::Command::Draw { .. }
+        | d3d11::Command::DrawIndexed { .. }
+        | d3d11::Command::DrawInstanced { .. }
+        | d3d11::Command::DrawIndexedInstanced { .. }
+        | d3d11::Command::DrawAuto
+        | d3d11::Command::DrawInstancedIndirect { .. }
+        | d3d11::Command::DrawIndexedInstancedIndirect { .. } => ProfileKind::Draw,
+        d3d11::Command::Dispatch { .. } | d3d11::Command::DispatchIndirect { .. } => {
             ProfileKind::Dispatch
         }
-        direct3d11::Command::ClearRenderTargetView { .. }
-        | direct3d11::Command::ClearDepthStencilView { .. }
-        | direct3d11::Command::ClearUnorderedAccessViewUint { .. }
-        | direct3d11::Command::ClearUnorderedAccessViewFloat { .. }
-        | direct3d11::Command::ClearView { .. } => ProfileKind::Clear,
-        direct3d11::Command::CopyStructureCount { .. }
-        | direct3d11::Command::CopyResource { .. }
-        | direct3d11::Command::CopySubresourceRegion { .. }
-        | direct3d11::Command::CopySubresourceRegion1 { .. }
-        | direct3d11::Command::UpdateSubresource { .. }
-        | direct3d11::Command::UpdateSubresource1 { .. }
-        | direct3d11::Command::MapWrite { .. }
-        | direct3d11::Command::ResolveSubresource { .. }
-        | direct3d11::Command::GenerateMips(_)
-        | direct3d11::Command::CopyTiles { .. }
-        | direct3d11::Command::UpdateTiles { .. }
-        | direct3d11::Command::WriteSubresource { .. } => ProfileKind::Copy,
+        d3d11::Command::ClearRenderTargetView { .. }
+        | d3d11::Command::ClearDepthStencilView { .. }
+        | d3d11::Command::ClearUnorderedAccessViewUint { .. }
+        | d3d11::Command::ClearUnorderedAccessViewFloat { .. }
+        | d3d11::Command::ClearView { .. } => ProfileKind::Clear,
+        d3d11::Command::CopyStructureCount { .. }
+        | d3d11::Command::CopyResource { .. }
+        | d3d11::Command::CopySubresourceRegion { .. }
+        | d3d11::Command::CopySubresourceRegion1 { .. }
+        | d3d11::Command::UpdateSubresource { .. }
+        | d3d11::Command::UpdateSubresource1 { .. }
+        | d3d11::Command::MapWrite { .. }
+        | d3d11::Command::ResolveSubresource { .. }
+        | d3d11::Command::GenerateMips(_)
+        | d3d11::Command::CopyTiles { .. }
+        | d3d11::Command::UpdateTiles { .. }
+        | d3d11::Command::WriteSubresource { .. } => ProfileKind::Copy,
         _ => return None,
     };
     Some(kind)

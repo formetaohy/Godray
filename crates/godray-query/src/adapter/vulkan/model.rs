@@ -5,9 +5,9 @@ use crate::{
     ResourceAccess, ResourceInfo,
 };
 use godray_core::ObjectId;
-use godray_frame::{Capture, DrawCall, EventKind, Frame, ResourceAccess as FrameAccess};
 use godray_image::PixelFormat;
 use godray_model::vulkan::Object;
+use godray_vulkan::frame::{Capture, DrawCall, EventKind, Frame, ResourceAccess as FrameAccess};
 
 fn event_kind(kind: EventKind) -> QueryEventKind {
     match kind {
@@ -105,7 +105,7 @@ pub fn query_frame_with_access(
     traces: &BTreeMap<u32, godray_shader::access_trace::DynamicAccess>,
 ) -> QueryFrame {
     let mut result = query_frame(capture, frame);
-    let frame_events: BTreeMap<u32, &godray_frame::Event> = frame
+    let frame_events: BTreeMap<u32, &godray_vulkan::frame::Event> = frame
         .events
         .iter()
         .map(|event| (event.id.raw(), event))

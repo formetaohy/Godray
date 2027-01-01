@@ -60,7 +60,7 @@ pub fn diff(
     right_path: &Path,
     left_frame: u32,
     right_frame: u32,
-    difference: &godray_frame::diff::Difference,
+    difference: &godray_vulkan::frame::diff::Difference,
 ) -> String {
     let mut out = format!(
         "left {}\nleftFrame {left_frame}\nright {}\nrightFrame {right_frame}\n",

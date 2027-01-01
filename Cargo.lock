@@ -957,12 +957,14 @@ dependencies = [
  "godray-direct3d",
  "godray-environment",
  "godray-format",
- "godray-frame",
+ "godray-layer",
  "godray-model",
+ "godray-opengl",
  "godray-provision",
  "godray-query",
- "godray-replay",
  "godray-shader",
+ "godray-vulkan",
+ "godray-windows",
  "serde_json",
  "windows",
  "windows-sys 0.61.2",
@@ -978,7 +980,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "godray-android-pack"
+name = "godray-apk"
 version = "0.4.1"
 dependencies = [
  "clap",
@@ -990,47 +992,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "godray-capture"
-version = "0.4.1"
-dependencies = [
- "ash",
- "godray-control",
- "godray-core",
- "godray-format",
- "godray-image",
- "godray-model",
- "godray-multisample",
- "godray-shader",
- "libc",
- "thiserror 2.0.21",
- "windows-sys 0.61.2",
- "xxhash-rust",
-]
-
-[[package]]
 name = "godray-cli"
 version = "0.4.1"
 dependencies = [
  "addr2line",
  "clap",
  "gimli",
- "godray-capture",
  "godray-compile",
  "godray-control",
  "godray-core",
  "godray-direct3d",
  "godray-environment",
  "godray-format",
- "godray-frame",
  "godray-image",
+ "godray-layer",
  "godray-minimize",
  "godray-model",
+ "godray-opengl",
  "godray-provision",
  "godray-query",
- "godray-replay",
  "godray-shader",
  "godray-uninstall",
  "godray-update",
+ "godray-vulkan",
+ "godray-windows",
  "libc",
  "object",
  "pdb",
@@ -1082,6 +1067,7 @@ dependencies = [
  "godray-image",
  "godray-model",
  "godray-shader",
+ "godray-windows",
  "thiserror 2.0.21",
  "windows",
 ]
@@ -1106,16 +1092,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "godray-frame"
+name = "godray-hook"
 version = "0.4.1"
 dependencies = [
- "godray-core",
- "godray-format",
- "godray-image",
- "godray-model",
- "godray-shader",
- "thiserror 2.0.21",
- "xxhash-rust",
+ "godray-direct3d",
+ "godray-opengl",
+ "godray-windows",
 ]
 
 [[package]]
@@ -1131,15 +1113,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "godray-layer"
+version = "0.4.1"
+dependencies = [
+ "ash",
+ "godray-control",
+ "godray-core",
+ "godray-format",
+ "godray-image",
+ "godray-model",
+ "godray-multisample",
+ "godray-shader",
+ "libc",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "godray-minimize"
 version = "0.4.1"
 dependencies = [
  "godray-core",
  "godray-direct3d",
  "godray-format",
- "godray-frame",
  "godray-model",
  "godray-query",
+ "godray-vulkan",
  "thiserror 2.0.21",
 ]
 
@@ -1163,6 +1163,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "godray-opengl"
+version = "0.4.1"
+dependencies = [
+ "godray-control",
+ "godray-core",
+ "godray-format",
+ "godray-image",
+ "godray-model",
+ "godray-shader",
+ "godray-windows",
+ "thiserror 2.0.21",
+ "windows",
+]
+
+[[package]]
 name = "godray-provision"
 version = "0.4.1"
 dependencies = [
@@ -1182,28 +1197,14 @@ dependencies = [
  "godray-core",
  "godray-direct3d",
  "godray-format",
- "godray-frame",
  "godray-image",
  "godray-model",
- "godray-replay",
+ "godray-opengl",
  "godray-shader",
+ "godray-vulkan",
+ "godray-windows",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "godray-replay"
-version = "0.4.1"
-dependencies = [
- "ash",
- "godray-core",
- "godray-format",
- "godray-frame",
- "godray-image",
- "godray-model",
- "godray-multisample",
- "godray-shader",
  "thiserror 2.0.21",
 ]
 
@@ -1232,8 +1233,8 @@ name = "godray-update"
 version = "0.4.1"
 dependencies = [
  "flate2",
- "godray-capture",
- "godray-direct3d",
+ "godray-layer",
+ "godray-windows",
  "semver",
  "serde",
  "sha2 0.10.9",
@@ -1241,6 +1242,33 @@ dependencies = [
  "thiserror 2.0.21",
  "toml",
  "ureq",
+]
+
+[[package]]
+name = "godray-vulkan"
+version = "0.4.1"
+dependencies = [
+ "ash",
+ "godray-core",
+ "godray-format",
+ "godray-image",
+ "godray-model",
+ "godray-multisample",
+ "godray-shader",
+ "thiserror 2.0.21",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "godray-windows"
+version = "0.4.1"
+dependencies = [
+ "godray-core",
+ "godray-image",
+ "godray-model",
+ "godray-shader",
+ "thiserror 2.0.21",
+ "windows",
 ]
 
 [[package]]

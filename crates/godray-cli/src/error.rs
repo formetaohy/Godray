@@ -5,21 +5,23 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("{0}")]
-    Frame(#[from] godray_frame::Error),
+    Frame(#[from] godray_vulkan::frame::Error),
     #[error("{0}")]
     Adapter(#[from] godray_query::adapter::Error),
     #[error("{0}")]
-    Geometry(#[from] godray_frame::geometry::Error),
+    Geometry(#[from] godray_vulkan::frame::geometry::Error),
     #[error("{0}")]
     GeometryQuery(#[from] godray_query::geometry::Error),
     #[error("{0}")]
-    MeshGeometry(#[from] godray_frame::meshgeom::Error),
+    MeshGeometry(#[from] godray_vulkan::frame::meshgeom::Error),
     #[error("{0}")]
-    Vulkan(#[from] godray_capture::Error),
+    Vulkan(#[from] godray_layer::Error),
     #[error("{0}")]
-    Replay(#[from] godray_replay::Error),
+    Replay(#[from] godray_vulkan::Error),
     #[error("{0}")]
-    Direct3D(#[from] godray_direct3d::file::Error),
+    Direct3D(#[from] godray_direct3d::Error),
+    #[error("{0}")]
+    OpenGL(#[from] godray_opengl::Error),
     #[error("{0}")]
     DxDump(#[from] godray_direct3d::dxdmp::Error),
     #[error("Direct3D 11 captures do not support {command} yet")]

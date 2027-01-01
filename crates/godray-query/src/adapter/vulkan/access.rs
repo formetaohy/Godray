@@ -1,26 +1,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use godray_core::ObjectId;
-use godray_frame::{Capture, Event as FrameEvent};
 use godray_model::vulkan::Object;
 use godray_shader::access_trace::{DynamicAccess, StageAccess};
+use godray_vulkan::frame::{Capture, Event as FrameEvent};
 
 use crate::{
     Access, AccessRange, BindingAccess as ReportBindingAccess, ElementAccess, ResourceDynamicAccess,
 };
 
-pub(super) const SHADER_STAGE_MASK: u64 = godray_frame::access::stage::VERTEX_SHADER
-    | godray_frame::access::stage::TESSELLATION_CONTROL_SHADER
-    | godray_frame::access::stage::TESSELLATION_EVALUATION_SHADER
-    | godray_frame::access::stage::GEOMETRY_SHADER
-    | godray_frame::access::stage::FRAGMENT_SHADER
-    | godray_frame::access::stage::COMPUTE_SHADER
-    | godray_frame::access::stage::TASK_SHADER
-    | godray_frame::access::stage::MESH_SHADER
-    | godray_frame::access::stage::RAY_TRACING_SHADER
-    | godray_frame::access::stage::SUBPASS_SHADING
-    | godray_frame::access::stage::CLUSTER_CULLING
-    | godray_frame::access::stage::INVOCATION_MASK;
+pub(super) const SHADER_STAGE_MASK: u64 = godray_vulkan::frame::access::stage::VERTEX_SHADER
+    | godray_vulkan::frame::access::stage::TESSELLATION_CONTROL_SHADER
+    | godray_vulkan::frame::access::stage::TESSELLATION_EVALUATION_SHADER
+    | godray_vulkan::frame::access::stage::GEOMETRY_SHADER
+    | godray_vulkan::frame::access::stage::FRAGMENT_SHADER
+    | godray_vulkan::frame::access::stage::COMPUTE_SHADER
+    | godray_vulkan::frame::access::stage::TASK_SHADER
+    | godray_vulkan::frame::access::stage::MESH_SHADER
+    | godray_vulkan::frame::access::stage::RAY_TRACING_SHADER
+    | godray_vulkan::frame::access::stage::SUBPASS_SHADING
+    | godray_vulkan::frame::access::stage::CLUSTER_CULLING
+    | godray_vulkan::frame::access::stage::INVOCATION_MASK;
 
 struct AtomicPipelines {
     modules: BTreeMap<ObjectId, bool>,
@@ -65,7 +65,7 @@ impl AtomicPipelines {
 
 pub fn atomic_written_resources(
     capture: &Capture,
-    frame: &godray_frame::Frame,
+    frame: &godray_vulkan::frame::Frame,
     candidates: &BTreeSet<ObjectId>,
 ) -> BTreeSet<ObjectId> {
     let mut result = BTreeSet::new();
@@ -97,7 +97,7 @@ pub fn atomic_written_resources(
 
 pub fn atomic_derived_resources(
     capture: &Capture,
-    frame: &godray_frame::Frame,
+    frame: &godray_vulkan::frame::Frame,
 ) -> BTreeSet<ObjectId> {
     let mut pipelines = AtomicPipelines::new();
     let mut tainted = BTreeSet::new();
@@ -262,7 +262,7 @@ pub(crate) fn map_event_access(
     let stages = validated_stages(capture, event, dynamic);
     let stage_bits = stages
         .iter()
-        .map(|stage| godray_frame::access::shader_stage_bits(stage.stage.vulkan_flag()))
+        .map(|stage| godray_vulkan::frame::access::shader_stage_bits(stage.stage.vulkan_flag()))
         .fold(0u64, |left, right| left | right);
     let mut mapped: BTreeMap<ObjectId, ResourceDynamicAccess> = BTreeMap::new();
     if stages.is_empty() {
@@ -361,12 +361,12 @@ pub fn probe_event(
     frame: u32,
     event: u32,
 ) -> Result<DynamicAccess, crate::adapter::Error> {
-    let result = godray_replay::access::probe(
+    let result = godray_vulkan::access::probe(
         capture,
         frame,
         event,
         false,
-        godray_replay::access::DEFAULT_CAPACITY,
+        godray_vulkan::access::DEFAULT_CAPACITY,
     )?;
     Ok(result.value.access)
 }
@@ -374,29 +374,29 @@ pub fn probe_event(
 pub fn probe_frame(
     capture: &Capture,
     frame: u32,
-    model: &godray_frame::Frame,
+    model: &godray_vulkan::frame::Frame,
 ) -> Result<BTreeMap<u32, DynamicAccess>, crate::adapter::Error> {
-    Ok(godray_replay::access::probe_frame(
+    Ok(godray_vulkan::access::probe_frame(
         capture,
         frame,
         model,
         false,
-        godray_replay::access::DEFAULT_CAPACITY,
+        godray_vulkan::access::DEFAULT_CAPACITY,
     )?)
 }
 
 pub fn probe_events(
     capture: &Capture,
     frame: u32,
-    model: &godray_frame::Frame,
+    model: &godray_vulkan::frame::Frame,
     events: &[u32],
 ) -> Result<BTreeMap<u32, DynamicAccess>, crate::adapter::Error> {
-    Ok(godray_replay::access::probe_frame_events(
+    Ok(godray_vulkan::access::probe_frame_events(
         capture,
         frame,
         model,
         events,
         false,
-        godray_replay::access::DEFAULT_CAPACITY,
+        godray_vulkan::access::DEFAULT_CAPACITY,
     )?)
 }

@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 
 use godray_image::{ImageAspect, ImageSlice, ImageView, PixelFormat, SliceData};
-use godray_model::direct3d as md12;
-use godray_model::direct3d11 as md11;
+use godray_model::d3d11 as md11;
+use godray_model::d3d12 as md12;
 
 use crate::adapter::Error;
 use crate::adapter::io::d3d_error;
@@ -78,7 +78,7 @@ pub fn opengl<'a>(
     desc: &godray_model::opengl::ResourceDesc,
     data: &'a [u8],
 ) -> Result<Vec<TextureSlice<'a>>, Error> {
-    let slices = godray_direct3d::opengl::resource_slices(desc, data)
+    let slices = godray_opengl::resource_slices(desc, data)
         .map_err(|message| Error::UnsupportedQuery(format!("OpenGL texture slices: {message}")))?;
     Ok(convert("OpenGL", slices))
 }

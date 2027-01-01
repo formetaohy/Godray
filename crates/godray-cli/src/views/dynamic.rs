@@ -30,14 +30,14 @@ pub(crate) fn direct3d12_usage(
     let data = session.direct3d(capture)?;
     let index = data.select_frame(frame)?;
     let id = godray_core::ObjectId::from_raw(resource);
-    let static_query = godray_query::adapter::direct3d::query_frame(&data, index);
+    let static_query = godray_query::adapter::d3d12::query_frame(&data, index);
     let candidates = static_query.dynamic_candidates(id, false);
     let traces = if candidates.is_empty() {
         Default::default()
     } else {
-        godray_query::adapter::direct3d::access::probe_events(&data, index, &candidates)?
+        godray_query::adapter::d3d12::access::probe_events(&data, index, &candidates)?
     };
-    let query = godray_query::adapter::direct3d::query_frame_with_access(&data, index, &traces);
+    let query = godray_query::adapter::d3d12::query_frame_with_access(&data, index, &traces);
     godray_query::usage(&query, id).map_err(|_| Error::MissingResource {
         path: capture.to_path_buf(),
         resource,
@@ -53,14 +53,14 @@ pub(crate) fn direct3d11_usage(
     let data = session.direct3d11(capture)?;
     let index = data.select_frame(frame)?;
     let id = godray_core::ObjectId::from_raw(resource);
-    let static_query = godray_query::adapter::direct3d11::query_frame(&data, index);
+    let static_query = godray_query::adapter::d3d11::query_frame(&data, index);
     let candidates = static_query.dynamic_candidates(id, false);
     let traces = if candidates.is_empty() {
         Default::default()
     } else {
-        godray_query::adapter::direct3d11::probe_events(&data, index, &candidates)?
+        godray_query::adapter::d3d11::probe_events(&data, index, &candidates)?
     };
-    let query = godray_query::adapter::direct3d11::query_frame_with_access(&data, index, &traces);
+    let query = godray_query::adapter::d3d11::query_frame_with_access(&data, index, &traces);
     godray_query::usage(&query, id).map_err(|_| Error::MissingResource {
         path: capture.to_path_buf(),
         resource,
@@ -103,7 +103,8 @@ pub(crate) fn dynamic_usage_text(
                 .filter(|event| {
                     matches!(
                         event.kind,
-                        godray_frame::EventKind::Draw | godray_frame::EventKind::Dispatch
+                        godray_vulkan::frame::EventKind::Draw
+                            | godray_vulkan::frame::EventKind::Dispatch
                     ) && event.edges.iter().any(|edge| edge.resource == resource_id)
                 })
                 .map(|event| event.id.raw())
@@ -166,9 +167,8 @@ pub(crate) fn dynamic_constants(
         DynamicApi::Direct3D12 => {
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            let dynamic =
-                godray_query::adapter::direct3d::access::probe_event(&data, index, event)?;
-            let report = godray_query::adapter::direct3d::constants_report_with_dynamic(
+            let dynamic = godray_query::adapter::d3d12::access::probe_event(&data, index, event)?;
+            let report = godray_query::adapter::d3d12::constants_report_with_dynamic(
                 &data,
                 index,
                 event,
@@ -181,9 +181,8 @@ pub(crate) fn dynamic_constants(
         DynamicApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
-            let dynamic =
-                godray_query::adapter::direct3d11::access::probe_event(&data, index, event)?;
-            let report = godray_query::adapter::direct3d11::constants_report_with_dynamic(
+            let dynamic = godray_query::adapter::d3d11::access::probe_event(&data, index, event)?;
+            let report = godray_query::adapter::d3d11::constants_report_with_dynamic(
                 &data,
                 index,
                 event,
@@ -248,7 +247,7 @@ pub(crate) fn dynamic_history(
         DynamicApi::Direct3D12 => {
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(godray_query::adapter::direct3d::history_text_dynamic(
+            Ok(godray_query::adapter::d3d12::history_text_dynamic(
                 &data,
                 index,
                 x,
@@ -264,7 +263,7 @@ pub(crate) fn dynamic_history(
         DynamicApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(godray_query::adapter::direct3d11::history_text_dynamic(
+            Ok(godray_query::adapter::d3d11::history_text_dynamic(
                 &data,
                 index,
                 x,
@@ -366,7 +365,7 @@ pub(crate) fn flow_view(
             DynamicApi::Direct3D12 => {
                 let data = session.direct3d(capture)?;
                 let index = data.select_frame(frame)?;
-                let static_query = godray_query::adapter::direct3d::query_frame(&data, index);
+                let static_query = godray_query::adapter::d3d12::query_frame(&data, index);
                 let static_flow = compute_flow(&static_query, event, resource, depth)
                     .map_err(|error| map_flow_error(capture, error))?;
                 let candidates: Vec<u32> = static_flow
@@ -381,18 +380,14 @@ pub(crate) fn flow_view(
                 let traces = if candidates.is_empty() {
                     Default::default()
                 } else {
-                    godray_query::adapter::direct3d::access::probe_events(
-                        &data,
-                        index,
-                        &candidates,
-                    )?
+                    godray_query::adapter::d3d12::access::probe_events(&data, index, &candidates)?
                 };
-                godray_query::adapter::direct3d::query_frame_with_access(&data, index, &traces)
+                godray_query::adapter::d3d12::query_frame_with_access(&data, index, &traces)
             }
             DynamicApi::Direct3D11 => {
                 let data = session.direct3d11(capture)?;
                 let index = data.select_frame(frame)?;
-                let static_query = godray_query::adapter::direct3d11::query_frame(&data, index);
+                let static_query = godray_query::adapter::d3d11::query_frame(&data, index);
                 let static_flow = compute_flow(&static_query, event, resource, depth)
                     .map_err(|error| map_flow_error(capture, error))?;
                 let candidates: Vec<u32> = static_flow
@@ -407,9 +402,9 @@ pub(crate) fn flow_view(
                 let traces = if candidates.is_empty() {
                     Default::default()
                 } else {
-                    godray_query::adapter::direct3d11::probe_events(&data, index, &candidates)?
+                    godray_query::adapter::d3d11::probe_events(&data, index, &candidates)?
                 };
-                godray_query::adapter::direct3d11::query_frame_with_access(&data, index, &traces)
+                godray_query::adapter::d3d11::query_frame_with_access(&data, index, &traces)
             }
             DynamicApi::OpenGL => {
                 let data = session.opengl(capture)?;

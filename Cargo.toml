@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.4.1"
 edition = "2024"
-description = "Next-generation graphics debugger for Vulkan, Direct3D 12 and Direct3D 11"
+description = "Next-generation graphics debugger for Vulkan, Direct3D 12, Direct3D 11 and OpenGL"
 license = "MIT"
 repository = "https://github.com/formetaohy/Godray"
 
@@ -38,23 +38,26 @@ zip = { version = "9.9", default-features = false, features = ["deflate-flate2-z
 zstd = "0.14"
 godray-cli = { version = "0.4.1", path = "crates/godray-cli" }
 godray-compile = { version = "0.4.1", path = "crates/godray-compile" }
-godray-capture = { version = "0.4.1", path = "crates/godray-capture" }
+godray-layer = { version = "0.4.1", path = "crates/godray-layer" }
 godray-core = { version = "0.4.1", path = "crates/godray-core" }
 godray-control = { version = "0.4.1", path = "crates/godray-control" }
 godray-direct3d = { version = "0.4.1", path = "crates/godray-direct3d" }
 godray-environment = { version = "0.4.1", path = "crates/godray-environment" }
 godray-format = { version = "0.4.1", path = "crates/godray-format" }
-godray-frame = { version = "0.4.1", path = "crates/godray-frame" }
+godray-vulkan = { version = "0.4.1", path = "crates/godray-vulkan" }
 godray-image = { version = "0.4.1", path = "crates/godray-image" }
 godray-model = { version = "0.4.1", path = "crates/godray-model" }
 godray-multisample = { version = "0.4.1", path = "crates/godray-multisample" }
 godray-minimize = { version = "0.4.1", path = "crates/godray-minimize" }
 godray-provision = { version = "0.4.1", path = "crates/godray-provision" }
 godray-query = { version = "0.4.1", path = "crates/godray-query" }
-godray-replay = { version = "0.4.1", path = "crates/godray-replay" }
 godray-shader = { version = "0.4.1", path = "crates/godray-shader" }
 godray-uninstall = { version = "0.4.1", path = "crates/godray-uninstall" }
 godray-update = { version = "0.4.1", path = "crates/godray-update" }
+
+godray-windows = { version = "0.4.1", path = "crates/godray-windows" }
+
+godray-opengl = { version = "0.4.1", path = "crates/godray-opengl" }
 
 [profile.dev.package.godray-cli]
 opt-level = 1
@@ -103,11 +106,13 @@ godray-control = { workspace = true }
 godray-direct3d = { workspace = true }
 godray-environment = { workspace = true }
 godray-format = { workspace = true }
-godray-frame = { workspace = true }
+godray-vulkan = { workspace = true }
+godray-layer = { workspace = true }
+godray-windows = { workspace = true }
+godray-opengl = { workspace = true }
 godray-model = { workspace = true }
 godray-provision = { workspace = true }
 godray-query = { workspace = true }
-godray-replay = { workspace = true }
 godray-shader = { workspace = true }
 serde_json = { workspace = true }
 [target.'cfg(windows)'.dependencies]

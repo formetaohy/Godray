@@ -73,12 +73,12 @@ pub(crate) fn dispatch(
             data.attach_content(capture, |frame_id, _, candidate| {
                 frame_id == index && candidate == godray_model::ContentStage::Start
             })?;
-            let options = godray_replay::Options {
+            let options = godray_vulkan::Options {
                 compare: false,
                 validate: *validate,
                 profile: false,
                 profile_counters: false,
-                boundary: Some(godray_replay::Boundary {
+                boundary: Some(godray_vulkan::Boundary {
                     event: *event,
                     depth,
                     resource: Some(resource_id),
@@ -91,7 +91,7 @@ pub(crate) fn dispatch(
                 state: Default::default(),
                 image_compare: None,
             };
-            let result = godray_replay::read_content(&data, &options, resource_id)?;
+            let result = godray_vulkan::read_content(&data, &options, resource_id)?;
             let aspect_choice = aspect.map(crate::content::AspectChoice::from);
             let text = if let Some(directory) = dir {
                 let exported = crate::content::export_all_snapshot(
@@ -160,12 +160,12 @@ pub(crate) fn dispatch(
             data.attach_content(capture, |frame_id, _, candidate| {
                 frame_id == index && candidate == godray_model::ContentStage::Start
             })?;
-            let options = godray_replay::Options {
+            let options = godray_vulkan::Options {
                 compare: false,
                 validate: *validate,
                 profile: false,
                 profile_counters: false,
-                boundary: Some(godray_replay::Boundary {
+                boundary: Some(godray_vulkan::Boundary {
                     event: *event,
                     depth,
                     resource: Some(resource_id),
@@ -178,7 +178,7 @@ pub(crate) fn dispatch(
                 state: Default::default(),
                 image_compare: None,
             };
-            let result = godray_replay::read_content(&data, &options, resource_id)?;
+            let result = godray_vulkan::read_content(&data, &options, resource_id)?;
             let selection = crate::content::Selection {
                 mip_level: *mip,
                 array_layer: *layer,
@@ -528,7 +528,7 @@ pub(crate) fn dispatch(
             crate::report::issues(&model);
             let mut data = entry.borrow_mut();
             data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
-            let messages = godray_replay::message::collect(
+            let messages = godray_vulkan::message::collect(
                 &data, index, *event, stage, *group, *validate, *limit,
             )?;
 
@@ -652,7 +652,7 @@ pub(crate) fn dispatch(
                     let index = select_frame(&entry.borrow(), capture, frame)?;
                     let mut data = entry.borrow_mut();
                     data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
-                    let report = godray_replay::counts::instrument(
+                    let report = godray_vulkan::counts::instrument(
                         &data,
                         index,
                         *event,
@@ -673,11 +673,11 @@ pub(crate) fn dispatch(
                     );
                     let mut validation = report.validation;
                     if let Some(selection) = selection {
-                        let trace = godray_replay::trace::trace(
+                        let trace = godray_vulkan::trace::trace(
                             &data, index, *event, selection, *group, *validate, *records,
                         )?;
                         text.push_str(&crate::report::shader_trace(&trace.value));
-                        godray_replay::merge_validation(&mut validation, trace.validation);
+                        godray_vulkan::merge_validation(&mut validation, trace.validation);
                     }
                     Ok(Some(crate::finish_probe(text, validation.as_ref())?))
                 }

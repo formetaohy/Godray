@@ -3,9 +3,9 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use godray_core::ObjectId;
-use godray_frame::{Capture, EventKind, Frame, FrameOp};
 use godray_model::vulkan::names;
 use godray_model::vulkan::{DynamicKind, DynamicState, Object, StencilOpState};
+use godray_vulkan::frame::{Capture, EventKind, Frame, FrameOp};
 
 use crate::adapter::Error;
 use crate::adapter::format::{access, flag, layout, list, quote, short, span};
@@ -407,14 +407,17 @@ fn stencil_line(face: &str, state: &StencilOpState) -> String {
     )
 }
 
-fn attachment_line(capture: &Capture, attachment: &godray_frame::EventAttachment) -> String {
+fn attachment_line(
+    capture: &Capture,
+    attachment: &godray_vulkan::frame::EventAttachment,
+) -> String {
     let usage = attachment.usage.name();
     let rate = attachment
         .usage
-        .contains(godray_frame::AttachmentUsage::SHADING_RATE)
+        .contains(godray_vulkan::frame::AttachmentUsage::SHADING_RATE)
         || attachment
             .usage
-            .contains(godray_frame::AttachmentUsage::DENSITY_MAP);
+            .contains(godray_vulkan::frame::AttachmentUsage::DENSITY_MAP);
     let mut text = if rate {
         format!(
             "attach {} {} view={} image={} layout={}",
@@ -454,7 +457,7 @@ fn attachment_line(capture: &Capture, attachment: &godray_frame::EventAttachment
 }
 
 pub fn queue_text(capture: &Capture, queue: u32) -> String {
-    if queue == godray_frame::HOST_QUEUE {
+    if queue == godray_vulkan::frame::HOST_QUEUE {
         return "host".to_owned();
     }
     match capture.queues.get(&queue) {
@@ -464,11 +467,11 @@ pub fn queue_text(capture: &Capture, queue: u32) -> String {
     }
 }
 
-fn state_source(source: godray_frame::StateSource) -> &'static str {
+fn state_source(source: godray_vulkan::frame::StateSource) -> &'static str {
     match source {
-        godray_frame::StateSource::Absent => "absent",
-        godray_frame::StateSource::Static => "static",
-        godray_frame::StateSource::Dynamic => "dynamic",
+        godray_vulkan::frame::StateSource::Absent => "absent",
+        godray_vulkan::frame::StateSource::Static => "static",
+        godray_vulkan::frame::StateSource::Dynamic => "dynamic",
     }
 }
 
@@ -659,12 +662,11 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
             ));
         }
         Some(Object::RayTracingPipeline(pipeline)) => {
-            let layout = godray_frame::raytracing::layout(capture, pipeline).unwrap_or_else(|_| {
-                godray_frame::raytracing::RayTracingLayout {
+            let layout = godray_vulkan::frame::raytracing::layout(capture, pipeline)
+                .unwrap_or_else(|_| godray_vulkan::frame::raytracing::RayTracingLayout {
                     stages: pipeline.stages.clone(),
                     groups: pipeline.groups.clone(),
-                }
-            });
+                });
             let stages = layout
                 .stages
                 .iter()
@@ -1332,7 +1334,7 @@ fn pipeline_static_lines(pipeline: &godray_model::vulkan::GraphicsPipeline) -> V
     lines
 }
 
-fn ray_tracing_groups_text(layout: &godray_frame::raytracing::RayTracingLayout) -> String {
+fn ray_tracing_groups_text(layout: &godray_vulkan::frame::raytracing::RayTracingLayout) -> String {
     if layout.groups.is_empty() {
         return "0".to_owned();
     }
@@ -1581,12 +1583,10 @@ fn pipeline_rows(capture: &Capture) -> Vec<PipelineRow> {
                 });
             }
             Object::RayTracingPipeline(pipeline) => {
-                let layout =
-                    godray_frame::raytracing::layout(capture, pipeline).unwrap_or_else(|_| {
-                        godray_frame::raytracing::RayTracingLayout {
-                            stages: pipeline.stages.clone(),
-                            groups: pipeline.groups.clone(),
-                        }
+                let layout = godray_vulkan::frame::raytracing::layout(capture, pipeline)
+                    .unwrap_or_else(|_| godray_vulkan::frame::raytracing::RayTracingLayout {
+                        stages: pipeline.stages.clone(),
+                        groups: pipeline.groups.clone(),
                     });
                 let stages = layout
                     .stages
@@ -2290,7 +2290,7 @@ fn descriptor_kind_name(kind: godray_model::vulkan::DescriptorKind) -> &'static 
 
 fn apply_dynamic_graphics_state(
     pipeline: &mut godray_model::vulkan::GraphicsPipeline,
-    state: &godray_frame::DrawState,
+    state: &godray_vulkan::frame::DrawState,
 ) {
     use godray_model::vulkan::GraphicsPipeline;
     let dynamic =
@@ -2501,7 +2501,7 @@ pub fn overdraw_target_candidates(frame: &Frame, events: &[u32]) -> Vec<Vec<Obje
                 .filter(|attachment| {
                     attachment
                         .usage
-                        .contains(godray_frame::AttachmentUsage::COLOR)
+                        .contains(godray_vulkan::frame::AttachmentUsage::COLOR)
                 })
                 .map(|attachment| attachment.image)
                 .collect();
@@ -2513,7 +2513,7 @@ pub fn overdraw_target_candidates(frame: &Frame, events: &[u32]) -> Vec<Vec<Obje
             if let Some(depth) = event.attachments.iter().find(|attachment| {
                 attachment
                     .usage
-                    .contains(godray_frame::AttachmentUsage::DEPTH_STENCIL)
+                    .contains(godray_vulkan::frame::AttachmentUsage::DEPTH_STENCIL)
             }) {
                 candidates.push(depth.image);
             } else if let Some(depth) = event.depth_target {
@@ -2560,7 +2560,7 @@ pub fn draw_report_cached(
         .filter(|attachment| {
             attachment
                 .usage
-                .contains(godray_frame::AttachmentUsage::COLOR)
+                .contains(godray_vulkan::frame::AttachmentUsage::COLOR)
         })
         .map(|attachment| AttachmentReport {
             label: label(capture, attachment.image),
@@ -2583,7 +2583,7 @@ pub fn draw_report_cached(
         .find(|attachment| {
             attachment
                 .usage
-                .contains(godray_frame::AttachmentUsage::DEPTH_STENCIL)
+                .contains(godray_vulkan::frame::AttachmentUsage::DEPTH_STENCIL)
         })
         .map(|attachment| AttachmentReport {
             label: label(capture, attachment.image),

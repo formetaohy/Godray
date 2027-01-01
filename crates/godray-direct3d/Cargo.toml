@@ -8,7 +8,7 @@ repository.workspace = true
 
 [lib]
 name = "godray_direct3d"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [dependencies]
 godray-core = { workspace = true }
@@ -16,6 +16,7 @@ godray-format = { workspace = true }
 godray-image = { workspace = true }
 godray-model = { workspace = true }
 godray-shader = { workspace = true }
+godray-windows = { workspace = true }
 thiserror = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

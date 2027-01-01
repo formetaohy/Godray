@@ -1,5 +1,5 @@
 use godray_image::{ImageAspect, PixelFormat};
-use godray_model::direct3d as md;
+use godray_model::d3d12 as md;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MsaaPlaneLayout {
@@ -179,7 +179,7 @@ pub fn msaa_slice_base(layout: &MsaaLayout, plane: u32, layer: u32) -> Option<u6
         .map(|slice| slice.offset)
 }
 
-pub fn msaa_layout11(desc: &godray_model::direct3d11::Texture2DDesc) -> Result<MsaaLayout, String> {
+pub fn msaa_layout11(desc: &godray_model::d3d11::Texture2DDesc) -> Result<MsaaLayout, String> {
     if desc.mip_levels > 1 {
         return Err(format!(
             "multisampled direct3d texture has {} mip levels",

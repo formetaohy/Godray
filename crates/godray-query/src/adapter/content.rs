@@ -1,7 +1,7 @@
 use godray_core::ObjectId;
-use godray_frame::diff::{ContentData, ContentSlot, ImageShape};
 use godray_image::{ImageSlice, SliceData};
 use godray_model::ContentStage;
+use godray_vulkan::frame::diff::{ContentData, ContentSlot, ImageShape};
 
 pub struct ContentSlice<'a> {
     pub slot: ContentSlot,
@@ -38,10 +38,10 @@ impl<'a> ContentSlices<'a> {
 }
 
 pub enum CaptureRef<'a> {
-    Direct3D12(&'a godray_direct3d::file::Capture),
+    Direct3D12(&'a godray_direct3d::d3d12::Capture),
     Direct3D11(&'a godray_direct3d::d3d11::Capture),
-    OpenGL(&'a godray_direct3d::opengl::Capture),
-    Vulkan(&'a godray_frame::Capture),
+    OpenGL(&'a godray_opengl::Capture),
+    Vulkan(&'a godray_vulkan::frame::Capture),
 }
 
 pub fn slices<'a>(
@@ -106,7 +106,7 @@ fn content_slice<'a>(slice: ImageSlice<'a>, _resource: ObjectId) -> ContentSlice
 }
 
 fn direct3d12<'a>(
-    capture: &'a godray_direct3d::file::Capture,
+    capture: &'a godray_direct3d::d3d12::Capture,
     resource: ObjectId,
     frame: u32,
     stage: ContentStage,
@@ -132,7 +132,7 @@ fn direct3d11<'a>(
     frame: u32,
     stage: ContentStage,
 ) -> ContentSlices<'a> {
-    use godray_model::direct3d11 as md11;
+    use godray_model::d3d11 as md11;
     let Some(data) = capture.content(frame, resource, stage) else {
         return ContentSlices::empty();
     };
@@ -149,7 +149,7 @@ fn direct3d11<'a>(
 }
 
 fn opengl<'a>(
-    capture: &'a godray_direct3d::opengl::Capture,
+    capture: &'a godray_opengl::Capture,
     resource: ObjectId,
     frame: u32,
     stage: ContentStage,
@@ -163,14 +163,14 @@ fn opengl<'a>(
     if entry.resource.is_buffer() {
         return ContentSlices::sliced(vec![buffer_slice(data)]);
     }
-    match godray_direct3d::opengl::resource_slices(&entry.resource, data) {
+    match godray_opengl::resource_slices(&entry.resource, data) {
         Ok(slices) => ContentSlices::sliced(into_content(resource, slices)),
         Err(error) => ContentSlices::fallback(data, error),
     }
 }
 
 fn vulkan<'a>(
-    capture: &'a godray_frame::Capture,
+    capture: &'a godray_vulkan::frame::Capture,
     resource: ObjectId,
     frame: u32,
     stage: ContentStage,

@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use godray_core::ObjectId;
-use godray_frame::{Capture, Frame, FrameOp};
 use godray_model::vulkan::Command;
+use godray_vulkan::frame::{Capture, Frame, FrameOp};
 
 use crate::oracle::Error;
 
@@ -312,8 +312,8 @@ impl crate::backend::Plan for CapturePlan {
     }
 }
 
-fn absorb(structural: &mut BTreeSet<ObjectId>, event: &godray_frame::Event) {
-    if event.kind == godray_frame::EventKind::Snapshot {
+fn absorb(structural: &mut BTreeSet<ObjectId>, event: &godray_vulkan::frame::Event) {
+    if event.kind == godray_vulkan::frame::EventKind::Snapshot {
         return;
     }
     for edge in event.all_edges() {

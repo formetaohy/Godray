@@ -1,11 +1,11 @@
 use godray_core::GraphicsApi;
-use godray_frame::Capture;
 use godray_image::PixelFormat;
 use godray_model::capability::{
     CapabilityDiagnostic, VULKAN_CAPABILITY_RULES, vulkan_rule_by_extension,
     vulkan_shader_capability_risk,
 };
 use godray_model::vulkan::{Object, QueryKind, SHADER_CODE_TYPE_SPIRV};
+use godray_vulkan::frame::Capture;
 
 fn push_risk(risks: &mut Vec<CapabilityDiagnostic>, extension: &str) {
     if let Some(rule) = vulkan_rule_by_extension(extension) {

@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use godray_core::ObjectId;
-use godray_frame::{Capture, EventKind, Frame};
 use godray_model::vulkan::{Command, Object, SHADER_UNUSED, SbtRegion};
+use godray_vulkan::frame::{Capture, EventKind, Frame};
 
 use crate::adapter::Error;
 use crate::sbt::{self, Dispatch, Region, RegionReport, Report};
@@ -36,7 +36,7 @@ fn groups_of(
         ));
         return (None, BTreeMap::new());
     };
-    let layout = match godray_frame::raytracing::layout(capture, object) {
+    let layout = match godray_vulkan::frame::raytracing::layout(capture, object) {
         Ok(layout) => layout,
         Err(error) => {
             issues.push(format!(

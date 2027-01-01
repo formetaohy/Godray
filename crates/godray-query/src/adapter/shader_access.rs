@@ -38,7 +38,7 @@ pub fn any_access(access: &AccessSet, space: u32, binding: u32) -> Option<Bindin
 }
 
 pub fn direct3d(bytecode: &[u8]) -> Option<AccessSet> {
-    godray_direct3d::windows::shader_access(bytecode).filter(|access| access.complete)
+    godray_direct3d::shader_access(bytecode).filter(|access| access.complete)
 }
 
 pub fn annotate_constants(

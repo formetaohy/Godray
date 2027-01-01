@@ -10,7 +10,7 @@ repository.workspace = true
 godray-core = { workspace = true }
 godray-direct3d = { workspace = true }
 godray-format = { workspace = true }
-godray-frame = { workspace = true }
+godray-vulkan = { workspace = true }
 godray-model = { workspace = true }
 godray-query = { workspace = true }
 thiserror = { workspace = true }
@@ -18,7 +18,7 @@ thiserror = { workspace = true }
 [dev-dependencies]
 godray-core = { workspace = true }
 godray-format = { workspace = true }
-godray-frame = { workspace = true }
+godray-vulkan = { workspace = true }
 godray-model = { workspace = true }
 
 [lints]

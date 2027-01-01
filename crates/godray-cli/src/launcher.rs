@@ -39,19 +39,17 @@ pub(crate) fn unix_seconds() -> u64 {
 }
 
 pub(crate) fn direct3d_library(executable_dir: &Path) -> Result<Option<PathBuf>, Error> {
-    if let Some(configured) = std::env::var_os(godray_direct3d::LIBRARY_ENV) {
+    if let Some(configured) = std::env::var_os(godray_windows::HOOK_LIBRARY_ENV) {
         let path = PathBuf::from(configured);
         if path.is_file() {
             return Ok(Some(path));
         }
-        return Err(Error::Direct3D(godray_direct3d::file::Error::Windows(
-            format!(
-                "Direct3D capture library override does not exist: {}",
-                path.display()
-            ),
-        )));
+        return Err(Error::Direct3D(godray_direct3d::Error::Windows(format!(
+            "Direct3D capture library override does not exist: {}",
+            path.display()
+        ))));
     }
-    let candidate = executable_dir.join(godray_direct3d::library_file_name());
+    let candidate = executable_dir.join(godray_windows::hook_library_file_name());
     Ok(candidate.is_file().then_some(candidate))
 }
 
@@ -62,7 +60,7 @@ pub(crate) fn spawn_captured(
 ) -> Result<std::process::Child, (String, std::io::Error)> {
     let program = command.get_program().to_string_lossy().into_owned();
     match library {
-        Some(library) => godray_direct3d::windows::spawn_captured(command, library)
+        Some(library) => godray_windows::spawn_captured(command, library)
             .map_err(|error| (program, std::io::Error::other(error.to_string()))),
         None => command.spawn().map_err(|error| (program, error)),
     }

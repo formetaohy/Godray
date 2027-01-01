@@ -1,5 +1,5 @@
-use godray_frame::{Capture, EventKind, Frame, FrameOp};
 use godray_model::vulkan::names;
+use godray_vulkan::frame::{Capture, EventKind, Frame, FrameOp};
 
 use crate::view::{AttachmentView, EventsView, FrameView, FramesView, PassView, PassesView};
 
@@ -59,7 +59,7 @@ pub fn passes_view(_capture: &Capture, frame: &Frame) -> PassesView {
                     );
                 if attachment
                     .usage
-                    .contains(godray_frame::AttachmentUsage::DEPTH_STENCIL)
+                    .contains(godray_vulkan::frame::AttachmentUsage::DEPTH_STENCIL)
                     && attachment.stencil_load_op != attachment.load_op
                 {
                     view.load = Some(format!(

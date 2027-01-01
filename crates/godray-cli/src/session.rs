@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 use clap::Parser;
 use godray_format::Verification;
-use godray_frame::{Capture, Frame};
+use godray_vulkan::frame::{Capture, Frame};
 
 mod client;
 mod daemon;
@@ -35,9 +35,9 @@ impl FileStamp {
 pub struct Session {
     captures: HashMap<PathBuf, Rc<RefCell<Capture>>>,
     frames: HashMap<(PathBuf, u32), Rc<Frame>>,
-    direct3d: HashMap<PathBuf, Rc<godray_direct3d::file::Capture>>,
+    direct3d: HashMap<PathBuf, Rc<godray_direct3d::d3d12::Capture>>,
     direct3d11: HashMap<PathBuf, Rc<godray_direct3d::d3d11::Capture>>,
-    opengl: HashMap<PathBuf, Rc<godray_direct3d::opengl::Capture>>,
+    opengl: HashMap<PathBuf, Rc<godray_opengl::Capture>>,
     stamps: HashMap<PathBuf, FileStamp>,
 }
 
@@ -99,10 +99,10 @@ impl Session {
     pub fn direct3d(
         &mut self,
         path: &Path,
-    ) -> Result<Rc<godray_direct3d::file::Capture>, crate::Error> {
+    ) -> Result<Rc<godray_direct3d::d3d12::Capture>, crate::Error> {
         let key = self.refresh(path)?;
         if !self.direct3d.contains_key(&key) {
-            let capture = godray_direct3d::file::Capture::load(path, Verification::Complete)?;
+            let capture = godray_direct3d::d3d12::Capture::load(path, Verification::Complete)?;
             self.direct3d.insert(key.clone(), Rc::new(capture));
         }
         let entry = self
@@ -128,13 +128,10 @@ impl Session {
         Ok(Rc::clone(entry))
     }
 
-    pub fn opengl(
-        &mut self,
-        path: &Path,
-    ) -> Result<Rc<godray_direct3d::opengl::Capture>, crate::Error> {
+    pub fn opengl(&mut self, path: &Path) -> Result<Rc<godray_opengl::Capture>, crate::Error> {
         let key = self.refresh(path)?;
         if !self.opengl.contains_key(&key) {
-            let capture = godray_direct3d::opengl::Capture::load(path, Verification::Complete)?;
+            let capture = godray_opengl::Capture::load(path, Verification::Complete)?;
             self.opengl.insert(key.clone(), Rc::new(capture));
         }
         let entry = self

@@ -6,12 +6,12 @@ use crate::geometry::{
     Selection, analysis_issues, empty_draw, mesh_issues,
 };
 use godray_core::ObjectId;
-use godray_frame::dgc::{GeneratedDraw, GeneratedIndexFormat, GeneratedInvocation};
-use godray_frame::geometry::Error as GeometryError;
-use godray_frame::{Capture, DrawCall, EventKind, Frame, VertexBindingState};
 use godray_model::ContentStage;
 use godray_model::vulkan::{DynamicKind, DynamicState, GeneratedAction, Object};
-use godray_replay::{Boundary, BufferRange, Options};
+use godray_vulkan::frame::dgc::{GeneratedDraw, GeneratedIndexFormat, GeneratedInvocation};
+use godray_vulkan::frame::geometry::Error as GeometryError;
+use godray_vulkan::frame::{Capture, DrawCall, EventKind, Frame, VertexBindingState};
+use godray_vulkan::{Boundary, BufferRange, Options};
 
 use crate::adapter::Error;
 use crate::adapter::format::{quote, short};
@@ -1129,7 +1129,7 @@ fn mesh_indirect_contents(
         return Ok(contents);
     }
     let options = mesh_indirect_options(frame_index, event, depth, validate);
-    let probe = godray_replay::read_buffers(capture, &options, &ranges)?;
+    let probe = godray_vulkan::read_buffers(capture, &options, &ranges)?;
     for read in probe.value {
         contents.insert(read.buffer, read.data);
     }
@@ -1141,7 +1141,7 @@ fn mesh_indirect_patch(
     event: u32,
     sub: u32,
     contents: &BTreeMap<ObjectId, Vec<u8>>,
-) -> Option<godray_replay::mesh::MeshPatch> {
+) -> Option<godray_vulkan::mesh::MeshPatch> {
     let entry = frame.event(event)?;
     let call = entry.draw.clone()?;
     let mut writes = Vec::new();
@@ -1163,7 +1163,7 @@ fn mesh_indirect_patch(
                 } else {
                     vec![0u8; 12]
                 };
-                writes.push(godray_replay::mesh::MeshPatchWrite {
+                writes.push(godray_vulkan::mesh::MeshPatchWrite {
                     buffer,
                     offset: base,
                     bytes,
@@ -1184,12 +1184,12 @@ fn mesh_indirect_patch(
             let bytes = data
                 .get(usize::try_from(base).ok()?..usize::try_from(end).ok()?)?
                 .to_vec();
-            writes.push(godray_replay::mesh::MeshPatchWrite {
+            writes.push(godray_vulkan::mesh::MeshPatchWrite {
                 buffer,
                 offset,
                 bytes,
             });
-            writes.push(godray_replay::mesh::MeshPatchWrite {
+            writes.push(godray_vulkan::mesh::MeshPatchWrite {
                 buffer: count_buffer,
                 offset: count_offset,
                 bytes: 1u32.to_le_bytes().to_vec(),
@@ -1197,7 +1197,7 @@ fn mesh_indirect_patch(
         }
         _ => return None,
     }
-    (!writes.is_empty()).then_some(godray_replay::mesh::MeshPatch { writes })
+    (!writes.is_empty()).then_some(godray_vulkan::mesh::MeshPatch { writes })
 }
 
 fn mesh_geometry_data(
@@ -1208,18 +1208,19 @@ fn mesh_geometry_data(
     index: u32,
     validate: bool,
     sub: Option<u32>,
-) -> Result<Option<godray_replay::ProbeResult<godray_frame::meshgeom::MeshGeometry>>, Error> {
-    if godray_frame::meshgeom::MeshShape::of(data, model, event).is_err() {
+) -> Result<Option<godray_vulkan::ProbeResult<godray_vulkan::frame::meshgeom::MeshGeometry>>, Error>
+{
+    if godray_vulkan::frame::meshgeom::MeshShape::of(data, model, event).is_err() {
         return Ok(None);
     }
     data.attach_content(path, |frame_id, _, stage| {
         frame_id == index && stage == ContentStage::Start
     })?;
     let contents = mesh_indirect_contents(data, model, index, event, validate)?;
-    let draws = godray_replay::mesh::mesh_draws(data, index, event, &contents)?;
+    let draws = godray_vulkan::mesh::mesh_draws(data, index, event, &contents)?;
     let chosen = sub.unwrap_or(0);
     if chosen as usize >= draws.len() {
-        return Err(godray_frame::meshgeom::Error::SubDrawOutOfRange {
+        return Err(godray_vulkan::frame::meshgeom::Error::SubDrawOutOfRange {
             event,
             count: draws.len() as u32,
         }
@@ -1232,7 +1233,7 @@ fn mesh_geometry_data(
         path: path.to_path_buf(),
         event,
     })?;
-    let extraction = godray_replay::mesh::extract(
+    let extraction = godray_vulkan::mesh::extract(
         data,
         event,
         entry.depth,
@@ -1244,11 +1245,14 @@ fn mesh_geometry_data(
     let mesh_output = extraction
         .mesh_output
         .as_ref()
-        .ok_or(godray_frame::meshgeom::Error::NotMesh(event))?;
-    let mut geometry =
-        godray_frame::meshgeom::decode_mesh(mesh_output, &extraction.bytes, extraction.meshlets)?;
+        .ok_or(godray_vulkan::frame::meshgeom::Error::NotMesh(event))?;
+    let mut geometry = godray_vulkan::frame::meshgeom::decode_mesh(
+        mesh_output,
+        &extraction.bytes,
+        extraction.meshlets,
+    )?;
     geometry.event = event;
-    Ok(Some(godray_replay::ProbeResult {
+    Ok(Some(godray_vulkan::ProbeResult {
         value: geometry,
         validation: extraction.validation,
     }))
@@ -1262,7 +1266,7 @@ fn mesh_geometry_text(
     index: u32,
     validate: bool,
     sub: Option<u32>,
-) -> Result<Option<godray_replay::ProbeResult<(String, crate::view::GeometryView)>>, Error> {
+) -> Result<Option<godray_vulkan::ProbeResult<(String, crate::view::GeometryView)>>, Error> {
     let Some(result) = mesh_geometry_data(data, path, model, event, index, validate, sub)? else {
         return Ok(None);
     };
@@ -1270,7 +1274,7 @@ fn mesh_geometry_text(
     let stages = super::stageio::event_stages(data, model, event);
     let mut text = crate::adapter::query_report::mesh_geometry_text(&geometry);
     text.push_str(&crate::adapter::query_report::geometry_stages_text(&stages));
-    Ok(Some(godray_replay::ProbeResult {
+    Ok(Some(godray_vulkan::ProbeResult {
         value: (
             text,
             crate::view::GeometryView::mesh(event, &geometry).with_stages(stages),
@@ -1312,7 +1316,7 @@ fn draw_issues_from_input(
 fn fast_draw_geometry_issues(
     capture: &Capture,
     frame: &Frame,
-    entry: &godray_frame::Event,
+    entry: &godray_vulkan::frame::Event,
     position: usize,
     first_write: &BTreeMap<ObjectId, usize>,
     last_write: &BTreeMap<ObjectId, usize>,
@@ -1451,8 +1455,8 @@ pub fn geometry_issues(
         }
         let event = entry.id.raw();
         let label = entry.label.clone();
-        if let Ok(shape) = godray_frame::meshgeom::MeshShape::of(capture, frame, event) {
-            if let godray_frame::meshgeom::MeshShape::Direct { groups } = shape
+        if let Ok(shape) = godray_vulkan::frame::meshgeom::MeshShape::of(capture, frame, event) {
+            if let godray_vulkan::frame::meshgeom::MeshShape::Direct { groups } = shape
                 && groups.contains(&0)
             {
                 issues.push(GeometryIssue {
@@ -1524,7 +1528,7 @@ fn export_obj_text(
     stage: ExportStage,
     cage: bool,
     force: bool,
-) -> Result<godray_replay::ProbeResult<(String, crate::view::GeometryExportView)>, Error> {
+) -> Result<godray_vulkan::ProbeResult<(String, crate::view::GeometryExportView)>, Error> {
     use std::fmt::Write as _;
     capture.attach_content(path, |frame_id, _, stage| {
         frame_id == frame_index && stage == ContentStage::Start
@@ -1534,9 +1538,10 @@ fn export_obj_text(
         event,
     })?;
     let depth = entry.depth;
-    let mesh_pipeline = godray_frame::meshgeom::MeshShape::of(capture, frame, event).is_ok();
-    let tessellation_pipeline = godray_replay::posttes::event_has_tessellation(capture, entry);
-    let geometry_pipeline = godray_replay::postgs::event_has_geometry(capture, entry);
+    let mesh_pipeline =
+        godray_vulkan::frame::meshgeom::MeshShape::of(capture, frame, event).is_ok();
+    let tessellation_pipeline = godray_vulkan::posttes::event_has_tessellation(capture, entry);
+    let geometry_pipeline = godray_vulkan::postgs::event_has_geometry(capture, entry);
     let auto = if mesh_pipeline {
         godray_shader::ShaderStage::Mesh
     } else if geometry_pipeline {
@@ -1557,8 +1562,8 @@ fn export_obj_text(
                 return Err(stage_missing(event, target));
             }
             let extraction =
-                godray_replay::cage::extract_cage(capture, event, depth, frame_index, validate)?;
-            let export = godray_frame::vsgeom::decode_export_cage(
+                godray_vulkan::cage::extract_cage(capture, event, depth, frame_index, validate)?;
+            let export = godray_vulkan::frame::vsgeom::decode_export_cage(
                 extraction.output.stride,
                 &extraction.output.slot,
                 &extraction.bytes,
@@ -1587,10 +1592,10 @@ fn export_obj_text(
                 return Err(stage_missing(event, target));
             }
             let contents = mesh_indirect_contents(capture, frame, frame_index, event, validate)?;
-            let draws = godray_replay::mesh::mesh_draws(capture, frame_index, event, &contents)?;
+            let draws = godray_vulkan::mesh::mesh_draws(capture, frame_index, event, &contents)?;
             let chosen = sub.unwrap_or(0);
             if chosen as usize >= draws.len() {
-                return Err(godray_frame::meshgeom::Error::SubDrawOutOfRange {
+                return Err(godray_vulkan::frame::meshgeom::Error::SubDrawOutOfRange {
                     event,
                     count: draws.len() as u32,
                 }
@@ -1599,7 +1604,7 @@ fn export_obj_text(
             let mesh_draw = &draws[chosen as usize];
             let slots = mesh_draw.meshlets();
             let patch = mesh_indirect_patch(frame, event, chosen, &contents);
-            let extraction = godray_replay::mesh::extract(
+            let extraction = godray_vulkan::mesh::extract(
                 capture,
                 event,
                 depth,
@@ -1611,15 +1616,15 @@ fn export_obj_text(
             let mesh_output = extraction
                 .mesh_output
                 .as_ref()
-                .ok_or(godray_frame::meshgeom::Error::NotMesh(event))?;
-            let mut geometry = godray_frame::meshgeom::decode_mesh(
+                .ok_or(godray_vulkan::frame::meshgeom::Error::NotMesh(event))?;
+            let mut geometry = godray_vulkan::frame::meshgeom::decode_mesh(
                 mesh_output,
                 &extraction.bytes,
                 extraction.meshlets,
             )?;
             geometry.event = event;
             let export =
-                godray_frame::meshgeom::decode_export_mesh(&geometry).ok_or_else(|| {
+                godray_vulkan::frame::meshgeom::decode_export_mesh(&geometry).ok_or_else(|| {
                     Error::UnsupportedQuery(
                         "the mesh shader exposes no position output to export".to_owned(),
                     )
@@ -1640,14 +1645,14 @@ fn export_obj_text(
             if !geometry_pipeline || !event_has_stage(capture, frame, event, target) {
                 return Err(stage_missing(event, target));
             }
-            let extraction = godray_replay::postgs::extract_geometry(
+            let extraction = godray_vulkan::postgs::extract_geometry(
                 capture,
                 event,
                 depth,
                 frame_index,
                 validate,
             )?;
-            let (export, stream) = godray_frame::gsgeom::decode_export_geometry(
+            let (export, stream) = godray_vulkan::frame::gsgeom::decode_export_geometry(
                 &extraction.output,
                 &extraction.bytes,
                 instance,
@@ -1673,14 +1678,14 @@ fn export_obj_text(
             if !tessellation_pipeline || !event_has_stage(capture, frame, event, target) {
                 return Err(stage_missing(event, target));
             }
-            let extraction = godray_replay::posttes::extract_tessellation(
+            let extraction = godray_vulkan::posttes::extract_tessellation(
                 capture,
                 event,
                 depth,
                 frame_index,
                 validate,
             )?;
-            let input = godray_frame::tessgeom::TessDecodeInput {
+            let input = godray_vulkan::frame::tessgeom::TessDecodeInput {
                 output: &extraction.output,
                 control: &extraction.control,
                 control_bytes: &extraction.control_bytes,
@@ -1692,12 +1697,12 @@ fn export_obj_text(
                 mode: extraction.mode,
             };
             let geometry =
-                godray_frame::tessgeom::decode_tessellation(&input).map_err(|error| {
+                godray_vulkan::frame::tessgeom::decode_tessellation(&input).map_err(|error| {
                     Error::UnsupportedQuery(format!("tessellation export: {error}"))
                 })?;
             let matched = geometry.matched;
             let orphans = geometry.orphans;
-            let export = godray_frame::tessgeom::export_mesh(&geometry, &extraction.output)
+            let export = godray_vulkan::frame::tessgeom::export_mesh(&geometry, &extraction.output)
                 .map_err(|error| {
                     Error::UnsupportedQuery(format!("tessellation export: {error}"))
                 })?;
@@ -1722,7 +1727,7 @@ fn export_obj_text(
             if mesh_pipeline || !event_has_stage(capture, frame, event, target) {
                 return Err(stage_missing(event, target));
             }
-            let extraction = godray_replay::postvs::extract_vertex_stage(
+            let extraction = godray_vulkan::postvs::extract_vertex_stage(
                 capture,
                 event,
                 depth,
@@ -1731,7 +1736,7 @@ fn export_obj_text(
                 target,
             )?;
             let restart = extraction.restart.is_some();
-            let export = godray_frame::vsgeom::decode_export_mesh(
+            let export = godray_vulkan::frame::vsgeom::decode_export_mesh(
                 &extraction.output,
                 &extraction.bytes,
                 &extraction.mapping,
@@ -1773,7 +1778,7 @@ fn export_obj_text(
         export.primitive.len(),
         note
     );
-    Ok(godray_replay::ProbeResult {
+    Ok(godray_vulkan::ProbeResult {
         value: (text, export_view),
         validation,
     })
@@ -1795,7 +1800,7 @@ fn geometry_output(
     cage: bool,
     force: bool,
     json: bool,
-) -> Result<godray_replay::ProbeResult<String>, Error> {
+) -> Result<godray_vulkan::ProbeResult<String>, Error> {
     if !frame
         .events
         .iter()
@@ -1840,7 +1845,7 @@ fn geometry_output(
                 crate::adapter::query_report::geometry_stages_text(&stages)
             )
         };
-        return Ok(godray_replay::ProbeResult { value, validation });
+        return Ok(godray_vulkan::ProbeResult { value, validation });
     }
     if let Some(result) =
         mesh_geometry_text(capture, path, frame, event, frame_index, validate, sub)?
@@ -1855,7 +1860,7 @@ fn geometry_output(
         } else {
             result.value.0
         };
-        return Ok(godray_replay::ProbeResult { value, validation });
+        return Ok(godray_vulkan::ProbeResult { value, validation });
     }
     let plan = Plan::of(capture, frame, event)?;
     capture.attach_content(path, |frame_id, _, _| frame_id == frame_index)?;
@@ -1884,7 +1889,7 @@ fn geometry_output(
         let list = input.draws.clone();
         (input, list, DrawContents::Borrowed(snapshots), None)
     } else {
-        let probe = godray_replay::read_buffers(capture, &options(), plan.ranges())?;
+        let probe = godray_vulkan::read_buffers(capture, &options(), plan.ranges())?;
         let mut validation = probe.validation;
         let mut contents: BTreeMap<ObjectId, Vec<u8>> = probe
             .value
@@ -1893,8 +1898,8 @@ fn geometry_output(
             .collect();
         let extra = plan.extra_buffers(capture, &contents)?;
         if !extra.is_empty() {
-            let extra_read = godray_replay::read_buffers(capture, &options(), &extra)?;
-            godray_replay::merge_validation(&mut validation, extra_read.validation);
+            let extra_read = godray_vulkan::read_buffers(capture, &options(), &extra)?;
+            godray_vulkan::merge_validation(&mut validation, extra_read.validation);
             for read in extra_read.value {
                 contents.insert(read.buffer, read.data);
             }
@@ -1974,7 +1979,7 @@ fn geometry_output(
     } else {
         text
     };
-    Ok(godray_replay::ProbeResult { value, validation })
+    Ok(godray_vulkan::ProbeResult { value, validation })
 }
 
 pub fn geometry_json(
@@ -1992,7 +1997,7 @@ pub fn geometry_json(
     stage: ExportStage,
     cage: bool,
     force: bool,
-) -> Result<godray_replay::ProbeResult<String>, Error> {
+) -> Result<godray_vulkan::ProbeResult<String>, Error> {
     geometry_output(
         capture,
         path,
@@ -2027,7 +2032,7 @@ pub fn geometry_text(
     stage: ExportStage,
     cage: bool,
     force: bool,
-) -> Result<godray_replay::ProbeResult<String>, Error> {
+) -> Result<godray_vulkan::ProbeResult<String>, Error> {
     geometry_output(
         capture,
         path,

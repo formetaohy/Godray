@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter, Write as _};
 
 use godray_core::ObjectId;
-use godray_frame::diff::Catalog;
+use godray_vulkan::frame::diff::Catalog;
 use serde::Serialize;
 
 use crate::DrawReport;

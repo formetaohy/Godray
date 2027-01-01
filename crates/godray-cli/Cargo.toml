@@ -14,13 +14,14 @@ godray-core = { workspace = true }
 godray-compile = { workspace = true }
 godray-control = { workspace = true }
 godray-format = { workspace = true }
-godray-frame = { workspace = true }
+godray-vulkan = { workspace = true }
 godray-image = { workspace = true }
 godray-model = { workspace = true }
-godray-replay = { workspace = true }
 godray-shader = { workspace = true }
-godray-capture = { workspace = true }
+godray-layer = { workspace = true }
 godray-direct3d = { workspace = true }
+godray-windows = { workspace = true }
+godray-opengl = { workspace = true }
 godray-environment = { workspace = true }
 godray-minimize = { workspace = true }
 godray-provision = { workspace = true }

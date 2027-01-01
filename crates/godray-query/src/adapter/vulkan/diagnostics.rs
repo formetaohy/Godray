@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use godray_frame::{Capture, Frame};
+use godray_vulkan::frame::{Capture, Frame};
 
 use crate::diagnostics::{DiagnosticFilter, DiagnosticsView, FaultSource, diagnostics_view};
 

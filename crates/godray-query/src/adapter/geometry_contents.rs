@@ -16,7 +16,7 @@ pub(crate) trait GeometryCapture {
     ) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error>;
 }
 
-impl GeometryCapture for godray_direct3d::file::Capture {
+impl GeometryCapture for godray_direct3d::d3d12::Capture {
     fn content(&self, frame: u32, buffer: ObjectId, stage: ContentStage) -> Option<&[u8]> {
         self.content(frame, buffer, stage)
     }
@@ -27,10 +27,10 @@ impl GeometryCapture for godray_direct3d::file::Capture {
         event: u32,
         buffers: &[ObjectId],
     ) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
-        let outcome = godray_direct3d::windows::replay(
+        let outcome = godray_direct3d::replay(
             self,
             frame,
-            &godray_direct3d::windows::ReplayOptions {
+            &godray_windows::ReplayOptions {
                 compare: false,
                 validate: false,
                 boundary: Some(event.saturating_sub(1)),
@@ -55,10 +55,10 @@ impl GeometryCapture for godray_direct3d::d3d11::Capture {
         event: u32,
         buffers: &[ObjectId],
     ) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
-        let outcome = godray_direct3d::windows::replay_d3d11(
+        let outcome = godray_direct3d::replay_d3d11(
             self,
             frame,
-            &godray_direct3d::windows::ReplayOptions {
+            &godray_windows::ReplayOptions {
                 compare: false,
                 validate: false,
                 boundary: Some(event.saturating_sub(1)),

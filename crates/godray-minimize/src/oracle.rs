@@ -9,9 +9,9 @@ pub enum Error {
     #[error("minimize does not support {0} captures")]
     UnsupportedApi(godray_core::GraphicsApi),
     #[error("frame: {0}")]
-    Frame(#[from] godray_frame::Error),
+    Frame(#[from] godray_vulkan::frame::Error),
     #[error("direct3d: {0}")]
-    Direct3D(#[from] godray_direct3d::file::Error),
+    Direct3D(#[from] godray_direct3d::Error),
     #[error("query: {0}")]
     Query(#[from] godray_query::adapter::Error),
     #[error("capture names graphics API {actual}, expected {expected}")]
@@ -22,7 +22,7 @@ pub enum Error {
     #[error("recording {recording} command stream: {source}")]
     Recording {
         recording: u32,
-        source: godray_frame::Error,
+        source: godray_vulkan::frame::Error,
     },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),

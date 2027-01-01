@@ -10,7 +10,6 @@ use crate::acceleration::{
     TransformLayout, TriangleGeometryInput,
 };
 use godray_core::ObjectId;
-use godray_frame::{Capture, Frame};
 use godray_image::PixelFormat;
 use godray_model::vulkan::acceleration::{
     ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR,
@@ -24,6 +23,7 @@ use godray_model::vulkan::{
     AccelerationStructureBuild, BufferSlice as VulkanSlice, BuildGeometry, BuildRanges,
     ClusterBuild, ClusterInput, Command, MicromapBuild, MicromapGeometry, Object, PartitionedBuild,
 };
+use godray_vulkan::frame::{Capture, Frame};
 
 use crate::adapter::Error;
 use crate::adapter::acceleration::Selection;

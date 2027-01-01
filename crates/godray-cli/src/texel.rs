@@ -35,7 +35,7 @@ fn render(
 }
 
 fn d3d_error(message: impl Into<String>) -> Error {
-    Error::Direct3D(godray_direct3d::file::Error::Windows(message.into()))
+    Error::Direct3D(godray_direct3d::Error::Windows(message.into()))
 }
 
 fn vulkan(
@@ -79,12 +79,12 @@ fn vulkan(
         data.attach_content(capture, |frame_id, _, candidate| {
             frame_id == index && candidate == ContentStage::Start
         })?;
-        let options = godray_replay::Options {
+        let options = godray_vulkan::Options {
             compare: false,
             validate,
             profile: false,
             profile_counters: false,
-            boundary: Some(godray_replay::Boundary {
+            boundary: Some(godray_vulkan::Boundary {
                 event: event_id,
                 depth: event.depth,
                 resource: Some(resource),
@@ -97,7 +97,7 @@ fn vulkan(
             state: Default::default(),
             image_compare: None,
         };
-        result = godray_replay::read_content(&data, &options, resource)?;
+        result = godray_vulkan::read_content(&data, &options, resource)?;
         (
             resource,
             kind,
@@ -163,7 +163,7 @@ fn direct3d(
     let bytes;
     let content = if let Some(event_id) = event {
         crate::replay_target::ensure_local(capture)?;
-        let query = godray_query::adapter::direct3d::query_frame(&data, index);
+        let query = godray_query::adapter::d3d12::query_frame(&data, index);
         if query.event(event_id).is_none() {
             return Err(Error::MissingEvent {
                 path: capture.to_path_buf(),
@@ -182,10 +182,10 @@ fn direct3d(
                 })?,
                 ContentStage::End => event_id,
             };
-            let outcome = godray_direct3d::windows::replay(
+            let outcome = godray_direct3d::replay(
                 &data,
                 index,
-                &godray_direct3d::windows::ReplayOptions {
+                &godray_windows::ReplayOptions {
                     compare: false,
                     validate,
                     boundary: Some(boundary),
@@ -215,7 +215,7 @@ fn direct3d(
         data.content(index, resource, stage)
             .ok_or(Error::MissingContent(resource.raw(), stage))?
     };
-    let texel = godray_query::adapter::direct3d::sampling::texel_data(
+    let texel = godray_query::adapter::d3d12::sampling::texel_data(
         &data, resource, content, selection, region,
     )?;
     Ok(render(
@@ -248,7 +248,7 @@ fn direct3d11(
     let bytes;
     let content = if let Some(event_id) = event {
         crate::replay_target::ensure_local(capture)?;
-        let query = godray_query::adapter::direct3d11::query_frame(&data, index);
+        let query = godray_query::adapter::d3d11::query_frame(&data, index);
         if query.event(event_id).is_none() {
             return Err(Error::MissingEvent {
                 path: capture.to_path_buf(),
@@ -267,10 +267,10 @@ fn direct3d11(
                 })?,
                 ContentStage::End => event_id,
             };
-            let outcome = godray_direct3d::windows::replay_d3d11(
+            let outcome = godray_direct3d::replay_d3d11(
                 &data,
                 index,
-                &godray_direct3d::windows::ReplayOptions {
+                &godray_windows::ReplayOptions {
                     compare: false,
                     validate,
                     boundary: Some(boundary),
@@ -300,7 +300,7 @@ fn direct3d11(
         data.content(index, resource, stage)
             .ok_or(Error::MissingContent(resource.raw(), stage))?
     };
-    let texel = godray_query::adapter::direct3d11::sampling::texel_data(
+    let texel = godray_query::adapter::d3d11::sampling::texel_data(
         &data, resource, content, selection, region,
     )?;
     Ok(render(
@@ -352,10 +352,10 @@ fn opengl(
                 })?,
                 ContentStage::End => event_id,
             };
-            let outcome = godray_direct3d::windows::replay_opengl(
+            let outcome = godray_opengl::replay(
                 &data,
                 index,
-                &godray_direct3d::windows::ReplayOptions {
+                &godray_windows::ReplayOptions {
                     compare: false,
                     validate,
                     boundary: Some(boundary),

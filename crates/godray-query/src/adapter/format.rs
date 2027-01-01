@@ -113,8 +113,8 @@ pub fn layout(previous: Option<u32>, next: Option<u32>) -> String {
     }
 }
 
-pub fn access(value: godray_frame::ResourceAccess) -> &'static str {
-    use godray_frame::ResourceAccess;
+pub fn access(value: godray_vulkan::frame::ResourceAccess) -> &'static str {
+    use godray_vulkan::frame::ResourceAccess;
     match value {
         ResourceAccess::Read => "R",
         ResourceAccess::Write => "W",
@@ -122,7 +122,7 @@ pub fn access(value: godray_frame::ResourceAccess) -> &'static str {
     }
 }
 
-pub fn span(value: godray_frame::ResourceSpan) -> String {
+pub fn span(value: godray_vulkan::frame::ResourceSpan) -> String {
     value.describe()
 }
 

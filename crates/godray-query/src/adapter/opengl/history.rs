@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use godray_core::ObjectId;
-use godray_direct3d::opengl::Capture;
 use godray_image::ImageAspect;
 use godray_model::ContentStage;
+use godray_opengl::Capture;
 
 use crate::adapter::Error;
 use crate::adapter::history;
@@ -121,10 +121,10 @@ fn history_output(
         crate::adapter::query_report::history_text(&history)
     };
     if validate {
-        let outcome = godray_direct3d::windows::replay_opengl(
+        let outcome = godray_opengl::replay(
             capture,
             frame,
-            &godray_direct3d::windows::ReplayOptions {
+            &godray_windows::ReplayOptions {
                 compare: false,
                 validate: true,
                 boundary: None,

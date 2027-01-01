@@ -219,12 +219,12 @@ fn vulkan(parameters: &Parameters<'_>, session: &mut Session) -> Result<String, 
             data.attach_content(parameters.capture, |frame_id, _, stage| {
                 frame_id == index && stage == ContentStage::Start
             })?;
-            let options = godray_replay::Options {
+            let options = godray_vulkan::Options {
                 compare: false,
                 validate: parameters.validate,
                 profile: false,
                 profile_counters: false,
-                boundary: Some(godray_replay::Boundary {
+                boundary: Some(godray_vulkan::Boundary {
                     event: event_id,
                     depth: event.depth,
                     resource: Some(resource),
@@ -237,7 +237,7 @@ fn vulkan(parameters: &Parameters<'_>, session: &mut Session) -> Result<String, 
                 state: Default::default(),
                 image_compare: None,
             };
-            let result = godray_replay::read_content(&data, &options, resource)?;
+            let result = godray_vulkan::read_content(&data, &options, resource)?;
             (
                 name,
                 vulkan_content_bytes(&result.value)?,
@@ -280,13 +280,13 @@ fn direct3d(parameters: &Parameters<'_>, session: &mut Session) -> Result<String
         Some(layout) => layout,
         None => {
             let shaders =
-                godray_query::adapter::direct3d::reflection::reflection(&data, parameters.pdb_dir);
+                godray_query::adapter::d3d12::reflection::reflection(&data, parameters.pdb_dir);
             parameters.reflection(&shaders)?
         }
     };
     let bytes = if let Some(event_id) = parameters.event {
         crate::replay_target::ensure_local(parameters.capture)?;
-        let query = godray_query::adapter::direct3d::query_frame(&data, index);
+        let query = godray_query::adapter::d3d12::query_frame(&data, index);
         if query.event(event_id).is_none() {
             return Err(Error::MissingEvent {
                 path: parameters.capture.to_path_buf(),
@@ -300,10 +300,10 @@ fn direct3d(parameters: &Parameters<'_>, session: &mut Session) -> Result<String
             })?,
             ContentStage::End => event_id,
         };
-        let outcome = godray_direct3d::windows::replay(
+        let outcome = godray_direct3d::replay(
             &data,
             index,
-            &godray_direct3d::windows::ReplayOptions {
+            &godray_windows::ReplayOptions {
                 compare: false,
                 validate: parameters.validate,
                 boundary: Some(boundary),
@@ -322,7 +322,7 @@ fn direct3d(parameters: &Parameters<'_>, session: &mut Session) -> Result<String
             });
         }
         outcome.readback.get(&resource).cloned().ok_or_else(|| {
-            Error::Direct3D(godray_direct3d::file::Error::Windows(format!(
+            Error::Direct3D(godray_direct3d::Error::Windows(format!(
                 "Direct3D 12 replay produced no content for resource {} at event {event_id}",
                 parameters.resource
             )))
@@ -353,16 +353,14 @@ fn direct3d11(parameters: &Parameters<'_>, session: &mut Session) -> Result<Stri
     let layout = match parameters.layout_explicit() {
         Some(layout) => layout,
         None => {
-            let shaders = godray_query::adapter::direct3d11::reflection::reflection(
-                &data,
-                parameters.pdb_dir,
-            );
+            let shaders =
+                godray_query::adapter::d3d11::reflection::reflection(&data, parameters.pdb_dir);
             parameters.reflection(&shaders)?
         }
     };
     let bytes = if let Some(event_id) = parameters.event {
         crate::replay_target::ensure_local(parameters.capture)?;
-        let query = godray_query::adapter::direct3d11::query_frame(&data, index);
+        let query = godray_query::adapter::d3d11::query_frame(&data, index);
         if query.event(event_id).is_none() {
             return Err(Error::MissingEvent {
                 path: parameters.capture.to_path_buf(),
@@ -376,10 +374,10 @@ fn direct3d11(parameters: &Parameters<'_>, session: &mut Session) -> Result<Stri
             })?,
             ContentStage::End => event_id,
         };
-        let outcome = godray_direct3d::windows::replay_d3d11(
+        let outcome = godray_direct3d::replay_d3d11(
             &data,
             index,
-            &godray_direct3d::windows::ReplayOptions {
+            &godray_windows::ReplayOptions {
                 compare: false,
                 validate: parameters.validate,
                 boundary: Some(boundary),
@@ -398,7 +396,7 @@ fn direct3d11(parameters: &Parameters<'_>, session: &mut Session) -> Result<Stri
             });
         }
         outcome.readback.get(&resource).cloned().ok_or_else(|| {
-            Error::Direct3D(godray_direct3d::file::Error::Windows(format!(
+            Error::Direct3D(godray_direct3d::Error::Windows(format!(
                 "Direct3D 11 replay produced no content for resource {} at event {event_id}",
                 parameters.resource
             )))
@@ -449,10 +447,10 @@ fn opengl(parameters: &Parameters<'_>, session: &mut Session) -> Result<String, 
             })?,
             ContentStage::End => event_id,
         };
-        let outcome = godray_direct3d::windows::replay_opengl(
+        let outcome = godray_opengl::replay(
             &data,
             index,
-            &godray_direct3d::windows::ReplayOptions {
+            &godray_windows::ReplayOptions {
                 compare: false,
                 validate: parameters.validate,
                 boundary: Some(boundary),

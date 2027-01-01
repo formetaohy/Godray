@@ -1,9 +1,9 @@
 use std::path::Path;
 
 use godray_core::ObjectId;
-use godray_frame::Capture;
 use godray_model::vulkan::Object;
 use godray_shader::Disassembly;
+use godray_vulkan::frame::Capture;
 
 use crate::Error;
 

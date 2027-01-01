@@ -1,8 +1,8 @@
 use godray_core::ObjectId;
-use godray_direct3d::opengl::Capture;
 use godray_image::{ImageAspect, PixelFormat};
 use godray_model::ContentStage;
 use godray_model::opengl as md;
+use godray_opengl::Capture;
 
 use crate::adapter::Error;
 use crate::adapter::selection::{AspectChoice, Selection};
@@ -87,8 +87,9 @@ impl SampledView<'_> {
         } else {
             element
         };
-        let reading = godray_frame::history::Reading::of(resource, element, format, aspect, window)
-            .map_err(|error| opengl_error(format!("OpenGL pixel read failed: {error}")))?;
+        let reading =
+            godray_vulkan::frame::history::Reading::of(resource, element, format, aspect, window)
+                .map_err(|error| opengl_error(format!("OpenGL pixel read failed: {error}")))?;
         Ok(HistoryReading::new(
             reading.bytes(),
             reading.value(),
@@ -119,8 +120,7 @@ fn sampled_view<'a>(
     if selection.depth_slice.is_some() {
         return Err(opengl_error("OpenGL depth slice sampling is not supported"));
     }
-    let slices =
-        godray_direct3d::opengl::resource_slices(&entry.resource, data).map_err(opengl_error)?;
+    let slices = godray_opengl::resource_slices(&entry.resource, data).map_err(opengl_error)?;
     let aspect = match selection.aspect {
         Some(AspectChoice::Aspect(aspect)) => aspect,
         Some(AspectChoice::Recombined) => {

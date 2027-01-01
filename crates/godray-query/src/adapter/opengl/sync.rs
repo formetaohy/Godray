@@ -1,6 +1,6 @@
 use godray_core::ObjectId;
-use godray_direct3d::opengl::Capture;
 use godray_model::opengl as md;
+use godray_opengl::Capture;
 
 use crate::sync::{SyncOperation, SyncReport};
 

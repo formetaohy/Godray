@@ -151,7 +151,7 @@ impl Plan {
                 for spec in content {
                     let (id, path, patch) = crate::content_override::parse_content_spec(spec)
                         .map_err(|message| {
-                            crate::Error::Replay(godray_replay::Error::InvalidOverride(message))
+                            crate::Error::Replay(godray_vulkan::Error::InvalidOverride(message))
                         })?;
                     let remote = builder.input(&path);
                     let suffix = patch.map_or_else(String::new, |patch| patch.suffix());
@@ -161,7 +161,7 @@ impl Plan {
                 for spec in edit {
                     let (event, id, path, patch) =
                         crate::content_override::parse_edit_spec_text(spec).map_err(|message| {
-                            crate::Error::Replay(godray_replay::Error::InvalidOverride(message))
+                            crate::Error::Replay(godray_vulkan::Error::InvalidOverride(message))
                         })?;
                     let remote = builder.input(&path);
                     let suffix = patch.map_or_else(String::new, |patch| patch.suffix());

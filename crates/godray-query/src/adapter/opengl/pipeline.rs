@@ -1,5 +1,5 @@
 use crate::adapter::opengl::model::event_kind;
-use godray_direct3d::opengl::Capture;
+use godray_opengl::Capture;
 
 use crate::adapter::opengl::report::{Cache, GlState, apply_state_command, draw_report_with_state};
 use crate::pipeline::{

@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use godray_core::ObjectId;
-use godray_frame::{Capture, Frame, ResolvedBinding};
 use godray_model::vulkan::{Object, SHADER_CODE_TYPE_SPIRV};
 use godray_shader::access::AccessSet;
 use godray_shader::reflect::ShaderStage;
 use godray_shader::{Reflection, stageio};
+use godray_vulkan::frame::{Capture, Frame, ResolvedBinding};
 
 use crate::view::GeometryStageView;
 

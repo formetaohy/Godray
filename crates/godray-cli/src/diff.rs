@@ -2,21 +2,21 @@ use std::path::Path;
 
 use godray_core::{GraphicsApi, ObjectId};
 use godray_format::Verification;
-use godray_frame::diff::{
+use godray_image::ImageCompareOptions;
+use godray_model::ContentStage;
+use godray_model::d3d12;
+use godray_vulkan::frame::diff::{
     Catalog, ContentData, ContentDigest, ContentSegment, ContentSlot, EventDigest, FrameDigest,
     ImageShape, Limits, ResourceDigest, ResourceKey, hash,
 };
-use godray_image::ImageCompareOptions;
-use godray_model::ContentStage;
-use godray_model::direct3d as d3d12;
 
 use crate::Error;
 
 enum Loaded {
-    D3D12(Box<godray_direct3d::file::Capture>),
+    D3D12(Box<godray_direct3d::d3d12::Capture>),
     D3D11(Box<godray_direct3d::d3d11::Capture>),
-    OpenGL(Box<godray_direct3d::opengl::Capture>),
-    Vulkan(Box<godray_frame::Capture>),
+    OpenGL(Box<godray_opengl::Capture>),
+    Vulkan(Box<godray_vulkan::frame::Capture>),
 }
 
 struct Side {
@@ -26,10 +26,10 @@ struct Side {
 }
 
 enum Source<'a> {
-    D3D12(&'a godray_direct3d::file::Capture),
+    D3D12(&'a godray_direct3d::d3d12::Capture),
     D3D11(&'a godray_direct3d::d3d11::Capture),
-    OpenGL(&'a godray_direct3d::opengl::Capture),
-    Vulkan(&'a godray_frame::Capture),
+    OpenGL(&'a godray_opengl::Capture),
+    Vulkan(&'a godray_vulkan::frame::Capture),
 }
 
 impl Source<'_> {
@@ -50,7 +50,7 @@ impl Source<'_> {
     }
 }
 
-impl godray_frame::diff::ContentSource for Source<'_> {
+impl godray_vulkan::frame::diff::ContentSource for Source<'_> {
     fn segment_bytes(
         &self,
         resource: ObjectId,
@@ -120,8 +120,10 @@ impl Side {
         let api = godray_format::RawFile::open(path)?.api;
         match api {
             GraphicsApi::Direct3D12 => {
-                let capture =
-                    godray_direct3d::file::Capture::load_unannotated(path, Verification::Complete)?;
+                let capture = godray_direct3d::d3d12::Capture::load_unannotated(
+                    path,
+                    Verification::Complete,
+                )?;
                 let index = capture.select_frame(frame)?;
                 let digest = d3d12_digest(&capture, index, content);
                 Ok(Self {
@@ -144,10 +146,8 @@ impl Side {
                 })
             }
             GraphicsApi::OpenGL => {
-                let capture = godray_direct3d::opengl::Capture::load_unannotated(
-                    path,
-                    Verification::Complete,
-                )?;
+                let capture =
+                    godray_opengl::Capture::load_unannotated(path, Verification::Complete)?;
                 let index = capture.select_frame(frame)?;
                 let digest = opengl_digest(&capture, index, content);
                 Ok(Self {
@@ -157,14 +157,14 @@ impl Side {
                 })
             }
             GraphicsApi::Vulkan => {
-                let mut capture = godray_frame::Capture::load_metadata_unannotated(path)?;
+                let mut capture = godray_vulkan::frame::Capture::load_metadata_unannotated(path)?;
                 let index = crate::select_frame(&capture, path, frame)?;
                 if content {
                     capture.attach_content(path, |candidate, _, _| candidate == index)?;
                 }
-                let model = godray_frame::Frame::build(&capture, index)?;
+                let model = godray_vulkan::frame::Frame::build(&capture, index)?;
                 crate::report::issues(&model);
-                let digest = godray_frame::digest::build(&capture, &model);
+                let digest = godray_vulkan::frame::digest::build(&capture, &model);
                 Ok(Self {
                     api,
                     capture: Loaded::Vulkan(Box::new(capture)),
@@ -206,7 +206,7 @@ pub(crate) fn run(
     }
     let left_source = left_side.source();
     let right_source = right_side.source();
-    let difference = godray_frame::diff::compare(
+    let difference = godray_vulkan::frame::diff::compare(
         &left_side.digest,
         &right_side.digest,
         &left_source,
@@ -234,7 +234,7 @@ pub(crate) fn run(
 
 fn export_heatmaps(
     directory: &Path,
-    difference: &godray_frame::diff::Difference,
+    difference: &godray_vulkan::frame::diff::Difference,
     force: bool,
 ) -> Result<(), Error> {
     let mut written = 0usize;
@@ -316,7 +316,11 @@ fn d3d12_pipeline_text(catalog: &Catalog, desc: &d3d12::PipelineDesc) -> String 
         if data.is_empty() {
             "-".to_owned()
         } else {
-            format!("{}:{:016x}", data.len(), godray_frame::diff::hash(data))
+            format!(
+                "{}:{:016x}",
+                data.len(),
+                godray_vulkan::frame::diff::hash(data)
+            )
         }
     }
     let object = |id: Option<ObjectId>| match id {
@@ -394,7 +398,7 @@ fn d3d12_pipeline_text(catalog: &Catalog, desc: &d3d12::PipelineDesc) -> String 
 }
 
 fn d3d12_digest(
-    capture: &godray_direct3d::file::Capture,
+    capture: &godray_direct3d::d3d12::Capture,
     frame: u32,
     content: bool,
 ) -> FrameDigest {
@@ -547,7 +551,7 @@ fn d3d12_digest(
         } else {
             format!(
                 "hash={:016x} len={}",
-                godray_frame::diff::hash(text.as_bytes()),
+                godray_vulkan::frame::diff::hash(text.as_bytes()),
                 text.len()
             )
         }
@@ -644,7 +648,7 @@ fn d3d12_digest(
                             ("bytes".to_owned(), data.len().to_string()),
                             (
                                 "hash".to_owned(),
-                                format!("{:016x}", godray_frame::diff::hash(data)),
+                                format!("{:016x}", godray_vulkan::frame::diff::hash(data)),
                             ),
                         ],
                     });
@@ -666,7 +670,7 @@ fn d3d12_digest(
                             ("bytes".to_owned(), data.len().to_string()),
                             (
                                 "hash".to_owned(),
-                                format!("{:016x}", godray_frame::diff::hash(data)),
+                                format!("{:016x}", godray_vulkan::frame::diff::hash(data)),
                             ),
                         ],
                     });
@@ -703,11 +707,7 @@ fn d3d12_digest(
     }
 }
 
-fn opengl_digest(
-    capture: &godray_direct3d::opengl::Capture,
-    frame: u32,
-    content: bool,
-) -> FrameDigest {
+fn opengl_digest(capture: &godray_opengl::Capture, frame: u32, content: bool) -> FrameDigest {
     let entry = capture.frames.get(&frame);
     let presented = entry
         .and_then(|value| value.present)
@@ -798,7 +798,11 @@ fn d3d11_digest(
         let id = resource_entry.id;
         let kind = resource_entry.resource.kind.kind_name();
         let initial = match &resource_entry.resource.initial {
-            Some(bytes) => format!("{}:{:016x}", bytes.len(), godray_frame::diff::hash(bytes)),
+            Some(bytes) => format!(
+                "{}:{:016x}",
+                bytes.len(),
+                godray_vulkan::frame::diff::hash(bytes)
+            ),
             None => "none".to_owned(),
         };
         let fields = vec![

@@ -293,7 +293,7 @@ fn values_text(values: &[ScalarValueView]) -> String {
 }
 
 impl ShaderTraceView {
-    pub fn new(trace: &Trace, validation: Option<&godray_replay::ValidationReport>) -> Self {
+    pub fn new(trace: &Trace, validation: Option<&godray_vulkan::ValidationReport>) -> Self {
         let points: Vec<TracePointView> = trace
             .points
             .iter()
@@ -418,7 +418,7 @@ impl ShaderTraceView {
     }
 }
 
-pub fn validation_view(report: &godray_replay::ValidationReport) -> ValidationView {
+pub fn validation_view(report: &godray_vulkan::ValidationReport) -> ValidationView {
     ValidationView {
         errors: report.errors(),
         messages: report.messages.clone(),
@@ -512,7 +512,7 @@ impl MessagesView {
         records: &[Message],
         capacity: u32,
         truncated: bool,
-        validation: Option<&godray_replay::ValidationReport>,
+        validation: Option<&godray_vulkan::ValidationReport>,
     ) -> Self {
         Self {
             event,

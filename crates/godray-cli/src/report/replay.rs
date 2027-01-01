@@ -1,6 +1,6 @@
 use super::*;
 
-pub fn replay(report: &godray_replay::Report, capture: &Capture, output: Option<&Path>) -> String {
+pub fn replay(report: &godray_vulkan::Report, capture: &Capture, output: Option<&Path>) -> String {
     let mut out = String::new();
     out.push_str(&format!("device {}\n", quote(&report.device)));
     if let Some(image) = &report.image {
@@ -286,7 +286,7 @@ pub fn replay(report: &godray_replay::Report, capture: &Capture, output: Option<
     out
 }
 
-pub fn validation(out: &mut String, validation: Option<&godray_replay::ValidationReport>) -> usize {
+pub fn validation(out: &mut String, validation: Option<&godray_vulkan::ValidationReport>) -> usize {
     let Some(validation) = validation else {
         return 0;
     };

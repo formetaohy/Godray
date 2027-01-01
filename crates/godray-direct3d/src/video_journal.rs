@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use godray_core::ObjectId;
-use godray_model::direct3d as md;
+use godray_model::d3d12 as md;
 
 const PICTURE_PARAMETERS_ARGUMENT: i32 = 0;
 const H264_PICTURE_PARAMETERS_SIZE: usize = 1040;

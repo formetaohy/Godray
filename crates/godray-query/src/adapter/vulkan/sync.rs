@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
 use godray_core::ObjectId;
-use godray_frame::access::{bits, stage};
-use godray_frame::frame::DeviceEvent;
-use godray_frame::{Capture, EventKind, Frame, FrameOp, ResourceSpan, SyncPoint};
 use godray_image::PixelFormat;
 use godray_model::vulkan::Object;
 use godray_model::vulkan::layout::{ALL_ASPECTS, aspect_mask};
+use godray_vulkan::frame::access::{bits, stage};
+use godray_vulkan::frame::graph::DeviceEvent;
+use godray_vulkan::frame::{Capture, EventKind, Frame, FrameOp, ResourceSpan, SyncPoint};
 
 use crate::sync::{SyncDiagnostic, SyncOperation, SyncReport, flags_name};
 use godray_model::vulkan::names;
@@ -388,7 +388,7 @@ pub fn sync_report(capture: &Capture, frame: &Frame) -> SyncReport {
             }
         }
     }
-    let boundaries = godray_frame::close_boundaries(&frame.events);
+    let boundaries = godray_vulkan::frame::close_boundaries(&frame.events);
     for (index, event) in frame.events.iter().enumerate() {
         if let Some(closing) = boundaries.get(&index) {
             for &closing_index in closing {

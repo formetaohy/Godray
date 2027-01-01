@@ -2,11 +2,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use godray_core::ObjectId;
-use godray_frame::Capture;
 use godray_image::{
     ImageAspect, ImageView, PixelFormat, Ycbcr, encode_dds, encode_exr, encode_png,
 };
 use godray_model::vulkan::{Content, ContentLayer, ContentStage, Object};
+use godray_vulkan::frame::Capture;
 
 use crate::Error;
 

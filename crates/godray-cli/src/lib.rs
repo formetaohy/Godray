@@ -1,5 +1,5 @@
 use clap::Parser;
-use godray_frame::Capture;
+use godray_vulkan::frame::Capture;
 
 mod adb;
 pub mod android;
@@ -10,10 +10,10 @@ mod buffer;
 pub mod calls;
 pub mod content;
 mod content_override;
+mod d3d11;
+mod d3d12;
+mod d3d12_content;
 mod diff;
-mod direct3d;
-mod direct3d11;
-mod direct3d_content;
 mod dispatch;
 #[cfg(unix)]
 pub mod embed;
@@ -171,7 +171,7 @@ fn print_update_notification() {
 
 pub(crate) fn finish_probe(
     mut text: String,
-    validation: Option<&godray_replay::ValidationReport>,
+    validation: Option<&godray_vulkan::ValidationReport>,
 ) -> Result<String, Error> {
     let errors = report::validation(&mut text, validation);
     if errors > 0 {

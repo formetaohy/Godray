@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-use godray_frame::{Capture, CommandStream, FrameOp};
+use godray_vulkan::frame::{Capture, CommandStream, FrameOp};
 
 pub struct Call<'a> {
     pub sequence: u64,
@@ -23,7 +23,7 @@ pub fn visit(
     capture: &Capture,
     frame: u32,
     sink: &mut impl FnMut(&Call),
-) -> Result<(), godray_frame::Error> {
+) -> Result<(), godray_vulkan::frame::Error> {
     for operation in capture.frame_ops_for(frame) {
         let FrameOp::Submit(submission) = operation else {
             continue;
@@ -47,7 +47,7 @@ fn walk(
     queue: u32,
     root: u32,
     sink: &mut impl FnMut(&Call),
-) -> Result<(), godray_frame::Error> {
+) -> Result<(), godray_vulkan::frame::Error> {
     if !capture.recordings.contains_key(&root) {
         return Ok(());
     }
@@ -126,7 +126,7 @@ fn walk(
 pub fn view(
     capture: &Capture,
     frame: u32,
-) -> Result<godray_query::view::CallsView, godray_frame::Error> {
+) -> Result<godray_query::view::CallsView, godray_vulkan::frame::Error> {
     let mut view = godray_query::view::CallsView::new(frame);
     visit(capture, frame, &mut |call| {
         view.push(
@@ -143,7 +143,7 @@ pub fn text(
     capture: &Capture,
     frame: u32,
     limit: Option<usize>,
-) -> Result<String, godray_frame::Error> {
+) -> Result<String, godray_vulkan::frame::Error> {
     let view = view(capture, frame)?.limited(limit);
     Ok(godray_query::view::calls_text(&view))
 }

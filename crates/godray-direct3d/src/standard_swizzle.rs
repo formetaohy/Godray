@@ -1,6 +1,6 @@
 use godray_image::PixelFormat;
-use godray_model::direct3d as md12;
-use godray_model::direct3d11 as md11;
+use godray_model::d3d11 as md11;
+use godray_model::d3d12 as md12;
 
 pub const TILE_BYTES: u64 = 65536;
 

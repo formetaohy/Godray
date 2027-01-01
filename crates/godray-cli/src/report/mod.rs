@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use godray_frame::{Capture, EventKind, Frame, FrameOp, ObjectEntry};
 use godray_model::vulkan::names;
 use godray_model::vulkan::{MemoryBinding, Object};
 use godray_shader::{Disassembly, Reflection};
+use godray_vulkan::frame::{Capture, EventKind, Frame, FrameOp, ObjectEntry};
 
 use crate::format::{bytes, decimal, duration, flag, quote, short};
 use godray_query::adapter::vulkan::report::stage_summary;
@@ -71,7 +71,7 @@ pub fn api_version(value: u32) -> String {
     )
 }
 
-pub fn lossy_summary(lossy: &[godray_frame::LossyContent]) -> String {
+pub fn lossy_summary(lossy: &[godray_vulkan::frame::LossyContent]) -> String {
     lossy
         .iter()
         .map(|entry| {

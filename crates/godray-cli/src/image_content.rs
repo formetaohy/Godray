@@ -11,7 +11,7 @@ use crate::content::{
 };
 
 fn d3d_error(message: impl Into<String>) -> Error {
-    Error::Direct3D(godray_direct3d::file::Error::Windows(message.into()))
+    Error::Direct3D(godray_direct3d::Error::Windows(message.into()))
 }
 
 pub(crate) fn describe_image(

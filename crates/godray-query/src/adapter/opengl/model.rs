@@ -1,5 +1,5 @@
-use godray_direct3d::opengl::Capture;
 use godray_model::opengl as md;
+use godray_opengl::Capture;
 
 use crate::adapter::format::{quote, reference, short};
 use crate::frame::{DrawParameters, EventKind};
@@ -446,24 +446,22 @@ pub fn command_description(command: &md::Command) -> String {
             size,
             kind,
             normalized,
-            relative_offset,
+            offset,
             binding,
         } => format!(
-            "vertex-attrib-format attribute {attribute} size {size} kind {} normalized {} relative {} binding {binding}",
+            "vertex-attrib-format attribute {attribute} size {size} kind {} normalized {} offset {offset} binding {binding}",
             md::names::vertex_type_name(*kind),
-            u8::from(*normalized),
-            u8::from(*relative_offset)
+            u8::from(*normalized)
         ),
         md::Command::VertexAttribIFormat {
             attribute,
             size,
             kind,
-            relative_offset,
+            offset,
             binding,
         } => format!(
-            "vertex-attrib-iformat attribute {attribute} size {size} kind {} relative {} binding {binding}",
-            md::names::vertex_type_name(*kind),
-            u8::from(*relative_offset)
+            "vertex-attrib-iformat attribute {attribute} size {size} kind {} offset {offset} binding {binding}",
+            md::names::vertex_type_name(*kind)
         ),
         md::Command::VertexAttribBinding { attribute, binding } => {
             format!("vertex-attrib-binding {attribute} {binding}")

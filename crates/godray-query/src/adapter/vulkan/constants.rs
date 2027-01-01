@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use godray_core::ObjectId;
-use godray_frame::{Capture, Event, EventKind, Frame, PushConstantRange, ResolvedBinding};
 use godray_model::vulkan::{ContentStage, Object, PipelineStage};
 use godray_shader::{Binding, BindingKind, ShaderStage};
+use godray_vulkan::frame::{Capture, Event, EventKind, Frame, PushConstantRange, ResolvedBinding};
 
 use crate::adapter::Error;
 use crate::constants::{ConstantBinding, ConstantKind, Constants};
@@ -471,7 +471,7 @@ pub fn constants_report_with_dynamic(
                         Some(stage) => {
                             snapshot_stages.insert(key, stage);
                         }
-                        None if before => replay_ranges.push(godray_replay::BufferRange {
+                        None if before => replay_ranges.push(godray_vulkan::BufferRange {
                             buffer: resource,
                             offset: descriptor.offset,
                             size: effective_size,
@@ -618,14 +618,14 @@ pub fn constants_report_with_dynamic(
             })
     })?;
     if !replay_ranges.is_empty() {
-        let probe = godray_replay::read_buffers(
+        let probe = godray_vulkan::read_buffers(
             capture,
-            &godray_replay::Options {
+            &godray_vulkan::Options {
                 compare: false,
                 validate: false,
                 profile: false,
                 profile_counters: false,
-                boundary: Some(godray_replay::Boundary {
+                boundary: Some(godray_vulkan::Boundary {
                     event: event_id,
                     depth: event.depth,
                     resource: None,

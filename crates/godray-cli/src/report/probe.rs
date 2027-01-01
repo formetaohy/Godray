@@ -1,10 +1,10 @@
 use super::*;
 
-pub fn profile(profile: &godray_replay::Profile) -> String {
+pub fn profile(profile: &godray_vulkan::Profile) -> String {
     godray_query::adapter::query_report::gpu_profile_text(profile)
 }
 
-pub fn messages(messages: &godray_replay::message::Messages) -> String {
+pub fn messages(messages: &godray_vulkan::message::Messages) -> String {
     messages_text_kind(
         messages.event,
         messages.pipeline,
@@ -90,12 +90,12 @@ fn shader_part(shader: godray_core::ObjectId) -> String {
     }
 }
 
-pub fn shader_trace(trace: &godray_replay::trace::Trace) -> String {
+pub fn shader_trace(trace: &godray_vulkan::trace::Trace) -> String {
     shader_trace_filtered(trace, &[])
 }
 
 pub fn shader_trace_filtered(
-    trace: &godray_replay::trace::Trace,
+    trace: &godray_vulkan::trace::Trace,
     filters: &[godray_shader::debug::SourceFilter],
 ) -> String {
     use godray_shader::trace::TraceEvent;

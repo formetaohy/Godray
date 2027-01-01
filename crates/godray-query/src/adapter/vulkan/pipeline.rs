@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 
 use godray_core::ObjectId;
-use godray_frame::{Capture, DrawCall, Event, EventKind, Frame};
 use godray_model::vulkan::mapping::{MappingSource, ShaderMapping};
 use godray_model::vulkan::{Object, PipelineStage};
 use godray_shader::{ArrayShape, BindingKind, HeapKind};
+use godray_vulkan::frame::{Capture, DrawCall, Event, EventKind, Frame};
 
 use crate::adapter::shader_access::binding_class;
 use crate::pipeline::{
@@ -242,14 +242,14 @@ fn descriptor_layout<'a>(
         .iter()
         .find(|slot| slot.slot == set)?;
     let layout_id = match slot.source {
-        godray_frame::frame::DescriptorSource::Set(id) => {
+        godray_vulkan::frame::graph::DescriptorSource::Set(id) => {
             match capture.objects.get(id).map(|entry| &entry.object) {
                 Some(Object::DescriptorSet(object)) => object.layout,
                 _ => return None,
             }
         }
-        godray_frame::frame::DescriptorSource::Buffer { layout, .. }
-        | godray_frame::frame::DescriptorSource::EmbeddedSamplers(layout) => layout,
+        godray_vulkan::frame::graph::DescriptorSource::Buffer { layout, .. }
+        | godray_vulkan::frame::graph::DescriptorSource::EmbeddedSamplers(layout) => layout,
     };
     match capture.objects.get(layout_id).map(|entry| &entry.object) {
         Some(Object::DescriptorSetLayout(layout)) => Some(layout),

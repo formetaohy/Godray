@@ -422,11 +422,11 @@ pub(crate) fn dispatch(
         }
         GraphicsApi::Direct3D12 => {
             let data = session.direct3d(capture)?;
-            godray_query::adapter::direct3d::overdraw_target_candidates(&data, index, &selected)
+            godray_query::adapter::d3d12::overdraw_target_candidates(&data, index, &selected)
         }
         GraphicsApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
-            godray_query::adapter::direct3d11::overdraw_target_candidates(&data, index, &selected)
+            godray_query::adapter::d3d11::overdraw_target_candidates(&data, index, &selected)
         }
         GraphicsApi::OpenGL => {
             let data = session.opengl(capture)?;
@@ -487,7 +487,7 @@ pub(crate) fn dispatch(
             let mut data = entry.borrow_mut();
             data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
             let outcomes =
-                godray_replay::overdraw::probe_batch(&data, index, &model, &requests, *validate);
+                godray_vulkan::overdraw::probe_batch(&data, index, &model, &requests, *validate);
             for (entry, outcome) in prepared.iter().zip(outcomes) {
                 collector.record(entry, outcome)?;
             }
@@ -496,13 +496,11 @@ pub(crate) fn dispatch(
             let outcomes = match api {
                 GraphicsApi::Direct3D12 => {
                     let data = session.direct3d(capture)?;
-                    godray_direct3d::windows::overdraw_batch(&data, index, &requests, *validate)
+                    godray_direct3d::overdraw_batch(&data, index, &requests, *validate)
                 }
                 GraphicsApi::Direct3D11 => {
                     let data = session.direct3d11(capture)?;
-                    godray_direct3d::windows::overdraw_d3d11_batch(
-                        &data, index, &requests, *validate,
-                    )
+                    godray_direct3d::overdraw_d3d11_batch(&data, index, &requests, *validate)
                 }
                 GraphicsApi::OpenGL => requests
                     .iter()
@@ -612,7 +610,7 @@ fn replay_overdraw(
             let mut data = entry.borrow_mut();
             data.attach_content(capture, |frame_id, _, _| frame_id == frame)?;
             let result =
-                godray_replay::overdraw::probe(&data, frame, event, width, height, validate)?;
+                godray_vulkan::overdraw::probe(&data, frame, event, width, height, validate)?;
             if let Some(validation) = &result.validation
                 && validation.errors() > 0
             {
@@ -624,13 +622,13 @@ fn replay_overdraw(
         }
         GraphicsApi::Direct3D12 => {
             let data = session.direct3d(capture)?;
-            Ok(godray_direct3d::windows::overdraw(
+            Ok(godray_direct3d::overdraw(
                 &data, frame, event, width, height, validate,
             )?)
         }
         GraphicsApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
-            Ok(godray_direct3d::windows::overdraw_d3d11(
+            Ok(godray_direct3d::overdraw_d3d11(
                 &data, frame, event, width, height, validate,
             )?)
         }

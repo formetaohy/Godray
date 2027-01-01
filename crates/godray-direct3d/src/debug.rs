@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use godray_core::GraphicsApi;
 use godray_format::{Category, RawFile, SectionKind, Verification};
-use godray_model::direct3d as d12;
-use godray_model::direct3d11 as d11;
+use godray_model::d3d11 as d11;
+use godray_model::d3d12 as d12;
 
 const MAX_DEBUG_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_TOTAL_DEBUG_BYTES: usize = 256 * 1024 * 1024;
@@ -176,7 +176,7 @@ fn append_files(
     path: &Path,
     existing: &BTreeMap<String, Vec<u8>>,
     files: &[d12::DebugFile],
-) -> Result<(), crate::file::Error> {
+) -> Result<(), crate::Error> {
     let files: Vec<&d12::DebugFile> = files
         .iter()
         .filter(|file| !existing.contains_key(&file.path))
@@ -199,13 +199,13 @@ fn append_files(
     Ok(())
 }
 
-pub fn embed_in_capture(path: &Path, extra_roots: &[PathBuf]) -> Result<(), crate::file::Error> {
+pub fn embed_in_capture(path: &Path, extra_roots: &[PathBuf]) -> Result<(), crate::Error> {
     let api = RawFile::open(path)?.api;
     let mut roots = extra_roots.to_vec();
     push_unique(&mut roots, path.parent().map(Path::to_path_buf));
     match api {
         GraphicsApi::Direct3D12 => {
-            let capture = crate::file::Capture::load(path, Verification::Structural)?;
+            let capture = crate::d3d12::Capture::load(path, Verification::Structural)?;
             let files = {
                 let records: Vec<d12::Record> = capture
                     .pipelines

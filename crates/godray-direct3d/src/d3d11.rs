@@ -10,10 +10,10 @@ use godray_model::ContentCaptureStats;
 use godray_model::ContentRange;
 use godray_model::ContentStage;
 use godray_model::annotation::Annotations;
+use godray_model::d3d11 as md;
 use godray_model::direct3d::{Present, SwapchainDesc};
-use godray_model::direct3d11 as md;
 
-use crate::file::Error;
+use crate::Error;
 
 #[derive(Clone, Debug)]
 pub struct Resource {
