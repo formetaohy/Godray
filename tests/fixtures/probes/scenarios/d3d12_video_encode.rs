@@ -472,12 +472,6 @@ fn run() -> Result<(), String> {
         D3D12_RESOURCE_STATE_COMMON,
         "encode-metadata",
     )?;
-    let zero_immediates: Vec<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> = (0..metadata_size / 4)
-        .map(|index| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-            Dest: unsafe { hw_metadata.GetGPUVirtualAddress() } + index * 4,
-            Value: 0,
-        })
-        .collect();
     let resolved = crate::d3d12_support::create_buffer(
         &device,
         D3D12_HEAP_TYPE_DEFAULT,
@@ -674,9 +668,6 @@ fn run() -> Result<(), String> {
                     D3D12_RESOURCE_STATE_COMMON,
                 ),
             ]);
-            for chunk in zero_immediates.chunks(4096) {
-                encode_list.WriteBufferImmediate(chunk.len() as u32, chunk.as_ptr(), None);
-            }
             encode_list
                 .Close()
                 .map_err(|error| format!("encode list close: {error}"))?;

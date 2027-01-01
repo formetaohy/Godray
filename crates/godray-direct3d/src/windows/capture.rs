@@ -16341,6 +16341,10 @@ fn build_video_prestate(
     const REFERENCE_FLAGS: u32 = (D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY.0
         | D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY.0)
         as u32;
+    let journal_encode = journal
+        && !commands
+            .iter()
+            .any(|command| matches!(command, md::Command::VideoDecodeFrame { .. }));
     let requests: Vec<ReadRequest> = read_ids
         .into_iter()
         .filter_map(|resource| {
@@ -16349,6 +16353,9 @@ fn build_video_prestate(
                 || live.desc.is_acceleration_structure_buffer()
                 || live.desc.flags & REFERENCE_FLAGS != 0
             {
+                return None;
+            }
+            if journal_encode && (!live.desc.is_buffer() || !live.desc.heap.is_cpu_accessible()) {
                 return None;
             }
             Some(ReadRequest {
