@@ -359,23 +359,26 @@ fn analyze(capture: &Capture, frame: u32, request: &HistoryRequest) -> BTreeMap<
     let Some(entry) = capture.frames.get(&frame) else {
         return plans;
     };
-    let mut bindings = Bindings::default();
-    for (index, command) in entry.commands.iter().enumerate() {
-        let event = index as u32 + 1;
-        if matches!(
-            command,
-            md::Command::Draw { .. }
-                | md::Command::DrawIndexed { .. }
-                | md::Command::DrawInstanced { .. }
-                | md::Command::DrawIndexedInstanced { .. }
-                | md::Command::DrawAuto
-                | md::Command::DrawInstancedIndirect { .. }
-                | md::Command::DrawIndexedInstancedIndirect { .. }
-        ) {
-            plans.insert(event, plan_for_draw(capture, request, &bindings));
-        }
-        apply_state_command(capture, &mut bindings, command, 0);
-    }
+    md::walk_command_state(
+        &entry.commands,
+        Bindings::default(),
+        |index, command, bindings| {
+            let event = index as u32 + 1;
+            if matches!(
+                command,
+                md::Command::Draw { .. }
+                    | md::Command::DrawIndexed { .. }
+                    | md::Command::DrawInstanced { .. }
+                    | md::Command::DrawIndexedInstanced { .. }
+                    | md::Command::DrawAuto
+                    | md::Command::DrawInstancedIndirect { .. }
+                    | md::Command::DrawIndexedInstancedIndirect { .. }
+            ) {
+                plans.insert(event, plan_for_draw(capture, request, bindings));
+            }
+            apply_state_command(capture, bindings, command, 0);
+        },
+    );
     plans
 }
 

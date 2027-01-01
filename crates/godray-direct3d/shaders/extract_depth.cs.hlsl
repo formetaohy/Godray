@@ -20,7 +20,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     uint texels = p_width * p_height;
     if (p_mode == 1u) {
         uint groups = (texels + 1u) / 2u;
-        uint group = tid.x;
+        uint group = dispatch_index(tid);
         if (group >= groups) return;
         uint accumulated = 0u;
         for (uint k = 0u; k < 2u; k++) {
@@ -34,7 +34,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         }
         dst[(p_byte_base >> 2u) + group] = accumulated;
     } else {
-        uint index = tid.x;
+        uint index = dispatch_index(tid);
         if (index >= texels) return;
         uint2 coord = uint2(index % p_width, index / p_width);
         float depth = load_texel(coord).x;

@@ -6,6 +6,67 @@ use crate::error::{Error, Result};
 
 use super::pipeline::ShaderStage;
 
+pub const SYNTHETIC_COMMAND_LIST_MARKER: i32 = 0x4744_4255;
+
+pub fn synthetic_command_list_label(list: ObjectId, restore_state: bool, skip: u32) -> String {
+    format!(
+        "execute-command-list #{} restore {restore_state}\u{1f}{skip}",
+        list.raw()
+    )
+}
+
+pub fn visible_command_list_label(label: &str) -> &str {
+    label.split('\u{1f}').next().unwrap_or(label)
+}
+
+pub fn parse_synthetic_command_list_marker(
+    label: &str,
+    data: i32,
+) -> Option<(ObjectId, bool, u32)> {
+    if data != SYNTHETIC_COMMAND_LIST_MARKER {
+        return None;
+    }
+    let mut parts = label.split('\u{1f}');
+    let head = parts.next()?;
+    let skip = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let rest = head.strip_prefix("execute-command-list #")?;
+    let (id, restore) = rest.split_once(" restore ")?;
+    let id = id.parse().ok()?;
+    let restore = match restore {
+        "true" => true,
+        "false" => false,
+        _ => return None,
+    };
+    Some((ObjectId::from_raw(id), restore, skip))
+}
+
+pub fn walk_command_state<S: Clone>(
+    commands: &[Command],
+    initial: S,
+    mut step: impl FnMut(usize, &Command, &mut S),
+) -> S {
+    let mut state = initial;
+    let mut restores: Vec<(usize, S)> = Vec::new();
+    for (index, command) in commands.iter().enumerate() {
+        if restores.last().is_some_and(|(end, _)| *end == index) {
+            state = restores
+                .pop()
+                .expect("restore boundary was just observed")
+                .1;
+        }
+        if let Command::BeginEvent { label, data } = command
+            && let Some((_, true, skip)) = parse_synthetic_command_list_marker(label, *data)
+        {
+            restores.push((index + skip as usize, state.clone()));
+        }
+        step(index, command, &mut state);
+    }
+    state
+}
+
 fn put_option_object(writer: &mut Writer, value: Option<ObjectId>) {
     match value {
         Some(id) => {

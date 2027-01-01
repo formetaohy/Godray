@@ -164,58 +164,61 @@ pub fn query_frame_cached(
     let Some(entry) = capture.frames.get(&frame) else {
         return result;
     };
-    let mut state = D3d11DrawState::default();
     let mut depth = 0u32;
-    for (index, command) in entry.commands.iter().enumerate() {
-        let event_id = index as u32 + 1;
-        if matches!(command, md::Command::EndEvent) {
-            depth = depth.saturating_sub(1);
-        }
-        let mut dynamic = Vec::new();
-        let accesses = command_accesses(
-            capture,
-            command,
-            &mut state,
-            0,
-            cache,
-            traces.get(&event_id),
-            &mut dynamic,
-        );
-        let mut event = Event::new(
-            event_id,
-            event_kind(command),
-            crate::adapter::d3d11::command_description(command),
-        )
-        .with_accesses(accesses)
-        .with_execution(depth, 0, 1);
-        let pipeline = if is_dispatch_command(command)
-            || matches!(
+    md::walk_command_state(
+        &entry.commands,
+        D3d11DrawState::default(),
+        |index, command, state| {
+            let event_id = index as u32 + 1;
+            if matches!(command, md::Command::EndEvent) {
+                depth = depth.saturating_sub(1);
+            }
+            let mut dynamic = Vec::new();
+            let accesses = command_accesses(
+                capture,
                 command,
-                md::Command::SetShader {
-                    stage: md::ShaderStage::Compute,
-                    ..
-                }
-            ) {
-            state.shaders[stage_index(md::ShaderStage::Compute)]
-        } else {
-            state.shaders[stage_index(md::ShaderStage::Vertex)]
-                .or(state.shaders[stage_index(md::ShaderStage::Compute)])
-        };
-        event.pipeline = pipeline.filter(|pipeline| !pipeline.is_none());
-        event.dynamic = dynamic;
-        if matches!(command, md::Command::ExecuteCommandList { .. })
-            && super::command_contains_draw(capture, command)
-        {
-            event.contains_draw = true;
-        }
-        if let Some(draw) = direct_draw_parameters(command) {
-            event.draw = Some(draw);
-        }
-        if matches!(command, md::Command::BeginEvent { .. }) {
-            depth = depth.saturating_add(1);
-        }
-        result.events.push(event);
-    }
+                state,
+                0,
+                cache,
+                traces.get(&event_id),
+                &mut dynamic,
+            );
+            let mut event = Event::new(
+                event_id,
+                event_kind(command),
+                crate::adapter::d3d11::command_description(command),
+            )
+            .with_accesses(accesses)
+            .with_execution(depth, 0, 1);
+            let pipeline = if is_dispatch_command(command)
+                || matches!(
+                    command,
+                    md::Command::SetShader {
+                        stage: md::ShaderStage::Compute,
+                        ..
+                    }
+                ) {
+                state.shaders[stage_index(md::ShaderStage::Compute)]
+            } else {
+                state.shaders[stage_index(md::ShaderStage::Vertex)]
+                    .or(state.shaders[stage_index(md::ShaderStage::Compute)])
+            };
+            event.pipeline = pipeline.filter(|pipeline| !pipeline.is_none());
+            event.dynamic = dynamic;
+            if matches!(command, md::Command::ExecuteCommandList { .. })
+                && super::command_contains_draw(capture, command)
+            {
+                event.contains_draw = true;
+            }
+            if let Some(draw) = direct_draw_parameters(command) {
+                event.draw = Some(draw);
+            }
+            if matches!(command, md::Command::BeginEvent { .. }) {
+                depth = depth.saturating_add(1);
+            }
+            result.events.push(event);
+        },
+    );
     let derived: Vec<u32> = passes_view(capture, frame)
         .passes
         .into_iter()
@@ -303,8 +306,7 @@ fn event_atomic_flags(
     let Some(entry) = capture.frames.get(&frame) else {
         return flags;
     };
-    let mut state: [Option<ObjectId>; 6] = [None; 6];
-    for (index, command) in entry.commands.iter().enumerate() {
+    md::walk_command_state(&entry.commands, [None; 6], |index, command, state| {
         let event = index as u32 + 1;
         let atomic = match command {
             md::Command::SetShader { stage, shader, .. } => {
@@ -317,21 +319,21 @@ fn event_atomic_flags(
             } => {
                 let mut atomic = false;
                 if let Some(inner) = capture.command_lists.get(list) {
-                    let mut inner_state = state;
+                    let mut inner_state = *state;
                     atomic = scan_list_atomics(capture, &inner.commands, &mut inner_state, cache);
                     if !*restore_state {
-                        state = inner_state;
+                        *state = inner_state;
                     }
                 }
                 atomic
             }
             command if is_graphics_draw_command(command) || is_dispatch_command(command) => {
-                command_uses_atomics(cache, &state, command)
+                command_uses_atomics(cache, state, command)
             }
             _ => false,
         };
         flags.insert(event, atomic);
-    }
+    });
     flags
 }
 
@@ -1269,45 +1271,48 @@ pub fn passes_view(capture: &Capture, frame: u32) -> PassesView {
         .get(&frame)
         .map(|entry| entry.commands.as_slice())
         .unwrap_or(&[]);
-    let mut state = D3d11DrawState::default();
     let mut passes: Vec<PassView> = Vec::new();
     let mut derived: Option<(Vec<(u32, String)>, usize)> = None;
-    for (index, command) in commands.iter().enumerate() {
-        let event = index as u32 + 1;
-        let graphics = is_graphics_draw_command(command)
-            || matches!(
-                command,
-                md::Command::ClearRenderTargetView { .. }
-                    | md::Command::ClearDepthStencilView { .. }
-            );
-        if graphics {
-            let attachments = if state.render_targets.iter().any(Option::is_some)
-                || state.depth_stencil.is_some()
-                || is_graphics_draw_command(command)
-            {
-                state_attachments(capture, &state)
-            } else {
-                clear_attachments(capture, command)
-            };
-            let key = attachment_key(&attachments);
-            if !key.is_empty() {
-                let same = derived
-                    .as_ref()
-                    .is_some_and(|(active_key, _)| *active_key == key);
-                if !same {
-                    passes.push(
-                        PassView::new(event, "derived", "render-targets")
-                            .with_attachments(attachments),
-                    );
-                    derived = Some((key, passes.len() - 1));
-                }
-                if let Some((_, pass_index)) = derived.as_ref() {
-                    passes[*pass_index].end_event = Some(event);
+    md::walk_command_state(
+        commands,
+        D3d11DrawState::default(),
+        |index, command, state| {
+            let event = index as u32 + 1;
+            let graphics = is_graphics_draw_command(command)
+                || matches!(
+                    command,
+                    md::Command::ClearRenderTargetView { .. }
+                        | md::Command::ClearDepthStencilView { .. }
+                );
+            if graphics {
+                let attachments = if state.render_targets.iter().any(Option::is_some)
+                    || state.depth_stencil.is_some()
+                    || is_graphics_draw_command(command)
+                {
+                    state_attachments(capture, state)
+                } else {
+                    clear_attachments(capture, command)
+                };
+                let key = attachment_key(&attachments);
+                if !key.is_empty() {
+                    let same = derived
+                        .as_ref()
+                        .is_some_and(|(active_key, _)| *active_key == key);
+                    if !same {
+                        passes.push(
+                            PassView::new(event, "derived", "render-targets")
+                                .with_attachments(attachments),
+                        );
+                        derived = Some((key, passes.len() - 1));
+                    }
+                    if let Some((_, pass_index)) = derived.as_ref() {
+                        passes[*pass_index].end_event = Some(event);
+                    }
                 }
             }
-        }
-        apply_state_command(capture, &mut state, command, 0);
-    }
+            apply_state_command(capture, state, command, 0);
+        },
+    );
     PassesView { frame, passes }
 }
 
@@ -1674,22 +1679,21 @@ pub(super) fn d3d11_state(
     frame: u32,
     event: u32,
 ) -> Result<(D3d11DrawState, &md::Command), Error> {
-    let commands: Vec<&md::Command> = capture
-        .frames
-        .get(&frame)
-        .map(|entry| entry.commands.iter().collect())
-        .unwrap_or_default();
-    if event == 0 || event as usize > commands.len() {
+    let entry = capture.frames.get(&frame);
+    let count = entry.map_or(0, |entry| entry.commands.len());
+    if event == 0 || event as usize > count {
         return Err(Error::MissingEvent {
             path: capture.path.clone(),
             event,
         });
     }
-    let mut state = D3d11DrawState::default();
-    for command in commands.iter().take(event as usize - 1) {
-        apply_state_command(capture, &mut state, command, 0);
-    }
-    Ok((state, commands[event as usize - 1]))
+    let commands = &entry.expect("checked frame entry exists").commands;
+    let state = md::walk_command_state(
+        &commands[..event as usize - 1],
+        D3d11DrawState::default(),
+        |_, command, state| apply_state_command(capture, state, command, 0),
+    );
+    Ok((state, &commands[event as usize - 1]))
 }
 
 fn guid_text(bytes: [u8; 16]) -> String {
@@ -2107,27 +2111,30 @@ pub fn overdraw_target_candidates(
     let Some(entry) = capture.frames.get(&frame) else {
         return result;
     };
-    let mut state = D3d11DrawState::default();
-    for (index, command) in entry.commands.iter().enumerate() {
-        let event = index as u32 + 1;
-        if let Some(indices) = by_event.get(&event) {
-            let mut candidates = Vec::new();
-            for view in state.render_targets.iter().flatten() {
-                if let Some(entry) = capture.views.get(view) {
+    md::walk_command_state(
+        &entry.commands,
+        D3d11DrawState::default(),
+        |index, command, state| {
+            let event = index as u32 + 1;
+            if let Some(indices) = by_event.get(&event) {
+                let mut candidates = Vec::new();
+                for view in state.render_targets.iter().flatten() {
+                    if let Some(entry) = capture.views.get(view) {
+                        candidates.push(entry.resource);
+                    }
+                }
+                if let Some(view) = state.depth_stencil
+                    && let Some(entry) = capture.views.get(&view)
+                {
                     candidates.push(entry.resource);
                 }
+                for &index in indices {
+                    result[index] = candidates.clone();
+                }
             }
-            if let Some(view) = state.depth_stencil
-                && let Some(entry) = capture.views.get(&view)
-            {
-                candidates.push(entry.resource);
-            }
-            for &index in indices {
-                result[index] = candidates.clone();
-            }
-        }
-        apply_state_command(capture, &mut state, command, 0);
-    }
+            apply_state_command(capture, state, command, 0);
+        },
+    );
     result
 }
 
@@ -2459,18 +2466,21 @@ pub fn interface_findings_cached(
     let Some(entry) = capture.frames.get(&frame) else {
         return Vec::new();
     };
-    let mut state = D3d11DrawState::default();
     let mut findings = Vec::new();
-    for (index, command) in entry.commands.iter().enumerate() {
-        let event_id = index as u32 + 1;
-        if event_kind(command) == crate::EventKind::Draw {
-            findings.extend(crate::shader_interface::interface_findings(
-                event_id,
-                &interface_stages_for_state(&state, cache),
-            ));
-        }
-        apply_state_command(capture, &mut state, command, 0);
-    }
+    md::walk_command_state(
+        &entry.commands,
+        D3d11DrawState::default(),
+        |index, command, state| {
+            let event_id = index as u32 + 1;
+            if event_kind(command) == crate::EventKind::Draw {
+                findings.extend(crate::shader_interface::interface_findings(
+                    event_id,
+                    &interface_stages_for_state(state, cache),
+                ));
+            }
+            apply_state_command(capture, state, command, 0);
+        },
+    );
     crate::shader_interface::dedupe_interface_findings(findings)
 }
 
@@ -2637,67 +2647,70 @@ pub fn geometry_issues_with_query(
     let Some(entry) = capture.frames.get(&frame) else {
         return Ok(Vec::new());
     };
-    let mut state = D3d11DrawState::default();
     let mut tracker = BufferTracker::new(capture, frame);
     let mut cache = super::cache::Cache::new(capture);
     let mut issues = Vec::new();
-    for (position, command) in entry.commands.iter().enumerate() {
-        let Some(event) = query.events.get(position) else {
-            break;
-        };
-        if matches!(
-            event.kind,
-            crate::EventKind::Draw | crate::EventKind::ExecuteIndirect
-        ) {
-            let stages = interface_stages_for_state(&state, &mut cache);
-            let vertex_semantics = vertex_input_semantics(&stages);
-            let mut buffers = EventBuffers::tracked(
-                capture,
-                frame,
-                event.id,
-                position,
-                &writes,
-                tracker.contents(),
-            );
-            let input = geometry_input(
-                capture,
-                frame,
-                event.id,
-                command,
-                &state,
-                &mut buffers,
-                vertex_semantics.as_deref(),
-            );
-            if let Ok(input) = input
-                && buffers.ensure(&input.ranges()).is_ok()
-            {
-                if let Some(issue) = empty_draw(event.id, &event.label, &input.draws) {
-                    issues.push(issue);
-                }
-                for sub in 0..input.draws.len() as u32 {
-                    let Ok(geometry) = input.decode_with(
-                        |id| buffers.data(id).ok(),
-                        crate::geometry::Selection {
-                            instance: 0,
-                            sub,
-                            first: 0,
-                            count: None,
-                        },
-                    ) else {
-                        continue;
-                    };
-                    let label = if input.draws.len() > 1 {
-                        format!("{} sub {sub}", event.label)
-                    } else {
-                        event.label.clone()
-                    };
-                    issues.extend(analysis_issues(event.id, &label, &geometry.analysis));
+    md::walk_command_state(
+        &entry.commands,
+        D3d11DrawState::default(),
+        |position, command, state| {
+            let Some(event) = query.events.get(position) else {
+                return;
+            };
+            if matches!(
+                event.kind,
+                crate::EventKind::Draw | crate::EventKind::ExecuteIndirect
+            ) {
+                let stages = interface_stages_for_state(state, &mut cache);
+                let vertex_semantics = vertex_input_semantics(&stages);
+                let mut buffers = EventBuffers::tracked(
+                    capture,
+                    frame,
+                    event.id,
+                    position,
+                    &writes,
+                    tracker.contents(),
+                );
+                let input = geometry_input(
+                    capture,
+                    frame,
+                    event.id,
+                    command,
+                    state,
+                    &mut buffers,
+                    vertex_semantics.as_deref(),
+                );
+                if let Ok(input) = input
+                    && buffers.ensure(&input.ranges()).is_ok()
+                {
+                    if let Some(issue) = empty_draw(event.id, &event.label, &input.draws) {
+                        issues.push(issue);
+                    }
+                    for sub in 0..input.draws.len() as u32 {
+                        let Ok(geometry) = input.decode_with(
+                            |id| buffers.data(id).ok(),
+                            crate::geometry::Selection {
+                                instance: 0,
+                                sub,
+                                first: 0,
+                                count: None,
+                            },
+                        ) else {
+                            continue;
+                        };
+                        let label = if input.draws.len() > 1 {
+                            format!("{} sub {sub}", event.label)
+                        } else {
+                            event.label.clone()
+                        };
+                        issues.extend(analysis_issues(event.id, &label, &geometry.analysis));
+                    }
                 }
             }
-        }
-        apply_state_command(capture, &mut state, command, 0);
-        tracker.apply(event, command);
-    }
+            apply_state_command(capture, state, command, 0);
+            tracker.apply(event, command);
+        },
+    );
     Ok(issues)
 }
 

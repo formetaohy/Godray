@@ -292,6 +292,18 @@ pub(crate) fn plan(desc: &md::ResourceDesc) -> Result<MsaaPlan, String> {
 
 pub(crate) const RESTORE_BUFFER_PADDING: u64 = 16;
 
+pub(crate) fn extract_dispatch(invocations: u64) -> Result<(u32, u32, u32), String> {
+    let groups = invocations.div_ceil(64).max(1);
+    let grid_x = groups.min(0xffff);
+    let grid_y = groups.div_ceil(0xffff);
+    if grid_y > 0xffff {
+        return Err("multisample extraction dispatch exceeds Direct3D grid limits".to_owned());
+    }
+    let stride = u32::try_from(grid_x * 64)
+        .map_err(|_| "multisample extraction dispatch stride exceeds u32".to_owned())?;
+    Ok((grid_x as u32, grid_y as u32, stride))
+}
+
 pub(crate) fn layout_sync_access(layout: u32) -> (u32, u32) {
     match layout {
         0xFFFF_FFFF => (
@@ -1014,15 +1026,14 @@ impl Multisampler {
                     }
                 }
             };
-            let groups = u32::try_from(invocations.div_ceil(64))
-                .map_err(|_| "multisample extraction dispatch exceeds u32".to_owned())?
-                .max(1);
+            let (grid_x, grid_y, stride) = extract_dispatch(invocations)?;
+            constants[13] = stride;
             let descriptor = srvs.handles[slice.plane as usize];
             unsafe {
                 list.SetPipelineState(&pipeline);
                 list.SetComputeRootDescriptorTable(0, descriptor);
                 list.SetComputeRoot32BitConstants(2, 16, constants.as_ptr().cast(), 0);
-                list.Dispatch(groups, 1, 1);
+                list.Dispatch(grid_x, grid_y, 1);
             }
         }
         Ok(())
@@ -1327,5 +1338,19 @@ impl Multisampler {
             }
         }
         Ok(keep)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_dispatch;
+
+    #[test]
+    fn extract_dispatch_splits_oversized_grid() {
+        assert_eq!(extract_dispatch(3840 * 2160), Ok((65535, 2, 65535 * 64)));
+        assert_eq!(extract_dispatch(64), Ok((1, 1, 64)));
+        assert_eq!(extract_dispatch(1), Ok((1, 1, 64)));
+        assert_eq!(extract_dispatch(65535 * 64), Ok((65535, 1, 65535 * 64)));
+        assert_eq!(extract_dispatch(65535 * 64 + 1), Ok((65535, 2, 65535 * 64)));
     }
 }

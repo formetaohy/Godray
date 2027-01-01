@@ -1363,12 +1363,23 @@ fn shaders_text(
 
 fn calls_view(capture: &d3d11::Capture, frame: u32) -> godray_query::view::CallsView {
     let mut view = godray_query::view::CallsView::new(frame);
+    let mut depth = 0u32;
     if let Some(entry) = capture.frames.get(&frame) {
         for (index, command) in entry.commands.iter().enumerate() {
             let sequence = (index + 1) as u64;
-            visit_expanded(capture, command, 0, &mut |depth, current| {
-                view.push(sequence, "q0", depth, command_description(current));
-            });
+            if matches!(command, md::Command::EndEvent) {
+                depth = depth.saturating_sub(1);
+            }
+            if matches!(command, md::Command::ExecuteCommandList { .. }) {
+                visit_expanded(capture, command, depth, &mut |inner, current| {
+                    view.push(sequence, "q0", inner, command_description(current));
+                });
+            } else {
+                view.push(sequence, "q0", depth, command_description(command));
+            }
+            if matches!(command, md::Command::BeginEvent { .. }) {
+                depth = depth.saturating_add(1);
+            }
         }
     }
     view

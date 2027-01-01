@@ -185,10 +185,11 @@ pub fn constants_report_with_dynamic(
             "event {event} is not a draw or dispatch"
         )));
     }
-    let mut state = ConstantState::default();
-    for command in entry.commands.iter().take(event as usize - 1) {
-        apply_command(capture, &mut state, command, 0);
-    }
+    let state = md::walk_command_state(
+        &entry.commands[..event as usize - 1],
+        ConstantState::default(),
+        |_, command, state| apply_command(capture, state, command, 0),
+    );
     let written = written_before(capture, frame, event);
     let mut bindings = Vec::new();
     let mut needed = BTreeSet::new();

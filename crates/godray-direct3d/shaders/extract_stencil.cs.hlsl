@@ -19,7 +19,7 @@ uint4 load_texel(uint2 coord) {
 void main(uint3 tid : SV_DispatchThreadID) {
     uint texels = p_width * p_height;
     uint groups = (texels + 3u) / 4u;
-    uint group = tid.x;
+    uint group = dispatch_index(tid);
     if (group >= groups) return;
     uint accumulated = 0u;
     for (uint k = 0u; k < 4u; k++) {

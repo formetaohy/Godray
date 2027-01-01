@@ -4251,16 +4251,9 @@ fn direct3d11_geometry_probe_modes_export_query_and_replay_hardware() {
         }
     }
 
-    for (mode, instances, expected) in [
-        ("command_list", 1u32, "draws=2"),
-        ("draw_auto", 1, "draw-auto"),
-    ] {
+    for mode in ["command_list", "command_list_restore", "draw_auto"] {
         let name = format!("geometry-{mode}");
-        let instances_text = instances.to_string();
-        let environment = [
-            ("GODRAY_PROBE_MODE", mode),
-            ("GODRAY_PROBE_INSTANCES", instances_text.as_str()),
-        ];
+        let environment = [("GODRAY_PROBE_MODE", mode)];
         let capture_path = directory.path().join(format!("{mode}.godray"));
         if !capture_d3d11_probe(
             &registry,
@@ -4289,30 +4282,59 @@ fn direct3d11_geometry_probe_modes_export_query_and_replay_hardware() {
         }
         let events = support::run_ok(
             &registry,
-            &["events", &capture_arg, "--draws"],
-            &format!("{mode} draw events"),
+            &["events", &capture_arg],
+            &format!("{mode} events"),
         );
-        if mode == "draw_auto" {
+        if mode.starts_with("command_list") {
             assert!(
-                events.contains("draw"),
-                "{mode} events --draws omits the draw-bearing event:\n{events}"
+                events
+                    .lines()
+                    .any(|line| line.contains("kind=marker")
+                        && line.contains("execute-command-list #")),
+                "command list hierarchy marker is missing:\n{events}"
             );
-        }
-        if mode == "command_list" {
+            assert_eq!(
+                events
+                    .lines()
+                    .filter(|line| line.contains("kind=draw depth=1"))
+                    .count(),
+                2,
+                "command list draws are not nested:\n{events}"
+            );
+            let draws = support::run_ok(
+                &registry,
+                &["events", &capture_arg, "--draws"],
+                &format!("{mode} draw events"),
+            );
+            assert_eq!(
+                draws
+                    .lines()
+                    .filter(|line| line.contains("kind=draw") && line.contains("depth=1"))
+                    .count(),
+                2,
+                "{mode} draw filter omits the nested draws:\n{draws}"
+            );
             assert!(
-                events.contains("execute-command-list"),
-                "command list draw event is not listed:\n{events}"
+                !draws.contains("execute-command-list"),
+                "{mode} draw filter keeps the hierarchy marker:\n{draws}"
             );
             let kind_draw = support::run_ok(
                 &registry,
                 &["events", &capture_arg, "--kind", "draw"],
-                "command list kind draw filter",
+                &format!("{mode} kind draw filter"),
             );
-            assert!(
+            assert_eq!(
                 kind_draw
                     .lines()
-                    .any(|line| line.contains("execute-command-list")),
-                "--kind draw omits the draw-bearing command list:\n{kind_draw}"
+                    .filter(|line| line.contains("kind=draw") && line.contains("depth=1"))
+                    .count(),
+                2,
+                "{mode} --kind draw omits the nested draws:\n{kind_draw}"
+            );
+        } else {
+            assert!(
+                events.lines().any(|line| line.contains("draw")),
+                "{mode} events omit the draw-bearing event:\n{events}"
             );
         }
         let event = d3d11_last_draw_event(&registry, &capture_path);
@@ -4343,19 +4365,8 @@ fn direct3d11_geometry_probe_modes_export_query_and_replay_hardware() {
             ],
             &format!("{mode} geometry export"),
         );
-        if mode == "command_list" {
-            assert!(
-                export.contains(expected),
-                "{mode} geometry export misses {expected}:\n{export}"
-            );
-        }
-        let (vertices, primitives) = if mode == "command_list" {
-            ("vertices=12", "primitives=4")
-        } else {
-            ("vertices=6", "primitives=2")
-        };
         assert!(
-            export.contains(vertices) && export.contains(primitives),
+            export.contains("vertices=6") && export.contains("primitives=2"),
             "{mode} geometry export counts:\n{export}"
         );
     }
@@ -4822,6 +4833,54 @@ fn direct3d11_state_probe_overrides_state_diff_and_msaa_hardware() {
             D3D11_BACKGROUND,
         );
     }
+}
+
+#[test]
+fn direct3d11_msaa_depth_start_content_replays_hardware() {
+    let directory = support::TempDir::new("d3d11-msaa-depth-hardware");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "direct3d",
+        "d3d11-state-msaa-depth",
+        "d3d11_state",
+        &[],
+        &[("GODRAY_PROBE_SCENARIO", "msaa-depth")],
+    ) else {
+        return;
+    };
+    let capture_path = directory.path().join("msaa-depth.godray");
+    if !target.capture_skip_or_skip(&capture_path, 1, 1, 30) {
+        return;
+    }
+    drop(target);
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    support::run_ok(
+        &registry,
+        &["validate", &capture_arg],
+        "MSAA depth capture validation",
+    );
+    let baseline_path = directory.path().join("msaa-depth-baseline.raw");
+    let baseline_arg = baseline_path.to_string_lossy().into_owned();
+    let replay = support::run_ok(
+        &registry,
+        &[
+            "replay",
+            &capture_arg,
+            "--out",
+            &baseline_arg,
+            "--force",
+            "--validate",
+        ],
+        "MSAA depth replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validation errors 0"),
+        "MSAA depth replay is not clean:\n{replay}"
+    );
+    let baseline = fs::read(&baseline_path).expect("MSAA depth raw image written");
+    assert_d3d11_pixel(&baseline, 32, 32, [0, 255, 0, 255], "MSAA depth restore");
 }
 
 #[test]

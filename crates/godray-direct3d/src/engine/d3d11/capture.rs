@@ -11598,52 +11598,63 @@ unsafe extern "system" fn context_execute_command_list(
         Err(message) => abort_capture(&message),
     };
     prepare_context(wrapper);
-    if wrapper.object_id == 0 {
-        let accesses = {
-            let guard = state();
-            if guard.finished {
-                Vec::new()
-            } else {
-                let mut accesses = Vec::new();
-                reference::command_list_accesses(
-                    &guard.records,
-                    ObjectId::from_raw(id),
-                    &mut accesses,
-                );
-                accesses
-            }
-        };
-        touch_accesses(&accesses);
-    }
-    unsafe { (vtable.ExecuteCommandList)(wrapper.inner, inner as *mut c_void, restore_state) };
-    append_context_command(
-        wrapper,
-        md::Command::ExecuteCommandList {
-            list: ObjectId::from_raw(id),
-            restore_state: restore_state.as_bool(),
-        },
-    );
-    if wrapper.object_id != 0 {
-        return;
-    }
-    let commands = {
+    let list_id = ObjectId::from_raw(id);
+    let definition = if wrapper.object_id == 0 {
         let guard = state();
         if guard.finished {
-            return;
-        }
-        let list_id = ObjectId::from_raw(id);
-        guard
-            .records
-            .iter()
-            .rev()
-            .find_map(|record| match record {
+            None
+        } else {
+            let mut accesses = Vec::new();
+            reference::command_list_accesses(&guard.records, list_id, &mut accesses);
+            let commands = guard.records.iter().rev().find_map(|record| match record {
                 md::Record::CommandList { id, list } if *id == list_id => {
                     Some(list.commands.clone())
                 }
                 _ => None,
-            })
-            .unwrap_or_default()
+            });
+            drop(guard);
+            touch_accesses(&accesses);
+            commands
+        }
+    } else {
+        None
     };
+    unsafe { (vtable.ExecuteCommandList)(wrapper.inner, inner as *mut c_void, restore_state) };
+    if wrapper.object_id != 0 {
+        append_context_command(
+            wrapper,
+            md::Command::ExecuteCommandList {
+                list: list_id,
+                restore_state: restore_state.as_bool(),
+            },
+        );
+        return;
+    }
+    let Some(commands) = definition else {
+        append_context_command(
+            wrapper,
+            md::Command::ExecuteCommandList {
+                list: list_id,
+                restore_state: restore_state.as_bool(),
+            },
+        );
+        return;
+    };
+    let skip = match u32::try_from(commands.len() + 1) {
+        Ok(skip) => skip,
+        Err(_) => abort_capture("Direct3D 11 command list exceeds the event id range"),
+    };
+    append_context_command(
+        wrapper,
+        md::Command::BeginEvent {
+            label: md::synthetic_command_list_label(list_id, restore_state.as_bool(), skip),
+            data: md::SYNTHETIC_COMMAND_LIST_MARKER,
+        },
+    );
+    for command in &commands {
+        append_context_command(wrapper, command.clone());
+    }
+    append_context_command(wrapper, md::Command::EndEvent);
     let active = {
         let guard = state();
         guard

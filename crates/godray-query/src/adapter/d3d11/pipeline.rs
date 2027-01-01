@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use godray_direct3d::d3d11::Capture;
 use godray_image::PixelFormat;
+use godray_model::d3d11 as md;
 
 use super::cache::Cache;
 use super::report::{D3d11DrawState, apply_state_command};
@@ -83,25 +84,28 @@ pub fn pipeline_issues_cached(
     let Some(entry) = capture.frames.get(&frame) else {
         return Vec::new();
     };
-    let mut state = D3d11DrawState::default();
     let mut issues = Vec::new();
-    for (index, command) in entry.commands.iter().enumerate() {
-        let event_id = index as u32 + 1;
-        let kind = super::report::event_kind(command);
-        let draw_like = matches!(kind, EventKind::Draw | EventKind::ExecuteIndirect);
-        let bound = draw_like || kind == EventKind::Dispatch;
-        if bound
-            && let Ok(report) = super::report::draw_report_with_state(
-                capture, frame, event_id, command, &state, cache,
-            )
-        {
-            if draw_like {
-                issues.extend(draw_state_issues_with_depth_rule(event_id, &report, false));
-                issues.extend(vertex_issues(capture, event_id, &state, cache));
+    md::walk_command_state(
+        &entry.commands,
+        D3d11DrawState::default(),
+        |index, command, state| {
+            let event_id = index as u32 + 1;
+            let kind = super::report::event_kind(command);
+            let draw_like = matches!(kind, EventKind::Draw | EventKind::ExecuteIndirect);
+            let bound = draw_like || kind == EventKind::Dispatch;
+            if bound
+                && let Ok(report) = super::report::draw_report_with_state(
+                    capture, frame, event_id, command, state, cache,
+                )
+            {
+                if draw_like {
+                    issues.extend(draw_state_issues_with_depth_rule(event_id, &report, false));
+                    issues.extend(vertex_issues(capture, event_id, state, cache));
+                }
+                issues.extend(unbound_binding_issues(event_id, &report));
             }
-            issues.extend(unbound_binding_issues(event_id, &report));
-        }
-        apply_state_command(capture, &mut state, command, 0);
-    }
+            apply_state_command(capture, state, command, 0);
+        },
+    );
     dedupe_pipeline_issues(issues)
 }

@@ -242,3 +242,7 @@ void store_texel_words(RWStructuredBuffer<uint> dst, uint byte_base, uint texel_
         dst[target + 3u] = words.w;
     }
 }
+
+uint dispatch_index(uint3 tid) {
+    return tid.x + tid.y * p_pad0;
+}

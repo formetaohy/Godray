@@ -16,8 +16,10 @@ pub mod video;
 pub mod view;
 
 pub use command::{
-    Command, StreamOutputTarget, TileCoordinate, TileMappingCopy, TileMappingRange,
-    TileMappingRegion, TileMappingUpdate, TileOperation, TileRegionSize, VertexBufferSlot,
+    Command, SYNTHETIC_COMMAND_LIST_MARKER, StreamOutputTarget, TileCoordinate, TileMappingCopy,
+    TileMappingRange, TileMappingRegion, TileMappingUpdate, TileOperation, TileRegionSize,
+    VertexBufferSlot, parse_synthetic_command_list_marker, synthetic_command_list_label,
+    visible_command_list_label, walk_command_state,
 };
 pub use pipeline::{
     BlendDesc, ClassInstanceDesc, DepthStencilDesc, InputElement, InputLayout, RasterizerDesc,

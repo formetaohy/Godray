@@ -597,9 +597,8 @@ pub(super) fn read_contents(
                 }
             }
         };
-        let groups = u32::try_from(invocations.div_ceil(64))
-            .map_err(|_| "multisample extraction dispatch exceeds u32".to_owned())?
-            .max(1);
+        let (grid_x, grid_y, stride) = crate::engine::multisample::extract_dispatch(invocations)?;
+        constants[13] = stride;
         let constant_bytes =
             unsafe { std::slice::from_raw_parts(constants.as_ptr().cast::<u8>(), 64) };
         let constant_buffer = create_buffer(
@@ -620,7 +619,7 @@ pub(super) fn read_contents(
             (vtable.CSSetConstantBuffers)(raw, 0, 1, &cb_raw);
             (vtable.CSSetShaderResources)(raw, 0, 1, &srv_raw);
             (vtable.CSSetUnorderedAccessViews)(raw, 0, 1, &uav_raw, std::ptr::null());
-            (vtable.Dispatch)(raw, groups, 1, 1);
+            (vtable.Dispatch)(raw, grid_x, grid_y, 1);
         }
     }
     unsafe {

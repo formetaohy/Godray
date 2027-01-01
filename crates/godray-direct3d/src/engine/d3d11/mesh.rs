@@ -1023,11 +1023,9 @@ fn capture_draw_mesh(
     prefix: &[md::Command],
     target: &md::Command,
 ) -> Result<MeshCapture, Error> {
-    let mut scan = ScanState::default();
-    for command in prefix {
-        scan_state(capture, &mut scan, command, 0);
-    }
-    let state = scan;
+    let state = md::walk_command_state(prefix, ScanState::default(), |_, command, scan| {
+        scan_state(capture, scan, command, 0);
+    });
     if state.instanced {
         return Err(windows_error(
             "Direct3D 11 draws bound through shader class instances cannot be exported",

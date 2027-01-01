@@ -460,6 +460,9 @@ pub fn command_description(command: &md::Command) -> String {
             after.map_or_else(|| "none".to_owned(), reference)
         ),
         md::Command::SetMarker { label, data } => format!("marker \"{label}\" {data}"),
+        md::Command::BeginEvent { label, data } if *data == md::SYNTHETIC_COMMAND_LIST_MARKER => {
+            md::visible_command_list_label(label).to_owned()
+        }
         md::Command::BeginEvent { label, data } => format!("begin-event \"{label}\" {data}"),
         md::Command::EndEvent => "end-event".to_owned(),
         md::Command::WriteSubresource {

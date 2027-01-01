@@ -308,7 +308,10 @@ fn run(mode: &str) -> Result<(), String> {
         MinDepth: 0.0,
         MaxDepth: 1.0,
     };
-    let deferred = if mode == "command_list" || mode == "command_list_tess" {
+    let deferred = if matches!(
+        mode,
+        "command_list" | "command_list_restore" | "command_list_tess"
+    ) {
         let mut context: Option<ID3D11DeviceContext> = None;
         unsafe { device.CreateDeferredContext(0, Some(&mut context)) }
             .map_err(|error| format!("deferred context: {error}"))?;
@@ -345,6 +348,11 @@ fn run(mode: &str) -> Result<(), String> {
             }]));
             context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
             if let Some(deferred) = &deferred {
+                if mode == "command_list_restore" {
+                    context.VSSetShader(&shaders.vs, None);
+                    context.PSSetShader(&shaders.ps, None);
+                    context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                }
                 deferred.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
                 deferred.RSSetViewports(Some(&[viewport]));
                 deferred.VSSetShader(&shaders.vs, None);
@@ -361,6 +369,9 @@ fn run(mode: &str) -> Result<(), String> {
                     deferred.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                     deferred.DrawInstanced(6, instances, 2, 1);
                     deferred.DrawInstanced(6, instances, 0, 0);
+                    if mode == "command_list_restore" {
+                        deferred.PSSetShader(None, None);
+                    }
                 }
                 let mut list: Option<ID3D11CommandList> = None;
                 deferred
@@ -368,7 +379,10 @@ fn run(mode: &str) -> Result<(), String> {
                     .map_err(|error| format!("finish command list: {error}"))?;
                 let list =
                     list.ok_or_else(|| "finish command list returned no command list".to_owned())?;
-                context.ExecuteCommandList(&list, false);
+                context.ExecuteCommandList(&list, mode == "command_list_restore");
+                if mode == "command_list_restore" {
+                    context.DrawInstanced(6, instances, 2, 1);
+                }
             } else if let Some(cs) = &shaders.cs {
                 context.CSSetShader(cs, None);
                 context.Dispatch(2, 1, 1);

@@ -174,15 +174,41 @@ impl Target {
         frames: u32,
         timeout: u32,
     ) -> Result<String, LaunchFailure> {
+        self.try_capture_skip(path, 0, frames, timeout)
+    }
+
+    pub fn capture_skip_or_skip(&self, path: &Path, skip: u32, frames: u32, timeout: u32) -> bool {
+        match self.try_capture_skip(path, skip, frames, timeout) {
+            Ok(_) => true,
+            Err(LaunchFailure::Unsupported(reason)) => {
+                eprintln!("skipping {} capture: {reason}", self.name);
+                false
+            }
+            Err(LaunchFailure::Failed(message)) => {
+                panic!("{} capture failed: {message}", self.name)
+            }
+        }
+    }
+
+    pub fn try_capture_skip(
+        &self,
+        path: &Path,
+        skip: u32,
+        frames: u32,
+        timeout: u32,
+    ) -> Result<String, LaunchFailure> {
         let path = path.to_string_lossy().into_owned();
         let frames = frames.to_string();
         let timeout = timeout.to_string();
+        let skip = skip.to_string();
         let output = godray(
             &self.registry,
             &[
                 "capture",
                 "--target",
                 &self.name,
+                "--skip",
+                &skip,
                 "--frames",
                 &frames,
                 "--timeout",

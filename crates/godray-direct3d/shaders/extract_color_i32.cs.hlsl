@@ -28,14 +28,14 @@ uint4 pack_color(int4 value) {
 void main(uint3 tid : SV_DispatchThreadID) {
     uint texels = p_width * p_height;
     if (p_texel_bytes >= 4u) {
-        uint index = tid.x;
+        uint index = dispatch_index(tid);
         if (index >= texels) return;
         uint2 coord = uint2(index % p_width, index / p_width);
         store_texel_words(dst, p_byte_base, p_texel_bytes, index, pack_color(load_texel(coord)));
     } else {
         uint texels_per_word = 4u / p_texel_bytes;
         uint groups = (texels + texels_per_word - 1u) / texels_per_word;
-        uint group = tid.x;
+        uint group = dispatch_index(tid);
         if (group >= groups) return;
         uint bits = p_texel_bytes * 8u;
         uint accumulated = 0u;

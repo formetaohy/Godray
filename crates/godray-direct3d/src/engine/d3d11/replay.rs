@@ -517,6 +517,773 @@ struct AccessBatchRestore {
     old_views: Vec<Option<ID3D11UnorderedAccessView>>,
 }
 
+fn released_raw<T: Interface>(value: Option<T>) -> *mut c_void {
+    match value {
+        Some(value) => Interface::as_raw(&value),
+        None => std::ptr::null_mut(),
+    }
+}
+
+fn stage_index(stage: md::ShaderStage) -> usize {
+    stage.code() as usize
+}
+
+struct ContextRestore {
+    input_layout: Option<*mut c_void>,
+    vertex_buffers: Option<(Vec<*mut c_void>, Vec<u32>, Vec<u32>)>,
+    index_buffer: Option<(*mut c_void, u32, u32)>,
+    topology: Option<u32>,
+    shaders: [Option<*mut c_void>; 6],
+    constant_buffers: [BTreeMap<u32, *mut c_void>; 6],
+    shader_resources: [BTreeMap<u32, *mut c_void>; 6],
+    samplers: [BTreeMap<u32, *mut c_void>; 6],
+    cs_uavs: BTreeMap<u32, *mut c_void>,
+    om_uavs: BTreeMap<u32, *mut c_void>,
+    render_targets: Option<(Vec<*mut c_void>, *mut c_void)>,
+    blend: Option<(*mut c_void, [f32; 4], u32)>,
+    depth_stencil: Option<(*mut c_void, u32)>,
+    rasterizer: Option<*mut c_void>,
+    viewports: Option<Vec<D3D11_VIEWPORT>>,
+    scissors: Option<Vec<RECT>>,
+    stream_output: Option<(Vec<*mut c_void>, Vec<u32>)>,
+    predication: Option<(*mut c_void, bool)>,
+}
+
+impl Default for ContextRestore {
+    fn default() -> Self {
+        Self {
+            input_layout: None,
+            vertex_buffers: None,
+            index_buffer: None,
+            topology: None,
+            shaders: [None; 6],
+            constant_buffers: std::array::from_fn(|_| BTreeMap::new()),
+            shader_resources: std::array::from_fn(|_| BTreeMap::new()),
+            samplers: std::array::from_fn(|_| BTreeMap::new()),
+            cs_uavs: BTreeMap::new(),
+            om_uavs: BTreeMap::new(),
+            render_targets: None,
+            blend: None,
+            depth_stencil: None,
+            rasterizer: None,
+            viewports: None,
+            scissors: None,
+            stream_output: None,
+            predication: None,
+        }
+    }
+}
+
+impl ContextRestore {
+    fn capture_shader(&mut self, context: &ID3D11DeviceContext, stage: md::ShaderStage) {
+        let index = stage_index(stage);
+        if self.shaders[index].is_some() {
+            return;
+        }
+        let raw = unsafe {
+            match stage {
+                md::ShaderStage::Vertex => {
+                    let mut value: Option<ID3D11VertexShader> = None;
+                    context.VSGetShader(&mut value, None, None);
+                    released_raw(value)
+                }
+                md::ShaderStage::Pixel => {
+                    let mut value: Option<ID3D11PixelShader> = None;
+                    context.PSGetShader(&mut value, None, None);
+                    released_raw(value)
+                }
+                md::ShaderStage::Compute => {
+                    let mut value: Option<ID3D11ComputeShader> = None;
+                    context.CSGetShader(&mut value, None, None);
+                    released_raw(value)
+                }
+                md::ShaderStage::Geometry => {
+                    let mut value: Option<ID3D11GeometryShader> = None;
+                    context.GSGetShader(&mut value, None, None);
+                    released_raw(value)
+                }
+                md::ShaderStage::Hull => {
+                    let mut value: Option<ID3D11HullShader> = None;
+                    context.HSGetShader(&mut value, None, None);
+                    released_raw(value)
+                }
+                md::ShaderStage::Domain => {
+                    let mut value: Option<ID3D11DomainShader> = None;
+                    context.DSGetShader(&mut value, None, None);
+                    released_raw(value)
+                }
+            }
+        };
+        self.shaders[index] = Some(raw);
+    }
+
+    fn capture_buffers(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        stage: md::ShaderStage,
+        start_slot: u32,
+        count: usize,
+    ) {
+        let index = stage_index(stage);
+        for offset in 0..count {
+            let slot = start_slot + offset as u32;
+            if self.constant_buffers[index].contains_key(&slot) {
+                continue;
+            }
+            let mut values: [Option<ID3D11Buffer>; 1] = [None];
+            unsafe {
+                match stage {
+                    md::ShaderStage::Vertex => {
+                        context.VSGetConstantBuffers(slot, Some(&mut values))
+                    }
+                    md::ShaderStage::Pixel => context.PSGetConstantBuffers(slot, Some(&mut values)),
+                    md::ShaderStage::Compute => {
+                        context.CSGetConstantBuffers(slot, Some(&mut values))
+                    }
+                    md::ShaderStage::Geometry => {
+                        context.GSGetConstantBuffers(slot, Some(&mut values))
+                    }
+                    md::ShaderStage::Hull => context.HSGetConstantBuffers(slot, Some(&mut values)),
+                    md::ShaderStage::Domain => {
+                        context.DSGetConstantBuffers(slot, Some(&mut values))
+                    }
+                }
+            };
+            self.constant_buffers[index].insert(slot, released_raw(values[0].take()));
+        }
+    }
+
+    fn capture_views(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        stage: md::ShaderStage,
+        start_slot: u32,
+        count: usize,
+    ) {
+        let index = stage_index(stage);
+        for offset in 0..count {
+            let slot = start_slot + offset as u32;
+            if self.shader_resources[index].contains_key(&slot) {
+                continue;
+            }
+            let mut values: [Option<ID3D11ShaderResourceView>; 1] = [None];
+            unsafe {
+                match stage {
+                    md::ShaderStage::Vertex => {
+                        context.VSGetShaderResources(slot, Some(&mut values))
+                    }
+                    md::ShaderStage::Pixel => context.PSGetShaderResources(slot, Some(&mut values)),
+                    md::ShaderStage::Compute => {
+                        context.CSGetShaderResources(slot, Some(&mut values))
+                    }
+                    md::ShaderStage::Geometry => {
+                        context.GSGetShaderResources(slot, Some(&mut values))
+                    }
+                    md::ShaderStage::Hull => context.HSGetShaderResources(slot, Some(&mut values)),
+                    md::ShaderStage::Domain => {
+                        context.DSGetShaderResources(slot, Some(&mut values))
+                    }
+                }
+            };
+            self.shader_resources[index].insert(slot, released_raw(values[0].take()));
+        }
+    }
+
+    fn capture_samplers(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        stage: md::ShaderStage,
+        start_slot: u32,
+        count: usize,
+    ) {
+        let index = stage_index(stage);
+        for offset in 0..count {
+            let slot = start_slot + offset as u32;
+            if self.samplers[index].contains_key(&slot) {
+                continue;
+            }
+            let mut values: [Option<ID3D11SamplerState>; 1] = [None];
+            unsafe {
+                match stage {
+                    md::ShaderStage::Vertex => context.VSGetSamplers(slot, Some(&mut values)),
+                    md::ShaderStage::Pixel => context.PSGetSamplers(slot, Some(&mut values)),
+                    md::ShaderStage::Compute => context.CSGetSamplers(slot, Some(&mut values)),
+                    md::ShaderStage::Geometry => context.GSGetSamplers(slot, Some(&mut values)),
+                    md::ShaderStage::Hull => context.HSGetSamplers(slot, Some(&mut values)),
+                    md::ShaderStage::Domain => context.DSGetSamplers(slot, Some(&mut values)),
+                }
+            };
+            self.samplers[index].insert(slot, released_raw(values[0].take()));
+        }
+    }
+
+    fn capture_cs_uav(
+        &mut self,
+        context_raw: *mut c_void,
+        vtable: &ID3D11DeviceContext_Vtbl,
+        slot: u32,
+    ) {
+        if self.cs_uavs.contains_key(&slot) {
+            return;
+        }
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            (vtable.CSGetUnorderedAccessViews)(context_raw, slot, 1, &mut raw);
+            if !raw.is_null() {
+                drop(ID3D11UnorderedAccessView::from_raw(raw));
+            }
+        }
+        self.cs_uavs.insert(slot, raw);
+    }
+
+    fn capture_om_uav(
+        &mut self,
+        context_raw: *mut c_void,
+        vtable: &ID3D11DeviceContext_Vtbl,
+        slot: u32,
+    ) {
+        if self.om_uavs.contains_key(&slot) {
+            return;
+        }
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            (vtable.OMGetRenderTargetsAndUnorderedAccessViews)(
+                context_raw,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                slot,
+                1,
+                &mut raw,
+            );
+            if !raw.is_null() {
+                drop(ID3D11UnorderedAccessView::from_raw(raw));
+            }
+        }
+        self.om_uavs.insert(slot, raw);
+    }
+
+    fn capture_for(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        context_raw: *mut c_void,
+        vtable: &ID3D11DeviceContext_Vtbl,
+        command: &md::Command,
+    ) {
+        match command {
+            md::Command::SetInputLayout(_) => {
+                if self.input_layout.is_none() {
+                    let layout = unsafe { context.IAGetInputLayout() }.ok();
+                    self.input_layout = Some(released_raw(layout));
+                }
+            }
+            md::Command::SetVertexBuffers { .. } => {
+                if self.vertex_buffers.is_none() {
+                    let mut buffers: [Option<ID3D11Buffer>;
+                        D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT as usize] =
+                        std::array::from_fn(|_| None);
+                    let mut strides = [0u32; D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT as usize];
+                    let mut offsets = [0u32; D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT as usize];
+                    unsafe {
+                        context.IAGetVertexBuffers(
+                            0,
+                            D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT,
+                            Some(buffers.as_mut_ptr()),
+                            Some(strides.as_mut_ptr()),
+                            Some(offsets.as_mut_ptr()),
+                        );
+                    }
+                    let pointers = buffers
+                        .iter_mut()
+                        .map(|buffer| released_raw(buffer.take()))
+                        .collect();
+                    self.vertex_buffers = Some((pointers, strides.to_vec(), offsets.to_vec()));
+                }
+            }
+            md::Command::SetIndexBuffer { .. } => {
+                if self.index_buffer.is_none() {
+                    let mut buffer: Option<ID3D11Buffer> = None;
+                    let mut format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(0);
+                    let mut offset = 0u32;
+                    unsafe {
+                        context.IAGetIndexBuffer(
+                            Some(std::ptr::from_mut(&mut buffer)),
+                            Some(std::ptr::from_mut(&mut format)),
+                            Some(std::ptr::from_mut(&mut offset)),
+                        );
+                    }
+                    self.index_buffer = Some((released_raw(buffer), format.0 as u32, offset));
+                }
+            }
+            md::Command::SetPrimitiveTopology(_) => {
+                if self.topology.is_none() {
+                    self.topology = Some(unsafe { context.IAGetPrimitiveTopology() }.0 as u32);
+                }
+            }
+            md::Command::SetShader { stage, .. } => self.capture_shader(context, *stage),
+            md::Command::SetConstantBuffers {
+                stage,
+                start_slot,
+                buffers,
+            } => self.capture_buffers(context, *stage, *start_slot, buffers.len()),
+            md::Command::SetConstantBufferRanges {
+                stage,
+                start_slot,
+                buffers,
+                ..
+            } => self.capture_buffers(context, *stage, *start_slot, buffers.len()),
+            md::Command::SetShaderResources {
+                stage,
+                start_slot,
+                views,
+            } => self.capture_views(context, *stage, *start_slot, views.len()),
+            md::Command::SetSamplers {
+                stage,
+                start_slot,
+                samplers,
+            } => self.capture_samplers(context, *stage, *start_slot, samplers.len()),
+            md::Command::SetUnorderedAccessViews {
+                start_slot, views, ..
+            } => {
+                for offset in 0..views.len() {
+                    self.capture_cs_uav(context_raw, vtable, *start_slot + offset as u32);
+                }
+            }
+            md::Command::SetRenderTargets { .. }
+            | md::Command::SetRenderTargetsAndUnorderedAccessViews {
+                render_targets: Some(_),
+                ..
+            } if self.render_targets.is_none() => {
+                let mut targets: [Option<ID3D11RenderTargetView>;
+                    D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT as usize] =
+                    std::array::from_fn(|_| None);
+                let mut depth: Option<ID3D11DepthStencilView> = None;
+                unsafe {
+                    context.OMGetRenderTargets(
+                        Some(&mut targets[..]),
+                        Some(std::ptr::from_mut(&mut depth)),
+                    );
+                }
+                let pointers = targets
+                    .iter_mut()
+                    .map(|target| released_raw(target.take()))
+                    .collect();
+                self.render_targets = Some((pointers, released_raw(depth)));
+            }
+            _ => {}
+        }
+        if let md::Command::SetRenderTargetsAndUnorderedAccessViews {
+            uavs: Some(uavs),
+            uav_start_slot,
+            ..
+        } = command
+        {
+            for offset in 0..uavs.len() {
+                self.capture_om_uav(context_raw, vtable, *uav_start_slot + offset as u32);
+            }
+        }
+        match command {
+            md::Command::SetBlendState { .. } => {
+                if self.blend.is_none() {
+                    let mut state: Option<ID3D11BlendState> = None;
+                    let mut factor = [0.0f32; 4];
+                    let mut sample_mask = 0u32;
+                    unsafe {
+                        context.OMGetBlendState(
+                            Some(std::ptr::from_mut(&mut state)),
+                            Some(&mut factor),
+                            Some(std::ptr::from_mut(&mut sample_mask)),
+                        );
+                    }
+                    self.blend = Some((released_raw(state), factor, sample_mask));
+                }
+            }
+            md::Command::SetDepthStencilState { .. } => {
+                if self.depth_stencil.is_none() {
+                    let mut state: Option<ID3D11DepthStencilState> = None;
+                    let mut stencil_ref = 0u32;
+                    unsafe {
+                        context.OMGetDepthStencilState(
+                            Some(std::ptr::from_mut(&mut state)),
+                            Some(std::ptr::from_mut(&mut stencil_ref)),
+                        );
+                    }
+                    self.depth_stencil = Some((released_raw(state), stencil_ref));
+                }
+            }
+            md::Command::SetRasterizerState(_) => {
+                if self.rasterizer.is_none() {
+                    let state = unsafe { context.RSGetState() }.ok();
+                    self.rasterizer = Some(released_raw(state));
+                }
+            }
+            md::Command::SetViewports(_) => {
+                if self.viewports.is_none() {
+                    let mut viewports = [D3D11_VIEWPORT::default(); 16];
+                    let mut count = viewports.len() as u32;
+                    unsafe {
+                        context.RSGetViewports(&mut count, Some(viewports.as_mut_ptr()));
+                    }
+                    let count = (count as usize).min(viewports.len());
+                    self.viewports = Some(viewports[..count].to_vec());
+                }
+            }
+            md::Command::SetScissorRects(_) => {
+                if self.scissors.is_none() {
+                    let mut rects = [RECT::default(); 16];
+                    let mut count = rects.len() as u32;
+                    unsafe {
+                        context.RSGetScissorRects(&mut count, Some(rects.as_mut_ptr()));
+                    }
+                    let count = (count as usize).min(rects.len());
+                    self.scissors = Some(rects[..count].to_vec());
+                }
+            }
+            md::Command::SetStreamOutputTargets { .. } => {
+                if self.stream_output.is_none() {
+                    let mut buffers = vec![std::ptr::null_mut(); 4];
+                    let offsets = vec![0u32; 4];
+                    unsafe {
+                        (vtable.SOGetTargets)(context_raw, 4, buffers.as_mut_ptr());
+                    }
+                    for buffer in &mut buffers {
+                        if !buffer.is_null() {
+                            drop(unsafe { ID3D11Buffer::from_raw(*buffer) });
+                        }
+                    }
+                    self.stream_output = Some((buffers, offsets));
+                }
+            }
+            md::Command::SetPredication { .. } => {
+                if self.predication.is_none() {
+                    let mut predicate: Option<ID3D11Predicate> = None;
+                    let mut value = BOOL(0);
+                    unsafe {
+                        context.GetPredication(
+                            Some(std::ptr::from_mut(&mut predicate)),
+                            Some(std::ptr::from_mut(&mut value)),
+                        );
+                    }
+                    self.predication = Some((released_raw(predicate), value.as_bool()));
+                }
+            }
+            md::Command::ClearState | md::Command::ExecuteCommandList { .. } => {
+                self.capture_all(context, context_raw, vtable);
+            }
+            _ => {}
+        }
+    }
+
+    fn capture_all(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        context_raw: *mut c_void,
+        vtable: &ID3D11DeviceContext_Vtbl,
+    ) {
+        self.capture_for(
+            context,
+            context_raw,
+            vtable,
+            &md::Command::SetInputLayout(None),
+        );
+        self.capture_for(
+            context,
+            context_raw,
+            vtable,
+            &md::Command::SetVertexBuffers {
+                start_slot: 0,
+                slots: Vec::new(),
+            },
+        );
+        self.capture_for(
+            context,
+            context_raw,
+            vtable,
+            &md::Command::SetIndexBuffer {
+                resource: None,
+                format: 0,
+                offset: 0,
+            },
+        );
+        self.capture_for(
+            context,
+            context_raw,
+            vtable,
+            &md::Command::SetPrimitiveTopology(0),
+        );
+        for stage in [
+            md::ShaderStage::Vertex,
+            md::ShaderStage::Pixel,
+            md::ShaderStage::Compute,
+            md::ShaderStage::Geometry,
+            md::ShaderStage::Hull,
+            md::ShaderStage::Domain,
+        ] {
+            self.capture_shader(context, stage);
+            self.capture_buffers(
+                context,
+                stage,
+                0,
+                D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT as usize,
+            );
+            self.capture_views(
+                context,
+                stage,
+                0,
+                D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT as usize,
+            );
+            self.capture_samplers(
+                context,
+                stage,
+                0,
+                D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT as usize,
+            );
+        }
+        for slot in 0..D3D11_PS_CS_UAV_REGISTER_COUNT {
+            self.capture_cs_uav(context_raw, vtable, slot);
+        }
+        for slot in 0..8 {
+            self.capture_om_uav(context_raw, vtable, slot);
+        }
+        self.capture_for(
+            context,
+            context_raw,
+            vtable,
+            &md::Command::SetRenderTargets {
+                render_targets: Vec::new(),
+                depth_stencil: None,
+            },
+        );
+        self.capture_for(
+            context,
+            context_raw,
+            vtable,
+            &md::Command::SetBlendState {
+                state: None,
+                factor: [0.0; 4],
+                sample_mask: 0,
+            },
+        );
+        self.capture_for(
+            context,
+            context_raw,
+            vtable,
+            &md::Command::SetDepthStencilState {
+                state: None,
+                stencil_ref: 0,
+            },
+        );
+        self.capture_for(
+            context,
+            context_raw,
+            vtable,
+            &md::Command::SetRasterizerState(None),
+        );
+        self.capture_for(
+            context,
+            context_raw,
+            vtable,
+            &md::Command::SetViewports(Vec::new()),
+        );
+        self.capture_for(
+            context,
+            context_raw,
+            vtable,
+            &md::Command::SetScissorRects(Vec::new()),
+        );
+        self.capture_for(
+            context,
+            context_raw,
+            vtable,
+            &md::Command::SetStreamOutputTargets {
+                targets: Vec::new(),
+            },
+        );
+        self.capture_for(
+            context,
+            context_raw,
+            vtable,
+            &md::Command::SetPredication {
+                predicate: None,
+                value: false,
+            },
+        );
+    }
+
+    unsafe fn restore(&self, context_raw: *mut c_void, vtable: &ID3D11DeviceContext_Vtbl) {
+        if let Some(layout) = self.input_layout {
+            unsafe { (vtable.IASetInputLayout)(context_raw, layout) };
+        }
+        if let Some((buffers, strides, offsets)) = &self.vertex_buffers {
+            unsafe {
+                (vtable.IASetVertexBuffers)(
+                    context_raw,
+                    0,
+                    buffers.len() as u32,
+                    buffers.as_ptr(),
+                    strides.as_ptr(),
+                    offsets.as_ptr(),
+                );
+            }
+        }
+        if let Some((buffer, format, offset)) = self.index_buffer {
+            unsafe {
+                (vtable.IASetIndexBuffer)(context_raw, buffer, DXGI_FORMAT(format as i32), offset);
+            }
+        }
+        if let Some(topology) = self.topology {
+            unsafe {
+                (vtable.IASetPrimitiveTopology)(
+                    context_raw,
+                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(topology as i32),
+                );
+            }
+        }
+        for (index, shader) in self.shaders.iter().enumerate() {
+            if let Some(raw) = shader {
+                let stage = match index {
+                    0 => md::ShaderStage::Vertex,
+                    1 => md::ShaderStage::Pixel,
+                    2 => md::ShaderStage::Compute,
+                    3 => md::ShaderStage::Geometry,
+                    4 => md::ShaderStage::Hull,
+                    _ => md::ShaderStage::Domain,
+                };
+                unsafe {
+                    set_context_shader(context_raw, vtable, stage, *raw, std::ptr::null(), 0)
+                };
+            }
+        }
+        for (index, slots) in self.constant_buffers.iter().enumerate() {
+            for (&slot, &raw) in slots {
+                unsafe {
+                    match index {
+                        0 => (vtable.VSSetConstantBuffers)(context_raw, slot, 1, &raw),
+                        1 => (vtable.PSSetConstantBuffers)(context_raw, slot, 1, &raw),
+                        2 => (vtable.CSSetConstantBuffers)(context_raw, slot, 1, &raw),
+                        3 => (vtable.GSSetConstantBuffers)(context_raw, slot, 1, &raw),
+                        4 => (vtable.HSSetConstantBuffers)(context_raw, slot, 1, &raw),
+                        _ => (vtable.DSSetConstantBuffers)(context_raw, slot, 1, &raw),
+                    }
+                }
+            }
+        }
+        for (index, slots) in self.shader_resources.iter().enumerate() {
+            for (&slot, &raw) in slots {
+                unsafe {
+                    match index {
+                        0 => (vtable.VSSetShaderResources)(context_raw, slot, 1, &raw),
+                        1 => (vtable.PSSetShaderResources)(context_raw, slot, 1, &raw),
+                        2 => (vtable.CSSetShaderResources)(context_raw, slot, 1, &raw),
+                        3 => (vtable.GSSetShaderResources)(context_raw, slot, 1, &raw),
+                        4 => (vtable.HSSetShaderResources)(context_raw, slot, 1, &raw),
+                        _ => (vtable.DSSetShaderResources)(context_raw, slot, 1, &raw),
+                    }
+                }
+            }
+        }
+        for (index, slots) in self.samplers.iter().enumerate() {
+            for (&slot, &raw) in slots {
+                unsafe {
+                    match index {
+                        0 => (vtable.VSSetSamplers)(context_raw, slot, 1, &raw),
+                        1 => (vtable.PSSetSamplers)(context_raw, slot, 1, &raw),
+                        2 => (vtable.CSSetSamplers)(context_raw, slot, 1, &raw),
+                        3 => (vtable.GSSetSamplers)(context_raw, slot, 1, &raw),
+                        4 => (vtable.HSSetSamplers)(context_raw, slot, 1, &raw),
+                        _ => (vtable.DSSetSamplers)(context_raw, slot, 1, &raw),
+                    }
+                }
+            }
+        }
+        for (&slot, &raw) in &self.cs_uavs {
+            unsafe {
+                (vtable.CSSetUnorderedAccessViews)(context_raw, slot, 1, &raw, std::ptr::null());
+            }
+        }
+        if let Some((targets, depth)) = &self.render_targets {
+            unsafe {
+                (vtable.OMSetRenderTargets)(
+                    context_raw,
+                    targets.len() as u32,
+                    targets.as_ptr(),
+                    *depth,
+                );
+            }
+        }
+        for (&slot, &raw) in &self.om_uavs {
+            unsafe {
+                (vtable.OMSetRenderTargetsAndUnorderedAccessViews)(
+                    context_raw,
+                    D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    slot,
+                    1,
+                    &raw,
+                    std::ptr::null(),
+                );
+            }
+        }
+        if let Some((state, factor, sample_mask)) = &self.blend {
+            unsafe {
+                (vtable.OMSetBlendState)(context_raw, *state, factor.as_ptr(), *sample_mask);
+            }
+        }
+        if let Some((state, stencil_ref)) = &self.depth_stencil {
+            unsafe { (vtable.OMSetDepthStencilState)(context_raw, *state, *stencil_ref) };
+        }
+        if let Some(state) = self.rasterizer {
+            unsafe { (vtable.RSSetState)(context_raw, state) };
+        }
+        if let Some(viewports) = &self.viewports {
+            unsafe {
+                (vtable.RSSetViewports)(
+                    context_raw,
+                    viewports.len() as u32,
+                    if viewports.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        viewports.as_ptr()
+                    },
+                );
+            }
+        }
+        if let Some(scissors) = &self.scissors {
+            unsafe {
+                (vtable.RSSetScissorRects)(
+                    context_raw,
+                    scissors.len() as u32,
+                    if scissors.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        scissors.as_ptr()
+                    },
+                );
+            }
+        }
+        if let Some((buffers, offsets)) = &self.stream_output {
+            unsafe {
+                (vtable.SOSetTargets)(
+                    context_raw,
+                    buffers.len() as u32,
+                    buffers.as_ptr(),
+                    offsets.as_ptr(),
+                );
+            }
+        }
+        if let Some((predicate, value)) = self.predication {
+            unsafe { (vtable.SetPredication)(context_raw, predicate, BOOL::from(value)) };
+        }
+    }
+}
+
+struct RestoreFrame {
+    end: usize,
+    bound: BoundState,
+    context: ContextRestore,
+}
+
 unsafe fn set_context_shader(
     context_raw: *mut c_void,
     vtable: &ID3D11DeviceContext_Vtbl,
@@ -4477,7 +5244,41 @@ impl Scene {
         let context_raw = Interface::as_raw(context);
         let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
         let count = limit.unwrap_or(commands.len()).min(commands.len());
+        let mut plain_ends: Vec<usize> = Vec::new();
+        let mut restore_frames: Vec<RestoreFrame> = Vec::new();
         for (index, command) in commands.iter().take(count).enumerate() {
+            if matches!(command, md::Command::EndEvent) {
+                if plain_ends.last().copied() == Some(index) {
+                    plain_ends.pop();
+                    continue;
+                }
+                if let Some(frame) = restore_frames.pop_if(|frame| frame.end == index) {
+                    unsafe { frame.context.restore(context_raw, vtable) };
+                    self.bound = frame.bound;
+                    continue;
+                }
+            }
+            if let md::Command::BeginEvent { label, data } = command
+                && let Some((_list, restore, skip)) =
+                    md::parse_synthetic_command_list_marker(label, *data)
+            {
+                let end = index + skip as usize;
+                if restore {
+                    restore_frames.push(RestoreFrame {
+                        end,
+                        bound: self.bound.clone(),
+                        context: ContextRestore::default(),
+                    });
+                } else {
+                    plain_ends.push(end);
+                }
+                continue;
+            }
+            for frame in &mut restore_frames {
+                frame
+                    .context
+                    .capture_for(context, context_raw, vtable, command);
+            }
             if let Some(edits) = edits
                 && let Some(resources) = edits.get(&(index as u32 + 1))
             {
@@ -6419,7 +7220,41 @@ fn probe_stream_output_vertices(
     let context_raw = Interface::as_raw(context);
     let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
     let mut state = ProbeState::default();
-    for command in commands {
+    let mut plain_ends: Vec<usize> = Vec::new();
+    let mut restore_frames: Vec<RestoreFrame> = Vec::new();
+    for (index, command) in commands.iter().enumerate() {
+        if matches!(command, md::Command::EndEvent) {
+            if plain_ends.last().copied() == Some(index) {
+                plain_ends.pop();
+                continue;
+            }
+            if let Some(frame) = restore_frames.pop_if(|frame| frame.end == index) {
+                unsafe { frame.context.restore(context_raw, vtable) };
+                scene.bound = frame.bound;
+                continue;
+            }
+        }
+        if let md::Command::BeginEvent { label, data } = command
+            && let Some((_list, restore, skip)) =
+                md::parse_synthetic_command_list_marker(label, *data)
+        {
+            let end = index + skip as usize;
+            if restore {
+                restore_frames.push(RestoreFrame {
+                    end,
+                    bound: scene.bound.clone(),
+                    context: ContextRestore::default(),
+                });
+            } else {
+                plain_ends.push(end);
+            }
+            continue;
+        }
+        for frame in &mut restore_frames {
+            frame
+                .context
+                .capture_for(context, context_raw, vtable, command);
+        }
         match command {
             md::Command::ExecuteCommandList { restore_state, .. } => {
                 let mut simulated = state.clone();
