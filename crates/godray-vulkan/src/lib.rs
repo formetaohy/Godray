@@ -55,7 +55,8 @@ pub use overrides::Overrides;
 pub use replay::{
     Boundary, BufferRange, BufferRead, Comparison, ImageReadback, Options, ProbeResult, Profile,
     ProfileSpan, QueryComparison, Report, ValidationReport, merge_validation, profile_frame,
-    read_buffers, read_content, replay, replay_with_federation,
+    read_buffers, read_content, replay, replay_with_federation, replay_with_shared_federation,
+    replay_with_shared_federation_and_model,
 };
 
 pub(crate) fn load_device_proc<T>(

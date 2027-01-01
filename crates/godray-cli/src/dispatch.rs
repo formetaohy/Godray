@@ -9,45 +9,186 @@ use crate::{
     replay_image, replay_target, report, search, select_frame, session, shader, shader_source,
     target, texel, views, vulkan,
 };
-fn replay_minimize_oracle(
-    property: godray_minimize::Property,
-    validate: bool,
-    frame: Option<u32>,
-) -> Result<godray_minimize::OracleKind, Error> {
-    #[cfg(target_os = "android")]
+pub(crate) fn adjust_vulkan_comparison(
+    report: &mut godray_vulkan::Report,
+    data: &Capture,
+    frame: &Frame,
+    index: u32,
+    readback: Option<godray_core::ObjectId>,
+    tolerate_presented: bool,
+) {
+    let Some(comparison) = report.comparison.as_mut() else {
+        return;
+    };
+    let candidates: BTreeSet<_> = comparison
+        .differences
+        .iter()
+        .map(|difference| difference.resource)
+        .collect();
+    let atomic = godray_query::adapter::vulkan::atomic_written_resources(data, frame, &candidates);
+    let mut protected: BTreeSet<_> = readback.into_iter().collect();
+    protected.extend(data.presented_image(index));
+    let derived = if candidates
+        .iter()
+        .any(|candidate| !atomic.contains(candidate))
     {
-        Ok(godray_minimize::OracleKind::InProcess {
-            property,
-            validate,
-            frame,
-            runner: Box::new(move |candidate, validate, frame| {
-                let mut argv = vec!["godray".to_owned(), "replay".to_owned()];
-                if validate {
-                    argv.push("--validate".to_owned());
+        godray_query::adapter::vulkan::atomic_derived_resources(data, frame)
+    } else {
+        BTreeSet::new()
+    };
+    let mut excluded_direct = 0u64;
+    let mut excluded_derived = 0u64;
+    let mut tolerated_derived = 0u64;
+    let mut direct_resources = Vec::new();
+    let mut derived_resources = Vec::new();
+    let presented = data.presented_image(index);
+    comparison.differences.retain(|difference| {
+        let resource = difference.resource;
+        if atomic.contains(&resource) {
+            excluded_direct += difference.differing;
+            direct_resources.push(resource);
+            return false;
+        }
+        if derived.contains(&resource) {
+            if protected.contains(&resource) {
+                if tolerate_presented
+                    && Some(resource) == presented
+                    && difference.max_difference <= 16
+                    && difference.differing.saturating_mul(100) <= difference.compared
+                {
+                    tolerated_derived += difference.differing;
                 }
-                if let Some(frame) = frame {
-                    argv.push("--frame".to_owned());
-                    argv.push(frame.to_string());
-                }
-                argv.push(candidate.display().to_string());
-                let outcome = crate::embed::run_embedded(&argv);
-                (!outcome.crashed).then(|| godray_minimize::ReplayRun {
-                    code: Some(outcome.code),
-                    stdout: outcome.stdout,
-                    stderr: outcome.stderr,
-                })
-            }),
-        })
+                return true;
+            }
+            excluded_derived += difference.differing;
+            derived_resources.push(resource);
+            return false;
+        }
+        true
+    });
+    let excluded = excluded_direct + excluded_derived;
+    if tolerated_derived > 0 {
+        comparison.tolerated_bytes = comparison.tolerated_bytes.saturating_add(tolerated_derived);
+        report.warnings.push(format!(
+            "tolerated {tolerated_derived} differing byte(s) in the presented image because it depends on data written using atomic operations whose ordering can change between capture and replay, and the difference stays within 16 levels and 1% of compared bytes"
+        ));
     }
-    #[cfg(not(target_os = "android"))]
+    if excluded > 0 {
+        comparison.differing_bytes = comparison.differing_bytes.saturating_sub(excluded);
+        comparison.max_difference = comparison
+            .differences
+            .iter()
+            .map(|difference| difference.max_difference)
+            .max()
+            .unwrap_or(0);
+        comparison.first_difference = comparison
+            .differences
+            .first()
+            .map(|difference| (difference.resource, difference.first_difference));
+        if comparison.differing_bytes == 0 && comparison.proven {
+            comparison.identical = true;
+        }
+        if excluded_direct > 0 {
+            direct_resources.sort_unstable();
+            report.warnings.push(format!(
+                "excluded {} byte(s) in resource(s) {} from content comparison because their writing shader performs atomic operations that can change memory ordering between capture and replay",
+                excluded_direct,
+                direct_resources
+                    .iter()
+                    .map(|id| format!("#{}", id.raw()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if excluded_derived > 0 {
+            derived_resources.sort_unstable();
+            report.warnings.push(format!(
+                "excluded {} byte(s) in resource(s) {} from content comparison because they depend on data written using atomic operations whose ordering can change between capture and replay",
+                excluded_derived,
+                derived_resources
+                    .iter()
+                    .map(|id| format!("#{}", id.raw()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+}
+
+pub(crate) fn finish_vulkan_replay(
+    report: &godray_vulkan::Report,
+    data: &Capture,
+    output: Option<&std::path::Path>,
+) -> Result<String, Error> {
+    let text = report::replay(report, data, output);
+    if let Some(validation) = &report.validation {
+        let count = validation
+            .messages
+            .iter()
+            .filter(|message| message.starts_with("error"))
+            .count();
+        if count > 0 {
+            return Err(Error::ReplayValidation { count }.with_output(text));
+        }
+    }
+    if let Some(comparison) = &report.comparison
+        && !comparison.equivalent()
     {
-        Ok(godray_minimize::OracleKind::Replay {
-            property,
-            godray: godray_minimize::godray_executable().map_err(Error::Minimize)?,
-            validate,
-            frame,
-        })
+        if comparison.unresolved_differing() > 0 {
+            return Err(Error::ReplayMismatch {
+                differing: comparison.unresolved_differing(),
+                total: comparison.total_bytes,
+            }
+            .with_output(text));
+        }
+        if comparison.unreadable_bytes > 0 {
+            return Err(Error::ReplayUnreadable {
+                bytes: comparison.unreadable_bytes,
+            }
+            .with_output(text));
+        }
+        if !comparison.unordered.is_empty() {
+            return Err(Error::ReplayUnproven {
+                spans: comparison.unordered.len(),
+                resources: comparison
+                    .unordered
+                    .iter()
+                    .map(|span| span.resource)
+                    .collect::<BTreeSet<_>>()
+                    .len(),
+            }
+            .with_output(text));
+        }
+        if comparison.uncovered_resources > 0 {
+            return Err(Error::ReplayUncovered {
+                resources: comparison.uncovered_resources,
+                bytes: comparison.uncovered_bytes,
+            }
+            .with_output(text));
+        }
+        if comparison.uncaptured_resources > 0 {
+            return Err(Error::ReplayUncaptured {
+                resources: comparison.uncaptured_resources,
+            }
+            .with_output(text));
+        }
+        if comparison.total_bytes == 0 {
+            return Err(Error::ReplayNoBytes.with_output(text));
+        }
+        return Err(Error::ReplayUnverified {
+            bytes: comparison
+                .unverified_bytes
+                .saturating_add(comparison.unproven_bytes),
+        }
+        .with_output(text));
     }
+    if report.queries.mismatched > 0 {
+        return Err(Error::QueryMismatch {
+            count: report.queries.mismatched,
+        }
+        .with_output(text));
+    }
+    Ok(text)
 }
 
 pub(crate) fn execute(command: Command, session: &mut session::Session) -> Result<String, Error> {
@@ -520,108 +661,14 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     Ok(federation_result?)
                 })?;
             let mut report = godray_vulkan::replay_with_federation(&data, &options, federation)?;
-            if let Some(comparison) = report.comparison.as_mut() {
-                let candidates: BTreeSet<_> = comparison
-                    .differences
-                    .iter()
-                    .map(|difference| difference.resource)
-                    .collect();
-                let atomic = godray_query::adapter::vulkan::atomic_written_resources(
-                    &data,
-                    &frame,
-                    &candidates,
-                );
-                let mut protected: BTreeSet<_> = readback.into_iter().collect();
-                protected.extend(data.presented_image(index));
-                let derived = if candidates
-                    .iter()
-                    .any(|candidate| !atomic.contains(candidate))
-                {
-                    godray_query::adapter::vulkan::atomic_derived_resources(&data, &frame)
-                } else {
-                    BTreeSet::new()
-                };
-                let mut excluded_direct = 0u64;
-                let mut excluded_derived = 0u64;
-                let mut tolerated_derived = 0u64;
-                let mut direct_resources = Vec::new();
-                let mut derived_resources = Vec::new();
-                let presented = data.presented_image(index);
-                comparison.differences.retain(|difference| {
-                    let resource = difference.resource;
-                    if atomic.contains(&resource) {
-                        excluded_direct += difference.differing;
-                        direct_resources.push(resource);
-                        return false;
-                    }
-                    if derived.contains(&resource) {
-                        if protected.contains(&resource) {
-                            if image.is_none()
-                                && boundary.is_none()
-                                && Some(resource) == presented
-                                && difference.max_difference <= 16
-                                && difference.differing.saturating_mul(100) <= difference.compared
-                            {
-                                tolerated_derived += difference.differing;
-                            }
-                            return true;
-                        }
-                        excluded_derived += difference.differing;
-                        derived_resources.push(resource);
-                        return false;
-                    }
-                    true
-                });
-                let excluded = excluded_direct + excluded_derived;
-                if tolerated_derived > 0 {
-                    comparison.tolerated_bytes =
-                        comparison.tolerated_bytes.saturating_add(tolerated_derived);
-                    report.warnings.push(format!(
-                        "tolerated {tolerated_derived} differing byte(s) in the presented image because it depends on data written using atomic operations whose ordering can change between capture and replay, and the difference stays within 16 levels and 1% of compared bytes"
-                    ));
-                }
-                if excluded > 0 {
-                    comparison.differing_bytes =
-                        comparison.differing_bytes.saturating_sub(excluded);
-                    comparison.max_difference = comparison
-                        .differences
-                        .iter()
-                        .map(|difference| difference.max_difference)
-                        .max()
-                        .unwrap_or(0);
-                    comparison.first_difference = comparison
-                        .differences
-                        .first()
-                        .map(|difference| (difference.resource, difference.first_difference));
-                    if comparison.differing_bytes == 0 && comparison.proven {
-                        comparison.identical = true;
-                    }
-                    if excluded_direct > 0 {
-                        direct_resources.sort_unstable();
-                        report.warnings.push(format!(
-                            "excluded {} byte(s) in resource(s) {} from content comparison because their writing shader performs atomic operations that can change memory ordering between capture and replay",
-                            excluded_direct,
-                            direct_resources
-                                .iter()
-                                .map(|id| format!("#{}", id.raw()))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ));
-                    }
-                    if excluded_derived > 0 {
-                        derived_resources.sort_unstable();
-                        report.warnings.push(format!(
-                            "excluded {} byte(s) in resource(s) {} from content comparison because they depend on data written using atomic operations whose ordering can change between capture and replay",
-                            excluded_derived,
-                            derived_resources
-                                .iter()
-                                .map(|id| format!("#{}", id.raw()))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ));
-                    }
-                }
-            }
+            adjust_vulkan_comparison(
+                &mut report,
+                &data,
+                &frame,
+                index,
+                readback,
+                image.is_none() && boundary.is_none(),
+            );
             if let Some(directory) = image_compare.diff_out.as_deref() {
                 let images = report
                     .comparison
@@ -646,75 +693,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     force,
                 )?;
             }
-            let text = report::replay(&report, &data, out.as_deref());
-            if let Some(validation) = &report.validation {
-                let count = validation
-                    .messages
-                    .iter()
-                    .filter(|message| message.starts_with("error"))
-                    .count();
-                if count > 0 {
-                    return Err(Error::ReplayValidation { count }.with_output(text));
-                }
-            }
-            if let Some(comparison) = &report.comparison
-                && !comparison.equivalent()
-            {
-                if comparison.unresolved_differing() > 0 {
-                    return Err(Error::ReplayMismatch {
-                        differing: comparison.unresolved_differing(),
-                        total: comparison.total_bytes,
-                    }
-                    .with_output(text));
-                }
-                if comparison.unreadable_bytes > 0 {
-                    return Err(Error::ReplayUnreadable {
-                        bytes: comparison.unreadable_bytes,
-                    }
-                    .with_output(text));
-                }
-                if !comparison.unordered.is_empty() {
-                    return Err(Error::ReplayUnproven {
-                        spans: comparison.unordered.len(),
-                        resources: comparison
-                            .unordered
-                            .iter()
-                            .map(|span| span.resource)
-                            .collect::<BTreeSet<_>>()
-                            .len(),
-                    }
-                    .with_output(text));
-                }
-                if comparison.uncovered_resources > 0 {
-                    return Err(Error::ReplayUncovered {
-                        resources: comparison.uncovered_resources,
-                        bytes: comparison.uncovered_bytes,
-                    }
-                    .with_output(text));
-                }
-                if comparison.uncaptured_resources > 0 {
-                    return Err(Error::ReplayUncaptured {
-                        resources: comparison.uncaptured_resources,
-                    }
-                    .with_output(text));
-                }
-                if comparison.total_bytes == 0 {
-                    return Err(Error::ReplayNoBytes.with_output(text));
-                }
-                return Err(Error::ReplayUnverified {
-                    bytes: comparison
-                        .unverified_bytes
-                        .saturating_add(comparison.unproven_bytes),
-                }
-                .with_output(text));
-            }
-            if report.queries.mismatched > 0 {
-                return Err(Error::QueryMismatch {
-                    count: report.queries.mismatched,
-                }
-                .with_output(text));
-            }
-            text
+            finish_vulkan_replay(&report, &data, out.as_deref())?
         }
         Command::Profile {
             capture,
@@ -916,7 +895,12 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         } => {
             let plan = godray_minimize::load_plan(&capture, frame).map_err(Error::Minimize)?;
             let kind = if oracle.is_empty() {
-                replay_minimize_oracle(property.into(), !no_validate, frame)?
+                crate::minimize_oracle::oracle(
+                    crate::capture_api(&capture)?,
+                    property.into(),
+                    !no_validate,
+                    frame,
+                )?
             } else {
                 let mut arguments = oracle;
                 let program = arguments.remove(0);

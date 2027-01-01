@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use crate::frame::Capture;
 use ash::vk;
@@ -266,7 +267,7 @@ pub enum QueryProvenance {
 
 pub fn replay(capture: &Capture, options: &Options) -> Result<Report, Error> {
     let (replayer, model) = execute(capture, options)?;
-    finish_replay(capture, options, replayer, model)
+    finish_replay(capture, options, replayer, &model)
 }
 
 pub fn replay_with_federation(
@@ -274,7 +275,25 @@ pub fn replay_with_federation(
     options: &Options,
     federation: crate::federation::Federation,
 ) -> Result<Report, Error> {
-    let (replayer, model) = execute_with_federation(capture, options, federation)?;
+    replay_with_shared_federation(capture, options, Arc::new(federation))
+}
+
+pub fn replay_with_shared_federation(
+    capture: &Capture,
+    options: &Options,
+    federation: Arc<crate::federation::Federation>,
+) -> Result<Report, Error> {
+    let model = prepare_model(capture, options)?;
+    replay_with_shared_federation_and_model(capture, options, federation, &model)
+}
+
+pub fn replay_with_shared_federation_and_model(
+    capture: &Capture,
+    options: &Options,
+    federation: Arc<crate::federation::Federation>,
+    model: &crate::frame::Frame,
+) -> Result<Report, Error> {
+    let (replayer, _) = execute_core_with(capture, options, None, Some(federation), model)?;
     finish_replay(capture, options, replayer, model)
 }
 
@@ -282,7 +301,7 @@ fn finish_replay(
     capture: &Capture,
     options: &Options,
     mut replayer: Replayer,
-    model: crate::frame::Frame,
+    model: &crate::frame::Frame,
 ) -> Result<Report, Error> {
     let frame = model.frame;
     let mut unordered = model.unordered.clone();
@@ -324,7 +343,7 @@ fn finish_replay(
         true => Some(replayer.verify_resources(
             capture,
             frame,
-            &model,
+            model,
             &unordered,
             options.image_compare,
         )?),
@@ -362,7 +381,7 @@ fn finish_replay(
     let profile = replayer
         .profile_data
         .take()
-        .map(|data| profile_report(&model, data));
+        .map(|data| profile_report(model, data));
     trace("report");
     let validation = validation_report(&replayer.federation);
     let mut overrides = options.overrides.summary();
@@ -568,16 +587,6 @@ fn execute(capture: &Capture, options: &Options) -> Result<(Replayer, crate::fra
     Ok((replayer, model))
 }
 
-fn execute_with_federation(
-    capture: &Capture,
-    options: &Options,
-    federation: crate::federation::Federation,
-) -> Result<(Replayer, crate::frame::Frame), Error> {
-    let model = prepare_model(capture, options)?;
-    let (replayer, _) = execute_core_with(capture, options, None, Some(federation), &model)?;
-    Ok((replayer, model))
-}
-
 fn capture_has_ray_tracing(capture: &Capture) -> bool {
     capture.objects.iter().any(|entry| {
         matches!(
@@ -697,7 +706,7 @@ fn execute_core_with(
     capture: &Capture,
     options: &Options,
     probe: Option<Probe>,
-    provided_federation: Option<crate::federation::Federation>,
+    provided_federation: Option<Arc<crate::federation::Federation>>,
     model: &crate::frame::Frame,
 ) -> Result<(Replayer, Option<Vec<u8>>), Error> {
     let frame = verify_capture(capture, options)?;
@@ -707,7 +716,7 @@ fn execute_core_with(
     trace("create federation");
     let federation = match provided_federation {
         Some(federation) => federation,
-        None => crate::federation::Federation::create_with_active(
+        None => Arc::new(crate::federation::Federation::create_with_active(
             capture,
             options.validate,
             crate::device::Requirements {
@@ -719,7 +728,7 @@ fn execute_core_with(
                 rasterizer_discard: options.state.rasterizer_discard.is_some(),
             },
             &crate::federation::used_devices(capture, model),
-        )?,
+        )?),
     };
     trace("plan custom border colors");
     let mut warnings = capture.warnings.clone();
@@ -1425,7 +1434,7 @@ struct Replayer {
     nondeterministic_copies: Vec<NondeterministicCopy>,
     transfers: Vec<Option<crate::transfer::Transfer>>,
     scene: Scene,
-    federation: crate::federation::Federation,
+    federation: Arc<crate::federation::Federation>,
     recording_realm: usize,
     warnings: Vec<String>,
     capabilities: Vec<CapabilityDiagnostic>,

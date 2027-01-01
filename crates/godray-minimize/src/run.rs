@@ -34,7 +34,7 @@ pub struct ReplayRun {
     pub stderr: Vec<u8>,
 }
 
-pub type ReplayCallback = Box<dyn FnMut(&Path, bool, Option<u32>) -> Option<ReplayRun>>;
+pub type ReplayCallback = Box<dyn Fn(&Path, bool, Option<u32>) -> Option<ReplayRun> + Send + Sync>;
 
 pub enum OracleKind {
     Replay {
@@ -302,12 +302,6 @@ impl ReplayOracle {
     }
 
     fn test_batch(&mut self, candidates: &[PathBuf], limits: Limits) -> Vec<Verdict> {
-        let ReplayRunner::Process(godray) = &self.runner else {
-            return candidates
-                .iter()
-                .map(|candidate| self.test(candidate, limits))
-                .collect();
-        };
         if candidates.len() <= 1 {
             return candidates
                 .iter()
@@ -316,14 +310,28 @@ impl ReplayOracle {
         }
         let frame = self.frame;
         let validate = self.validate;
-        let mut outcomes = run_replay_batch(godray, frame, validate, candidates, limits);
+        let mut outcomes = match &self.runner {
+            ReplayRunner::Process(godray) => {
+                run_replay_batch(godray, frame, validate, candidates, limits)
+            }
+            ReplayRunner::Callback(runner) => {
+                run_callback_batch(runner, frame, validate, candidates)
+            }
+        };
         if validate && outcomes.iter().any(|outcome| outcome.validation_missing) {
             self.validate = false;
             self.notes.push(
                 "the validation layer is missing, so the replay oracle disabled it for the remaining probes"
                     .to_owned(),
             );
-            outcomes = run_replay_batch(godray, frame, false, candidates, limits);
+            outcomes = match &self.runner {
+                ReplayRunner::Process(godray) => {
+                    run_replay_batch(godray, frame, false, candidates, limits)
+                }
+                ReplayRunner::Callback(runner) => {
+                    run_callback_batch(runner, frame, false, candidates)
+                }
+            };
         }
         outcomes
             .iter()
@@ -410,6 +418,7 @@ fn run_replay_process(
 }
 
 const MAX_CONCURRENT_REPLAYS: usize = 4;
+const MAX_CONCURRENT_CALLBACKS: usize = 8;
 
 fn run_replay_batch(
     godray: &Path,
@@ -457,6 +466,63 @@ fn run_replay_batch(
         .collect()
 }
 
+fn run_callback_batch(
+    runner: &ReplayCallback,
+    frame: Option<u32>,
+    validate: bool,
+    candidates: &[PathBuf],
+) -> Vec<Outcome> {
+    if candidates.len() <= 1 {
+        return candidates
+            .iter()
+            .map(|candidate| match runner(candidate, validate, frame) {
+                Some(run) => parse_replay_output(run.code, &run.stdout, &run.stderr),
+                None => Outcome::unknown(),
+            })
+            .collect();
+    }
+    let workers = candidates.len().min(MAX_CONCURRENT_CALLBACKS);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let outcomes = std::sync::Mutex::new(Vec::with_capacity(candidates.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(candidate) = candidates.get(index) else {
+                        break;
+                    };
+                    let outcome =
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            runner(candidate, validate, frame)
+                        })) {
+                            Ok(Some(run)) => {
+                                parse_replay_output(run.code, &run.stdout, &run.stderr)
+                            }
+                            Ok(None) => Outcome::unknown(),
+                            Err(_) => Outcome::panicked(),
+                        };
+                    outcomes
+                        .lock()
+                        .expect("replay outcome lock must not be poisoned")
+                        .push((index, outcome));
+                }
+            });
+        }
+    });
+    let mut ordered: Vec<Option<Outcome>> = (0..candidates.len()).map(|_| None).collect();
+    for (index, outcome) in outcomes
+        .into_inner()
+        .expect("replay outcome lock must not be poisoned")
+    {
+        ordered[index] = Some(outcome);
+    }
+    ordered
+        .into_iter()
+        .map(|outcome| outcome.expect("every replay candidate has an outcome"))
+        .collect()
+}
+
 const CRASH_CODES: [i32; 6] = [
     -1073741819, // STATUS_ACCESS_VIOLATION
     -1073740791, // STATUS_STACK_BUFFER_OVERRUN
@@ -473,6 +539,18 @@ impl Outcome {
             failed: true,
             crashed: false,
             structural: true,
+            validation_active: false,
+            validation_errors: Vec::new(),
+            validation_missing: false,
+        }
+    }
+
+    fn panicked() -> Self {
+        Self {
+            compare: Compare::Unseen,
+            failed: true,
+            crashed: true,
+            structural: false,
             validation_active: false,
             validation_errors: Vec::new(),
             validation_missing: false,
@@ -529,7 +607,7 @@ fn parse_replay_output(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Outco
     let text = format!("{stdout_text}{stderr_text}");
     let crashed = code.is_none() || code.is_some_and(|code| CRASH_CODES.contains(&code));
     let failed = code != Some(0) || crashed;
-    let compare = if text.contains("compare identical") {
+    let compare = if text.contains("compare identical") || text.contains("compare equivalent") {
         Compare::Identical
     } else if text.contains("compare differ=")
         || text.contains("compare differs ")

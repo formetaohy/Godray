@@ -248,6 +248,12 @@ fn run(
 
 type ProbeBatch<'a, K> = dyn FnMut(&[BTreeSet<K>]) -> Result<Vec<Verdict>, Error> + 'a;
 
+fn trace(message: impl AsRef<str>) {
+    if std::env::var_os("GODRAY_MINIMIZE_TRACE").is_some() {
+        eprintln!("minimize {}", message.as_ref());
+    }
+}
+
 fn minimize_set<K: Copy + Ord>(
     universe: &[K],
     probe: &mut ProbeBatch<'_, K>,
@@ -255,6 +261,7 @@ fn minimize_set<K: Copy + Ord>(
     noun: &str,
 ) -> Result<BTreeSet<K>, Error> {
     let mut current: BTreeSet<K> = universe.iter().copied().collect();
+    trace(format!("{noun} universe {}", current.len()));
     while current.len() >= 2 {
         let mut reduced = false;
         let mut parts = 2usize;
@@ -290,6 +297,11 @@ fn minimize_set<K: Copy + Ord>(
                 }
             }
             if let Some(next) = found {
+                trace(format!(
+                    "{noun} parts={parts} dropped {} remain {}",
+                    current.len() - next.len(),
+                    next.len()
+                ));
                 log.push(format!(
                     "dropping {} {noun} preserves the oracle, {} remain",
                     current.len() - next.len(),
@@ -299,6 +311,7 @@ fn minimize_set<K: Copy + Ord>(
                 reduced = true;
                 break;
             }
+            trace(format!("{noun} parts={parts} failed"));
             parts = parts.saturating_mul(2);
         }
         if reduced {
@@ -322,6 +335,11 @@ fn minimize_set<K: Copy + Ord>(
                 }
             }
         }
+        trace(format!(
+            "{noun} scan {} elements removable {}",
+            current.len(),
+            removable.len()
+        ));
         if removable.is_empty() {
             break;
         }
@@ -331,6 +349,11 @@ fn minimize_set<K: Copy + Ord>(
         }
         let verdicts = probe(std::slice::from_ref(&combined))?;
         if verdicts[0] == Verdict::Holds {
+            trace(format!(
+                "{noun} combined dropped {} remain {}",
+                removable.len(),
+                combined.len()
+            ));
             log.push(format!(
                 "dropping {} {noun} preserves the oracle, {} remain",
                 removable.len(),
@@ -352,6 +375,10 @@ fn minimize_set<K: Copy + Ord>(
                 committed += 1;
             }
         }
+        trace(format!(
+            "{noun} committed {committed} remain {}",
+            current.len()
+        ));
         if committed == 0 {
             break;
         }
@@ -359,6 +386,7 @@ fn minimize_set<K: Copy + Ord>(
             "dropping {committed} {noun} preserves the oracle, {} remain",
             current.len()
         ));
+        break;
     }
     Ok(current)
 }

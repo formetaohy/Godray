@@ -4320,13 +4320,17 @@ pub fn overdraw(
     }
     let mut original_fbo = 0i32;
     unsafe { (gl.get_integerv)(md::gl::DRAW_FRAMEBUFFER_BINDING, &mut original_fbo) };
-    if original_fbo == 0 {
-        return Err(opengl_error(
-            "OpenGL overdraw requires an offscreen framebuffer target",
-        ));
-    }
-    let depth_attachment = query_attachment(&gl, md::gl::DEPTH_ATTACHMENT);
-    let stencil_attachment = query_attachment(&gl, md::gl::STENCIL_ATTACHMENT);
+    let default_framebuffer = original_fbo == 0;
+    let depth_attachment = if default_framebuffer {
+        ProbeAttachment::None
+    } else {
+        query_attachment(&gl, md::gl::DEPTH_ATTACHMENT)
+    };
+    let stencil_attachment = if default_framebuffer {
+        ProbeAttachment::None
+    } else {
+        query_attachment(&gl, md::gl::STENCIL_ATTACHMENT)
+    };
     let mut probe_texture = 0u32;
     unsafe {
         (gl.gen_textures)(1, &mut probe_texture);
@@ -4391,7 +4395,30 @@ pub fn overdraw(
     unsafe {
         (gl.draw_buffers)(1, attachments.as_ptr());
     }
-    attach_probe(&gl, md::gl::DEPTH_ATTACHMENT, &depth_attachment);
+    let mut depth_renderbuffer = 0u32;
+    if default_framebuffer {
+        unsafe {
+            (gl.gen_renderbuffers)(1, &mut depth_renderbuffer);
+            let mut previous = 0i32;
+            (gl.get_integerv)(md::gl::RENDERBUFFER_BINDING, &mut previous);
+            (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, depth_renderbuffer);
+            (gl.renderbuffer_storage)(
+                md::gl::RENDERBUFFER,
+                md::gl::DEPTH_COMPONENT24,
+                width as i32,
+                height as i32,
+            );
+            (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, previous as u32);
+            (gl.framebuffer_renderbuffer)(
+                md::gl::DRAW_FRAMEBUFFER,
+                md::gl::DEPTH_ATTACHMENT,
+                md::gl::RENDERBUFFER,
+                depth_renderbuffer,
+            );
+        }
+    } else {
+        attach_probe(&gl, md::gl::DEPTH_ATTACHMENT, &depth_attachment);
+    }
     let mut stencil_renderbuffer = 0u32;
     if stencil_fallback && matches!(stencil_attachment, ProbeAttachment::None) {
         unsafe {
