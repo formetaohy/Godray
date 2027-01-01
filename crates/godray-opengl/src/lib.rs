@@ -85,6 +85,54 @@ pub fn overdraw(
     ))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportPrimitiveKind {
+    Point,
+    Line,
+    Triangle,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExportPrimitive {
+    pub kind: ExportPrimitiveKind,
+    pub vertices: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExportedMesh {
+    pub instance: u32,
+    pub instances: u32,
+    pub vertices: u32,
+    pub positions: Vec<[f32; 4]>,
+    pub primitives: Vec<ExportPrimitive>,
+    pub indexed: bool,
+    pub indirect: bool,
+}
+
+#[cfg(windows)]
+pub fn export_mesh(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    instance: u32,
+    validate: bool,
+) -> Result<ExportedMesh, Error> {
+    replay::export_mesh(capture, frame, event, instance, validate)
+}
+
+#[cfg(not(windows))]
+pub fn export_mesh(
+    _capture: &Capture,
+    _frame: u32,
+    _event: u32,
+    _instance: u32,
+    _validate: bool,
+) -> Result<ExportedMesh, Error> {
+    Err(Error::Windows(
+        "OpenGL geometry export is only available on Windows".to_owned(),
+    ))
+}
+
 #[cfg(not(windows))]
 pub fn attach() -> Result<(), String> {
     Ok(())

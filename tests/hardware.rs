@@ -769,6 +769,51 @@ fn direct3d12_generic_program_vertex_input_audit_hardware() {
     }
 }
 
+#[test]
+fn direct3d12_bundle_hierarchy_captures_and_replays_hardware() {
+    let directory = support::TempDir::new("d3d12-bundle-hierarchy");
+    let registry = directory.path().join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "direct3d",
+        "bundle-probe",
+        "d3d12_geometry",
+        &[],
+        &[("GODRAY_PROBE_MODE", "bundle")],
+    ) else {
+        return;
+    };
+    let capture_path = directory.path().join("bundle.godray");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if !target.capture_or_skip(&capture_path, 1, 30) {
+        return;
+    }
+    drop(target);
+    let events = support::run_ok(&registry, &["events", &capture_arg], "events");
+    assert!(
+        events
+            .lines()
+            .any(|line| line.contains("kind=marker") && line.contains("execute-bundle #")),
+        "bundle marker missing:\n{events}"
+    );
+    assert!(
+        events
+            .lines()
+            .any(|line| line.contains("kind=draw depth=1") && line.contains("draw vertices 6")),
+        "bundle draw is not nested:\n{events}"
+    );
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &capture_arg, "--validate"],
+        "bundle replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validation errors 0"),
+        "bundle replay is not clean:\n{replay}"
+    );
+}
+
 fn assert_probe_overdraw(api: &str, probe: &str, expect_reflection_io: bool) {
     let directory = support::TempDir::new(&format!("overdraw-{probe}"));
     let registry = directory.path().join("registry");

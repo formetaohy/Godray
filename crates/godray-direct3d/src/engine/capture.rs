@@ -55,6 +55,7 @@ static ORIGINAL_GET_DEBUG_INTERFACE: AtomicUsize = AtomicUsize::new(0);
 static RECORDING: AtomicBool = AtomicBool::new(false);
 static RECORDING_SESSION: AtomicU64 = AtomicU64::new(0);
 static FINISHED: AtomicBool = AtomicBool::new(false);
+static BUNDLE_SEQUENCE: AtomicU32 = AtomicU32::new(1);
 type WrapperEntry = (usize, Kind, u32);
 #[derive(Default)]
 struct WrapperRegistry {
@@ -289,6 +290,7 @@ struct Wrapper {
     full_commands: AtomicBool,
     recording_session: AtomicU64,
     always_record: bool,
+    bundle_id: u32,
     self_pointer: AtomicUsize,
     proxies: Mutex<Vec<usize>>,
     _storage: Box<[usize]>,
@@ -3070,6 +3072,7 @@ unsafe fn wrap_object(
         full_commands: AtomicBool::new(false),
         recording_session: AtomicU64::new(0),
         always_record: false,
+        bundle_id: 0,
         self_pointer: AtomicUsize::new(0),
         proxies: Mutex::new(Vec::new()),
         _storage: storage,
@@ -5535,7 +5538,13 @@ unsafe fn wrap_command_list_by_type(raw: *mut c_void, list_type: i32) -> *mut c_
         };
     let wrapped = unsafe { wrap_object(raw, kind, 0, table) };
     let wrapper = unsafe { &mut *(wrapped as *mut Wrapper) };
-    wrapper.always_record = video || list_type == D3D12_COMMAND_LIST_TYPE_BUNDLE.0;
+    let bundle = list_type == D3D12_COMMAND_LIST_TYPE_BUNDLE.0;
+    wrapper.always_record = video || bundle;
+    wrapper.bundle_id = if bundle {
+        BUNDLE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    } else {
+        0
+    };
     mark_command_list_recording(wrapper);
     wrapped
 }
@@ -12879,7 +12888,7 @@ unsafe extern "system" fn command_list_execute_bundle(this: *mut c_void, bundle:
         abort_capture("Direct3D 12 ExecuteBundle received a null command list");
     }
     let entry = unsafe { interface_entry(bundle) };
-    let Some((inner, kind, object_id)) = entry else {
+    let Some((_inner, kind, _object_id)) = entry else {
         let vtable = unsafe { list_vtable(wrapper.inner) };
         unsafe { (vtable.ExecuteBundle)(wrapper.inner, bundle) };
         let mut guard = state();
@@ -12888,13 +12897,6 @@ unsafe extern "system" fn command_list_execute_bundle(this: *mut c_void, bundle:
     };
     if kind != Kind::CommandList {
         abort_capture("Direct3D 12 ExecuteBundle received an untracked command list");
-    }
-    if object_id == 0 {
-        let vtable = unsafe { list_vtable(wrapper.inner) };
-        unsafe { (vtable.ExecuteBundle)(wrapper.inner, inner as *mut c_void) };
-        let mut guard = state();
-        foreign_notice(&mut guard, "Direct3D 12 ExecuteBundle");
-        return;
     }
     let bundle_wrapper = unsafe { &*(bundle as *const Wrapper) };
     let vtable = unsafe { list_vtable(wrapper.inner) };
@@ -12926,16 +12928,32 @@ unsafe extern "system" fn command_list_execute_bundle(this: *mut c_void, bundle:
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let mut nested = Vec::with_capacity(commands.len() + 2);
+        let mut nested_stacks = Vec::with_capacity(commands.len() + 2);
+        nested.push(md::Command::Marker(md::Marker {
+            kind: md::MarkerKind::Begin,
+            metadata: md::SYNTHETIC_MARKER_METADATA,
+            data: format!("execute-bundle #{}", bundle_wrapper.bundle_id).into_bytes(),
+        }));
+        nested_stacks.push(0);
+        nested.extend(commands);
+        nested_stacks.extend(stacks);
+        nested.push(md::Command::Marker(md::Marker {
+            kind: md::MarkerKind::End,
+            metadata: md::SYNTHETIC_MARKER_METADATA,
+            data: Vec::new(),
+        }));
+        nested_stacks.push(0);
         wrapper
             .commands
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .extend(commands);
+            .extend(nested);
         wrapper
             .command_stacks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .extend(stacks);
+            .extend(nested_stacks);
     }
 }
 

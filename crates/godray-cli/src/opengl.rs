@@ -870,24 +870,31 @@ pub(crate) fn dispatch(
             out,
             cage,
             stage,
+            force,
             ..
         } => {
             if !crate::is_api(capture, GraphicsApi::OpenGL)? {
                 return Ok(None);
             }
             if *cage
-                || out.is_some()
                 || !matches!(
                     stage,
                     None | Some(crate::GeometryStageArg::PreRasterization)
+                        | Some(crate::GeometryStageArg::Vertex)
                 )
             {
                 return Err(opengl_error(
-                    "OpenGL geometry supports only the default pre-rasterization stage without --out",
+                    "OpenGL geometry supports only the pre-rasterization and vertex stages",
                 ));
             }
             let data = session.opengl(capture)?;
             let index = data.select_frame(frame)?;
+            if let Some(out) = out {
+                let text = godray_query::adapter::opengl::geometry_export_text(
+                    &data, index, *event, *validate, *instance, out, *force,
+                )?;
+                return Ok(Some(text));
+            }
             let mut geometry = godray_query::adapter::opengl::geometry_input(&data, index, *event)?;
             let outcome = godray_opengl::replay(
                 &data,

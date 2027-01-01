@@ -101,6 +101,7 @@ pub const POLYGON_OFFSET_POINT: u32 = 0x2A01;
 pub const RASTERIZER_DISCARD: u32 = 0x8C89;
 pub const PRIMITIVE_RESTART: u32 = 0x8F9D;
 pub const PRIMITIVE_RESTART_FIXED_INDEX: u32 = 0x8D69;
+pub const PRIMITIVE_RESTART_INDEX: u32 = 0x8F9E;
 pub const COLOR_LOGIC_OP: u32 = 0x0BF2;
 pub const FRAMEBUFFER_SRGB: u32 = 0x8DB9;
 pub const MULTISAMPLE: u32 = 0x809D;
@@ -328,6 +329,7 @@ pub const SAMPLES: u32 = 0x80A9;
 pub const DEPTH24_STENCIL8: u32 = 0x88F0;
 pub const DEPTH32F_STENCIL8: u32 = 0x8CAD;
 pub const STENCIL_INDEX8: u32 = 0x8D48;
+pub const INTERLEAVED_ATTRIBS: u32 = 0x8C8C;
 
 pub const COMPRESSED_RED: u32 = 0x8225;
 pub const COMPRESSED_RG: u32 = 0x8226;
@@ -409,6 +411,7 @@ pub const MAP_UNSYNCHRONIZED_BIT: u32 = 32;
 pub const MAP_PERSISTENT_BIT: u32 = 64;
 pub const MAP_COHERENT_BIT: u32 = 128;
 pub const DYNAMIC_STORAGE_BIT: u32 = 0x100;
+pub const STREAM_COPY: u32 = 0x88E2;
 pub const CLIENT_STORAGE_BIT: u32 = 0x200;
 
 pub const COMPILE_STATUS: u32 = 0x8B81;

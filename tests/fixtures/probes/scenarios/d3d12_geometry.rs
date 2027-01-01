@@ -574,6 +574,26 @@ fn run(mode: &str) -> Result<(), String> {
         eprintln!("list done");
     }
     unsafe { list.Close() }.map_err(|error| format!("close: {error}"))?;
+    let bundle = if mode == "bundle" {
+        let bundle_allocator: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE) }
+                .map_err(|error| format!("bundle allocator: {error}"))?;
+        let bundle: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_BUNDLE, &bundle_allocator, None)
+        }
+        .map_err(|error| format!("bundle list: {error}"))?;
+        let pipeline = pipeline.as_ref().expect("graphics pipeline");
+        unsafe {
+            bundle.SetPipelineState(pipeline);
+            bundle.SetGraphicsRootSignature(&root);
+            bundle.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            bundle.DrawInstanced(6, instances, 2, 1);
+        }
+        unsafe { bundle.Close() }.map_err(|error| format!("bundle close: {error}"))?;
+        Some((bundle, bundle_allocator))
+    } else {
+        None
+    };
     let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
         .map_err(|error| format!("fence: {error}"))?;
     let fence_event = unsafe { CreateEventW(None, false, false, None) }
@@ -678,6 +698,9 @@ fn run(mode: &str) -> Result<(), String> {
                     }
                     other => return Err(format!("unknown probe mode {other}")),
                 }
+            } else if mode == "bundle" {
+                let (bundle, _allocator) = bundle.as_ref().expect("bundle list");
+                list.ExecuteBundle(bundle);
             } else if mode == "compute" {
                 let pipeline = pipeline.as_ref().expect("compute pipeline");
                 list.SetPipelineState(pipeline);

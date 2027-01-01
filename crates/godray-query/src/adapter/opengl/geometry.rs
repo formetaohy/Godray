@@ -348,6 +348,78 @@ impl GeometryInput {
     }
 }
 
+pub fn geometry_export_text(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    validate: bool,
+    instance: u32,
+    out: &std::path::Path,
+    force: bool,
+) -> Result<String, Error> {
+    use godray_vulkan::frame::vsgeom::{ExportMesh, Primitive, PrimitiveKind};
+    let exported = godray_opengl::export_mesh(capture, frame, event, instance, validate)?;
+    let mut kind: Option<PrimitiveKind> = None;
+    let mut mixed = false;
+    for primitive in &exported.primitives {
+        let current = match primitive.kind {
+            godray_opengl::ExportPrimitiveKind::Point => PrimitiveKind::Point,
+            godray_opengl::ExportPrimitiveKind::Line => PrimitiveKind::Line,
+            godray_opengl::ExportPrimitiveKind::Triangle => PrimitiveKind::Triangle,
+        };
+        match kind {
+            None => kind = Some(current),
+            Some(existing) if existing != current => mixed = true,
+            Some(_) => {}
+        }
+    }
+    let mesh = ExportMesh {
+        position: exported
+            .positions
+            .iter()
+            .map(|position| {
+                [
+                    f64::from(position[0]),
+                    f64::from(position[1]),
+                    f64::from(position[2]),
+                ]
+            })
+            .collect(),
+        normal: Vec::new(),
+        uv: Vec::new(),
+        primitive: exported
+            .primitives
+            .iter()
+            .map(|primitive| Primitive {
+                kind: match primitive.kind {
+                    godray_opengl::ExportPrimitiveKind::Point => PrimitiveKind::Point,
+                    godray_opengl::ExportPrimitiveKind::Line => PrimitiveKind::Line,
+                    godray_opengl::ExportPrimitiveKind::Triangle => PrimitiveKind::Triangle,
+                },
+                vertex: primitive.vertices.clone(),
+            })
+            .collect(),
+    };
+    let text_obj = mesh.write_obj();
+    crate::adapter::io::write_file(out, text_obj.as_bytes(), force)?;
+    let bytes = text_obj.len() as u64;
+    let kind = match kind {
+        Some(PrimitiveKind::Point) if !mixed => "point",
+        Some(PrimitiveKind::Line) if !mixed => "line",
+        Some(PrimitiveKind::Triangle) if !mixed => "triangle",
+        _ => "mixed",
+    };
+    Ok(format!(
+        "wrote {} {} obj vertices={} primitives={} stream={} instances={} instance={instance} mesh stage=vertex\n",
+        out.display(),
+        crate::adapter::format::bytes(bytes),
+        mesh.position.len(),
+        mesh.primitive.len(),
+        kind,
+        exported.instances
+    ))
+}
+
 pub fn geometry_input(capture: &Capture, frame: u32, event: u32) -> Result<GeometryInput, Error> {
     let entry = capture
         .frames

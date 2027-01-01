@@ -61,8 +61,9 @@ pub use pipeline::{
 };
 pub use query::{QueryHeapDesc, QueryResult};
 pub use queue::{
-    FenceDesc, Marker, MarkerKind, QueueDesc, Submission, TileCoordinate, TileMappingCopy,
-    TileMappingOperation, TileMappingUpdate, TileRange, TileRegion, TileRegionSize,
+    FenceDesc, Marker, MarkerKind, QueueDesc, SYNTHETIC_MARKER_METADATA, Submission,
+    TileCoordinate, TileMappingCopy, TileMappingOperation, TileMappingUpdate, TileRange,
+    TileRegion, TileRegionSize,
 };
 pub use raytracing::{
     AabbGeometry, AccelerationStructureBuild, AccelerationStructureCopy, AccelerationStructureEmit,

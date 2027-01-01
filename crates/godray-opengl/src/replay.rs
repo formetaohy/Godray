@@ -3253,23 +3253,761 @@ fn discard_fragment_source(source: &[u8]) -> Option<Vec<u8>> {
     Some(out.into_bytes())
 }
 
-fn compile_overdraw_fragment(gl: &Gl, engine: &Engine, source: &[u8]) -> Result<u32, Error> {
-    let fragment = unsafe { (gl.create_shader)(md::gl::FRAGMENT_SHADER) };
+fn compile_shader_source(
+    gl: &Gl,
+    engine: &Engine,
+    kind: u32,
+    source: &[u8],
+    what: &str,
+) -> Result<u32, Error> {
+    let shader = unsafe { (gl.create_shader)(kind) };
     let pointer = source.as_ptr().cast::<i8>();
     let length = source.len() as i32;
     unsafe {
-        (gl.shader_source)(fragment, 1, &pointer, &length);
-        (gl.compile_shader)(fragment);
+        (gl.shader_source)(shader, 1, &pointer, &length);
+        (gl.compile_shader)(shader);
     }
     let mut compiled = 0i32;
-    unsafe { (gl.get_shaderiv)(fragment, md::gl::COMPILE_STATUS, &mut compiled) };
+    unsafe { (gl.get_shaderiv)(shader, md::gl::COMPILE_STATUS, &mut compiled) };
     if compiled == 0 {
-        let log = engine.shader_log(fragment);
+        let log = engine.shader_log(shader);
         return Err(opengl_error(format!(
-            "OpenGL overdraw shader failed to compile: {log}"
+            "OpenGL {what} shader failed to compile: {log}"
         )));
     }
-    Ok(fragment)
+    Ok(shader)
+}
+
+fn compile_overdraw_fragment(gl: &Gl, engine: &Engine, source: &[u8]) -> Result<u32, Error> {
+    compile_shader_source(gl, engine, md::gl::FRAGMENT_SHADER, source, "overdraw")
+}
+
+fn export_vertex_source(source: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(source).ok()?;
+    let mut offset = 0usize;
+    let mut version_end = None;
+    for line in text.split_inclusive('\n') {
+        let next = offset + line.len();
+        if line.trim_start().starts_with("#version") {
+            version_end = Some(next);
+            break;
+        }
+        offset = next;
+    }
+    let version_end = version_end?;
+    let mut out = String::with_capacity(text.len() + 320);
+    out.push_str(&text[..version_end]);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("#define main godray_export_original_main\n");
+    out.push_str(&text[version_end..]);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(
+        "#undef main\n\
+         out vec4 godray_export_position;\n\
+         void main() {\n\
+             godray_export_original_main();\n\
+             godray_export_position = gl_Position;\n\
+         }\n",
+    );
+    Some(out.into_bytes())
+}
+
+fn read_gl_buffer(gl: &Gl, name: u32, offset: u64, size: usize) -> Result<Vec<u8>, Error> {
+    let mut previous = 0i32;
+    unsafe { (gl.get_integerv)(md::gl::COPY_READ_BUFFER_BINDING, &mut previous) };
+    let mut data = vec![0u8; size];
+    unsafe {
+        (gl.bind_buffer)(md::gl::COPY_READ_BUFFER, name);
+        (gl.get_buffer_sub_data)(
+            md::gl::COPY_READ_BUFFER,
+            offset as isize,
+            size as isize,
+            data.as_mut_ptr().cast(),
+        );
+        (gl.bind_buffer)(md::gl::COPY_READ_BUFFER, previous as u32);
+    }
+    if let Some(error) = gl_error(gl) {
+        return Err(opengl_error(format!(
+            "OpenGL geometry export buffer read failed with glGetError 0x{error:x}"
+        )));
+    }
+    Ok(data)
+}
+
+fn read_indirect_parameters(
+    gl: &Gl,
+    engine: &Engine,
+    buffer: ObjectId,
+    offset: u64,
+    indexed: bool,
+) -> Result<(u32, u32, u32, i32, u32), Error> {
+    let name = engine.buffer_name(buffer);
+    if name == 0 {
+        return Err(opengl_error(
+            "OpenGL geometry export indirect buffer is not live",
+        ));
+    }
+    let size = if indexed { 20 } else { 16 };
+    let data = read_gl_buffer(gl, name, offset, size)?;
+    let word = |slot: usize| -> u32 {
+        let start = slot * 4;
+        u32::from_le_bytes([
+            data[start],
+            data[start + 1],
+            data[start + 2],
+            data[start + 3],
+        ])
+    };
+    if indexed {
+        Ok((word(0), word(1), word(2), word(3) as i32, word(4)))
+    } else {
+        Ok((word(0), word(1), word(2), 0, word(3)))
+    }
+}
+
+fn decode_indices(gl: &Gl, kind: u32, bytes: &[u8], count: u32) -> Result<Vec<u32>, Error> {
+    let width = match kind {
+        md::gl::UNSIGNED_BYTE => 1usize,
+        md::gl::UNSIGNED_SHORT => 2usize,
+        md::gl::UNSIGNED_INT => 4usize,
+        other => {
+            return Err(opengl_error(format!(
+                "OpenGL geometry export does not support index type 0x{other:x}"
+            )));
+        }
+    };
+    let needed = count as usize * width;
+    if bytes.len() < needed {
+        return Err(opengl_error(
+            "OpenGL geometry export index data is truncated",
+        ));
+    }
+    let mut indices = Vec::with_capacity(count as usize);
+    for index in 0..count as usize {
+        let start = index * width;
+        let value = match width {
+            1 => u32::from(bytes[start]),
+            2 => u32::from(u16::from_le_bytes([bytes[start], bytes[start + 1]])),
+            _ => u32::from_le_bytes([
+                bytes[start],
+                bytes[start + 1],
+                bytes[start + 2],
+                bytes[start + 3],
+            ]),
+        };
+        indices.push(value);
+    }
+    let _ = gl;
+    Ok(indices)
+}
+
+fn restart_index(gl: &Gl, kind: u32) -> Option<u32> {
+    let fixed = unsafe { (gl.is_enabled)(md::gl::PRIMITIVE_RESTART_FIXED_INDEX) != 0 };
+    if fixed {
+        return Some(match kind {
+            md::gl::UNSIGNED_BYTE => u32::from(u8::MAX),
+            md::gl::UNSIGNED_SHORT => u32::from(u16::MAX),
+            _ => u32::MAX,
+        });
+    }
+    let enabled = unsafe { (gl.is_enabled)(md::gl::PRIMITIVE_RESTART) != 0 };
+    if !enabled {
+        return None;
+    }
+    let mut value = 0i32;
+    unsafe { (gl.get_integerv)(md::gl::PRIMITIVE_RESTART_INDEX, &mut value) };
+    Some(value as u32)
+}
+
+fn tf_primitive_mode(mode: u32) -> Result<u32, Error> {
+    Ok(match mode {
+        md::gl::POINTS => md::gl::POINTS,
+        md::gl::LINES | md::gl::LINE_STRIP | md::gl::LINE_LOOP => md::gl::LINES,
+        md::gl::TRIANGLES | md::gl::TRIANGLE_STRIP | md::gl::TRIANGLE_FAN => md::gl::TRIANGLES,
+        md::gl::LINES_ADJACENCY | md::gl::LINE_STRIP_ADJACENCY => md::gl::LINES_ADJACENCY,
+        md::gl::TRIANGLES_ADJACENCY | md::gl::TRIANGLE_STRIP_ADJACENCY => {
+            md::gl::TRIANGLES_ADJACENCY
+        }
+        md::gl::PATCHES => md::gl::PATCHES,
+        other => {
+            return Err(opengl_error(format!(
+                "OpenGL geometry export does not support topology 0x{other:x}"
+            )));
+        }
+    })
+}
+
+fn push_primitive(
+    out: &mut Vec<crate::ExportPrimitive>,
+    kind: crate::ExportPrimitiveKind,
+    vertices: &[u32],
+) {
+    out.push(crate::ExportPrimitive {
+        kind,
+        vertices: vertices.to_vec(),
+    });
+}
+
+fn build_primitives(
+    mode: u32,
+    segments: &[Vec<u32>],
+) -> Result<Vec<crate::ExportPrimitive>, Error> {
+    use crate::ExportPrimitiveKind::{Line, Point, Triangle};
+    let mut out = Vec::new();
+    for segment in segments {
+        match mode {
+            md::gl::POINTS => {
+                for vertex in segment {
+                    push_primitive(&mut out, Point, &[*vertex]);
+                }
+            }
+            md::gl::LINES => {
+                for corner in segment.as_chunks::<2>().0 {
+                    push_primitive(&mut out, Line, corner);
+                }
+            }
+            md::gl::LINE_STRIP => {
+                for pair in segment.windows(2) {
+                    push_primitive(&mut out, Line, pair);
+                }
+            }
+            md::gl::LINE_LOOP => {
+                for pair in segment.windows(2) {
+                    push_primitive(&mut out, Line, pair);
+                }
+                if segment.len() > 2 {
+                    push_primitive(&mut out, Line, &[segment[segment.len() - 1], segment[0]]);
+                }
+            }
+            md::gl::TRIANGLES => {
+                for corner in segment.as_chunks::<3>().0 {
+                    push_primitive(&mut out, Triangle, corner);
+                }
+            }
+            md::gl::TRIANGLE_STRIP => {
+                for (index, corner) in segment.windows(3).enumerate() {
+                    if index % 2 == 0 {
+                        push_primitive(&mut out, Triangle, corner);
+                    } else {
+                        push_primitive(&mut out, Triangle, &[corner[1], corner[0], corner[2]]);
+                    }
+                }
+            }
+            md::gl::TRIANGLE_FAN => {
+                if segment.len() > 2 {
+                    for index in 1..segment.len() - 1 {
+                        push_primitive(
+                            &mut out,
+                            Triangle,
+                            &[segment[0], segment[index], segment[index + 1]],
+                        );
+                    }
+                }
+            }
+            md::gl::LINES_ADJACENCY | md::gl::LINE_STRIP_ADJACENCY => {
+                return Err(opengl_error(
+                    "OpenGL geometry export does not support line adjacency topology",
+                ));
+            }
+            md::gl::TRIANGLES_ADJACENCY | md::gl::TRIANGLE_STRIP_ADJACENCY => {
+                return Err(opengl_error(
+                    "OpenGL geometry export does not support triangle adjacency topology",
+                ));
+            }
+            md::gl::PATCHES => {
+                return Err(opengl_error(
+                    "OpenGL geometry export does not support patch topology",
+                ));
+            }
+            other => {
+                return Err(opengl_error(format!(
+                    "OpenGL geometry export does not support topology 0x{other:x}"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn export_mesh(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    instance: u32,
+    validate: bool,
+) -> Result<crate::ExportedMesh, Error> {
+    let entry = capture.check_replayable(frame)?;
+    let command = event
+        .checked_sub(1)
+        .and_then(|index| entry.commands.get(index as usize))
+        .ok_or_else(|| opengl_error(format!("event {event} is missing")))?;
+    if !matches!(
+        command,
+        md::Command::DrawArrays { .. }
+            | md::Command::DrawElements { .. }
+            | md::Command::DrawArraysIndirect { .. }
+            | md::Command::DrawElementsIndirect { .. }
+    ) {
+        return Err(opengl_error(format!(
+            "event {event} is not an OpenGL draw that geometry can export"
+        )));
+    }
+    let _window = WindowContext::create(
+        256,
+        256,
+        requested_context(capture),
+        requested_pixel_format(capture),
+    )?;
+    let gl = unsafe { Gl::load(_window.module_ptr()).map_err(opengl_error)? };
+    let mut engine = Engine::new(capture, frame, gl, (256, 256))?;
+    drain_errors(&gl);
+    let mut validation = ValidationReport::default();
+    let mut tracked_program = ObjectId::NONE;
+    let mut uniforms: BTreeMap<(ObjectId, i32), (md::UniformKind, u32, Vec<u8>)> = BTreeMap::new();
+    let mut block_bindings: BTreeMap<(ObjectId, u32), u32> = BTreeMap::new();
+    for (index, current) in entry.commands.iter().take(event as usize - 1).enumerate() {
+        match current {
+            md::Command::UseProgram { program } => tracked_program = *program,
+            md::Command::Uniform {
+                program,
+                location,
+                kind,
+                count,
+                data,
+            } => {
+                uniforms.insert((*program, *location), (*kind, *count, data.clone()));
+            }
+            md::Command::UniformBlockBinding {
+                program,
+                index,
+                binding,
+            } => {
+                block_bindings.insert((*program, *index), *binding);
+            }
+            _ => {}
+        }
+        engine.current_event = index as u32 + 1;
+        engine.execute(current, validate.then_some(&mut validation))?;
+    }
+    let mut program_name = 0i32;
+    unsafe { (gl.get_integerv)(md::gl::CURRENT_PROGRAM, &mut program_name) };
+    if program_name == 0 {
+        return Err(opengl_error(
+            "OpenGL geometry export requires a bound shader program",
+        ));
+    }
+    let program_name = program_name as u32;
+    let program_id =
+        if !tracked_program.is_none() && engine.program_name(tracked_program) == program_name {
+            tracked_program
+        } else {
+            engine
+                .program
+                .iter()
+                .find_map(|(id, &name)| (name == program_name).then_some(*id))
+                .ok_or_else(|| {
+                    opengl_error("OpenGL geometry export could not resolve the bound program")
+                })?
+        };
+    let info = capture
+        .programs
+        .get(&program_id)
+        .ok_or_else(|| opengl_error("OpenGL geometry export is missing the bound program layout"))?
+        .clone();
+    let mut vertex_source = None;
+    for shader_id in &info.shaders {
+        let Some(record) = capture.shaders.get(shader_id) else {
+            continue;
+        };
+        if record.stage == md::ShaderStage::Vertex && !record.source.is_empty() {
+            vertex_source = Some(record.source.clone());
+            break;
+        }
+    }
+    let vertex_source = vertex_source.ok_or_else(|| {
+        opengl_error(
+            "OpenGL geometry export requires captured vertex shader source because this program has no attached stages",
+        )
+    })?;
+    let wrapped = export_vertex_source(&vertex_source).ok_or_else(|| {
+        opengl_error("OpenGL geometry export vertex shader has no #version directive")
+    })?;
+    let export_program = unsafe { (gl.create_program)() };
+    let wrapped_shader = compile_shader_source(
+        &gl,
+        &engine,
+        md::gl::VERTEX_SHADER,
+        &wrapped,
+        "geometry export vertex",
+    )?;
+    unsafe { (gl.attach_shader)(export_program, wrapped_shader) };
+    for shader_id in &info.shaders {
+        let Some(record) = capture.shaders.get(shader_id) else {
+            continue;
+        };
+        if record.stage == md::ShaderStage::Vertex {
+            continue;
+        }
+        if record.source.is_empty() {
+            return Err(opengl_error(
+                "OpenGL geometry export requires captured shader sources for every stage",
+            ));
+        }
+        let shader = compile_shader_source(
+            &gl,
+            &engine,
+            shader_stage_gl(record.stage),
+            &record.source,
+            "geometry export",
+        )?;
+        unsafe { (gl.attach_shader)(export_program, shader) };
+    }
+    for attribute in &info.attributes {
+        if attribute.location < 0 {
+            continue;
+        }
+        if let Ok(text) = CString::new(attribute.name.as_str()) {
+            unsafe {
+                (gl.bind_attrib_location)(export_program, attribute.location as u32, text.as_ptr());
+            }
+        }
+    }
+    for (name, location) in &info.attribute_bindings {
+        if let Ok(text) = CString::new(name.as_str()) {
+            unsafe { (gl.bind_attrib_location)(export_program, *location, text.as_ptr()) };
+        }
+    }
+    let varying = CString::new("godray_export_position").expect("constant varying name");
+    let varyings = [varying.as_ptr()];
+    unsafe {
+        (gl.transform_feedback_varyings)(
+            export_program,
+            1,
+            varyings.as_ptr(),
+            md::gl::INTERLEAVED_ATTRIBS,
+        );
+        (gl.link_program)(export_program);
+    }
+    let mut linked = 0i32;
+    unsafe { (gl.get_programiv)(export_program, md::gl::LINK_STATUS, &mut linked) };
+    if linked == 0 {
+        let log = engine.program_log(export_program);
+        return Err(opengl_error(format!(
+            "OpenGL geometry export program failed to link: {log}"
+        )));
+    }
+    for (index, block) in info.uniform_blocks.iter().enumerate() {
+        let binding = block_bindings
+            .get(&(program_id, index as u32))
+            .copied()
+            .unwrap_or(block.binding);
+        if let Ok(text) = CString::new(block.name.as_str()) {
+            let block_index =
+                unsafe { (gl.get_uniform_block_index)(export_program, text.as_ptr()) };
+            if block_index != u32::MAX {
+                unsafe { (gl.uniform_block_binding)(export_program, block_index, binding) };
+            }
+        }
+    }
+    let uniform_names: BTreeMap<i32, String> = info
+        .uniforms
+        .iter()
+        .map(|uniform| (uniform.location, uniform.name.clone()))
+        .collect();
+    unsafe { (gl.use_program)(export_program) };
+    for ((program, location), (kind, count, data)) in &uniforms {
+        if *program != program_id {
+            continue;
+        }
+        let Some(name) = uniform_names.get(location) else {
+            continue;
+        };
+        let Ok(text) = CString::new(name.as_str()) else {
+            continue;
+        };
+        let current = unsafe { (gl.get_uniform_location)(export_program, text.as_ptr()) };
+        if current >= 0 {
+            unsafe { apply_uniform(&gl, current, *kind, *count, data) };
+        }
+    }
+    let (
+        mode,
+        indexed,
+        indirect,
+        count,
+        instances,
+        first,
+        base_vertex,
+        base_instance,
+        index_source,
+        index_kind,
+        index_first,
+    );
+    match command {
+        md::Command::DrawArrays {
+            mode: m,
+            first: f,
+            count: c,
+            instance_count,
+            base_instance: bi,
+            ..
+        } => {
+            mode = *m;
+            indexed = false;
+            indirect = false;
+            count = *c;
+            instances = *instance_count;
+            first = u32::try_from(*f).map_err(|_| {
+                opengl_error(format!("event {event} draws from negative vertex {f}"))
+            })?;
+            base_vertex = 0;
+            base_instance = *bi;
+            index_source = md::DrawIndices::Buffer { offset: 0 };
+            index_kind = 0;
+            index_first = 0;
+        }
+        md::Command::DrawElements {
+            mode: m,
+            count: c,
+            kind,
+            indices,
+            instance_count,
+            base_vertex: bv,
+            base_instance: bi,
+            ..
+        } => {
+            mode = *m;
+            indexed = true;
+            indirect = false;
+            count = *c;
+            instances = *instance_count;
+            first = 0;
+            base_vertex = *bv;
+            base_instance = *bi;
+            index_source = indices.clone();
+            index_kind = *kind;
+            index_first = 0;
+        }
+        md::Command::DrawArraysIndirect {
+            mode: m,
+            buffer,
+            offset,
+            count: draws,
+        } => {
+            if *draws != 1 {
+                return Err(opengl_error(
+                    "OpenGL geometry export does not support multi-draw indirect calls",
+                ));
+            }
+            let params = read_indirect_parameters(&gl, &engine, *buffer, *offset, false)?;
+            mode = *m;
+            indexed = false;
+            indirect = true;
+            count = params.0;
+            instances = params.1;
+            first = params.2;
+            base_vertex = params.3;
+            base_instance = params.4;
+            index_source = md::DrawIndices::Buffer { offset: 0 };
+            index_kind = 0;
+            index_first = 0;
+        }
+        md::Command::DrawElementsIndirect {
+            mode: m,
+            kind,
+            buffer,
+            offset,
+            count: draws,
+        } => {
+            if *draws != 1 {
+                return Err(opengl_error(
+                    "OpenGL geometry export does not support multi-draw indirect calls",
+                ));
+            }
+            let params = read_indirect_parameters(&gl, &engine, *buffer, *offset, true)?;
+            mode = *m;
+            indexed = true;
+            indirect = true;
+            count = params.0;
+            instances = params.1;
+            first = 0;
+            base_vertex = params.3;
+            base_instance = params.4;
+            index_source = md::DrawIndices::Buffer { offset: 0 };
+            index_kind = *kind;
+            index_first = params.2;
+        }
+        _ => unreachable!("draw command checked above"),
+    }
+    if instances == 0 || count == 0 {
+        return Err(opengl_error(format!("event {event} draws no vertices")));
+    }
+    if instance >= instances {
+        return Err(opengl_error(format!(
+            "event {event} draws {instances} instance(s); pass --instance with a value below {instances}"
+        )));
+    }
+    let mut segments: Vec<Vec<u32>> = Vec::new();
+    let rows_per_instance = if indexed {
+        let width = match index_kind {
+            md::gl::UNSIGNED_BYTE => 1u64,
+            md::gl::UNSIGNED_SHORT => 2u64,
+            md::gl::UNSIGNED_INT => 4u64,
+            other => {
+                return Err(opengl_error(format!(
+                    "OpenGL geometry export does not support index type 0x{other:x}"
+                )));
+            }
+        };
+        let byte_start = match &index_source {
+            md::DrawIndices::Buffer { offset } => *offset + u64::from(index_first) * width,
+            md::DrawIndices::Client(_) => u64::from(index_first) * width,
+        };
+        let byte_len = count as usize * width as usize;
+        let raw_indices = match &index_source {
+            md::DrawIndices::Buffer { .. } => {
+                let mut binding = 0i32;
+                unsafe {
+                    (gl.get_integerv)(md::gl::ELEMENT_ARRAY_BUFFER_BINDING, &mut binding);
+                }
+                if binding == 0 {
+                    return Err(opengl_error(
+                        "OpenGL geometry export has no element array buffer",
+                    ));
+                }
+                read_gl_buffer(&gl, binding as u32, byte_start, byte_len)?
+            }
+            md::DrawIndices::Client(data) => {
+                let start = usize::try_from(byte_start).map_err(|_| {
+                    opengl_error("OpenGL geometry export client index offset overflows")
+                })?;
+                let end = start.checked_add(byte_len).ok_or_else(|| {
+                    opengl_error("OpenGL geometry export client index range overflows")
+                })?;
+                data.get(start..end)
+                    .ok_or_else(|| {
+                        opengl_error("OpenGL geometry export client indices are truncated")
+                    })?
+                    .to_vec()
+            }
+        };
+        let indices = decode_indices(&gl, index_kind, &raw_indices, count)?;
+        let restart = restart_index(&gl, index_kind);
+        let mut current = Vec::new();
+        let mut row = 0u32;
+        for index in indices {
+            if Some(index) == restart {
+                if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+                continue;
+            }
+            current.push(row);
+            row += 1;
+        }
+        if !current.is_empty() {
+            segments.push(current);
+        }
+        row
+    } else {
+        let mut current = Vec::with_capacity(count as usize);
+        for row in 0..count {
+            current.push(row);
+        }
+        segments.push(current);
+        count
+    };
+    let _ = (first, base_vertex, base_instance);
+    let primitives = build_primitives(mode, &segments)?;
+    let tf_mode = tf_primitive_mode(mode)?;
+    let total_rows = rows_per_instance as usize * instances as usize;
+    let byte_size = total_rows.checked_mul(16).ok_or_else(|| {
+        opengl_error("OpenGL geometry export transform feedback buffer overflows")
+    })?;
+    let mut tf_buffer = 0u32;
+    unsafe { (gl.gen_buffers)(1, &mut tf_buffer) };
+    if tf_buffer == 0 {
+        return Err(opengl_error(
+            "OpenGL geometry export could not create a buffer",
+        ));
+    }
+    let mut previous_tf_binding = 0i32;
+    unsafe {
+        (gl.get_integerv)(
+            md::gl::TRANSFORM_FEEDBACK_BUFFER_BINDING,
+            &mut previous_tf_binding,
+        );
+        (gl.bind_buffer)(md::gl::TRANSFORM_FEEDBACK_BUFFER, tf_buffer);
+        (gl.buffer_data)(
+            md::gl::TRANSFORM_FEEDBACK_BUFFER,
+            byte_size as isize,
+            std::ptr::null(),
+            md::gl::STREAM_COPY,
+        );
+        (gl.bind_buffer)(md::gl::TRANSFORM_FEEDBACK_BUFFER, 0);
+        (gl.bind_buffer_base)(md::gl::TRANSFORM_FEEDBACK_BUFFER, 0, tf_buffer);
+    }
+    let discard_was_enabled = unsafe { (gl.is_enabled)(md::gl::RASTERIZER_DISCARD) != 0 };
+    if !discard_was_enabled {
+        unsafe { (gl.enable)(md::gl::RASTERIZER_DISCARD) };
+    }
+    engine.current_event = event;
+    unsafe { (gl.begin_transform_feedback)(tf_mode) };
+    let outcome = engine.execute(command, validate.then_some(&mut validation));
+    unsafe {
+        (gl.end_transform_feedback)();
+        if !discard_was_enabled {
+            (gl.disable)(md::gl::RASTERIZER_DISCARD);
+        }
+        (gl.bind_buffer_base)(md::gl::TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+        (gl.bind_buffer)(
+            md::gl::TRANSFORM_FEEDBACK_BUFFER,
+            previous_tf_binding as u32,
+        );
+    }
+    outcome?;
+    unsafe { (gl.finish)() };
+    if let Some(error) = gl_error(&gl) {
+        return Err(opengl_error(format!(
+            "OpenGL geometry export draw failed with glGetError 0x{error:x}"
+        )));
+    }
+    let raw = read_gl_buffer(&gl, tf_buffer, 0, byte_size)?;
+    let mut all = Vec::with_capacity(total_rows);
+    for row in raw.as_chunks::<16>().0 {
+        let component = |offset: usize| {
+            f32::from_le_bytes([
+                row[offset],
+                row[offset + 1],
+                row[offset + 2],
+                row[offset + 3],
+            ])
+        };
+        all.push([component(0), component(4), component(8), component(12)]);
+    }
+    let per_instance = rows_per_instance as usize;
+    let begin = instance as usize * per_instance;
+    let positions = all[begin..begin + per_instance].to_vec();
+    if validate && validation.errors > 0 {
+        let detail = validation.messages.first().cloned().unwrap_or_default();
+        return Err(opengl_error(format!(
+            "OpenGL geometry export validation reported {} error(s): {detail}",
+            validation.errors
+        )));
+    }
+    Ok(crate::ExportedMesh {
+        instance,
+        instances,
+        vertices: rows_per_instance,
+        positions,
+        primitives,
+        indexed,
+        indirect,
+    })
 }
 
 pub fn overdraw(
@@ -3373,12 +4111,13 @@ pub fn overdraw(
         }
         attached.truncate(written.max(0) as usize);
     }
+    let mut attached_fragments = Vec::new();
     let mut has_non_fragment = false;
     for &shader in &attached {
         let mut kind = 0i32;
         unsafe { (gl.get_shaderiv)(shader, md::gl::SHADER_TYPE, &mut kind) };
         if kind as u32 == md::gl::FRAGMENT_SHADER {
-            unsafe { (gl.detach_shader)(program_name, shader) };
+            attached_fragments.push(shader);
         } else {
             has_non_fragment = true;
         }
@@ -3398,116 +4137,128 @@ pub fn overdraw(
             }
         }
     }
-    if !has_non_fragment {
+    let stencil_fallback = !has_non_fragment && attached.is_empty() && info.shaders.is_empty();
+    if !has_non_fragment && !stencil_fallback {
         return Err(opengl_error(
-            "OpenGL overdraw requires captured shader sources because this program has no attached stages",
+            "OpenGL overdraw could not resolve non-fragment stages of the bound program",
         ));
     }
-    let discard_source = info.shaders.iter().find_map(|shader_id| {
-        let record = capture.shaders.get(shader_id)?;
-        (record.stage == md::ShaderStage::Fragment
-            && record.source.windows(7).any(|window| window == b"discard"))
-        .then(|| discard_fragment_source(&record.source))
-        .flatten()
-    });
-    let simple_source = b"#version 330\nlayout(location = 0) out vec4 frag_color;\nvoid main() {\n    frag_color = vec4(1.0, 0.0, 0.0, 0.0);\n}\n";
-    let mut instrumented = discard_source.is_some();
-    let mut fragment = match discard_source.as_deref() {
-        Some(source) => match compile_overdraw_fragment(&gl, &engine, source) {
-            Ok(fragment) => fragment,
-            Err(_) => {
-                instrumented = false;
-                compile_overdraw_fragment(&gl, &engine, simple_source)?
-            }
-        },
-        None => compile_overdraw_fragment(&gl, &engine, simple_source)?,
-    };
-    unsafe { (gl.attach_shader)(program_name, fragment) };
-    for attribute in &info.attributes {
-        if attribute.location < 0 {
-            continue;
+    let mut instrumented = false;
+    let mut counter_texture = 0u32;
+    if !stencil_fallback {
+        for shader in attached_fragments {
+            unsafe { (gl.detach_shader)(program_name, shader) };
         }
-        if let Ok(text) = CString::new(attribute.name.as_str()) {
+        let discard_source = info.shaders.iter().find_map(|shader_id| {
+            let record = capture.shaders.get(shader_id)?;
+            (record.stage == md::ShaderStage::Fragment
+                && record.source.windows(7).any(|window| window == b"discard"))
+            .then(|| discard_fragment_source(&record.source))
+            .flatten()
+        });
+        let simple_source = b"#version 330\nlayout(location = 0) out vec4 frag_color;\nvoid main() {\n    frag_color = vec4(1.0, 0.0, 0.0, 0.0);\n}\n";
+        instrumented = discard_source.is_some();
+        let mut fragment = match discard_source.as_deref() {
+            Some(source) => match compile_overdraw_fragment(&gl, &engine, source) {
+                Ok(fragment) => fragment,
+                Err(_) => {
+                    instrumented = false;
+                    compile_overdraw_fragment(&gl, &engine, simple_source)?
+                }
+            },
+            None => compile_overdraw_fragment(&gl, &engine, simple_source)?,
+        };
+        unsafe { (gl.attach_shader)(program_name, fragment) };
+        for attribute in &info.attributes {
+            if attribute.location < 0 {
+                continue;
+            }
+            if let Ok(text) = CString::new(attribute.name.as_str()) {
+                unsafe {
+                    (gl.bind_attrib_location)(
+                        program_name,
+                        attribute.location as u32,
+                        text.as_ptr(),
+                    );
+                }
+            }
+        }
+        for (name, location) in &info.attribute_bindings {
+            if let Ok(text) = CString::new(name.as_str()) {
+                unsafe { (gl.bind_attrib_location)(program_name, *location, text.as_ptr()) };
+            }
+        }
+        if !info.transform_feedback_varyings.is_empty() {
+            let texts: Vec<CString> = info
+                .transform_feedback_varyings
+                .iter()
+                .filter_map(|name| CString::new(name.as_str()).ok())
+                .collect();
+            let pointers: Vec<*const i8> = texts.iter().map(|text| text.as_ptr()).collect();
+            let mode = if info.transform_feedback_mode == 0 {
+                md::gl::INTERLEAVED_ATTRIBS
+            } else {
+                info.transform_feedback_mode
+            };
             unsafe {
-                (gl.bind_attrib_location)(program_name, attribute.location as u32, text.as_ptr());
+                (gl.transform_feedback_varyings)(
+                    program_name,
+                    pointers.len() as i32,
+                    pointers.as_ptr(),
+                    mode,
+                );
+            }
+        }
+        unsafe { (gl.link_program)(program_name) };
+        let mut linked = 0i32;
+        unsafe { (gl.get_programiv)(program_name, md::gl::LINK_STATUS, &mut linked) };
+        if linked == 0 && instrumented {
+            unsafe {
+                (gl.detach_shader)(program_name, fragment);
+                (gl.delete_shader)(fragment);
+            }
+            fragment = compile_overdraw_fragment(&gl, &engine, simple_source)?;
+            unsafe {
+                (gl.attach_shader)(program_name, fragment);
+                (gl.link_program)(program_name);
+                (gl.get_programiv)(program_name, md::gl::LINK_STATUS, &mut linked);
+            }
+            instrumented = false;
+        }
+        if linked == 0 {
+            let log = engine.program_log(program_name);
+            return Err(opengl_error(format!(
+                "OpenGL overdraw program failed to link: {log}"
+            )));
+        }
+        for (index, block) in info.uniform_blocks.iter().enumerate() {
+            unsafe {
+                (gl.uniform_block_binding)(program_name, index as u32, block.binding);
+            }
+        }
+        let uniform_names: BTreeMap<i32, String> = info
+            .uniforms
+            .iter()
+            .map(|uniform| (uniform.location, uniform.name.clone()))
+            .collect();
+        unsafe { (gl.use_program)(program_name) };
+        for ((program, location), (kind, count, data)) in &uniforms {
+            if *program != program_id {
+                continue;
+            }
+            let Some(name) = uniform_names.get(location) else {
+                continue;
+            };
+            let Ok(text) = CString::new(name.as_str()) else {
+                continue;
+            };
+            let current = unsafe { (gl.get_uniform_location)(program_name, text.as_ptr()) };
+            if current >= 0 {
+                unsafe { apply_uniform(&gl, current, *kind, *count, data) };
             }
         }
     }
-    for (name, location) in &info.attribute_bindings {
-        if let Ok(text) = CString::new(name.as_str()) {
-            unsafe { (gl.bind_attrib_location)(program_name, *location, text.as_ptr()) };
-        }
-    }
-    if !info.transform_feedback_varyings.is_empty() {
-        let texts: Vec<CString> = info
-            .transform_feedback_varyings
-            .iter()
-            .filter_map(|name| CString::new(name.as_str()).ok())
-            .collect();
-        let pointers: Vec<*const i8> = texts.iter().map(|text| text.as_ptr()).collect();
-        let mode = if info.transform_feedback_mode == 0 {
-            0x8C8C
-        } else {
-            info.transform_feedback_mode
-        };
-        unsafe {
-            (gl.transform_feedback_varyings)(
-                program_name,
-                pointers.len() as i32,
-                pointers.as_ptr(),
-                mode,
-            );
-        }
-    }
-    unsafe { (gl.link_program)(program_name) };
-    let mut linked = 0i32;
-    unsafe { (gl.get_programiv)(program_name, md::gl::LINK_STATUS, &mut linked) };
-    if linked == 0 && instrumented {
-        unsafe {
-            (gl.detach_shader)(program_name, fragment);
-            (gl.delete_shader)(fragment);
-        }
-        fragment = compile_overdraw_fragment(&gl, &engine, simple_source)?;
-        unsafe {
-            (gl.attach_shader)(program_name, fragment);
-            (gl.link_program)(program_name);
-            (gl.get_programiv)(program_name, md::gl::LINK_STATUS, &mut linked);
-        }
-        instrumented = false;
-    }
-    if linked == 0 {
-        let log = engine.program_log(program_name);
-        return Err(opengl_error(format!(
-            "OpenGL overdraw program failed to link: {log}"
-        )));
-    }
-    for (index, block) in info.uniform_blocks.iter().enumerate() {
-        unsafe {
-            (gl.uniform_block_binding)(program_name, index as u32, block.binding);
-        }
-    }
-    let uniform_names: BTreeMap<i32, String> = info
-        .uniforms
-        .iter()
-        .map(|uniform| (uniform.location, uniform.name.clone()))
-        .collect();
-    unsafe { (gl.use_program)(program_name) };
-    for ((program, location), (kind, count, data)) in &uniforms {
-        if *program != program_id {
-            continue;
-        }
-        let Some(name) = uniform_names.get(location) else {
-            continue;
-        };
-        let Ok(text) = CString::new(name.as_str()) else {
-            continue;
-        };
-        let current = unsafe { (gl.get_uniform_location)(program_name, text.as_ptr()) };
-        if current >= 0 {
-            unsafe { apply_uniform(&gl, current, *kind, *count, data) };
-        }
-    }
-    let counter_texture = if instrumented {
+    if instrumented {
         let mut max_image_units = 0i32;
         unsafe { (gl.get_integerv)(0x8F38, &mut max_image_units) };
         if max_image_units <= 0 {
@@ -3526,7 +4277,6 @@ pub fn overdraw(
         unsafe { (gl.uniform_1iv)(location, 1, &image_unit) };
         let pixels = (width as usize) * (height as usize);
         let zeros = vec![0u32; pixels];
-        let mut counter_texture = 0u32;
         let mut previous = 0i32;
         unsafe {
             (gl.get_integerv)(md::gl::TEXTURE_BINDING_2D, &mut previous);
@@ -3562,10 +4312,7 @@ pub fn overdraw(
                 md::gl::R32UI,
             );
         }
-        counter_texture
-    } else {
-        0
-    };
+    }
     if let Some(error) = gl_error(&gl) {
         return Err(opengl_error(format!(
             "OpenGL overdraw program setup failed with glGetError 0x{error:x}"
@@ -3645,18 +4392,62 @@ pub fn overdraw(
         (gl.draw_buffers)(1, attachments.as_ptr());
     }
     attach_probe(&gl, md::gl::DEPTH_ATTACHMENT, &depth_attachment);
-    attach_probe(&gl, md::gl::STENCIL_ATTACHMENT, &stencil_attachment);
+    let mut stencil_renderbuffer = 0u32;
+    if stencil_fallback && matches!(stencil_attachment, ProbeAttachment::None) {
+        unsafe {
+            (gl.gen_renderbuffers)(1, &mut stencil_renderbuffer);
+            let mut previous = 0i32;
+            (gl.get_integerv)(md::gl::RENDERBUFFER_BINDING, &mut previous);
+            (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, stencil_renderbuffer);
+            (gl.renderbuffer_storage)(
+                md::gl::RENDERBUFFER,
+                md::gl::STENCIL_INDEX8,
+                width as i32,
+                height as i32,
+            );
+            (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, previous as u32);
+            (gl.framebuffer_renderbuffer)(
+                md::gl::DRAW_FRAMEBUFFER,
+                md::gl::STENCIL_ATTACHMENT,
+                md::gl::RENDERBUFFER,
+                stencil_renderbuffer,
+            );
+        }
+    } else {
+        attach_probe(&gl, md::gl::STENCIL_ATTACHMENT, &stencil_attachment);
+    }
     let status = unsafe { (gl.check_framebuffer_status)(md::gl::DRAW_FRAMEBUFFER) };
     if status != md::gl::FRAMEBUFFER_COMPLETE {
         return Err(opengl_error(format!(
             "OpenGL overdraw probe framebuffer is incomplete: 0x{status:x}"
         )));
     }
+    let scissor_enabled = if stencil_fallback {
+        unsafe { (gl.is_enabled)(md::gl::SCISSOR_TEST) != 0 }
+    } else {
+        false
+    };
     unsafe {
         (gl.disable)(md::gl::COLOR_LOGIC_OP);
         (gl.disable)(md::gl::SAMPLE_ALPHA_TO_COVERAGE);
         (gl.disable)(md::gl::SAMPLE_COVERAGE);
-        if instrumented {
+        if stencil_fallback {
+            (gl.disable)(md::gl::BLEND);
+            (gl.color_mask)(0, 0, 0, 0);
+            (gl.disable)(md::gl::SCISSOR_TEST);
+            (gl.clear_stencil)(0);
+            (gl.clear)(md::gl::STENCIL_BUFFER_BIT);
+            if scissor_enabled {
+                (gl.enable)(md::gl::SCISSOR_TEST);
+            }
+            (gl.enable)(md::gl::STENCIL_TEST);
+            (gl.stencil_mask_separate)(md::gl::FRONT, 0xff);
+            (gl.stencil_mask_separate)(md::gl::BACK, 0xff);
+            (gl.stencil_func_separate)(md::gl::FRONT, md::gl::ALWAYS, 0, 0xff);
+            (gl.stencil_func_separate)(md::gl::BACK, md::gl::ALWAYS, 0, 0xff);
+            (gl.stencil_op_separate)(md::gl::FRONT, md::gl::KEEP, md::gl::KEEP, md::gl::INCR);
+            (gl.stencil_op_separate)(md::gl::BACK, md::gl::KEEP, md::gl::KEEP, md::gl::INCR);
+        } else if instrumented {
             (gl.disable)(md::gl::BLEND);
             (gl.color_mask)(0, 0, 0, 0);
         } else {
@@ -3671,7 +4462,36 @@ pub fn overdraw(
     engine.execute(command, validate.then_some(&mut validation))?;
     unsafe { (gl.finish)() };
     let mut counts = vec![0u32; (width as usize) * (height as usize)];
-    if instrumented {
+    if stencil_fallback {
+        let mut packed = vec![0u8; (width as usize) * (height as usize)];
+        unsafe {
+            (gl.bind_framebuffer)(md::gl::READ_FRAMEBUFFER, probe_fbo);
+            (gl.read_buffer)(md::gl::NONE);
+            (gl.bind_buffer)(md::gl::PIXEL_PACK_BUFFER, 0);
+            (gl.pixel_store_i)(md::gl::PACK_ALIGNMENT, 1);
+            (gl.read_pixels)(
+                0,
+                0,
+                width as i32,
+                height as i32,
+                md::gl::STENCIL_INDEX,
+                md::gl::UNSIGNED_BYTE,
+                packed.as_mut_ptr().cast(),
+            );
+        }
+        if let Some(error) = gl_error(&gl) {
+            return Err(opengl_error(format!(
+                "OpenGL overdraw readback failed with glGetError 0x{error:x}"
+            )));
+        }
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let flipped = (height as usize - 1 - y) * width as usize + x;
+                counts[flipped] = u32::from(packed[y * width as usize + x]);
+            }
+        }
+        let _ = stencil_renderbuffer;
+    } else if instrumented {
         let mut packed = vec![0u32; (width as usize) * (height as usize)];
         unsafe {
             let mut previous = 0i32;

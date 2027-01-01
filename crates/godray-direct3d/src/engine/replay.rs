@@ -6282,6 +6282,9 @@ fn apply_enhanced_barriers(
 }
 
 fn call_marker(list: &ID3D12GraphicsCommandList, marker: &md::Marker) {
+    if marker.metadata == md::SYNTHETIC_MARKER_METADATA {
+        return;
+    }
     let data = if marker.data.is_empty() {
         None
     } else {

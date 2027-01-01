@@ -81,6 +81,7 @@ gl_table! {
     get_active_uniform_block_name => "glGetActiveUniformBlockName" : fn(u32, u32, i32, *mut i32, *mut i8) -> ();
     get_active_uniform_block_iv => "glGetActiveUniformBlockiv" : fn(u32, u32, u32, *mut i32) -> ();
     uniform_block_binding => "glUniformBlockBinding" : fn(u32, u32, u32) -> ();
+    get_uniform_block_index => "glGetUniformBlockIndex" : fn(u32, *const i8) -> u32;
     get_active_attrib => "glGetActiveAttrib" : fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut i8) -> ();
     get_uniform_location => "glGetUniformLocation" : fn(u32, *const i8) -> i32;
     get_attrib_location => "glGetAttribLocation" : fn(u32, *const i8) -> i32;
@@ -88,6 +89,7 @@ gl_table! {
     get_query_object_uiv => "glGetQueryObjectuiv" : fn(u32, u32, *mut u32) -> ();
     enable => "glEnable" : fn(u32) -> ();
     disable => "glDisable" : fn(u32) -> ();
+    is_enabled => "glIsEnabled" : fn(u32) -> u8;
     viewport => "glViewport" : fn(i32, i32, i32, i32) -> ();
     scissor => "glScissor" : fn(i32, i32, i32, i32) -> ();
     depth_func => "glDepthFunc" : fn(u32) -> ();

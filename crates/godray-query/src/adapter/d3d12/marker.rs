@@ -391,7 +391,7 @@ pub fn decode_marker(marker: &md::Marker) -> Option<MarkerText> {
             label: strip_marker_text(decode_utf16(&marker.data)),
             color: None,
         }),
-        METADATA_ANSI => Some(MarkerText {
+        METADATA_ANSI | md::SYNTHETIC_MARKER_METADATA => Some(MarkerText {
             label: strip_marker_text(decode_ansi(&marker.data)),
             color: None,
         }),

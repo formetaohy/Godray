@@ -52,6 +52,8 @@ impl FenceDesc {
     }
 }
 
+pub const SYNTHETIC_MARKER_METADATA: u32 = 0x4744_4255;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkerKind {
     Set,
