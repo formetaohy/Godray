@@ -31,7 +31,7 @@ irm https://formetaohy.github.io/Godray/install.ps1 | iex
 ### Linux
 
 ```sh
-curl -fsSL https://formetaohy.github.io/Godray/install.sh | sh
+curl -fsSL https://formetaohy.github.io/Godray/linux/install.sh | sh
 ```
 
 Verify and initialize:
