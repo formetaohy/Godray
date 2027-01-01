@@ -229,6 +229,7 @@ pub struct ShadowState {
     pub polygon_offset_factor: f32,
     pub polygon_offset_units: f32,
     pub line_width: f32,
+    pub point_size: f32,
     pub stencil_front: StencilFace,
     pub stencil_back: StencilFace,
     pub logic_op: u32,
@@ -292,6 +293,7 @@ impl ShadowState {
             polygon_offset_factor: 0.0,
             polygon_offset_units: 0.0,
             line_width: 1.0,
+            point_size: 1.0,
             stencil_front: face,
             stencil_back: face,
             logic_op: md::gl::COPY,
@@ -377,7 +379,6 @@ pub struct CaptureState {
     pub pending_finish: bool,
     pub max_texture_units: u32,
     pub max_draw_buffers: u32,
-    pub warned_client_arrays: bool,
     pub warned_pixel_format: BTreeSet<u32>,
 }
 
@@ -639,7 +640,6 @@ impl CaptureState {
             pending_finish: false,
             max_texture_units: 16,
             max_draw_buffers: 8,
-            warned_client_arrays: false,
             warned_pixel_format: BTreeSet::new(),
         }
     }
@@ -672,6 +672,13 @@ impl CaptureState {
                     .into_owned()
             }
         };
+        let mut pixel_format = current_pixel_format().unwrap_or_default();
+        let sample_buffers = query_integer(gl, md::gl::SAMPLE_BUFFERS);
+        pixel_format.samples = if sample_buffers > 0 {
+            query_integer(gl, md::gl::SAMPLES).max(1)
+        } else {
+            1
+        };
         let device = md::DeviceInfo {
             name: text(md::gl::RENDERER),
             vendor: text(md::gl::VENDOR),
@@ -679,6 +686,7 @@ impl CaptureState {
             glsl_version: text(md::gl::SHADING_LANGUAGE_VERSION),
             profile: query_integer(gl, md::gl::CONTEXT_PROFILE_MASK),
             context_flags: query_integer(gl, md::gl::CONTEXT_FLAGS),
+            pixel_format,
         };
         let max_units = query_integer(gl, md::gl::MAX_TEXTURE_IMAGE_UNITS).max(16);
         let max_draw_buffers = query_integer(gl, md::gl::MAX_DRAW_BUFFERS).max(1);
@@ -989,35 +997,91 @@ impl CaptureState {
             .map(|slice| (slice.offset + slice.size) as usize)
             .unwrap_or(0);
         let mut data = vec![0u8; total];
-        for slice in &layout {
-            let start = slice.offset as usize;
-            let len = slice.size as usize;
-            let call_target = slice_target(base_target, slice.layer, &layout, texture);
-            let plane = info
-                .planes
-                .iter()
-                .find(|plane| plane.aspect == slice.aspect)
-                .copied()
-                .unwrap_or(info.planes[0]);
-            let destination = data[start..start + len].as_mut_ptr().cast();
-            if info.compressed {
-                unsafe {
-                    (gl.get_compressed_tex_image)(call_target, slice.mip as i32, destination)
-                };
-            } else {
-                let kind = if info.planes.len() > 1 {
-                    plane.kind
+        let array_target = matches!(
+            texture.target,
+            md::TextureTarget::Texture1DArray
+                | md::TextureTarget::Texture2DArray
+                | md::TextureTarget::TextureCubeMapArray
+        );
+        if array_target {
+            for plane in info.planes {
+                for mip in 0..texture.mip_levels.max(1) {
+                    let slices: Vec<&crate::capture::SliceLayout> = layout
+                        .iter()
+                        .filter(|slice| slice.aspect == plane.aspect && slice.mip == mip)
+                        .collect();
+                    let Some(first) = slices.first() else {
+                        continue;
+                    };
+                    let slice_size = first.size as usize;
+                    let mut scratch = vec![0u8; slice_size * slices.len()];
+                    let kind = if info.planes.len() > 1 {
+                        plane.kind
+                    } else {
+                        info.kind
+                    };
+                    let format = if info.planes.len() > 1 {
+                        plane.format
+                    } else {
+                        info.format
+                    };
+                    unsafe {
+                        if info.compressed {
+                            (gl.get_compressed_tex_image)(
+                                base_target,
+                                mip as i32,
+                                scratch.as_mut_ptr().cast(),
+                            );
+                        } else {
+                            (gl.get_tex_image)(
+                                base_target,
+                                mip as i32,
+                                format,
+                                kind,
+                                scratch.as_mut_ptr().cast(),
+                            );
+                        }
+                    }
+                    for (index, slice) in slices.iter().enumerate() {
+                        let start = slice.offset as usize;
+                        let len = slice.size as usize;
+                        data[start..start + len].copy_from_slice(
+                            &scratch[index * slice_size..index * slice_size + len],
+                        );
+                    }
+                }
+            }
+        } else {
+            for slice in &layout {
+                let start = slice.offset as usize;
+                let len = slice.size as usize;
+                let call_target = slice_target(base_target, slice.layer, &layout, texture);
+                let plane = info
+                    .planes
+                    .iter()
+                    .find(|plane| plane.aspect == slice.aspect)
+                    .copied()
+                    .unwrap_or(info.planes[0]);
+                let destination = data[start..start + len].as_mut_ptr().cast();
+                if info.compressed {
+                    unsafe {
+                        (gl.get_compressed_tex_image)(call_target, slice.mip as i32, destination)
+                    };
                 } else {
-                    info.kind
-                };
-                let format = if info.planes.len() > 1 {
-                    plane.format
-                } else {
-                    info.format
-                };
-                unsafe {
-                    (gl.get_tex_image)(call_target, slice.mip as i32, format, kind, destination)
-                };
+                    let kind = if info.planes.len() > 1 {
+                        plane.kind
+                    } else {
+                        info.kind
+                    };
+                    let format = if info.planes.len() > 1 {
+                        plane.format
+                    } else {
+                        info.format
+                    };
+                    unsafe {
+                        (gl.get_tex_image)(call_target, slice.mip as i32, format, kind, destination)
+                    };
+                }
             }
         }
         unsafe { (gl.pixel_store_i)(md::gl::PACK_ALIGNMENT, saved_pack[0]) };
@@ -1174,6 +1238,11 @@ impl CaptureState {
         self.shadow.polygon_offset_factor = factor;
         self.shadow.polygon_offset_units = units;
         self.push(md::Command::PolygonOffset { factor, units });
+    }
+
+    pub fn point_size(&mut self, size: f32) {
+        self.shadow.point_size = size;
+        self.push(md::Command::PointSize { size });
     }
 
     pub fn line_width(&mut self, width: f32) {
@@ -1881,13 +1950,6 @@ impl CaptureState {
     ) {
         let buffer = self.bound_buffer(md::gl::ARRAY_BUFFER);
         let offset = pointer as usize as u64;
-        if buffer.is_none() && !self.warned_client_arrays && !pointer.is_null() {
-            self.warned_client_arrays = true;
-            self.warnings.push(
-                "OpenGL client-side vertex arrays were captured as offsets; bind a vertex buffer for faithful replay"
-                    .to_owned(),
-            );
-        }
         let attrib = self.vao_mut().attribs.entry(index).or_default();
         attrib.size = size;
         attrib.kind = kind;
@@ -2435,6 +2497,7 @@ impl CaptureState {
         }
         if let Some(state) = self.program_states.get_mut(&id) {
             state.info = Some(info);
+            state.uniforms.clear();
         }
     }
 
@@ -2461,6 +2524,7 @@ impl CaptureState {
         }
         if let Some(state) = self.program_states.get_mut(&id) {
             state.info = Some(info);
+            state.uniforms.clear();
         }
     }
 
@@ -2672,13 +2736,22 @@ impl CaptureState {
         instance_count: u32,
         base_instance: u32,
     ) {
+        if self.active.is_none() {
+            return;
+        }
+        let count = count.max(0) as u32;
+        let instances = instance_count.max(1);
+        let vertices = u64::from(first.max(0) as u32).saturating_add(u64::from(count));
+        let client_arrays =
+            self.client_vertex_arrays(vertices, u64::from(base_instance) + u64::from(instances));
         self.touch_draw_resources();
         self.push(md::Command::DrawArrays {
             mode,
             first,
-            count: count.max(0) as u32,
-            instance_count: instance_count.max(1),
+            count,
+            instance_count: instances,
             base_instance,
+            client_arrays,
         });
     }
 
@@ -2692,22 +2765,38 @@ impl CaptureState {
         base_vertex: i32,
         base_instance: u32,
     ) {
+        if self.active.is_none() {
+            return;
+        }
         let element_buffer = self.bound_buffer(md::gl::ELEMENT_ARRAY_BUFFER);
         let count = count.max(0) as u32;
-        let indices = if !element_buffer.is_none() {
-            md::DrawIndices::Buffer {
-                offset: pointer as usize as u64,
-            }
+        let index_bytes = index_size(kind) as usize;
+        let length = count as usize * index_bytes;
+        let index_data = if !element_buffer.is_none() {
+            self.read_element_buffer(element_buffer, pointer as usize as u64, length)
         } else {
-            let element_bytes = index_size(kind) as usize;
-            let length = count as usize * element_bytes;
             let mut data = vec![0u8; length];
             if !pointer.is_null() && length > 0 {
                 unsafe {
                     std::ptr::copy_nonoverlapping(pointer.cast::<u8>(), data.as_mut_ptr(), length)
                 };
             }
-            md::DrawIndices::Client(data)
+            Some(data)
+        };
+        let max_index = index_data
+            .as_deref()
+            .and_then(|data| maximum_index(kind, data))
+            .unwrap_or(0);
+        let vertices = (i64::from(max_index) + i64::from(base_vertex) + 1).max(0) as u64;
+        let instances = instance_count.max(1);
+        let client_arrays =
+            self.client_vertex_arrays(vertices, u64::from(base_instance) + u64::from(instances));
+        let indices = if !element_buffer.is_none() {
+            md::DrawIndices::Buffer {
+                offset: pointer as usize as u64,
+            }
+        } else {
+            md::DrawIndices::Client(index_data.unwrap_or_default())
         };
         self.touch_draw_resources();
         self.push(md::Command::DrawElements {
@@ -2715,10 +2804,88 @@ impl CaptureState {
             count,
             kind,
             indices,
-            instance_count: instance_count.max(1),
+            instance_count: instances,
             base_vertex,
             base_instance,
+            client_arrays,
         });
+    }
+
+    fn client_vertex_arrays(&self, vertex_count: u64, instance_count: u64) -> Vec<md::ClientArray> {
+        let Some(vao) = self.vao_states.get(&self.shadow.current_vao) else {
+            return Vec::new();
+        };
+        let mut arrays = Vec::new();
+        for (&index, attrib) in &vao.attribs {
+            if !attrib.enabled || !attrib.buffer.is_none() || attrib.offset == 0 {
+                continue;
+            }
+            let count = if attrib.divisor == 0 {
+                vertex_count
+            } else {
+                instance_count / u64::from(attrib.divisor) + 1
+            };
+            if count == 0 {
+                continue;
+            }
+            let element = vertex_element_bytes(attrib.size, attrib.kind);
+            let stride = if attrib.stride > 0 {
+                attrib.stride as usize
+            } else {
+                element
+            };
+            let Some(end) = (count as usize)
+                .saturating_sub(1)
+                .checked_mul(stride)
+                .and_then(|offset| offset.checked_add(element))
+            else {
+                continue;
+            };
+            if end == 0 || end > 64 * 1024 * 1024 {
+                continue;
+            }
+            let mut data = vec![0u8; end];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    attrib.offset as usize as *const u8,
+                    data.as_mut_ptr(),
+                    end,
+                );
+            }
+            arrays.push(md::ClientArray {
+                index,
+                size: attrib.size,
+                kind: attrib.kind,
+                normalized: attrib.normalized,
+                integer: attrib.integer,
+                stride: attrib.stride,
+                data,
+            });
+        }
+        arrays
+    }
+
+    fn read_element_buffer(&self, buffer: ObjectId, offset: u64, length: usize) -> Option<Vec<u8>> {
+        if length == 0 || length > 16 * 1024 * 1024 {
+            return None;
+        }
+        let name = find_name(&self.buffers, buffer)?;
+        let gl = *self.gl();
+        let _guard = internal_guard();
+        let mut saved = 0i32;
+        unsafe { (gl.get_integerv)(md::gl::COPY_READ_BUFFER_BINDING, &mut saved) };
+        let mut data = vec![0u8; length];
+        unsafe {
+            (gl.bind_buffer)(md::gl::COPY_READ_BUFFER, name);
+            (gl.get_buffer_sub_data)(
+                md::gl::COPY_READ_BUFFER,
+                offset as isize,
+                length as isize,
+                data.as_mut_ptr().cast(),
+            );
+            (gl.bind_buffer)(md::gl::COPY_READ_BUFFER, saved as u32);
+        }
+        Some(data)
     }
 
     pub fn draw_arrays_indirect(
@@ -3430,6 +3597,9 @@ impl CaptureState {
         commands.push(md::Command::LineWidth {
             width: self.shadow.line_width,
         });
+        commands.push(md::Command::PointSize {
+            size: self.shadow.point_size,
+        });
         for (face, stencil) in [
             (md::gl::FRONT, &self.shadow.stencil_front),
             (md::gl::BACK, &self.shadow.stencil_back),
@@ -3718,8 +3888,28 @@ impl CaptureState {
                 commands.push(md::Command::BindBuffer { target, buffer });
             }
         }
+        commands.push(md::Command::BindBuffer {
+            target: md::gl::ARRAY_BUFFER,
+            buffer: self
+                .shadow
+                .bound_buffers
+                .get(&(md::gl::ARRAY_BUFFER, 0))
+                .map_or(ObjectId::NONE, |entry| entry.0),
+        });
+        commands.push(md::Command::BindVertexArray {
+            array: self.shadow.current_vao,
+        });
         for (&program, state) in &self.program_states {
             for (&location, uniform) in &state.uniforms {
+                if let Some(info) = &state.info
+                    && let Some(declared) = info
+                        .uniforms
+                        .iter()
+                        .find(|declared| declared.location == location)
+                    && !uniform_kind_matches(declared.kind, uniform.kind)
+                {
+                    continue;
+                }
                 commands.push(md::Command::Uniform {
                     program,
                     location,
@@ -4087,6 +4277,35 @@ fn c_char_string(buffer: &[i8]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+fn uniform_kind_matches(declared: u32, kind: md::UniformKind) -> bool {
+    let expected = match declared {
+        md::gl::FLOAT => md::UniformKind::Float,
+        md::gl::FLOAT_VEC2 => md::UniformKind::Float2,
+        md::gl::FLOAT_VEC3 => md::UniformKind::Float3,
+        md::gl::FLOAT_VEC4 => md::UniformKind::Float4,
+        md::gl::INT_VEC2 | md::gl::BOOL_VEC2 => md::UniformKind::Int2,
+        md::gl::INT_VEC3 | md::gl::BOOL_VEC3 => md::UniformKind::Int3,
+        md::gl::INT_VEC4 | md::gl::BOOL_VEC4 => md::UniformKind::Int4,
+        md::gl::UNSIGNED_INT => md::UniformKind::Uint,
+        md::gl::UNSIGNED_INT_VEC2 => md::UniformKind::Uint2,
+        md::gl::UNSIGNED_INT_VEC3 => md::UniformKind::Uint3,
+        md::gl::UNSIGNED_INT_VEC4 => md::UniformKind::Uint4,
+        md::gl::FLOAT_MAT2 => md::UniformKind::Matrix2,
+        md::gl::FLOAT_MAT3 => md::UniformKind::Matrix3,
+        md::gl::FLOAT_MAT4 => md::UniformKind::Matrix4,
+        md::gl::FLOAT_MAT2X3 => md::UniformKind::Matrix2x3,
+        md::gl::FLOAT_MAT2X4 => md::UniformKind::Matrix2x4,
+        md::gl::FLOAT_MAT3X2 => md::UniformKind::Matrix3x2,
+        md::gl::FLOAT_MAT3X4 => md::UniformKind::Matrix3x4,
+        md::gl::FLOAT_MAT4X2 => md::UniformKind::Matrix4x2,
+        md::gl::FLOAT_MAT4X3 => md::UniformKind::Matrix4x3,
+        md::gl::INT | md::gl::BOOL => md::UniformKind::Int,
+        other if md::names::is_sampler_type(other) => md::UniformKind::Int,
+        _ => return true,
+    };
+    expected == kind
+}
+
 fn is_integer_attrib_type(kind: u32) -> bool {
     matches!(
         kind,
@@ -4210,6 +4429,34 @@ fn index_size(kind: u32) -> u32 {
     }
 }
 
+fn maximum_index(kind: u32, data: &[u8]) -> Option<u32> {
+    match index_size(kind) {
+        1 => data.iter().copied().max().map(u32::from),
+        2 => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u32::from(u16::from_le_bytes(*chunk)))
+            .max(),
+        _ => data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .max(),
+    }
+}
+
+fn vertex_element_bytes(size: i32, kind: u32) -> usize {
+    if matches!(
+        kind,
+        md::gl::UNSIGNED_INT_2_10_10_10_REV | md::gl::INT_2_10_10_10_REV
+    ) {
+        return 4;
+    }
+    size.max(1) as usize * type_bytes(kind) as usize
+}
+
 fn format_components(format: u32) -> u32 {
     match format {
         md::gl::RED | md::gl::RED_INTEGER | md::gl::STENCIL_INDEX | md::gl::DEPTH_COMPONENT => 1,
@@ -4236,13 +4483,15 @@ fn type_bytes(kind: u32) -> u32 {
         md::gl::UNSIGNED_INT
         | md::gl::INT
         | md::gl::FLOAT
+        | md::gl::FIXED
+        | md::gl::INT_2_10_10_10_REV
         | md::gl::UNSIGNED_INT_2_10_10_10_REV
         | md::gl::UNSIGNED_INT_10F_11F_11F_REV
         | md::gl::UNSIGNED_INT_24_8
         | md::gl::UNSIGNED_INT_8_8_8_8
         | md::gl::UNSIGNED_INT_8_8_8_8_REV
         | md::gl::UNSIGNED_INT_10_10_10_2 => 4,
-        md::gl::FLOAT_32_UNSIGNED_INT_24_8_REV => 8,
+        md::gl::DOUBLE | md::gl::FLOAT_32_UNSIGNED_INT_24_8_REV => 8,
         _ => 1,
     }
 }
@@ -4333,6 +4582,39 @@ fn current_dc() -> Option<*mut std::ffi::c_void> {
         unsafe { std::mem::transmute(pointer) };
     let dc = unsafe { get() };
     (!dc.is_null()).then_some(dc)
+}
+
+fn current_pixel_format() -> Option<md::PixelFormat> {
+    use windows::Win32::Graphics::Gdi::HDC;
+    use windows::Win32::Graphics::OpenGL::{
+        DescribePixelFormat, GetPixelFormat, PFD_DOUBLEBUFFER, PIXELFORMATDESCRIPTOR,
+    };
+    let dc = current_dc()?;
+    let dc = HDC(dc);
+    let format = unsafe { GetPixelFormat(dc) };
+    if format == 0 {
+        return None;
+    }
+    let mut descriptor = PIXELFORMATDESCRIPTOR::default();
+    let result = unsafe {
+        DescribePixelFormat(
+            dc,
+            format,
+            size_of::<PIXELFORMATDESCRIPTOR>() as u32,
+            Some(&mut descriptor),
+        )
+    };
+    if result == 0 {
+        return None;
+    }
+    Some(md::PixelFormat {
+        color_bits: u32::from(descriptor.cColorBits),
+        alpha_bits: u32::from(descriptor.cAlphaBits),
+        depth_bits: u32::from(descriptor.cDepthBits),
+        stencil_bits: u32::from(descriptor.cStencilBits),
+        double_buffer: (descriptor.dwFlags & PFD_DOUBLEBUFFER).0 != 0,
+        samples: 0,
+    })
 }
 
 fn window_client_size(dc: *mut std::ffi::c_void) -> (u32, u32) {

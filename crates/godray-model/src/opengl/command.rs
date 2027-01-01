@@ -308,6 +308,58 @@ impl DrawIndices {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct ClientArray {
+    pub index: u32,
+    pub size: i32,
+    pub kind: u32,
+    pub normalized: bool,
+    pub integer: bool,
+    pub stride: i32,
+    pub data: Vec<u8>,
+}
+
+impl ClientArray {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.index);
+        writer.i32(self.size);
+        writer.u32(self.kind);
+        writer.bool(self.normalized);
+        writer.bool(self.integer);
+        writer.i32(self.stride);
+        put_bytes(writer, &self.data)
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            index: reader.u32()?,
+            size: reader.i32()?,
+            kind: reader.u32()?,
+            normalized: reader.bool()?,
+            integer: reader.bool()?,
+            stride: reader.i32()?,
+            data: get_bytes(reader)?,
+        })
+    }
+}
+
+fn put_client_arrays(writer: &mut Writer, arrays: &[ClientArray]) -> Result<()> {
+    writer.count(arrays.len())?;
+    for array in arrays {
+        array.encode(writer)?;
+    }
+    Ok(())
+}
+
+fn get_client_arrays(reader: &mut Reader<'_>) -> Result<Vec<ClientArray>> {
+    let count = reader.count()?;
+    let mut arrays = Vec::with_capacity(count);
+    for _ in 0..count {
+        arrays.push(ClientArray::decode(reader)?);
+    }
+    Ok(arrays)
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     BindTexture {
         unit: u32,
@@ -714,6 +766,7 @@ pub enum Command {
         count: u32,
         instance_count: u32,
         base_instance: u32,
+        client_arrays: Vec<ClientArray>,
     },
     DrawElements {
         mode: u32,
@@ -723,6 +776,7 @@ pub enum Command {
         instance_count: u32,
         base_vertex: i32,
         base_instance: u32,
+        client_arrays: Vec<ClientArray>,
     },
     DrawArraysIndirect {
         mode: u32,
@@ -824,6 +878,9 @@ pub enum Command {
     },
     DebugMarker {
         label: String,
+    },
+    PointSize {
+        size: f32,
     },
 }
 
@@ -1541,6 +1598,7 @@ impl Command {
                 count,
                 instance_count,
                 base_instance,
+                client_arrays,
             } => {
                 writer.u8(74);
                 writer.u32(*mode);
@@ -1548,6 +1606,7 @@ impl Command {
                 writer.u32(*count);
                 writer.u32(*instance_count);
                 writer.u32(*base_instance);
+                put_client_arrays(writer, client_arrays)?;
             }
             Self::DrawElements {
                 mode,
@@ -1557,6 +1616,7 @@ impl Command {
                 instance_count,
                 base_vertex,
                 base_instance,
+                client_arrays,
             } => {
                 writer.u8(75);
                 writer.u32(*mode);
@@ -1566,6 +1626,7 @@ impl Command {
                 writer.u32(*instance_count);
                 writer.i32(*base_vertex);
                 writer.u32(*base_instance);
+                put_client_arrays(writer, client_arrays)?;
             }
             Self::DrawArraysIndirect {
                 mode,
@@ -1744,6 +1805,10 @@ impl Command {
             Self::DebugMarker { label } => {
                 writer.u8(95);
                 writer.string(label)?;
+            }
+            Self::PointSize { size } => {
+                writer.u8(100);
+                writer.f32(*size);
             }
             Self::UniformBlockBinding {
                 program,
@@ -2172,6 +2237,7 @@ impl Command {
                 count: reader.u32()?,
                 instance_count: reader.u32()?,
                 base_instance: reader.u32()?,
+                client_arrays: get_client_arrays(reader)?,
             },
             75 => Self::DrawElements {
                 mode: reader.u32()?,
@@ -2181,6 +2247,7 @@ impl Command {
                 instance_count: reader.u32()?,
                 base_vertex: reader.i32()?,
                 base_instance: reader.u32()?,
+                client_arrays: get_client_arrays(reader)?,
             },
             76 => Self::DrawArraysIndirect {
                 mode: reader.u32()?,
@@ -2282,6 +2349,9 @@ impl Command {
             },
             95 => Self::DebugMarker {
                 label: reader.string()?,
+            },
+            100 => Self::PointSize {
+                size: reader.f32()?,
             },
             99 => Self::UniformBlockBinding {
                 program: get_object(reader)?,

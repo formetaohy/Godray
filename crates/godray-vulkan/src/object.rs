@@ -506,6 +506,16 @@ impl IndirectLayout {
     }
 }
 
+#[derive(Clone)]
+pub struct ImageContract {
+    pub flags: u32,
+    pub usage: u32,
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+    pub view_formats: Vec<vk::Format>,
+}
+
 pub struct Scene {
     devices: Vec<ash::Device>,
     accelerations: Vec<ash::khr::acceleration_structure::Device>,
@@ -606,7 +616,11 @@ pub struct Scene {
     pub views: HashMap<ObjectId, vk::ImageView>,
     pub view_formats: HashMap<ObjectId, vk::Format>,
     pub view_images: HashMap<ObjectId, ObjectId>,
+    pub view_usages: HashMap<ObjectId, u32>,
     pub view_ranges: HashMap<ObjectId, SubresourceRange>,
+    pub image_contracts: HashMap<ObjectId, ImageContract>,
+    pub retired_framebuffers: Vec<(ObjectId, vk::Framebuffer)>,
+    pub patched_framebuffer_contracts: HashMap<ObjectId, Vec<(u32, u32)>>,
     pub samplers: HashMap<ObjectId, vk::Sampler>,
     pub plain_samplers: HashMap<ObjectId, vk::Sampler>,
     pub ycbcr_conversions: HashMap<ObjectId, vk::SamplerYcbcrConversion>,
@@ -864,7 +878,11 @@ impl Scene {
             views: HashMap::new(),
             view_formats: HashMap::new(),
             view_images: HashMap::new(),
+            view_usages: HashMap::new(),
             view_ranges: HashMap::new(),
+            image_contracts: HashMap::new(),
+            retired_framebuffers: Vec::new(),
+            patched_framebuffer_contracts: HashMap::new(),
             samplers: HashMap::new(),
             plain_samplers: HashMap::new(),
             ycbcr_conversions: HashMap::new(),
@@ -4682,6 +4700,17 @@ impl Scene {
         })?;
 
         self.images.insert(id, handle);
+        self.image_contracts.insert(
+            id,
+            ImageContract {
+                flags: flags as u32,
+                usage: usage as u32,
+                width: image.extent[0],
+                height: image.extent[1],
+                layers: image.array_layers.max(1),
+                view_formats: view_formats.clone(),
+            },
+        );
         self.image_mip_levels.insert(id, effective_mips);
         if ycbcr_mipmapped {
             self.ycbcr_mipmapped_images.insert(id);
@@ -4841,6 +4870,12 @@ impl Scene {
         self.views.insert(id, handle);
         self.view_formats.insert(id, format);
         self.view_images.insert(id, view.image);
+        let effective_usage = view.usage.unwrap_or_else(|| {
+            self.image_contracts
+                .get(&view.image)
+                .map_or(0, |contract| contract.usage as u64)
+        });
+        self.view_usages.insert(id, effective_usage as u32);
         self.view_ranges.insert(
             id,
             SubresourceRange {
@@ -7031,6 +7066,9 @@ impl Scene {
                 device_of(id).destroy_pipeline_layout(layout, None);
             }
             for (id, framebuffer) in std::mem::take(&mut self.framebuffers) {
+                device_of(id).destroy_framebuffer(framebuffer, None);
+            }
+            for (id, framebuffer) in std::mem::take(&mut self.retired_framebuffers) {
                 device_of(id).destroy_framebuffer(framebuffer, None);
             }
             for (id, render_pass) in std::mem::take(&mut self.render_passes) {

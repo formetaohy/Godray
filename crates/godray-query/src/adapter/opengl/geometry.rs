@@ -241,7 +241,12 @@ fn vertex_format(
     }
 }
 
-pub fn geometry_input(capture: &Capture, frame: u32, event: u32) -> Result<Input, Error> {
+pub struct GeometryInput {
+    pub input: Input,
+    pub inline: BTreeMap<ObjectId, Vec<u8>>,
+}
+
+pub fn geometry_input(capture: &Capture, frame: u32, event: u32) -> Result<GeometryInput, Error> {
     let entry = capture
         .frames
         .get(&frame)
@@ -266,6 +271,14 @@ pub fn geometry_input(capture: &Capture, frame: u32, event: u32) -> Result<Input
         }
     };
     let indexed = matches!(position, md::Command::DrawElements { .. });
+    let mut inline = BTreeMap::new();
+    let mut next_synthetic = 0x8000_0000u32;
+    let mut synthetic = |data: &[u8]| {
+        let id = ObjectId::from_raw(next_synthetic);
+        next_synthetic = next_synthetic.wrapping_add(1);
+        inline.insert(id, data.to_vec());
+        id
+    };
     let (draw, index) = match position {
         md::Command::DrawArrays {
             first,
@@ -301,22 +314,20 @@ pub fn geometry_input(capture: &Capture, frame: u32, event: u32) -> Result<Input
                     "event {event} uses index type 0x{kind:x} which geometry cannot decode"
                 ))
             })?;
-            let offset = match indices {
-                md::DrawIndices::Buffer { offset } => *offset,
-                md::DrawIndices::Client(_) => {
-                    return Err(geometry_error(format!(
-                        "event {event} uses client-side indices which OpenGL geometry cannot read"
-                    )));
+            let (buffer, offset) = match indices {
+                md::DrawIndices::Buffer { offset } => {
+                    let buffer = state
+                        .vaos
+                        .get(&state.current_vao)
+                        .map(|vao| vao.element_buffer)
+                        .filter(|buffer| !buffer.is_none())
+                        .ok_or_else(|| {
+                            geometry_error(format!("event {event} has no element array buffer"))
+                        })?;
+                    (buffer, *offset)
                 }
+                md::DrawIndices::Client(data) => (synthetic(data), 0),
             };
-            let buffer = state
-                .vaos
-                .get(&state.current_vao)
-                .map(|vao| vao.element_buffer)
-                .filter(|buffer| !buffer.is_none())
-                .ok_or_else(|| {
-                    geometry_error(format!("event {event} has no element array buffer"))
-                })?;
             (
                 DrawParameters::direct(
                     0,
@@ -336,6 +347,11 @@ pub fn geometry_input(capture: &Capture, frame: u32, event: u32) -> Result<Input
         }
         _ => unreachable!("draw command checked above"),
     };
+    let client_arrays = match position {
+        md::Command::DrawArrays { client_arrays, .. }
+        | md::Command::DrawElements { client_arrays, .. } => client_arrays,
+        _ => unreachable!("draw command checked above"),
+    };
     let vao = state
         .vaos
         .get(&state.current_vao)
@@ -347,7 +363,17 @@ pub fn geometry_input(capture: &Capture, frame: u32, event: u32) -> Result<Input
         if !attrib.enabled {
             continue;
         }
-        let (binding_index, buffer, binding_offset, stride, divisor) = if attrib.bound_storage {
+        let format = vertex_format(attrib.kind, attrib.size, attrib.normalized, attrib.integer)
+            .ok_or_else(|| {
+                geometry_error(format!(
+                    "event {event} attribute {location} uses unsupported type 0x{:x} size {}",
+                    attrib.kind, attrib.size
+                ))
+            })?;
+        let element_bytes = u64::from(format.block().bytes);
+        let (binding_index, buffer, binding_offset, stride, divisor, attribute_offset) = if attrib
+            .bound_storage
+        {
             let Some(bound) = vao.bindings.get(&attrib.binding) else {
                 continue;
             };
@@ -360,34 +386,38 @@ pub fn geometry_input(capture: &Capture, frame: u32, event: u32) -> Result<Input
                 bound.offset,
                 u64::from(bound.stride),
                 bound.divisor,
+                attrib.offset,
             )
-        } else {
-            if attrib.buffer.is_none() {
+        } else if attrib.buffer.is_none() {
+            let Some(client) = client_arrays.iter().find(|array| array.index == location) else {
                 continue;
-            }
+            };
+            let buffer = synthetic(&client.data);
+            let stride = if attrib.stride > 0 {
+                attrib.stride as u64
+            } else {
+                element_bytes
+            };
+            (location, buffer, 0, stride, attrib.divisor, 0)
+        } else {
+            let stride = if attrib.stride > 0 {
+                attrib.stride as u64
+            } else {
+                element_bytes
+            };
             (
                 location,
                 attrib.buffer,
                 0,
-                u64::try_from(attrib.stride.max(0)).map_err(|_| {
-                    geometry_error(format!(
-                        "event {event} attribute {location} has invalid stride"
-                    ))
-                })?,
+                stride,
                 attrib.divisor,
+                attrib.offset,
             )
         };
-        let format = vertex_format(attrib.kind, attrib.size, attrib.normalized, attrib.integer)
-            .ok_or_else(|| {
-                geometry_error(format!(
-                    "event {event} attribute {location} uses unsupported type 0x{:x} size {}",
-                    attrib.kind, attrib.size
-                ))
-            })?;
         attributes.push(Attribute {
             location,
             binding: binding_index,
-            offset: attrib.offset,
+            offset: attribute_offset,
             format,
         });
         binding_map.entry(binding_index).or_insert(Binding {
@@ -410,18 +440,21 @@ pub fn geometry_input(capture: &Capture, frame: u32, event: u32) -> Result<Input
     } else {
         None
     };
-    Ok(Input {
-        event,
-        label,
-        indexed,
-        indirect: false,
-        draws: vec![draw],
-        attributes,
-        bindings: binding_map.into_values().collect(),
-        index,
-        restart,
-        topology,
-        draw_states: BTreeMap::new(),
+    Ok(GeometryInput {
+        input: Input {
+            event,
+            label,
+            indexed,
+            indirect: false,
+            draws: vec![draw],
+            attributes,
+            bindings: binding_map.into_values().collect(),
+            index,
+            restart,
+            topology,
+            draw_states: BTreeMap::new(),
+        },
+        inline,
     })
 }
 
@@ -435,14 +468,24 @@ pub fn geometry_text(
     first: u32,
     count: Option<u32>,
 ) -> Result<String, Error> {
-    let input = geometry_input(capture, frame, event)?;
+    let geometry = geometry_input(capture, frame, event)?;
     let selection = Selection {
         instance,
         sub: sub.unwrap_or(0),
         first,
         count,
     };
-    let geometry = input.decode_with(|id| contents.get(&id).map(Vec::as_slice), selection)?;
+    let input = &geometry.input;
+    let geometry = input.decode_with(
+        |id| {
+            geometry
+                .inline
+                .get(&id)
+                .map(Vec::as_slice)
+                .or_else(|| contents.get(&id).map(Vec::as_slice))
+        },
+        selection,
+    )?;
     if input.draws.len() > 1 && sub.is_none() {
         let list = input.draw_list();
         let mut text = crate::adapter::query_report::geometry_draws_text(&list);

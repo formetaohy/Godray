@@ -7780,7 +7780,7 @@ impl Replayer {
         if !passes.is_empty() {
             return Err(Error::UnsupportedCommand("nested render pass"));
         }
-        let framebuffer_handle = *self
+        let mut framebuffer_handle = *self
             .scene
             .framebuffers
             .get(framebuffer)
@@ -7789,6 +7789,9 @@ impl Replayer {
             .render_pass(*render_pass)
             .ok_or(Error::MissingObject(render_pass.raw()))?;
         let framebuffer_object = capture.framebuffer(*framebuffer);
+        let imageless = framebuffer_object.is_some_and(|framebuffer| {
+            framebuffer.flags & vk::FramebufferCreateFlags::IMAGELESS.as_raw() != 0
+        });
         let views: Vec<ObjectId> = match framebuffer_object {
             Some(_) if !attachments.is_empty() => attachments.clone(),
             Some(framebuffer) => framebuffer.attachments.clone(),
@@ -7810,6 +7813,104 @@ impl Replayer {
             .render_passes
             .get(render_pass)
             .ok_or(Error::MissingObject(render_pass.raw()))?;
+        if imageless && !attachments.is_empty() {
+            let mut specs: Vec<(u32, u32, u32, u32, u32, Vec<vk::Format>)> =
+                Vec::with_capacity(attachments.len());
+            let mut complete = true;
+            for (index, view) in attachments.iter().enumerate() {
+                let Some(image) = self.scene.view_images.get(view).copied() else {
+                    complete = false;
+                    break;
+                };
+                let Some(contract) = self.scene.image_contracts.get(&image).cloned() else {
+                    complete = false;
+                    break;
+                };
+                let usage = self
+                    .scene
+                    .view_usages
+                    .get(view)
+                    .copied()
+                    .unwrap_or(contract.usage);
+                let captured = framebuffer_object.and_then(|fb| fb.attachment_images.get(index));
+                let view_formats: Vec<vk::Format> = if !contract.view_formats.is_empty() {
+                    contract.view_formats.clone()
+                } else {
+                    captured
+                        .map(|entry| {
+                            entry
+                                .view_formats
+                                .iter()
+                                .map(|format| vk::Format::from_raw(*format as i32))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let width = captured.map_or(contract.width, |entry| entry.extent[0]);
+                let height = captured.map_or(contract.height, |entry| entry.extent[1]);
+                let layers = captured.map_or(contract.layers, |entry| entry.layers);
+                specs.push((contract.flags, usage, width, height, layers, view_formats));
+            }
+            if complete {
+                let key: Vec<(u32, u32)> = specs.iter().map(|spec| (spec.0, spec.1)).collect();
+                let current = self
+                    .scene
+                    .patched_framebuffer_contracts
+                    .get(framebuffer)
+                    .is_some_and(|existing| *existing == key);
+                if !current {
+                    let formats: Vec<Vec<vk::Format>> =
+                        specs.iter().map(|spec| spec.5.clone()).collect();
+                    let infos: Vec<vk::FramebufferAttachmentImageInfo<'_>> = specs
+                        .iter()
+                        .enumerate()
+                        .map(|(index, spec)| {
+                            vk::FramebufferAttachmentImageInfo::default()
+                                .flags(vk::ImageCreateFlags::from_raw(spec.0))
+                                .usage(vk::ImageUsageFlags::from_raw(spec.1))
+                                .width(spec.2)
+                                .height(spec.3)
+                                .layer_count(spec.4)
+                                .view_formats(&formats[index])
+                        })
+                        .collect();
+                    let mut attachments_create = vk::FramebufferAttachmentsCreateInfo::default()
+                        .attachment_image_infos(&infos);
+                    let object =
+                        framebuffer_object.ok_or(Error::MissingObject(framebuffer.raw()))?;
+                    let create = vk::FramebufferCreateInfo::default()
+                        .flags(vk::FramebufferCreateFlags::from_raw(object.flags))
+                        .render_pass(render_pass_handle)
+                        .width(object.extent[0])
+                        .height(object.extent[1])
+                        .layers(object.layers.max(1))
+                        .attachment_count(infos.len() as u32)
+                        .push_next(&mut attachments_create);
+                    let realm = self.scene.owner(*framebuffer)?;
+                    let handle = unsafe {
+                        self.federation
+                            .realm(realm)
+                            .device
+                            .create_framebuffer(&create, None)
+                    }
+                    .map_err(|source| Error::Vulkan {
+                        call: "vkCreateFramebuffer",
+                        source,
+                    })?;
+                    let slot = self
+                        .scene
+                        .framebuffers
+                        .get_mut(framebuffer)
+                        .ok_or(Error::MissingObject(framebuffer.raw()))?;
+                    let old = std::mem::replace(slot, handle);
+                    self.scene.retired_framebuffers.push((*framebuffer, old));
+                    self.scene
+                        .patched_framebuffer_contracts
+                        .insert(*framebuffer, key);
+                    framebuffer_handle = handle;
+                }
+            }
+        }
         let mut info = vk::RenderPassBeginInfo::default()
             .render_pass(render_pass_handle)
             .framebuffer(framebuffer_handle)
@@ -7825,9 +7926,6 @@ impl Replayer {
                     .ok_or(Error::MissingObject(view.raw()))
             })
             .collect::<Result<_, _>>()?;
-        let imageless = framebuffer_object.is_some_and(|framebuffer| {
-            framebuffer.flags & vk::FramebufferCreateFlags::IMAGELESS.as_raw() != 0
-        });
         let mut begin_attachments =
             vk::RenderPassAttachmentBeginInfo::default().attachments(&attachment_handles);
         if imageless {

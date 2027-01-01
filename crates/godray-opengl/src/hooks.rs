@@ -189,6 +189,9 @@ gl_hooks! {
     "glLineWidth": ORIG_LINE_WIDTH, hook_line_width : fn(width: f32) -> () {
         |s| s.line_width(width)
     }
+    "glPointSize": ORIG_POINT_SIZE, hook_point_size : fn(size: f32) -> () {
+        |s| s.point_size(size)
+    }
     "glStencilFunc": ORIG_STENCIL_FUNC, hook_stencil_func : fn(function: u32, reference: i32, mask: u32) -> () {
         |s| s.stencil_func(function, reference, mask)
     }
@@ -1153,6 +1156,12 @@ pub(crate) fn export_hooks() -> Vec<(&'static str, &'static [u8], usize, &'stati
             b"glLineWidth",
             hook_line_width as *const () as usize,
             &ORIG_LINE_WIDTH,
+        ),
+        (
+            "opengl32.dll",
+            b"glPointSize",
+            hook_point_size as *const () as usize,
+            &ORIG_POINT_SIZE,
         ),
         (
             "opengl32.dll",

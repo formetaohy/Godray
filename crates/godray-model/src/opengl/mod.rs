@@ -12,7 +12,7 @@ pub mod gl;
 pub mod names;
 pub mod resource;
 
-pub use command::{ClearValues, Command, DrawIndices, TexSource, UniformKind};
+pub use command::{ClearValues, ClientArray, Command, DrawIndices, TexSource, UniformKind};
 pub use resource::{
     BufferDesc, FramebufferDesc, QueryDesc, RenderbufferDesc, ResourceDesc, ResourceKind,
     SamplerDesc, ShaderDesc, ShaderStage, TextureDesc, TextureTarget,
@@ -45,6 +45,39 @@ impl CaptureInfo {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PixelFormat {
+    pub color_bits: u32,
+    pub alpha_bits: u32,
+    pub depth_bits: u32,
+    pub stencil_bits: u32,
+    pub double_buffer: bool,
+    pub samples: u32,
+}
+
+impl PixelFormat {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.color_bits);
+        writer.u32(self.alpha_bits);
+        writer.u32(self.depth_bits);
+        writer.u32(self.stencil_bits);
+        writer.bool(self.double_buffer);
+        writer.u32(self.samples);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            color_bits: reader.u32()?,
+            alpha_bits: reader.u32()?,
+            depth_bits: reader.u32()?,
+            stencil_bits: reader.u32()?,
+            double_buffer: reader.bool()?,
+            samples: reader.u32()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub name: String,
@@ -53,6 +86,7 @@ pub struct DeviceInfo {
     pub glsl_version: String,
     pub profile: u32,
     pub context_flags: u32,
+    pub pixel_format: PixelFormat,
 }
 
 impl DeviceInfo {
@@ -63,6 +97,7 @@ impl DeviceInfo {
         writer.string(&self.glsl_version)?;
         writer.u32(self.profile);
         writer.u32(self.context_flags);
+        self.pixel_format.encode(writer)?;
         Ok(())
     }
 
@@ -74,6 +109,7 @@ impl DeviceInfo {
             glsl_version: reader.string()?,
             profile: reader.u32()?,
             context_flags: reader.u32()?,
+            pixel_format: PixelFormat::decode(reader)?,
         })
     }
 }

@@ -730,6 +730,7 @@ pub fn command_description(command: &md::Command) -> String {
             count,
             instance_count,
             base_instance,
+            ..
         } => format!(
             "draw-arrays mode {} first {first} count {count} instances {instance_count} base-instance {base_instance}",
             primitive(*mode)
@@ -742,6 +743,7 @@ pub fn command_description(command: &md::Command) -> String {
             instance_count,
             base_vertex,
             base_instance,
+            ..
         } => format!(
             "draw-elements mode {} count {count} kind {kind:#x} indices {} instances {instance_count} base-vertex {base_vertex} base-instance {base_instance}",
             primitive(*mode),
@@ -891,6 +893,7 @@ pub fn command_description(command: &md::Command) -> String {
             binding
         ),
         md::Command::DebugMarker { label } => format!("debug-marker {}", quote(label)),
+        md::Command::PointSize { size } => format!("point-size {size}"),
     }
 }
 

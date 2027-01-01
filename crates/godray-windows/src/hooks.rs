@@ -136,8 +136,8 @@ unsafe fn export_entry(
             continue;
         }
         let ordinal = unsafe { read_u16((ordinals + index * 2) as *const u8) } as usize;
-        let slot = (functions + ordinal * 4) as *mut u32;
-        let rva = unsafe { *slot };
+        let slot = (functions + ordinal * 4) as *mut u8;
+        let rva = unsafe { read_u32(slot) };
         let offset = rva as usize;
         let export_rva = export - base;
         if offset >= export_rva && offset < export_rva + export_size {
@@ -275,7 +275,7 @@ unsafe fn install_exports(hooks: &[ExportHook]) -> Result<(), String> {
                 )
             }
             .map_err(|error| format!("{library}: VirtualProtect export table failed: {error}"))?;
-            unsafe { *(slot as *mut u32) = rva };
+            unsafe { write_u32(slot as *mut u8, rva) };
             let _ = unsafe {
                 windows::Win32::System::Memory::VirtualProtect(
                     slot_pointer,
@@ -431,8 +431,8 @@ unsafe fn patch_module_imports(
                     if let Some((candidate, original_slot)) =
                         import_hook_target(hooks, &module_name, &name)
                     {
-                        let entry = unsafe { base.add(first_thunk).add(index * 8) } as *mut usize;
-                        let current = unsafe { *entry };
+                        let entry = unsafe { base.add(first_thunk).add(index * 8) } as *mut u8;
+                        let current = unsafe { read_u64(entry) } as usize;
                         let original = if current != 0 {
                             current
                         } else {
@@ -445,7 +445,7 @@ unsafe fn patch_module_imports(
                     if let Some((candidate, original_slot, original)) =
                         unsafe { ordinal_hook_target(hooks, &module_name, ordinal)? }
                     {
-                        let entry = unsafe { base.add(first_thunk).add(index * 8) } as *mut usize;
+                        let entry = unsafe { base.add(first_thunk).add(index * 8) } as *mut u8;
                         patch_import_entry(entry, candidate, original_slot, original, patched)?;
                     }
                 }
@@ -484,7 +484,7 @@ unsafe fn resolve_ordinal_export(module_name: &[u8], ordinal: u16) -> Result<usi
 }
 
 fn patch_import_entry(
-    entry: *mut usize,
+    entry: *mut u8,
     replacement: usize,
     original_slot: &AtomicUsize,
     original: usize,
@@ -501,7 +501,7 @@ fn patch_import_entry(
         )
     };
     ok.map_err(|error| format!("VirtualProtect failed: {error}"))?;
-    unsafe { *entry = replacement };
+    unsafe { write_u64(entry, replacement as u64) };
     let _ = unsafe {
         VirtualProtect(
             entry.cast(),
@@ -551,6 +551,16 @@ unsafe fn read_u64(pointer: *const u8) -> u64 {
     let mut bytes = [0u8; 8];
     unsafe { std::ptr::copy_nonoverlapping(pointer, bytes.as_mut_ptr(), 8) };
     u64::from_le_bytes(bytes)
+}
+
+unsafe fn write_u32(pointer: *mut u8, value: u32) {
+    let bytes = value.to_le_bytes();
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, 4) };
+}
+
+unsafe fn write_u64(pointer: *mut u8, value: u64) {
+    let bytes = value.to_le_bytes();
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, 8) };
 }
 
 unsafe fn read_bytes(pointer: *const u8, length: usize) -> &'static [u8] {

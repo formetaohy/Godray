@@ -9,9 +9,9 @@ use godray_model::profile::ProfileSample;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{GetDC, HDC, ReleaseDC};
 use windows::Win32::Graphics::OpenGL::{
-    ChoosePixelFormat, PFD_DOUBLEBUFFER, PFD_DRAW_TO_WINDOW, PFD_MAIN_PLANE, PFD_SUPPORT_OPENGL,
-    PFD_TYPE_RGBA, PIXELFORMATDESCRIPTOR, SetPixelFormat, wglCreateContext, wglDeleteContext,
-    wglMakeCurrent,
+    ChoosePixelFormat, DescribePixelFormat, PFD_DOUBLEBUFFER, PFD_DRAW_TO_WINDOW, PFD_MAIN_PLANE,
+    PFD_SUPPORT_OPENGL, PFD_TYPE_RGBA, PIXELFORMATDESCRIPTOR, SetPixelFormat, wglCreateContext,
+    wglDeleteContext, wglMakeCurrent,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -82,6 +82,22 @@ fn shader_stage_gl(stage: md::ShaderStage) -> u32 {
     }
 }
 
+fn requested_pixel_format(capture: &Capture) -> md::PixelFormat {
+    capture
+        .device
+        .as_ref()
+        .map(|device| device.pixel_format)
+        .filter(|format| format.color_bits > 0)
+        .unwrap_or(md::PixelFormat {
+            color_bits: 32,
+            alpha_bits: 8,
+            depth_bits: 24,
+            stencil_bits: 8,
+            double_buffer: true,
+            samples: 1,
+        })
+}
+
 fn requested_context(capture: &Capture) -> (i32, i32, Option<i32>, i32) {
     let Some(device) = capture.device.as_ref() else {
         return (4, 6, Some(2), 0);
@@ -109,6 +125,137 @@ fn requested_context(capture: &Capture) -> (i32, i32, Option<i32>, i32) {
     (major.max(2), minor, profile, wgl_flags as i32)
 }
 
+fn choose_multisample_pixel_format(
+    base: &md::PixelFormat,
+    descriptor: &PIXELFORMATDESCRIPTOR,
+) -> Result<(i32, PIXELFORMATDESCRIPTOR), GlError> {
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!("godray pixel format"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .map_err(|error| opengl_error(format!("cannot create pixel format window: {error}")))?;
+    let dc = unsafe { GetDC(Some(hwnd)) };
+    if dc.is_invalid() {
+        let _ = unsafe { DestroyWindow(hwnd) };
+        return Err(opengl_error("GetDC failed for pixel format window"));
+    }
+    let result = (|| -> Result<(i32, PIXELFORMATDESCRIPTOR), GlError> {
+        let basic = unsafe { ChoosePixelFormat(dc, descriptor) };
+        if basic == 0 {
+            return Err(opengl_error(
+                "ChoosePixelFormat failed for the multisample probe window",
+            ));
+        }
+        if let Err(error) = unsafe { SetPixelFormat(dc, basic, descriptor) } {
+            return Err(opengl_error(format!(
+                "SetPixelFormat failed for the multisample probe window: {error}"
+            )));
+        }
+        let module = unsafe { LoadLibraryW(w!("opengl32.dll")) }
+            .map_err(|error| opengl_error(format!("LoadLibraryW(opengl32.dll) failed: {error}")))?;
+        let legacy = unsafe { wglCreateContext(dc) }
+            .map_err(|error| opengl_error(format!("wglCreateContext failed: {error}")))?;
+        let outcome = (|| -> Result<(i32, PIXELFORMATDESCRIPTOR), GlError> {
+            if let Err(error) = unsafe { wglMakeCurrent(dc, legacy) } {
+                return Err(opengl_error(format!("wglMakeCurrent failed: {error}")));
+            }
+            let get_address =
+                unsafe { GetProcAddress(module, windows::core::s!("wglGetProcAddress")) }
+                    .ok_or_else(|| opengl_error("wglGetProcAddress is unavailable"))?;
+            let get_address: unsafe extern "system" fn(*const i8) -> *const c_void =
+                unsafe { std::mem::transmute(get_address) };
+            let pointer = unsafe { get_address(c"wglChoosePixelFormatARB".as_ptr()) };
+            if pointer.is_null() {
+                return Err(opengl_error(
+                    "the replay driver does not expose wglChoosePixelFormatARB",
+                ));
+            }
+            let choose: unsafe extern "system" fn(
+                HDC,
+                *const i32,
+                *const f32,
+                u32,
+                *mut i32,
+                *mut u32,
+            ) -> i32 = unsafe { std::mem::transmute(pointer) };
+            let attributes = [
+                0x2001,
+                1, // WGL_DRAW_TO_WINDOW_ARB
+                0x2010,
+                1, // WGL_SUPPORT_OPENGL_ARB
+                0x2011,
+                i32::from(base.double_buffer), // WGL_DOUBLE_BUFFER_ARB
+                0x2013,
+                0x202B, // WGL_PIXEL_TYPE_ARB, WGL_TYPE_RGBA_ARB
+                0x2014,
+                base.color_bits as i32,
+                0x201B,
+                base.alpha_bits as i32,
+                0x2022,
+                base.depth_bits as i32,
+                0x2023,
+                base.stencil_bits as i32,
+                0x2041,
+                1, // WGL_SAMPLE_BUFFERS_ARB
+                0x2042,
+                base.samples as i32, // WGL_SAMPLES_ARB
+                0,
+            ];
+            let mut format = 0i32;
+            let mut count = 0u32;
+            let ok = unsafe {
+                choose(
+                    dc,
+                    attributes.as_ptr(),
+                    std::ptr::null(),
+                    1,
+                    &mut format,
+                    &mut count,
+                )
+            };
+            if ok == 0 || count == 0 {
+                return Err(opengl_error(format!(
+                    "no window pixel format supports {} samples",
+                    base.samples
+                )));
+            }
+            let mut chosen = PIXELFORMATDESCRIPTOR::default();
+            let length = unsafe {
+                DescribePixelFormat(
+                    dc,
+                    format,
+                    size_of::<PIXELFORMATDESCRIPTOR>() as u32,
+                    Some(&mut chosen),
+                )
+            };
+            if length == 0 {
+                return Err(opengl_error(
+                    "DescribePixelFormat failed for the multisample pixel format",
+                ));
+            }
+            Ok((format, chosen))
+        })();
+        let _ = unsafe { wglMakeCurrent(dc, windows::Win32::Graphics::OpenGL::HGLRC::default()) };
+        let _ = unsafe { wglDeleteContext(legacy) };
+        outcome
+    })();
+    unsafe { ReleaseDC(Some(hwnd), dc) };
+    let _ = unsafe { DestroyWindow(hwnd) };
+    result
+}
+
 struct WindowContext {
     hwnd: HWND,
     dc: HDC,
@@ -121,6 +268,7 @@ impl WindowContext {
         width: u32,
         height: u32,
         desired: (i32, i32, Option<i32>, i32),
+        pixel_format: md::PixelFormat,
     ) -> Result<Self, GlError> {
         let hwnd = unsafe {
             CreateWindowExW(
@@ -144,27 +292,43 @@ impl WindowContext {
             let _ = unsafe { DestroyWindow(hwnd) };
             return Err(opengl_error("GetDC failed for replay window"));
         }
-        let format = PIXELFORMATDESCRIPTOR {
+        let mut flags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL;
+        if pixel_format.double_buffer {
+            flags |= PFD_DOUBLEBUFFER;
+        }
+        let base_format = PIXELFORMATDESCRIPTOR {
             nSize: size_of::<PIXELFORMATDESCRIPTOR>() as u16,
             nVersion: 1,
-            dwFlags: PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
+            dwFlags: flags,
             iPixelType: PFD_TYPE_RGBA,
-            cColorBits: 32,
-            cAlphaBits: 8,
-            cDepthBits: 24,
-            cStencilBits: 8,
+            cColorBits: pixel_format.color_bits as u8,
+            cAlphaBits: pixel_format.alpha_bits as u8,
+            cDepthBits: pixel_format.depth_bits as u8,
+            cStencilBits: pixel_format.stencil_bits as u8,
             iLayerType: PFD_MAIN_PLANE.0 as u8,
             ..unsafe { std::mem::zeroed() }
         };
-        let pixel_format = unsafe { ChoosePixelFormat(dc, &format) };
-        if pixel_format == 0 {
-            unsafe {
-                ReleaseDC(Some(hwnd), dc);
-                let _ = DestroyWindow(hwnd);
+        let chosen = if pixel_format.samples > 1 {
+            choose_multisample_pixel_format(&pixel_format, &base_format)
+        } else {
+            let index = unsafe { ChoosePixelFormat(dc, &base_format) };
+            if index == 0 {
+                Err(opengl_error("ChoosePixelFormat failed"))
+            } else {
+                Ok((index, base_format))
             }
-            return Err(opengl_error("ChoosePixelFormat failed"));
-        }
-        if let Err(error) = unsafe { SetPixelFormat(dc, pixel_format, &format) } {
+        };
+        let (format_index, format) = match chosen {
+            Ok(chosen) => chosen,
+            Err(error) => {
+                unsafe {
+                    ReleaseDC(Some(hwnd), dc);
+                    let _ = DestroyWindow(hwnd);
+                }
+                return Err(error);
+            }
+        };
+        if let Err(error) = unsafe { SetPixelFormat(dc, format_index, &format) } {
             unsafe {
                 ReleaseDC(Some(hwnd), dc);
                 let _ = DestroyWindow(hwnd);
@@ -292,6 +456,7 @@ struct Engine<'a> {
     query: BTreeMap<ObjectId, u32>,
     sync: BTreeMap<ObjectId, usize>,
     max_texture_units: u32,
+    client_data: Vec<Vec<u8>>,
     warnings: Vec<String>,
     current_event: u32,
     state_override: godray_model::StateOverride,
@@ -334,6 +499,7 @@ impl<'a> Engine<'a> {
             query: BTreeMap::new(),
             sync: BTreeMap::new(),
             max_texture_units: max_units.max(16) as u32,
+            client_data: Vec::new(),
             warnings: Vec::new(),
             current_event: 0,
             state_override: godray_model::StateOverride::default(),
@@ -1038,6 +1204,41 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    fn bind_client_arrays(&mut self, arrays: &[md::ClientArray]) {
+        if arrays.is_empty() {
+            return;
+        }
+        let gl = self.gl;
+        self.client_data = arrays.iter().map(|array| array.data.clone()).collect();
+        for (index, array) in arrays.iter().enumerate() {
+            let data = self.client_data[index].as_ptr().cast::<c_void>();
+            if data.is_null() {
+                continue;
+            }
+            unsafe {
+                (gl.bind_buffer)(md::gl::ARRAY_BUFFER, 0);
+                if array.integer {
+                    (gl.vertex_attrib_i_pointer)(
+                        array.index,
+                        array.size,
+                        array.kind,
+                        array.stride,
+                        data,
+                    );
+                } else {
+                    (gl.vertex_attrib_pointer)(
+                        array.index,
+                        array.size,
+                        array.kind,
+                        u8::from(array.normalized),
+                        array.stride,
+                        data,
+                    );
+                }
+            }
+        }
+    }
+
     fn apply_content_edit(&mut self, resource: ObjectId, data: &[u8]) -> Result<(), GlError> {
         let entry = self
             .capture
@@ -1130,7 +1331,7 @@ impl<'a> Engine<'a> {
         command: &md::Command,
         report: Option<&mut ValidationReport>,
     ) -> Result<(), GlError> {
-        let gl = &self.gl;
+        let gl = self.gl;
         match command {
             md::Command::BindTexture {
                 unit,
@@ -1520,7 +1721,7 @@ impl<'a> Engine<'a> {
                 (gl.get_integerv)(0x8B8D, &mut previous);
                 let target = self.program_name(*program);
                 (gl.use_program)(target);
-                apply_uniform(gl, *location, *kind, *count, data);
+                apply_uniform(&gl, *location, *kind, *count, data);
                 (gl.use_program)(previous as u32);
             },
             md::Command::UniformBlockBinding {
@@ -1681,7 +1882,7 @@ impl<'a> Engine<'a> {
                         _ => {
                             if is_3d {
                                 tex_sub_image_source_3d(
-                                    gl,
+                                    &gl,
                                     *target,
                                     *level,
                                     0,
@@ -1696,7 +1897,7 @@ impl<'a> Engine<'a> {
                                 );
                             } else {
                                 tex_sub_image_source_2d(
-                                    gl,
+                                    &gl,
                                     *target,
                                     *level,
                                     0,
@@ -1735,7 +1936,7 @@ impl<'a> Engine<'a> {
                             | md::gl::TEXTURE_CUBE_MAP_ARRAY
                     ) {
                         tex_sub_image_source_3d(
-                            gl,
+                            &gl,
                             *target,
                             *level,
                             *x,
@@ -1750,7 +1951,7 @@ impl<'a> Engine<'a> {
                         );
                     } else if *target == md::gl::TEXTURE_1D_ARRAY {
                         tex_sub_image_source_2d(
-                            gl,
+                            &gl,
                             *target,
                             *level,
                             *x,
@@ -1763,7 +1964,7 @@ impl<'a> Engine<'a> {
                         );
                     } else {
                         tex_sub_image_source_2d(
-                            gl,
+                            &gl,
                             *target,
                             *level,
                             *x,
@@ -2177,12 +2378,14 @@ impl<'a> Engine<'a> {
                 count,
                 instance_count,
                 base_instance,
+                client_arrays,
             } => {
                 let mode = self
                     .state_override
                     .topology
                     .map(topology_gl)
                     .unwrap_or(*mode);
+                self.bind_client_arrays(client_arrays);
                 unsafe {
                     if *instance_count <= 1 && *base_instance == 0 {
                         (gl.draw_arrays)(mode, *first, *count as i32);
@@ -2212,12 +2415,14 @@ impl<'a> Engine<'a> {
                 instance_count,
                 base_vertex,
                 base_instance,
+                client_arrays,
             } => {
                 let mode = self
                     .state_override
                     .topology
                     .map(topology_gl)
                     .unwrap_or(*mode);
+                self.bind_client_arrays(client_arrays);
                 unsafe {
                     let pointer = match indices {
                         md::DrawIndices::Buffer { offset } => *offset as usize as *const c_void,
@@ -2457,9 +2662,10 @@ impl<'a> Engine<'a> {
                 (gl.sampler_parameter_fv)(self.sampler_name(*sampler), *pname, values.as_ptr());
             },
             md::Command::DebugMarker { .. } => {}
+            md::Command::PointSize { size } => unsafe { (gl.point_size)(*size) },
         }
         if let Some(report) = report
-            && let Some(error) = gl_error(gl)
+            && let Some(error) = gl_error(&gl)
         {
             let message = format!("event {} glGetError 0x{error:x}", self.current_event);
             if report.errors < 64 {
@@ -2522,45 +2728,96 @@ impl<'a> Engine<'a> {
                 reset_pack(gl);
                 let mut data = vec![0u8; total];
                 reset_pack(gl);
-                for slice in &layout {
-                    let start = slice.offset as usize;
-                    let end = start + slice.size as usize;
-                    if end > data.len() {
-                        return Err(opengl_error("texture readback layout overflow"));
-                    }
-                    let plane = info
-                        .planes
-                        .iter()
-                        .find(|plane| plane.aspect == slice.aspect)
-                        .copied()
-                        .unwrap_or(info.planes[0]);
-                    let call_target = match desc.target {
-                        md::TextureTarget::TextureCubeMap => {
-                            md::gl::TEXTURE_CUBE_MAP_POSITIVE_X + slice.layer
-                        }
-                        _ => target,
-                    };
-                    let destination = data[start..end].as_mut_ptr().cast();
-                    unsafe {
-                        if info.compressed {
-                            (gl.get_compressed_tex_image)(
-                                call_target,
-                                slice.mip as i32,
-                                destination,
-                            );
-                        } else {
+                let array_target = matches!(
+                    desc.target,
+                    md::TextureTarget::Texture1DArray
+                        | md::TextureTarget::Texture2DArray
+                        | md::TextureTarget::TextureCubeMapArray
+                );
+                if array_target {
+                    for plane in info.planes {
+                        for mip in 0..desc.mip_levels.max(1) {
+                            let slices: Vec<&crate::capture::SliceLayout> = layout
+                                .iter()
+                                .filter(|slice| slice.aspect == plane.aspect && slice.mip == mip)
+                                .collect();
+                            let Some(first) = slices.first() else {
+                                continue;
+                            };
+                            let slice_size = first.size as usize;
+                            let mut scratch = vec![0u8; slice_size * slices.len()];
                             let (format, kind) = if info.planes.len() > 1 {
                                 (plane.format, plane.kind)
                             } else {
                                 (info.format, info.kind)
                             };
-                            (gl.get_tex_image)(
-                                call_target,
-                                slice.mip as i32,
-                                format,
-                                kind,
-                                destination,
-                            );
+                            unsafe {
+                                if info.compressed {
+                                    (gl.get_compressed_tex_image)(
+                                        target,
+                                        mip as i32,
+                                        scratch.as_mut_ptr().cast(),
+                                    );
+                                } else {
+                                    (gl.get_tex_image)(
+                                        target,
+                                        mip as i32,
+                                        format,
+                                        kind,
+                                        scratch.as_mut_ptr().cast(),
+                                    );
+                                }
+                            }
+                            for (index, slice) in slices.iter().enumerate() {
+                                let start = slice.offset as usize;
+                                let len = slice.size as usize;
+                                data[start..start + len].copy_from_slice(
+                                    &scratch[index * slice_size..index * slice_size + len],
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    for slice in &layout {
+                        let start = slice.offset as usize;
+                        let end = start + slice.size as usize;
+                        if end > data.len() {
+                            return Err(opengl_error("texture readback layout overflow"));
+                        }
+                        let plane = info
+                            .planes
+                            .iter()
+                            .find(|plane| plane.aspect == slice.aspect)
+                            .copied()
+                            .unwrap_or(info.planes[0]);
+                        let call_target = match desc.target {
+                            md::TextureTarget::TextureCubeMap => {
+                                md::gl::TEXTURE_CUBE_MAP_POSITIVE_X + slice.layer
+                            }
+                            _ => target,
+                        };
+                        let destination = data[start..end].as_mut_ptr().cast();
+                        unsafe {
+                            if info.compressed {
+                                (gl.get_compressed_tex_image)(
+                                    call_target,
+                                    slice.mip as i32,
+                                    destination,
+                                );
+                            } else {
+                                let (format, kind) = if info.planes.len() > 1 {
+                                    (plane.format, plane.kind)
+                                } else {
+                                    (info.format, info.kind)
+                                };
+                                (gl.get_tex_image)(
+                                    call_target,
+                                    slice.mip as i32,
+                                    format,
+                                    kind,
+                                    destination,
+                                );
+                            }
                         }
                     }
                 }
@@ -2984,7 +3241,12 @@ pub fn overdraw(
     }
     let width = width.max(1);
     let height = height.max(1);
-    let _window = WindowContext::create(width, height, requested_context(capture))?;
+    let _window = WindowContext::create(
+        width,
+        height,
+        requested_context(capture),
+        requested_pixel_format(capture),
+    )?;
     let gl = unsafe { Gl::load(_window.module_ptr()).map_err(opengl_error)? };
     let mut engine = Engine::new(capture, frame, gl, (width, height))?;
     drain_errors(&gl);
@@ -3432,7 +3694,7 @@ pub fn replay(
     let entry = capture.check_replayable(frame)?;
     let (width, height) = present_size(capture, frame);
     let desired = requested_context(capture);
-    let _window = WindowContext::create(width, height, desired)?;
+    let _window = WindowContext::create(width, height, desired, requested_pixel_format(capture))?;
     let gl = unsafe { Gl::load(_window.module_ptr()).map_err(opengl_error)? };
     let mut engine = Engine::new(capture, frame, gl, (width, height))?;
     engine.state_override = options.state.clone();
@@ -3529,7 +3791,7 @@ pub fn profile(
     let (width, height) = present_size(capture, frame);
     let setup_start = Instant::now();
     let desired = requested_context(capture);
-    let _window = WindowContext::create(width, height, desired)?;
+    let _window = WindowContext::create(width, height, desired, requested_pixel_format(capture))?;
     let gl = unsafe { Gl::load(_window.module_ptr()).map_err(opengl_error)? };
     let mut engine = Engine::new(capture, frame, gl, (width, height))?;
     drain_errors(&gl);

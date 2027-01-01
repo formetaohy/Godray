@@ -888,7 +888,7 @@ pub(crate) fn dispatch(
             }
             let data = session.opengl(capture)?;
             let index = data.select_frame(frame)?;
-            let input = godray_query::adapter::opengl::geometry_input(&data, index, *event)?;
+            let geometry = godray_query::adapter::opengl::geometry_input(&data, index, *event)?;
             let outcome = godray_opengl::replay(
                 &data,
                 index,
@@ -896,21 +896,16 @@ pub(crate) fn dispatch(
                     compare: false,
                     validate: *validate,
                     boundary: Some(*event),
-                    readback: input.ranges(),
+                    readback: geometry.input.ranges(),
                     variant: None,
                     state: Default::default(),
                     image_compare: None,
                 },
             )?;
+            let mut contents = outcome.readback;
+            contents.extend(geometry.inline);
             let text = godray_query::adapter::opengl::geometry_text(
-                &data,
-                index,
-                *event,
-                &outcome.readback,
-                *instance,
-                *sub,
-                *first,
-                *count,
+                &data, index, *event, &contents, *instance, *sub, *first, *count,
             )?;
             Ok(Some(text))
         }

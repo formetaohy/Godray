@@ -338,10 +338,23 @@ const FORMATS: &[FormatInfo] = &[
         gl::RGBA,
         gl::UNSIGNED_SHORT_5_5_5_1,
     ),
+    depth(gl::DEPTH_COMPONENT, PixelFormat::D32Sfloat),
     depth(gl::DEPTH_COMPONENT16, PixelFormat::D32Sfloat),
     depth(gl::DEPTH_COMPONENT24, PixelFormat::D32Sfloat),
     depth(gl::DEPTH_COMPONENT32, PixelFormat::D32Sfloat),
     depth(gl::DEPTH_COMPONENT32F, PixelFormat::D32Sfloat),
+    FormatInfo {
+        internal_format: gl::STENCIL_INDEX,
+        pixel_format: PixelFormat::S8Uint,
+        compressed: false,
+        planes: &[UploadPlane {
+            aspect: godray_image::ImageAspect::Stencil,
+            format: gl::STENCIL_INDEX,
+            kind: gl::UNSIGNED_BYTE,
+        }],
+        format: gl::STENCIL_INDEX,
+        kind: gl::UNSIGNED_BYTE,
+    },
     FormatInfo {
         internal_format: gl::STENCIL_INDEX8,
         pixel_format: PixelFormat::S8Uint,
@@ -354,6 +367,12 @@ const FORMATS: &[FormatInfo] = &[
         format: gl::STENCIL_INDEX,
         kind: gl::UNSIGNED_BYTE,
     },
+    depth_stencil(
+        gl::DEPTH_STENCIL,
+        PixelFormat::D24UnormS8Uint,
+        gl::UNSIGNED_INT_24_8,
+        DEPTH24_STENCIL_PLANES,
+    ),
     depth_stencil(
         gl::DEPTH24_STENCIL8,
         PixelFormat::D24UnormS8Uint,
@@ -433,6 +452,9 @@ pub fn storage_internal_format(internal_format: u32) -> u32 {
         gl::RG => gl::RG8,
         gl::RGB => gl::RGB8,
         gl::RGBA => gl::RGBA8,
+        gl::DEPTH_COMPONENT => gl::DEPTH_COMPONENT24,
+        gl::STENCIL_INDEX => gl::STENCIL_INDEX8,
+        gl::DEPTH_STENCIL => gl::DEPTH24_STENCIL8,
         other => other,
     }
 }

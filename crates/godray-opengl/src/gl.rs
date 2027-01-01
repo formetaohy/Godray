@@ -106,6 +106,7 @@ gl_table! {
     polygon_mode => "glPolygonMode" : fn(u32, u32) -> ();
     polygon_offset => "glPolygonOffset" : fn(f32, f32) -> ();
     line_width => "glLineWidth" : fn(f32) -> ();
+    point_size => "glPointSize" : fn(f32) -> ();
     stencil_func_separate => "glStencilFuncSeparate" : fn(u32, u32, i32, u32) -> ();
     stencil_op_separate => "glStencilOpSeparate" : fn(u32, u32, u32, u32) -> ();
     stencil_mask_separate => "glStencilMaskSeparate" : fn(u32, u32) -> ();
