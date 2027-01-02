@@ -150,6 +150,7 @@ pub struct ProgramUniform {
     pub location: i32,
     pub size: i32,
     pub kind: u32,
+    pub sampler_units: Vec<u32>,
 }
 
 impl ProgramUniform {
@@ -158,15 +159,29 @@ impl ProgramUniform {
         writer.i32(self.location);
         writer.i32(self.size);
         writer.u32(self.kind);
+        writer.count(self.sampler_units.len())?;
+        for unit in &self.sampler_units {
+            writer.u32(*unit);
+        }
         Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let name = reader.string()?;
+        let location = reader.i32()?;
+        let size = reader.i32()?;
+        let kind = reader.u32()?;
+        let count = reader.count()?;
+        let mut sampler_units = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            sampler_units.push(reader.u32()?);
+        }
         Ok(Self {
-            name: reader.string()?,
-            location: reader.i32()?,
-            size: reader.i32()?,
-            kind: reader.u32()?,
+            name,
+            location,
+            size,
+            kind,
+            sampler_units,
         })
     }
 }

@@ -199,7 +199,8 @@ pub struct GlState {
     pub default_framebuffer: ObjectId,
     pub bound_textures: BTreeMap<(u32, u32), ObjectId>,
     pub bound_samplers: BTreeMap<u32, ObjectId>,
-    pub bound_buffers: BTreeMap<(u32, u32), BoundBuffer>,
+    pub bound_buffers: BTreeMap<u32, BoundBuffer>,
+    pub indexed_buffers: BTreeMap<(u32, u32), BoundBuffer>,
     pub bound_images: BTreeMap<u32, ImageBinding>,
     pub current_program: ObjectId,
     pub current_vao: ObjectId,
@@ -267,6 +268,7 @@ impl GlState {
             bound_textures: BTreeMap::new(),
             bound_samplers: BTreeMap::new(),
             bound_buffers: BTreeMap::new(),
+            indexed_buffers: BTreeMap::new(),
             bound_images: BTreeMap::new(),
             current_program: ObjectId::NONE,
             current_vao: ObjectId::NONE,
@@ -353,7 +355,7 @@ pub fn apply_state_command(_capture: &Capture, state: &mut GlState, command: &md
                 state.vao_mut().element_buffer = *buffer;
             } else {
                 state.bound_buffers.insert(
-                    (*target, 0),
+                    *target,
                     BoundBuffer {
                         buffer: *buffer,
                         offset: 0,
@@ -367,14 +369,13 @@ pub fn apply_state_command(_capture: &Capture, state: &mut GlState, command: &md
             index,
             buffer,
         } => {
-            state.bound_buffers.insert(
-                (*target, *index),
-                BoundBuffer {
-                    buffer: *buffer,
-                    offset: 0,
-                    size: 0,
-                },
-            );
+            let bound = BoundBuffer {
+                buffer: *buffer,
+                offset: 0,
+                size: 0,
+            };
+            state.indexed_buffers.insert((*target, *index), bound);
+            state.bound_buffers.insert(*target, bound);
         }
         md::Command::BindBufferRange {
             target,
@@ -383,12 +384,20 @@ pub fn apply_state_command(_capture: &Capture, state: &mut GlState, command: &md
             offset,
             size,
         } => {
-            state.bound_buffers.insert(
+            state.indexed_buffers.insert(
                 (*target, *index),
                 BoundBuffer {
                     buffer: *buffer,
                     offset: *offset,
                     size: *size,
+                },
+            );
+            state.bound_buffers.insert(
+                *target,
+                BoundBuffer {
+                    buffer: *buffer,
+                    offset: 0,
+                    size: 0,
                 },
             );
         }
@@ -917,7 +926,38 @@ fn depth_attachment(state: &GlState) -> Option<(u32, ObjectId)> {
     None
 }
 
-fn sampler_units(capture: &Capture, state: &GlState) -> Vec<(u32, i32, String)> {
+fn sampler_texture_target(kind: u32) -> Option<u32> {
+    Some(match kind {
+        md::gl::SAMPLER_1D
+        | md::gl::SAMPLER_1D_SHADOW
+        | md::gl::INT_SAMPLER_1D
+        | md::gl::UNSIGNED_INT_SAMPLER_1D => md::gl::TEXTURE_1D,
+        md::gl::SAMPLER_2D
+        | md::gl::SAMPLER_2D_SHADOW
+        | md::gl::INT_SAMPLER_2D
+        | md::gl::UNSIGNED_INT_SAMPLER_2D => md::gl::TEXTURE_2D,
+        md::gl::SAMPLER_3D | md::gl::INT_SAMPLER_3D | md::gl::UNSIGNED_INT_SAMPLER_3D => {
+            md::gl::TEXTURE_3D
+        }
+        md::gl::SAMPLER_CUBE
+        | md::gl::SAMPLER_CUBE_SHADOW
+        | md::gl::INT_SAMPLER_CUBE
+        | md::gl::UNSIGNED_INT_SAMPLER_CUBE => md::gl::TEXTURE_CUBE_MAP,
+        md::gl::SAMPLER_2D_RECT | md::gl::SAMPLER_2D_RECT_SHADOW => md::gl::TEXTURE_RECTANGLE,
+        md::gl::SAMPLER_1D_ARRAY
+        | md::gl::SAMPLER_1D_ARRAY_SHADOW
+        | md::gl::INT_SAMPLER_1D_ARRAY => md::gl::TEXTURE_1D_ARRAY,
+        md::gl::SAMPLER_2D_ARRAY
+        | md::gl::SAMPLER_2D_ARRAY_SHADOW
+        | md::gl::INT_SAMPLER_2D_ARRAY => md::gl::TEXTURE_2D_ARRAY,
+        md::gl::SAMPLER_BUFFER | md::gl::INT_SAMPLER_BUFFER => md::gl::TEXTURE_BUFFER,
+        md::gl::SAMPLER_2D_MULTISAMPLE => md::gl::TEXTURE_2D_MULTISAMPLE,
+        md::gl::SAMPLER_2D_MULTISAMPLE_ARRAY => md::gl::TEXTURE_2D_MULTISAMPLE_ARRAY,
+        _ => return None,
+    })
+}
+
+fn sampler_units(capture: &Capture, state: &GlState) -> Vec<(u32, i32, String, u32)> {
     let program = state.current_program;
     if program.is_none() {
         return Vec::new();
@@ -930,39 +970,43 @@ fn sampler_units(capture: &Capture, state: &GlState) -> Vec<(u32, i32, String)> 
         if !md::names::is_sampler_type(uniform.kind) {
             continue;
         }
-        let Some(value) = state.uniforms.get(&(program, uniform.location)) else {
+        let Some(target) = sampler_texture_target(uniform.kind) else {
             continue;
         };
-        let count = value.count.max(1);
-        let entries: Vec<i32> = value
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .take(count as usize)
-            .map(|chunk| i32::from_le_bytes(*chunk))
-            .collect();
-        for (offset, unit) in entries.into_iter().enumerate() {
-            if unit < 0 {
+        let explicit = state.uniforms.get(&(program, uniform.location));
+        let count = uniform.size.max(1) as usize;
+        for offset in 0..count {
+            let unit = explicit
+                .and_then(|value| {
+                    value
+                        .data
+                        .as_chunks::<4>()
+                        .0
+                        .get(offset)
+                        .map(|chunk| i32::from_le_bytes(*chunk))
+                })
+                .or_else(|| uniform.sampler_units.get(offset).map(|unit| *unit as i32));
+            let Some(unit) = unit.filter(|unit| *unit >= 0) else {
                 continue;
-            }
+            };
             units.push((
                 unit as u32,
                 uniform.location + offset as i32,
                 uniform.name.clone(),
+                target,
             ));
         }
     }
     units
 }
 
-fn bound_texture_for_unit(state: &GlState, unit: u32) -> Option<ObjectId> {
+fn bound_texture_for_unit(state: &GlState, unit: u32, target: Option<u32>) -> Option<ObjectId> {
+    let target = target?;
     state
         .bound_textures
-        .iter()
-        .filter(|((candidate, _), _)| *candidate == unit)
-        .map(|(_, texture)| *texture)
-        .find(|texture| !texture.is_none())
+        .get(&(unit, target))
+        .copied()
+        .filter(|texture| !texture.is_none())
 }
 
 fn image_access(access: u32) -> Access {
@@ -1007,8 +1051,8 @@ fn push_draw_accesses(
     {
         push_access(out, vao.element_buffer, Access::Read);
     }
-    for (unit, _location, _name) in sampler_units(capture, state) {
-        if let Some(texture) = bound_texture_for_unit(state, unit) {
+    for (unit, _location, _name, target) in sampler_units(capture, state) {
+        if let Some(texture) = bound_texture_for_unit(state, unit, Some(target)) {
             push_access(out, texture, Access::Read);
         }
     }
@@ -1017,7 +1061,7 @@ fn push_draw_accesses(
             push_access(out, binding.texture, image_access(binding.access));
         }
     }
-    for ((target, _index), bound) in &state.bound_buffers {
+    for ((target, _index), bound) in &state.indexed_buffers {
         if bound.buffer.is_none() {
             continue;
         }
@@ -1028,19 +1072,18 @@ fn push_draw_accesses(
             | md::gl::TRANSFORM_FEEDBACK_BUFFER => {
                 push_access(out, bound.buffer, Access::ReadWrite)
             }
-            md::gl::TEXTURE_BUFFER => push_access(out, bound.buffer, Access::Read),
             _ => {}
         }
     }
+    if let Some(bound) = state.bound_buffers.get(&md::gl::TEXTURE_BUFFER)
+        && !bound.buffer.is_none()
+    {
+        push_access(out, bound.buffer, Access::Read);
+    }
     if state.transform_feedback {
-        for bound in state.bound_buffers.values() {
-            if !bound.buffer.is_none() {
-                let target_is_tf = state.bound_buffers.iter().any(|((target, _), value)| {
-                    *target == md::gl::TRANSFORM_FEEDBACK_BUFFER && value.buffer == bound.buffer
-                });
-                if target_is_tf {
-                    push_access(out, bound.buffer, Access::Write);
-                }
+        for ((target, _), bound) in &state.indexed_buffers {
+            if *target == md::gl::TRANSFORM_FEEDBACK_BUFFER && !bound.buffer.is_none() {
+                push_access(out, bound.buffer, Access::Write);
             }
         }
     }
@@ -1340,19 +1383,22 @@ fn push_dispatch_accesses(capture: &Capture, state: &GlState, out: &mut Vec<Reso
             push_access(out, binding.texture, image_access(binding.access));
         }
     }
-    for ((target, _), bound) in &state.bound_buffers {
+    for ((target, _), bound) in &state.indexed_buffers {
         if bound.buffer.is_none() {
             continue;
         }
         match *target {
-            md::gl::UNIFORM_BUFFER | md::gl::TEXTURE_BUFFER => {
-                push_access(out, bound.buffer, Access::Read)
-            }
+            md::gl::UNIFORM_BUFFER => push_access(out, bound.buffer, Access::Read),
             md::gl::SHADER_STORAGE_BUFFER | md::gl::ATOMIC_COUNTER_BUFFER => {
                 push_access(out, bound.buffer, Access::ReadWrite)
             }
             _ => {}
         }
+    }
+    if let Some(bound) = state.bound_buffers.get(&md::gl::TEXTURE_BUFFER)
+        && !bound.buffer.is_none()
+    {
+        push_access(out, bound.buffer, Access::Read);
     }
 }
 
@@ -1851,9 +1897,16 @@ pub(crate) fn draw_report_with_state(
                     .get(&(program, uniform.location))
                     .and_then(|value| value.data.as_chunks::<4>().0.first())
                     .map(|chunk| i32::from_le_bytes(*chunk))
+                    .or_else(|| uniform.sampler_units.first().map(|unit| *unit as i32))
                     .unwrap_or(0);
                 let resource = (unit >= 0)
-                    .then(|| bound_texture_for_unit(state, unit as u32))
+                    .then(|| {
+                        bound_texture_for_unit(
+                            state,
+                            unit as u32,
+                            sampler_texture_target(uniform.kind),
+                        )
+                    })
                     .flatten();
                 report.bindings.push(crate::BindingReport {
                     stage: "all",
@@ -1883,7 +1936,7 @@ pub(crate) fn draw_report_with_state(
             }
         }
     }
-    for ((target, index), bound) in &state.bound_buffers {
+    for ((target, index), bound) in &state.indexed_buffers {
         if bound.buffer.is_none() {
             continue;
         }

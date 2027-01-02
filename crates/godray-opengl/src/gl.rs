@@ -84,6 +84,7 @@ gl_table! {
     get_uniform_block_index => "glGetUniformBlockIndex" : fn(u32, *const i8) -> u32;
     get_active_attrib => "glGetActiveAttrib" : fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut i8) -> ();
     get_uniform_location => "glGetUniformLocation" : fn(u32, *const i8) -> i32;
+    get_uniformiv => "glGetUniformiv" : fn(u32, i32, *mut i32) -> ();
     get_attrib_location => "glGetAttribLocation" : fn(u32, *const i8) -> i32;
     get_query_object_ui64v => "glGetQueryObjectui64v" : fn(u32, u32, *mut u64) -> ();
     get_query_object_uiv => "glGetQueryObjectuiv" : fn(u32, u32, *mut u32) -> ();

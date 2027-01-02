@@ -282,7 +282,8 @@ pub struct ShadowState {
     pub active_texture: u32,
     pub bound_textures: BTreeMap<(u32, u32), ObjectId>,
     pub bound_samplers: BTreeMap<u32, ObjectId>,
-    pub bound_buffers: BTreeMap<(u32, u32), (ObjectId, i64, i64)>,
+    pub bound_buffers: BTreeMap<u32, ObjectId>,
+    pub indexed_buffers: BTreeMap<(u32, u32), (ObjectId, i64, i64)>,
     pub bound_images: BTreeMap<u32, ObjectId>,
     pub current_program: ObjectId,
     pub current_vao: ObjectId,
@@ -348,6 +349,7 @@ impl ShadowState {
             bound_textures: BTreeMap::new(),
             bound_samplers: BTreeMap::new(),
             bound_buffers: BTreeMap::new(),
+            indexed_buffers: BTreeMap::new(),
             bound_images: BTreeMap::new(),
             current_program: ObjectId::NONE,
             current_vao: ObjectId::NONE,
@@ -1636,7 +1638,7 @@ impl CaptureState {
             let vao = self.shadow.current_vao;
             self.vao_states.entry(vao).or_default().element_buffer = id;
         } else {
-            self.shadow.bound_buffers.insert((target, 0), (id, 0, 0));
+            self.shadow.bound_buffers.insert(target, id);
         }
         self.push(md::Command::BindBuffer { target, buffer: id });
     }
@@ -1644,9 +1646,9 @@ impl CaptureState {
     pub fn bind_buffer_base(&mut self, target: u32, index: u32, name: u32) {
         let id = self.buffer(name);
         self.shadow
-            .bound_buffers
+            .indexed_buffers
             .insert((target, index), (id, 0, 0));
-        self.shadow.bound_buffers.insert((target, 0), (id, 0, 0));
+        self.shadow.bound_buffers.insert(target, id);
         self.push(md::Command::BindBufferBase {
             target,
             index,
@@ -1664,9 +1666,9 @@ impl CaptureState {
     ) {
         let id = self.buffer(name);
         self.shadow
-            .bound_buffers
+            .indexed_buffers
             .insert((target, index), (id, offset, size));
-        self.shadow.bound_buffers.insert((target, 0), (id, 0, 0));
+        self.shadow.bound_buffers.insert(target, id);
         self.push(md::Command::BindBufferRange {
             target,
             index,
@@ -1684,8 +1686,9 @@ impl CaptureState {
         } else {
             self.shadow
                 .bound_buffers
-                .get(&(target, 0))
-                .map_or(ObjectId::NONE, |entry| entry.0)
+                .get(&target)
+                .copied()
+                .unwrap_or(ObjectId::NONE)
         }
     }
 
@@ -1693,8 +1696,9 @@ impl CaptureState {
         let packed = self
             .shadow
             .bound_buffers
-            .get(&(md::gl::PIXEL_UNPACK_BUFFER, 0))
-            .map_or(ObjectId::NONE, |entry| entry.0);
+            .get(&md::gl::PIXEL_UNPACK_BUFFER)
+            .copied()
+            .unwrap_or(ObjectId::NONE);
         if !packed.is_none() {
             return md::TexSource::Buffer(pointer as usize as u64);
         }
@@ -1980,6 +1984,11 @@ impl CaptureState {
                 }
                 self.mappings.retain(|mapping| mapping.buffer != id);
                 for bound in self.shadow.bound_buffers.values_mut() {
+                    if *bound == id {
+                        *bound = ObjectId::NONE;
+                    }
+                }
+                for bound in self.shadow.indexed_buffers.values_mut() {
                     if bound.0 == id {
                         bound.0 = ObjectId::NONE;
                     }
@@ -2824,28 +2833,37 @@ impl CaptureState {
                 .and_then(|state| state.info.as_ref());
             let units: BTreeSet<u32> = info
                 .map(|info| {
-                    info.uniforms
+                    let mut units = BTreeSet::new();
+                    for uniform in info
+                        .uniforms
                         .iter()
                         .filter(|uniform| md::names::is_sampler_type(uniform.kind))
-                        .filter_map(|uniform| {
-                            let unit = match program.uniforms.get(&uniform.location) {
-                                Some(value)
-                                    if value.kind == md::UniformKind::Int
-                                        && value.data.len() >= 4 =>
-                                {
-                                    i32::from_le_bytes([
-                                        value.data[0],
-                                        value.data[1],
-                                        value.data[2],
-                                        value.data[3],
-                                    ])
-                                }
-                                Some(_) => return None,
-                                None => 0,
-                            };
-                            (unit >= 0).then_some(unit as u32)
-                        })
-                        .collect()
+                    {
+                        let explicit = program.uniforms.get(&uniform.location).filter(|value| {
+                            value.kind == md::UniformKind::Int && value.data.len() >= 4
+                        });
+                        let count = uniform.size.max(1) as usize;
+                        for offset in 0..count {
+                            let unit = explicit
+                                .and_then(|value| {
+                                    value
+                                        .data
+                                        .as_chunks::<4>()
+                                        .0
+                                        .get(offset)
+                                        .map(|chunk| i32::from_le_bytes(*chunk))
+                                })
+                                .or_else(|| {
+                                    uniform.sampler_units.get(offset).map(|unit| *unit as i32)
+                                });
+                            if let Some(unit) = unit
+                                && unit >= 0
+                            {
+                                units.insert(unit as u32);
+                            }
+                        }
+                    }
+                    units
                 })
                 .unwrap_or_default();
             if !units.is_empty() {
@@ -2856,7 +2874,7 @@ impl CaptureState {
                 }
             }
         }
-        for ((target, _), (buffer, _, _)) in &self.shadow.bound_buffers {
+        for ((target, _), (buffer, _, _)) in &self.shadow.indexed_buffers {
             if matches!(
                 *target,
                 md::gl::UNIFORM_BUFFER
@@ -3318,7 +3336,7 @@ impl CaptureState {
     pub fn begin_transform_feedback(&mut self, mode: u32) {
         let buffers: Vec<ObjectId> = self
             .shadow
-            .bound_buffers
+            .indexed_buffers
             .iter()
             .filter(|((target, _), (buffer, _, _))| {
                 *target == md::gl::TRANSFORM_FEEDBACK_BUFFER && !buffer.is_none()
@@ -4182,43 +4200,40 @@ impl CaptureState {
                 });
             }
         }
-        for (&(target, index), &(buffer, offset, size)) in &self.shadow.bound_buffers {
+        for (&(target, index), &(buffer, offset, size)) in &self.shadow.indexed_buffers {
             if buffer.is_none() {
                 continue;
             }
-            if matches!(
-                target,
-                md::gl::UNIFORM_BUFFER
-                    | md::gl::SHADER_STORAGE_BUFFER
-                    | md::gl::ATOMIC_COUNTER_BUFFER
-                    | md::gl::TRANSFORM_FEEDBACK_BUFFER
-            ) {
-                if offset == 0 && size == 0 {
-                    commands.push(md::Command::BindBufferBase {
-                        target,
-                        index,
-                        buffer,
-                    });
-                } else {
-                    commands.push(md::Command::BindBufferRange {
-                        target,
-                        index,
-                        buffer,
-                        offset,
-                        size,
-                    });
-                }
-            } else if index == 0 {
-                commands.push(md::Command::BindBuffer { target, buffer });
+            if offset == 0 && size == 0 {
+                commands.push(md::Command::BindBufferBase {
+                    target,
+                    index,
+                    buffer,
+                });
+            } else {
+                commands.push(md::Command::BindBufferRange {
+                    target,
+                    index,
+                    buffer,
+                    offset,
+                    size,
+                });
             }
+        }
+        for (&target, &buffer) in &self.shadow.bound_buffers {
+            if buffer.is_none() {
+                continue;
+            }
+            commands.push(md::Command::BindBuffer { target, buffer });
         }
         commands.push(md::Command::BindBuffer {
             target: md::gl::ARRAY_BUFFER,
             buffer: self
                 .shadow
                 .bound_buffers
-                .get(&(md::gl::ARRAY_BUFFER, 0))
-                .map_or(ObjectId::NONE, |entry| entry.0),
+                .get(&md::gl::ARRAY_BUFFER)
+                .copied()
+                .unwrap_or(ObjectId::NONE),
         });
         commands.push(md::Command::BindVertexArray {
             array: self.shadow.current_vao,
@@ -4510,11 +4525,28 @@ fn query_program_layout(gl: &Gl, name: u32, info: &mut md::ProgramInfo) {
         };
         let uniform_name = c_char_string(&name_buffer);
         let location = unsafe { (gl.get_uniform_location)(name, name_buffer.as_ptr()) };
+        let sampler_units = if md::names::is_sampler_type(kind) {
+            let count = size.max(1) as usize;
+            let mut units = Vec::with_capacity(count);
+            for offset in 0..count {
+                let mut unit = 0i32;
+                if location >= 0 {
+                    unsafe {
+                        (gl.get_uniformiv)(name, location + offset as i32, &mut unit);
+                    }
+                }
+                units.push(unit.max(0) as u32);
+            }
+            units
+        } else {
+            Vec::new()
+        };
         info.uniforms.push(md::ProgramUniform {
             name: uniform_name,
             location,
             size,
             kind,
+            sampler_units,
         });
     }
     let mut uniform_block_count = 0i32;
