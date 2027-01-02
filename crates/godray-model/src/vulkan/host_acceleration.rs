@@ -18,7 +18,7 @@ impl HostSerializedStructure {
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            destination: ObjectId::from_raw(reader.u32()?),
+            destination: crate::vulkan::command::read_object(reader)?,
             data: get_bytes(reader)?,
         })
     }

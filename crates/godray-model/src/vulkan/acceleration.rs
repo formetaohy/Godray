@@ -300,7 +300,7 @@ impl ResourceRange {
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            resource: ObjectId::from_raw(reader.u32()?),
+            resource: crate::vulkan::command::read_object(reader)?,
             offset: reader.u64()?,
             size: reader.u64()?,
             write: reader.bool()?,
@@ -322,7 +322,7 @@ impl AddressPatch {
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            buffer: ObjectId::from_raw(reader.u32()?),
+            buffer: crate::vulkan::command::read_object(reader)?,
             offset: reader.u64()?,
         })
     }

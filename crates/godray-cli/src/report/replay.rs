@@ -151,7 +151,7 @@ pub fn replay(report: &godray_vulkan::Report, capture: &Capture, output: Option<
                     comparison.discarded_bytes
                 ));
                 out.push_str(&format!(
-                    "w {} byte(s) belong to attachments stored with VK_ATTACHMENT_STORE_OP_DONT_CARE, whose content Vulkan leaves undefined, so replay reported them without comparing them\n",
+                    "w {} byte(s) belong to attachments stored with VK_ATTACHMENT_STORE_OP_DONT_CARE or transient attachment images, whose content Vulkan leaves undefined, so replay reported them without comparing them\n",
                     comparison.discarded_bytes
                 ));
             }

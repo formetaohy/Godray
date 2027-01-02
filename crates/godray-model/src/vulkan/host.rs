@@ -29,7 +29,7 @@ impl LayoutTransition {
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            image: ObjectId::from_raw(reader.u32()?),
+            image: crate::vulkan::command::read_object(reader)?,
             old_layout: reader.u32()?,
             new_layout: reader.u32()?,
             range: SubresourceRange {
@@ -74,7 +74,7 @@ impl ImageWrite {
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            image: ObjectId::from_raw(reader.u32()?),
+            image: crate::vulkan::command::read_object(reader)?,
             layout: reader.u32()?,
             row_length: reader.u32()?,
             image_height: reader.u32()?,
@@ -121,8 +121,8 @@ impl ImageCopyRegion {
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            source: ObjectId::from_raw(reader.u32()?),
-            destination: ObjectId::from_raw(reader.u32()?),
+            source: crate::vulkan::command::read_object(reader)?,
+            destination: crate::vulkan::command::read_object(reader)?,
             source_layout: reader.u32()?,
             destination_layout: reader.u32()?,
             source_subresource: decode_layers(reader)?,
@@ -183,7 +183,7 @@ impl DownloadRange {
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            image: ObjectId::from_raw(reader.u32()?),
+            image: crate::vulkan::command::read_object(reader)?,
             layout: reader.u32()?,
             subresource: decode_layers(reader)?,
             offset: [reader.i32()?, reader.i32()?, reader.i32()?],
@@ -291,9 +291,9 @@ impl HostWrite {
         Ok(Self {
             sequence: reader.u64()?,
             frame_index: reader.u32()?,
-            resource: ObjectId::from_raw(reader.u32()?),
+            resource: crate::vulkan::command::read_object(reader)?,
             offset: reader.u64()?,
-            memory: ObjectId::from_raw(reader.u32()?),
+            memory: crate::vulkan::command::read_object(reader)?,
             memory_offset: reader.u64()?,
             data: get_bytes(reader)?,
         })
@@ -457,14 +457,14 @@ impl ResourceDescriptor {
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         match reader.u8()? {
             0 => Ok(Self::Buffer {
-                buffer: ObjectId::from_raw(reader.u32()?),
+                buffer: crate::vulkan::command::read_object(reader)?,
                 offset: reader.u64()?,
                 size: reader.u64()?,
                 descriptor_type: reader.u32()?,
                 format: reader.u32()?,
             }),
             1 => Ok(Self::Image {
-                image: ObjectId::from_raw(reader.u32()?),
+                image: crate::vulkan::command::read_object(reader)?,
                 descriptor_type: reader.u32()?,
                 flags: reader.u32()?,
                 view_type: reader.u32()?,
@@ -492,7 +492,7 @@ impl ResourceDescriptor {
                     }
                 },
                 ycbcr_conversion: if reader.bool()? {
-                    Some(ObjectId::from_raw(reader.u32()?))
+                    Some(crate::vulkan::command::read_object(reader)?)
                 } else {
                     None
                 },
@@ -515,18 +515,18 @@ impl ResourceDescriptor {
                 layout: reader.u32()?,
             }),
             2 => Ok(Self::AccelerationStructure {
-                structure: ObjectId::from_raw(reader.u32()?),
+                structure: crate::vulkan::command::read_object(reader)?,
                 descriptor_type: reader.u32()?,
                 size: reader.u64()?,
             }),
             3 => Ok(Self::Tensor {
-                tensor: ObjectId::from_raw(reader.u32()?),
+                tensor: crate::vulkan::command::read_object(reader)?,
                 descriptor_type: reader.u32()?,
                 flags: reader.u64()?,
                 format: reader.u32()?,
             }),
             4 => Ok(Self::AccelerationStructureNv {
-                structure: ObjectId::from_raw(reader.u32()?),
+                structure: crate::vulkan::command::read_object(reader)?,
                 descriptor_type: reader.u32()?,
                 size: reader.u64()?,
             }),
@@ -555,7 +555,7 @@ impl HostDescriptorRange {
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            memory: ObjectId::from_raw(reader.u32()?),
+            memory: crate::vulkan::command::read_object(reader)?,
             offset: reader.u64()?,
             size: reader.u64()?,
         })

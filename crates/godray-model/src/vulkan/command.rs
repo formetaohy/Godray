@@ -1469,8 +1469,36 @@ pub fn put_object(writer: &mut Writer, id: ObjectId) {
     writer.u32(id.raw());
 }
 
+std::thread_local! {
+    static OBJECT_COLLECTOR: std::cell::RefCell<Option<Vec<ObjectId>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub fn collect_object_references<T>(work: impl FnOnce() -> T) -> (T, Vec<ObjectId>) {
+    OBJECT_COLLECTOR.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+    let result = work();
+    let collected = OBJECT_COLLECTOR
+        .with(|slot| slot.borrow_mut().take())
+        .unwrap_or_default();
+    (result, collected)
+}
+
+pub(crate) fn note_object(id: ObjectId) {
+    OBJECT_COLLECTOR.with(|slot| {
+        if let Some(collected) = slot.borrow_mut().as_mut() {
+            collected.push(id);
+        }
+    });
+}
+
+pub(crate) fn read_object(reader: &mut Reader<'_>) -> Result<ObjectId> {
+    let id = ObjectId::from_raw(reader.u32()?);
+    note_object(id);
+    Ok(id)
+}
+
 fn get_object(reader: &mut Reader<'_>) -> Result<ObjectId> {
-    Ok(ObjectId::from_raw(reader.u32()?))
+    read_object(reader)
 }
 
 pub fn put_optional_object(writer: &mut Writer, id: Option<ObjectId>) {
@@ -3776,13 +3804,13 @@ impl Command {
             }
             tag::WRITE_BUFFER_MARKER => Self::WriteBufferMarker {
                 stage: reader.u32()?,
-                buffer: ObjectId::from_raw(reader.u32()?),
+                buffer: read_object(reader)?,
                 offset: reader.u64()?,
                 marker: reader.u32()?,
             },
             tag::WRITE_BUFFER_MARKER2 => Self::WriteBufferMarker2 {
                 stage: reader.u64()?,
-                buffer: ObjectId::from_raw(reader.u32()?),
+                buffer: read_object(reader)?,
                 offset: reader.u64()?,
                 marker: reader.u32()?,
             },
@@ -3851,14 +3879,14 @@ impl Command {
             },
             tag::BIND_SHADERS => Self::BindShaders {
                 stages: get_vec(reader, |reader| Ok(reader.u32()?))?,
-                shaders: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+                shaders: get_vec(reader, read_object)?,
             },
             tag::UPDATE_PIPELINE_INDIRECT_BUFFER => Self::UpdatePipelineIndirectBuffer {
-                pipeline: ObjectId::from_raw(reader.u32()?),
+                pipeline: read_object(reader)?,
             },
             tag::BIND_PIPELINE_SHADER_GROUP => Self::BindPipelineShaderGroup {
                 bind_point: reader.u32()?,
-                pipeline: ObjectId::from_raw(reader.u32()?),
+                pipeline: read_object(reader)?,
                 group: reader.u32()?,
             },
             tag::SET_RAY_TRACING_PIPELINE_STACK_SIZE => Self::SetRayTracingPipelineStackSize {
@@ -3985,7 +4013,11 @@ impl Command {
             tag::END_PER_TILE_EXECUTION => Self::EndPerTileExecution,
             tag::DISPATCH_TILE => Self::DispatchTile,
             tag::BIND_TILE_MEMORY => Self::BindTileMemory {
-                memory: get_option_u32(reader)?.map(ObjectId::from_raw),
+                memory: get_option_u32(reader)?.map(|raw| {
+                    let id = ObjectId::from_raw(raw);
+                    note_object(id);
+                    id
+                }),
             },
             tag::BUILD_CLUSTER_ACCELERATION_STRUCTURE => Self::BuildClusterAccelerationStructure {
                 build: crate::vulkan::acceleration::get_cluster_build(reader)?,

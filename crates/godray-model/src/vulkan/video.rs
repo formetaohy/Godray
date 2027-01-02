@@ -888,8 +888,12 @@ impl VideoSessionParameters {
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
-        let session = ObjectId::from_raw(reader.u32()?);
-        let template = get_option_u32(reader)?.map(ObjectId::from_raw);
+        let session = crate::vulkan::command::read_object(reader)?;
+        let template = get_option_u32(reader)?.map(|raw| {
+            let id = ObjectId::from_raw(raw);
+            crate::vulkan::command::note_object(id);
+            id
+        });
         let flags = reader.u32()?;
         let quality_level = get_option_u32(reader)?;
         let quantization_map_texel_size = if reader.bool()? {
@@ -1031,7 +1035,7 @@ impl VideoPictureResource {
             coded_offset: [reader.i32()?, reader.i32()?],
             coded_extent: [reader.u32()?, reader.u32()?],
             base_array_layer: reader.u32()?,
-            image_view: ObjectId::from_raw(reader.u32()?),
+            image_view: crate::vulkan::command::read_object(reader)?,
         })
     }
 }
@@ -1160,7 +1164,7 @@ impl VideoInlineQuery {
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            query_pool: ObjectId::from_raw(reader.u32()?),
+            query_pool: crate::vulkan::command::read_object(reader)?,
             first_query: reader.u32()?,
             query_count: reader.u32()?,
         })
@@ -1597,8 +1601,12 @@ impl VideoBeginCoding {
     pub fn decode_body(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             flags: reader.u32()?,
-            session: ObjectId::from_raw(reader.u32()?),
-            parameters: get_option_u32(reader)?.map(ObjectId::from_raw),
+            session: crate::vulkan::command::read_object(reader)?,
+            parameters: get_option_u32(reader)?.map(|raw| {
+                let id = ObjectId::from_raw(raw);
+                crate::vulkan::command::note_object(id);
+                id
+            }),
             reference_slots: get_vec(reader, VideoReferenceSlot::decode)?,
             rate_control: VideoRateControlState::decode(reader)?,
             gop_remaining: if reader.bool()? {
@@ -1911,7 +1919,7 @@ impl VideoDecode {
     pub fn decode_body(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             flags: reader.u32()?,
-            src_buffer: ObjectId::from_raw(reader.u32()?),
+            src_buffer: crate::vulkan::command::read_object(reader)?,
             src_buffer_offset: reader.u64()?,
             src_buffer_range: reader.u64()?,
             dst_picture: VideoPictureResource::decode(reader)?,
@@ -2080,7 +2088,7 @@ impl VideoQuantizationMap {
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            view: ObjectId::from_raw(reader.u32()?),
+            view: crate::vulkan::command::read_object(reader)?,
             extent: [reader.u32()?, reader.u32()?],
         })
     }
@@ -2235,7 +2243,7 @@ impl VideoEncode {
     pub fn decode_body(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             flags: reader.u32()?,
-            dst_buffer: ObjectId::from_raw(reader.u32()?),
+            dst_buffer: crate::vulkan::command::read_object(reader)?,
             dst_buffer_offset: reader.u64()?,
             dst_buffer_range: reader.u64()?,
             src_picture: VideoPictureResource::decode(reader)?,

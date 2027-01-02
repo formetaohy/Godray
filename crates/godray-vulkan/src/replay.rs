@@ -783,11 +783,12 @@ fn execute_core_with(
         &federation,
         capture,
         frame,
+        model,
         &mut warnings,
         &prestate.restored,
     )?;
     for entry in capture.objects.iter() {
-        if !matches!(entry.object, Object::Buffer(_)) {
+        if !matches!(entry.object, Object::Buffer(_)) || !scene.contains(entry.id) {
             continue;
         }
         let Some(content) = capture.resource_content(frame, entry.id) else {

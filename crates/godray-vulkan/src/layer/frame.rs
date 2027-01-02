@@ -1392,6 +1392,7 @@ impl Layer {
                     layouts,
                     sparse,
                     swapchain,
+                    usage,
                     readable,
                     sampled,
                     mutable,
@@ -1399,6 +1400,9 @@ impl Layer {
                     sampled_migration,
                     ..
                 }) => {
+                    if usage & vk::ImageUsageFlags::TRANSIENT_ATTACHMENT.as_raw() != 0 {
+                        continue;
+                    }
                     if sparse {
                         has_sparse = true;
                         let known = tables()

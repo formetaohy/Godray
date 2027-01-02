@@ -153,12 +153,12 @@ impl ExecutionGraphPipeline {
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            layout: ObjectId::from_raw(reader.u32()?),
+            layout: crate::vulkan::command::read_object(reader)?,
             stages: get_vec(reader, PipelineStage::decode)?,
-            libraries: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+            libraries: get_vec(reader, crate::vulkan::command::read_object)?,
             base_pipeline: reader
                 .bool()?
-                .then(|| -> Result<ObjectId> { Ok(ObjectId::from_raw(reader.u32()?)) })
+                .then(|| -> Result<ObjectId> { crate::vulkan::command::read_object(reader) })
                 .transpose()?,
             flags: reader.u32()?,
             flags2: reader.u64()?,

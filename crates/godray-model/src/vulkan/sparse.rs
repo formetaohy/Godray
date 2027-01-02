@@ -104,7 +104,7 @@ impl SparseImageMemory {
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            image: ObjectId::from_raw(reader.u32()?),
+            image: crate::vulkan::command::read_object(reader)?,
             block_bytes: reader.u64()?,
             aspects: get_vec(reader, SparseImageAspect::decode)?,
         })
@@ -125,7 +125,7 @@ impl SparseBufferMemory {
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            buffer: ObjectId::from_raw(reader.u32()?),
+            buffer: crate::vulkan::command::read_object(reader)?,
             block_bytes: reader.u64()?,
         })
     }

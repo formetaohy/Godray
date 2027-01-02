@@ -390,7 +390,7 @@ impl ExtIndirectCommandsLayout {
             flags: reader.u32()?,
             shader_stages: reader.u32()?,
             stride: reader.u32()?,
-            pipeline_layout: ObjectId::from_raw(reader.u32()?),
+            pipeline_layout: crate::vulkan::command::read_object(reader)?,
             tokens: get_vec(reader, ExtIndirectCommandsToken::decode)?,
         })
     }
@@ -432,7 +432,7 @@ impl NvIndirectCommandsToken {
         let vertex_dynamic_stride = reader.bool()?;
         let push_constant = match reader.bool()? {
             true => Some(NvPushConstantToken {
-                pipeline_layout: ObjectId::from_raw(reader.u32()?),
+                pipeline_layout: crate::vulkan::command::read_object(reader)?,
                 stages: reader.u32()?,
                 offset: reader.u32()?,
                 size: reader.u32()?,
@@ -506,10 +506,10 @@ impl IndirectExecutionSet {
             kind: reader.u32()?,
             initial: reader.u32()?,
             max_count: reader.u32()?,
-            pipelines: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
-            shaders: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+            pipelines: get_vec(reader, crate::vulkan::command::read_object)?,
+            shaders: get_vec(reader, crate::vulkan::command::read_object)?,
             shader_layouts: get_vec(reader, |reader| {
-                get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))
+                get_vec(reader, crate::vulkan::command::read_object)
             })?,
             push_ranges: get_vec(reader, |reader| {
                 Ok(PushConstantRange {
@@ -551,8 +551,8 @@ impl ExtGeneratedCommandsInfo {
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             shader_stages: reader.u32()?,
-            execution_set: ObjectId::from_raw(reader.u32()?),
-            layout: ObjectId::from_raw(reader.u32()?),
+            execution_set: crate::vulkan::command::read_object(reader)?,
+            layout: crate::vulkan::command::read_object(reader)?,
             indirect: read_slice(reader)?,
             indirect_size: reader.u64()?,
             preprocess: read_slice(reader)?,
@@ -563,7 +563,7 @@ impl ExtGeneratedCommandsInfo {
                 false => None,
             },
             max_draw_count: reader.u32()?,
-            shaders: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+            shaders: get_vec(reader, crate::vulkan::command::read_object)?,
             is_preprocessed: reader.bool()?,
         })
     }
@@ -602,8 +602,8 @@ impl NvGeneratedCommandsInfo {
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             bind_point: reader.u32()?,
-            pipeline: ObjectId::from_raw(reader.u32()?),
-            layout: ObjectId::from_raw(reader.u32()?),
+            pipeline: crate::vulkan::command::read_object(reader)?,
+            layout: crate::vulkan::command::read_object(reader)?,
             streams: get_vec(reader, read_slice)?,
             sequences_count: reader.u32()?,
             preprocess: read_slice(reader)?,
@@ -656,7 +656,7 @@ fn write_slice(writer: &mut Writer, slice: &BufferSlice) {
 
 fn read_slice(reader: &mut Reader<'_>) -> Result<BufferSlice> {
     Ok(BufferSlice {
-        buffer: ObjectId::from_raw(reader.u32()?),
+        buffer: crate::vulkan::command::read_object(reader)?,
         offset: reader.u64()?,
     })
 }

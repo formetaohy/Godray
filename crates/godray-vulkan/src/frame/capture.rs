@@ -1793,6 +1793,22 @@ impl Capture {
         ))
     }
 
+    pub fn recording_objects(&self, recording: u32) -> Result<BTreeSet<ObjectId>, Error> {
+        let Some(entry) = self.command_runs.get(&recording).copied() else {
+            return Ok(BTreeSet::new());
+        };
+        let mut stream = crate::frame::stream::CommandStream::open(&self.path, recording, entry)?;
+        let (result, references) =
+            godray_model::vulkan::command::collect_object_references(|| -> Result<(), Error> {
+                while let Some(command) = stream.next_command() {
+                    command?;
+                }
+                Ok(())
+            });
+        result?;
+        Ok(references.into_iter().filter(|id| !id.is_none()).collect())
+    }
+
     pub fn command_count(&self, recording: u32) -> u32 {
         self.command_runs
             .get(&recording)

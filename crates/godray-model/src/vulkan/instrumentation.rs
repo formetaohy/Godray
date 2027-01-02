@@ -164,7 +164,7 @@ impl ShaderInstrumentationValues {
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            instrumentation: ObjectId::from_raw(reader.u32()?),
+            instrumentation: crate::vulkan::command::read_object(reader)?,
             result: reader.i32()?,
             flags: reader.u32()?,
             metric_count: reader.u32()?,

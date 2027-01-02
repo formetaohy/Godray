@@ -171,7 +171,7 @@ impl LinearImageMemory {
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            image: ObjectId::from_raw(reader.u32()?),
+            image: crate::vulkan::command::read_object(reader)?,
             subresources: get_vec(reader, SubresourceMemory::decode)?,
         })
     }
@@ -194,7 +194,7 @@ impl ImageLayout {
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            image: ObjectId::from_raw(reader.u32()?),
+            image: crate::vulkan::command::read_object(reader)?,
             ranges: get_vec(reader, LayoutRange::decode)?,
         })
     }

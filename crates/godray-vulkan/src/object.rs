@@ -150,6 +150,471 @@ pub fn plan_external_memory(capture: &Capture) -> ExternalPlan {
     }
     plan
 }
+fn push_object_id(needed: &mut BTreeSet<ObjectId>, id: ObjectId) {
+    if !id.is_none() {
+        needed.insert(id);
+    }
+}
+
+fn push_optional_object_id(needed: &mut BTreeSet<ObjectId>, id: Option<ObjectId>) {
+    if let Some(id) = id {
+        push_object_id(needed, id);
+    }
+}
+
+fn push_descriptor_bindings(
+    needed: &mut BTreeSet<ObjectId>,
+    bindings: &[godray_model::vulkan::DescriptorBindingContent],
+) {
+    for binding in bindings {
+        match &binding.content {
+            godray_model::vulkan::DescriptorContent::Buffer { buffer, .. }
+            | godray_model::vulkan::DescriptorContent::TexelBufferRange { buffer, .. }
+            | godray_model::vulkan::DescriptorContent::DeviceAddress { buffer, .. } => {
+                push_object_id(needed, *buffer);
+            }
+            godray_model::vulkan::DescriptorContent::Image { view, sampler, .. } => {
+                push_object_id(needed, *view);
+                push_optional_object_id(needed, *sampler);
+            }
+            godray_model::vulkan::DescriptorContent::TexelBuffer { view }
+            | godray_model::vulkan::DescriptorContent::Tensor { view } => {
+                push_object_id(needed, *view);
+            }
+            godray_model::vulkan::DescriptorContent::AccelerationStructure {
+                acceleration_structure,
+            } => {
+                push_object_id(needed, *acceleration_structure);
+            }
+            godray_model::vulkan::DescriptorContent::InlineUniform { .. }
+            | godray_model::vulkan::DescriptorContent::Unused => {}
+        }
+    }
+}
+
+fn push_descriptor_slot(needed: &mut BTreeSet<ObjectId>, slot: &crate::frame::DescriptorSlotState) {
+    match slot.source {
+        crate::frame::graph::DescriptorSource::Set(set) => push_object_id(needed, set),
+        crate::frame::graph::DescriptorSource::Buffer { buffer, layout, .. } => {
+            push_object_id(needed, buffer);
+            push_object_id(needed, layout);
+        }
+        crate::frame::graph::DescriptorSource::EmbeddedSamplers(set) => {
+            push_object_id(needed, set);
+        }
+    }
+    for binding in slot.pushed.values() {
+        push_descriptor_bindings(needed, std::slice::from_ref(binding));
+    }
+}
+
+fn push_draw_state(needed: &mut BTreeSet<ObjectId>, state: &crate::frame::graph::DrawState) {
+    for id in [
+        state.pipeline,
+        state.compute_pipeline,
+        state.ray_tracing_pipeline,
+        state.subpass_pipeline,
+        state.data_graph_pipeline,
+        state.execution_graph_pipeline,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        push_object_id(needed, id);
+    }
+    for id in state.shader_objects.values() {
+        push_object_id(needed, *id);
+    }
+    for set in state
+        .descriptor_sets
+        .iter()
+        .chain(state.compute_descriptor_sets.iter())
+        .chain(state.ray_tracing_descriptor_sets.iter())
+        .chain(state.subpass_descriptor_sets.iter())
+        .chain(state.data_graph_descriptor_sets.iter())
+        .chain(state.execution_graph_descriptor_sets.iter())
+    {
+        push_descriptor_slot(needed, set);
+    }
+    if let Some(mask) = state.invocation_mask {
+        push_object_id(needed, mask.view);
+    }
+    if let Some(image) = state.shading_rate_image {
+        push_object_id(needed, image.view);
+    }
+    for vertex in &state.vertex_buffers {
+        push_object_id(needed, vertex.buffer);
+    }
+    if let Some(index) = &state.index_buffer {
+        push_object_id(needed, index.buffer);
+    }
+    for feedback in &state.transform_feedback {
+        push_object_id(needed, feedback.buffer);
+    }
+    if let Some(heap) = state.heap.resource_heap {
+        push_object_id(needed, heap.buffer);
+    }
+    if let Some(heap) = state.heap.sampler_heap {
+        push_object_id(needed, heap.buffer);
+    }
+}
+
+fn push_host_event_kind(
+    needed: &mut BTreeSet<ObjectId>,
+    kind: &godray_model::vulkan::HostEventKind,
+) {
+    use godray_model::vulkan::HostEventKind;
+    match kind {
+        HostEventKind::Event { event, .. }
+        | HostEventKind::EventWait { event }
+        | HostEventKind::SemaphoreSignal {
+            semaphore: event, ..
+        } => push_object_id(needed, *event),
+        HostEventKind::FenceWait { fences, .. } | HostEventKind::FenceReset { fences } => {
+            for id in fences {
+                push_object_id(needed, *id);
+            }
+        }
+        HostEventKind::SemaphoreWait { semaphores } => {
+            for (id, _) in semaphores {
+                push_object_id(needed, *id);
+            }
+        }
+        HostEventKind::OpticalFlowBind { session, view, .. } => {
+            push_object_id(needed, *session);
+            push_object_id(needed, *view);
+        }
+        HostEventKind::VideoSessionParametersUpdate { parameters, .. } => {
+            push_object_id(needed, *parameters);
+        }
+        HostEventKind::GpaSessionReset { session }
+        | HostEventKind::GpaSessionStatus { session, .. }
+        | HostEventKind::GpaSessionResults { session, .. } => push_object_id(needed, *session),
+        HostEventKind::CopyAccelerationStructure {
+            source,
+            destination,
+            ..
+        }
+        | HostEventKind::CopyMicromap {
+            source,
+            destination,
+            ..
+        } => {
+            push_object_id(needed, *source);
+            push_object_id(needed, *destination);
+        }
+        HostEventKind::CopyAccelerationStructureToMemory { source, .. }
+        | HostEventKind::CopyMicromapToMemory { source, .. } => push_object_id(needed, *source),
+        HostEventKind::CopyMemoryToAccelerationStructure { destination, .. }
+        | HostEventKind::CopyMemoryToMicromap { destination, .. } => {
+            push_object_id(needed, *destination);
+        }
+        HostEventKind::WriteAccelerationStructuresProperties { structures, .. } => {
+            for id in structures {
+                push_object_id(needed, *id);
+            }
+        }
+        HostEventKind::WriteMicromapsProperties { micromaps, .. } => {
+            for id in micromaps {
+                push_object_id(needed, *id);
+            }
+        }
+        HostEventKind::ExternalComputeQueueData { queue, .. } => push_object_id(needed, *queue),
+        HostEventKind::DeferredOperationCreate { operation }
+        | HostEventKind::DeferredOperationDestroy { operation }
+        | HostEventKind::DeferredOperationSubmit { operation, .. }
+        | HostEventKind::DeferredOperationMaxConcurrency { operation, .. }
+        | HostEventKind::DeferredOperationJoin { operation, .. }
+        | HostEventKind::DeferredOperationResult { operation, .. } => {
+            push_object_id(needed, *operation)
+        }
+        HostEventKind::QueueIdle { .. }
+        | HostEventKind::GpaClockMode { .. }
+        | HostEventKind::GpaDeviceClockInfo { .. }
+        | HostEventKind::BuildAccelerationStructures { .. }
+        | HostEventKind::BuildMicromaps { .. } => {}
+    }
+}
+
+fn push_frame_op(needed: &mut BTreeSet<ObjectId>, operation: &crate::frame::FrameOp) {
+    use crate::frame::FrameOp;
+    use godray_model::vulkan::HostImageOp;
+    match operation {
+        FrameOp::Submit(submission) => {
+            for recording in &submission.command_buffers {
+                push_object_id(needed, recording.buffer);
+            }
+            for signal in submission.waits.iter().chain(submission.signals.iter()) {
+                push_object_id(needed, signal.semaphore);
+            }
+            push_object_id(needed, submission.fence);
+        }
+        FrameOp::Acquire(acquire) => {
+            push_object_id(needed, acquire.swapchain);
+            push_object_id(needed, acquire.image);
+            push_optional_object_id(needed, acquire.semaphore);
+        }
+        FrameOp::Present(present) => {
+            for entry in &present.swapchains {
+                push_object_id(needed, entry.swapchain);
+                push_object_id(needed, entry.image);
+            }
+            for wait in &present.waits {
+                push_object_id(needed, wait.semaphore);
+            }
+        }
+        FrameOp::HostEvent(event) => push_host_event_kind(needed, &event.kind),
+        FrameOp::EventStates(states) => {
+            for (event, _) in &states.states {
+                push_object_id(needed, *event);
+            }
+        }
+        FrameOp::HostImage(event) => match &event.op {
+            HostImageOp::Transition(transitions) => {
+                for transition in transitions {
+                    push_object_id(needed, transition.image);
+                }
+            }
+            HostImageOp::Upload(writes) => {
+                for write in writes {
+                    push_object_id(needed, write.image);
+                }
+            }
+            HostImageOp::Download(ranges) => {
+                for range in ranges {
+                    push_object_id(needed, range.image);
+                }
+            }
+            HostImageOp::Copy(regions) => {
+                for region in regions {
+                    push_object_id(needed, region.source);
+                    push_object_id(needed, region.destination);
+                }
+            }
+        },
+        FrameOp::HostWrite(write) => {
+            push_object_id(needed, write.resource);
+            push_object_id(needed, write.memory);
+        }
+        FrameOp::QueryPoolReset(reset) => push_object_id(needed, reset.pool),
+        FrameOp::SparseBind(bind) => {
+            for batch in bind.buffers.iter().chain(bind.opaque_images.iter()) {
+                push_object_id(needed, batch.resource);
+                for entry in &batch.binds {
+                    push_optional_object_id(needed, entry.memory);
+                }
+            }
+            for batch in &bind.images {
+                push_object_id(needed, batch.resource);
+                for entry in &batch.binds {
+                    push_optional_object_id(needed, entry.memory);
+                }
+            }
+            for signal in bind.waits.iter().chain(bind.signals.iter()) {
+                push_object_id(needed, signal.semaphore);
+            }
+        }
+    }
+}
+
+fn frame_needed_objects(
+    capture: &Capture,
+    frame: u32,
+    model: &crate::frame::Frame,
+    restored_accelerations: &BTreeSet<ObjectId>,
+) -> BTreeSet<ObjectId> {
+    let mut needed = BTreeSet::new();
+    for event in &model.events {
+        push_optional_object_id(&mut needed, event.pipeline);
+        push_optional_object_id(&mut needed, event.render_pass);
+        push_optional_object_id(&mut needed, event.framebuffer);
+        for id in &event.targets {
+            push_object_id(&mut needed, *id);
+        }
+        push_optional_object_id(&mut needed, event.depth_target);
+        for attachment in &event.attachments {
+            push_object_id(&mut needed, attachment.view);
+            push_object_id(&mut needed, attachment.image);
+            push_optional_object_id(&mut needed, attachment.resolve);
+        }
+        for edge in event.all_edges() {
+            push_object_id(&mut needed, edge.resource);
+        }
+        for sync in event.all_syncs() {
+            push_object_id(&mut needed, sync.resource);
+        }
+        for flow in &event.flows {
+            push_object_id(&mut needed, flow.source);
+            push_object_id(&mut needed, flow.destination);
+        }
+        if let Some(state) = event.state.as_deref() {
+            push_draw_state(&mut needed, state);
+        }
+        if let Some(query) = &event.query {
+            push_object_id(&mut needed, query.pool);
+        }
+        if let Some(draw) = &event.draw {
+            use crate::frame::DrawCall;
+            match draw {
+                DrawCall::Indirect { buffer, .. } => push_object_id(&mut needed, *buffer),
+                DrawCall::IndirectCount {
+                    buffer,
+                    count_buffer,
+                    ..
+                } => {
+                    push_object_id(&mut needed, *buffer);
+                    push_object_id(&mut needed, *count_buffer);
+                }
+                DrawCall::Bytes { counter, .. } => push_object_id(&mut needed, *counter),
+                DrawCall::MeshTasksIndirect { buffer, .. } => push_object_id(&mut needed, *buffer),
+                DrawCall::MeshTasksIndirectCount {
+                    buffer,
+                    count_buffer,
+                    ..
+                } => {
+                    push_object_id(&mut needed, *buffer);
+                    push_object_id(&mut needed, *count_buffer);
+                }
+                DrawCall::ClusterIndirect { buffer, .. } => push_object_id(&mut needed, *buffer),
+                DrawCall::Generated { invocation, .. } => match invocation.as_ref() {
+                    crate::frame::dgc::GeneratedInvocation::Ext {
+                        layout,
+                        execution_set,
+                        indirect,
+                        sequence_count,
+                        ..
+                    } => {
+                        push_object_id(&mut needed, *layout);
+                        push_object_id(&mut needed, *execution_set);
+                        push_object_id(&mut needed, indirect.buffer);
+                        if let Some(slice) = sequence_count {
+                            push_object_id(&mut needed, slice.buffer);
+                        }
+                    }
+                    crate::frame::dgc::GeneratedInvocation::Nv {
+                        layout,
+                        streams,
+                        count_buffer,
+                        index_buffer,
+                        ..
+                    } => {
+                        push_object_id(&mut needed, *layout);
+                        for stream in streams {
+                            push_object_id(&mut needed, stream.buffer);
+                        }
+                        if let Some(slice) = count_buffer {
+                            push_object_id(&mut needed, slice.buffer);
+                        }
+                        if let Some(slice) = index_buffer {
+                            push_object_id(&mut needed, slice.buffer);
+                        }
+                    }
+                },
+                DrawCall::Vertices { .. }
+                | DrawCall::Indexed { .. }
+                | DrawCall::Multi { .. }
+                | DrawCall::MeshTasks { .. }
+                | DrawCall::MeshTasksNv { .. }
+                | DrawCall::Cluster { .. } => {}
+            }
+        }
+        if let Some(device_event) = &event.device_event {
+            use crate::frame::graph::DeviceEvent;
+            match device_event {
+                DeviceEvent::Set { event, .. }
+                | DeviceEvent::Reset { event, .. }
+                | DeviceEvent::HostSet { event }
+                | DeviceEvent::HostReset { event }
+                | DeviceEvent::HostWait { event } => push_object_id(&mut needed, *event),
+                DeviceEvent::Wait { events } => {
+                    for id in events {
+                        push_object_id(&mut needed, *id);
+                    }
+                }
+            }
+        }
+    }
+    for queue in &model.queues {
+        for dependency in &queue.dependencies {
+            push_object_id(&mut needed, dependency.semaphore);
+        }
+    }
+    for patch in &model.address_patches {
+        push_object_id(&mut needed, patch.buffer);
+    }
+    for id in restored_accelerations {
+        push_object_id(&mut needed, *id);
+    }
+    for operation in capture.frame_ops_for(frame) {
+        push_frame_op(&mut needed, operation);
+    }
+    for &recording in capture.recordings.keys() {
+        if let Ok(objects) = capture.recording_objects(recording) {
+            for id in objects {
+                push_object_id(&mut needed, id);
+            }
+        }
+    }
+    for (candidate, id) in capture.contents.keys() {
+        if *candidate == frame {
+            push_object_id(&mut needed, *id);
+        }
+    }
+    for result in &capture.query_results {
+        if result.frame_index == frame {
+            push_object_id(&mut needed, result.pool);
+        }
+    }
+    for ((set, _), bindings) in &capture.descriptor_snapshots {
+        push_object_id(&mut needed, *set);
+        push_descriptor_bindings(&mut needed, bindings);
+    }
+    for ((buffer, _, layout, _), set) in &capture.descriptor_buffer_sets {
+        push_object_id(&mut needed, *buffer);
+        push_object_id(&mut needed, *layout);
+        push_descriptor_bindings(&mut needed, &set.bindings);
+    }
+    let mut live: BTreeSet<ObjectId> = capture
+        .objects
+        .iter()
+        .filter(|entry| !entry.destroyed)
+        .map(|entry| entry.id)
+        .collect();
+    loop {
+        let before = live.len();
+        let stale: Vec<ObjectId> = live
+            .iter()
+            .copied()
+            .filter(|id| {
+                let Some(entry) = capture.objects.get(*id) else {
+                    return true;
+                };
+                let mut references = Vec::new();
+                entry.object.references(&mut references);
+                if matches!(entry.object, Object::DescriptorSet(_)) {
+                    let mut bindings = BTreeSet::new();
+                    push_descriptor_bindings(&mut bindings, &entry.bindings);
+                    references.extend(bindings);
+                }
+                references
+                    .into_iter()
+                    .filter(|reference| !reference.is_none())
+                    .any(|reference| !live.contains(&reference))
+            })
+            .collect();
+        for id in stale {
+            live.remove(&id);
+        }
+        if live.len() == before {
+            break;
+        }
+    }
+    for id in live {
+        push_object_id(&mut needed, id);
+    }
+    needed
+}
+
 const PORTABLE: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
     vk::MemoryPropertyFlags::DEVICE_LOCAL.as_raw()
         | vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
@@ -667,13 +1132,67 @@ pub struct DummyResources {
 }
 
 impl Scene {
+    pub fn contains(&self, id: ObjectId) -> bool {
+        self.owners.contains_key(&id)
+    }
+
     pub fn create(
         federation: &crate::federation::Federation,
         capture: &Capture,
         frame: u32,
+        model: &crate::frame::Frame,
         warnings: &mut Vec<String>,
         restored_accelerations: &BTreeSet<ObjectId>,
     ) -> Result<Self, Error> {
+        let mut needed = frame_needed_objects(capture, frame, model, restored_accelerations);
+        let mut external_groups: BTreeMap<(u8, u64), Vec<ObjectId>> = BTreeMap::new();
+        for entry in capture.objects.iter() {
+            let Object::Memory(memory) = &entry.object else {
+                continue;
+            };
+            let Some(external) = memory.external.as_ref() else {
+                continue;
+            };
+            let Some(handle) = external.export.or(external.import) else {
+                continue;
+            };
+            if handle.kind == godray_model::vulkan::ExternalHandleKind::AndroidHardwareBuffer {
+                continue;
+            }
+            external_groups
+                .entry((handle.kind.code(), handle.value))
+                .or_default()
+                .push(entry.id);
+        }
+        loop {
+            let before = needed.len();
+            let ids: Vec<ObjectId> = needed.iter().copied().collect();
+            for id in ids {
+                let Some(entry) = capture.objects.get(id) else {
+                    continue;
+                };
+                let mut references = Vec::new();
+                entry.object.references(&mut references);
+                if matches!(entry.object, Object::DescriptorSet(_)) {
+                    push_descriptor_bindings(&mut needed, &entry.bindings);
+                }
+                for reference in references {
+                    push_object_id(&mut needed, reference);
+                }
+                if let Object::Memory(memory) = &entry.object
+                    && let Some(external) = memory.external.as_ref()
+                    && let Some(handle) = external.export.or(external.import)
+                    && let Some(group) = external_groups.get(&(handle.kind.code(), handle.value))
+                {
+                    for member in group {
+                        push_object_id(&mut needed, *member);
+                    }
+                }
+            }
+            if needed.len() == before {
+                break;
+            }
+        }
         let realm_count = federation.realms.len();
         let external_plan = plan_external_memory(capture);
         let mut host_pointer_alignment = 1u64;
@@ -917,6 +1436,9 @@ impl Scene {
             reallocated_captured_memory: false,
         };
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             let owner = crate::federation::validated_owner(entry.id, entry.device, realm_count)?;
             scene.owners.insert(entry.id, owner);
         }
@@ -925,6 +1447,9 @@ impl Scene {
             scene.create_dummies(federation.realm(index), index)?;
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             let context = federation.object_realm(capture, entry.id)?;
             match &entry.object {
                 Object::Buffer(buffer) => {
@@ -937,6 +1462,9 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             if let Object::Tensor(tensor) = &entry.object {
                 scene.create_tensor(
                     federation.object_realm(capture, entry.id)?,
@@ -949,6 +1477,9 @@ impl Scene {
         let mut device_address_memories: std::collections::BTreeSet<ObjectId> =
             std::collections::BTreeSet::new();
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             let Object::Buffer(buffer) = &entry.object else {
                 continue;
             };
@@ -961,6 +1492,9 @@ impl Scene {
         }
         scene.collect_requirements(federation, capture)?;
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             let Object::Memory(memory) = &entry.object else {
                 continue;
             };
@@ -986,6 +1520,9 @@ impl Scene {
             )?;
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             let context = federation.object_realm(capture, entry.id)?;
             match &entry.object {
                 Object::Buffer(buffer) => {
@@ -1001,6 +1538,9 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             if let Object::Buffer(buffer) = &entry.object {
                 scene.register_buffer_address(
                     federation.object_realm(capture, entry.id)?,
@@ -1010,6 +1550,9 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             if let Object::Micromap(micromap) = &entry.object {
                 scene.create_micromap(
                     federation.object_realm(capture, entry.id)?,
@@ -1019,6 +1562,9 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             if let Object::AccelerationStructure(structure) = &entry.object {
                 scene.create_acceleration_structure(
                     federation.object_realm(capture, entry.id)?,
@@ -1030,6 +1576,9 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             let context = federation.object_realm(capture, entry.id)?;
             match &entry.object {
                 Object::Semaphore(semaphore) => {
@@ -1045,6 +1594,9 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             if let Object::SamplerYcbcrConversion(conversion) = &entry.object {
                 scene.create_ycbcr_conversion(
                     federation.object_realm(capture, entry.id)?,
@@ -1054,6 +1606,9 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             let context = federation.object_realm(capture, entry.id)?;
             match &entry.object {
                 Object::BufferView(view) => {
@@ -1075,6 +1630,9 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             if let Object::OpticalFlowSession(session) = &entry.object {
                 scene.create_optical_flow_session(
                     federation.object_realm(capture, entry.id)?,
@@ -1084,6 +1642,9 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             if let Object::VideoSession(session) = &entry.object {
                 let context = federation.object_realm(capture, entry.id)?;
                 let (handle, memories) = crate::video::create_session(context, session)?;
@@ -1092,6 +1653,9 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             if let Object::VideoSessionParameters(parameters) = &entry.object {
                 let context = federation.object_realm(capture, entry.id)?;
                 let handle = crate::video::create_session_parameters(context, &scene, parameters)?;
@@ -1099,12 +1663,18 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             if let Object::GpaSession(session) = &entry.object {
                 let context = federation.object_realm(capture, entry.id)?;
                 scene.create_gpa_session(context, entry.id, session)?;
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             if let Object::DeferredOperation = &entry.object {
                 let context = federation.object_realm(capture, entry.id)?;
                 let create = context
@@ -1135,12 +1705,18 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             if let Object::ExternalComputeQueue(queue) = &entry.object {
                 let context = federation.object_realm(capture, entry.id)?;
                 scene.create_external_compute_queue(context, entry.id, queue)?;
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             let context = federation.object_realm(capture, entry.id)?;
             match &entry.object {
                 Object::PipelineBinary(binary) => {
@@ -1153,6 +1729,9 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             let context = federation.object_realm(capture, entry.id)?;
             match &entry.object {
                 Object::CudaModule(module) => {
@@ -1165,6 +1744,9 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             let context = federation.object_realm(capture, entry.id)?;
             match &entry.object {
                 Object::CudaFunction(function) => {
@@ -1177,6 +1759,9 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             if let Object::RenderPass(render_pass) = &entry.object {
                 let handle = scene
                     .create_render_pass(federation.object_realm(capture, entry.id)?, render_pass)?;
@@ -1184,6 +1769,9 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             if let Object::Framebuffer(framebuffer) = &entry.object {
                 scene.create_framebuffer(
                     federation.object_realm(capture, entry.id)?,
@@ -1193,6 +1781,9 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             if let Object::DescriptorSetLayout(layout) = &entry.object {
                 scene.create_set_layout(
                     federation.object_realm(capture, entry.id)?,
@@ -1202,6 +1793,9 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             if let Object::PipelineLayout(layout) = &entry.object {
                 scene.create_pipeline_layout(
                     federation.object_realm(capture, entry.id)?,
@@ -1215,6 +1809,9 @@ impl Scene {
             Vec<(ObjectId, godray_model::vulkan::ShaderObject)>,
         > = BTreeMap::new();
         for entry in capture.objects.iter() {
+            if !needed.contains(&entry.id) {
+                continue;
+            }
             if let Object::ShaderObject(shader) = &entry.object {
                 let key = if shader.link_group == 0 {
                     entry.id.raw()
@@ -1315,6 +1912,9 @@ impl Scene {
             let realm = federation.realm(realm_index);
             let mut handles = Vec::new();
             for entry in capture.objects.iter() {
+                if !self.owners.contains_key(&entry.id) {
+                    continue;
+                }
                 let Object::QueryPool(pool) = &entry.object else {
                     continue;
                 };
@@ -1350,6 +1950,9 @@ impl Scene {
         warnings: &mut Vec<String>,
     ) -> Result<(), Error> {
         for (key, captured) in &capture.image_view_handles {
+            if !self.views.contains_key(&key.view) {
+                continue;
+            }
             let owner = self.owner(key.view)?;
             let context = &federation.realms[owner];
             let view = *self
@@ -1358,6 +1961,9 @@ impl Scene {
                 .ok_or(Error::MissingObject(key.view.raw()))?;
             let sampler = match key.sampler {
                 Some(id) => {
+                    if !self.samplers.contains_key(&id) {
+                        continue;
+                    }
                     if self.owner(id)? != owner {
                         return Err(Error::UnsupportedCapture(format!(
                             "VK_NVX_image_view_handle queried image view #{} with sampler #{id} on another device, which replay cannot pair",
@@ -1397,6 +2003,9 @@ impl Scene {
             self.image_view_handles.insert(*key, replay);
         }
         for (view_id, address) in &capture.image_view_addresses {
+            if !self.views.contains_key(view_id) {
+                continue;
+            }
             let owner = self.owner(address.view)?;
             let context = &federation.realms[owner];
             let view = *self
@@ -1468,6 +2077,9 @@ impl Scene {
                 .and_then(|realm| self.external_apis.get(*realm))
                 .is_some_and(|api| api.supports(kind));
             let imports_ok = capture.objects.iter().all(|entry| {
+                let Some(&owner) = self.owners.get(&entry.id) else {
+                    return true;
+                };
                 let godray_model::vulkan::Object::Memory(memory) = &entry.object else {
                     return true;
                 };
@@ -1481,9 +2093,8 @@ impl Scene {
                 if (import.kind.code(), import.value) != key {
                     return true;
                 }
-                self.owners
-                    .get(&entry.id)
-                    .and_then(|realm| self.external_apis.get(*realm))
+                self.external_apis
+                    .get(owner)
                     .is_some_and(|api| api.supports(import.kind))
             });
             if !export_ok || !imports_ok {
@@ -1504,6 +2115,9 @@ impl Scene {
         capture: &Capture,
     ) -> Result<(), Error> {
         for entry in capture.objects.iter() {
+            if !self.owners.contains_key(&entry.id) {
+                continue;
+            }
             let context = federation.object_realm(capture, entry.id)?;
             let (id, binding, requirement) = match &entry.object {
                 Object::Buffer(buffer) => {
@@ -1553,6 +2167,9 @@ impl Scene {
         capture: &Capture,
     ) -> Result<(), Error> {
         for entry in capture.objects.iter() {
+            if !self.owners.contains_key(&entry.id) {
+                continue;
+            }
             let Object::Image(image) = &entry.object else {
                 continue;
             };
@@ -1705,6 +2322,9 @@ impl Scene {
         warnings: &mut Vec<String>,
     ) -> Result<(), Error> {
         for entry in capture.objects.iter() {
+            if !self.owners.contains_key(&entry.id) {
+                continue;
+            }
             let Object::DataGraphPipelineSession(session) = &entry.object else {
                 continue;
             };
@@ -1816,6 +2436,9 @@ impl Scene {
 
     pub fn create_indirect_objects(&mut self, capture: &Capture) -> Result<(), Error> {
         for entry in capture.objects.iter() {
+            if !self.owners.contains_key(&entry.id) {
+                continue;
+            }
             match &entry.object {
                 Object::IndirectCommandsLayoutExt(layout) => {
                     self.create_indirect_layout_ext(entry.id, layout)?;
@@ -1827,6 +2450,9 @@ impl Scene {
             }
         }
         for entry in capture.objects.iter() {
+            if !self.owners.contains_key(&entry.id) {
+                continue;
+            }
             if let Object::IndirectExecutionSet(set) = &entry.object {
                 self.create_indirect_execution_set(entry.id, set)?;
             }

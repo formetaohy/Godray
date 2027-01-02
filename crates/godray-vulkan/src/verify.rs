@@ -2458,6 +2458,15 @@ pub fn run(
                     .saturating_add(resource_bytes(scene, capture, id));
                 continue;
             }
+            if transient_attachment(capture, id) {
+                totals.discarded = totals
+                    .discarded
+                    .saturating_add(resource_bytes(scene, capture, id));
+                crate::replay::trace(&format!(
+                    "resource #{id} is a transient attachment image whose content Vulkan does not preserve beyond the render pass, so replay reported it without comparing it"
+                ));
+                continue;
+            }
             if comparable_resource(capture, id) {
                 totals.uncaptured += 1;
                 totals.uncaptured_bytes = totals
@@ -2694,6 +2703,14 @@ fn image_fully_discarded(
         }
     }
     present
+}
+
+fn transient_attachment(capture: &Capture, id: ObjectId) -> bool {
+    matches!(
+        capture.objects.get(id).map(|entry| &entry.object),
+        Some(godray_model::vulkan::Object::Image(image))
+            if image.usage & u64::from(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT.as_raw()) != 0
+    )
 }
 
 fn comparable_resource(capture: &Capture, id: ObjectId) -> bool {

@@ -646,7 +646,7 @@ impl QueryResult {
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
-        let pool = ObjectId::from_raw(reader.u32()?);
+        let pool = crate::vulkan::command::read_object(reader)?;
         let device = reader.u32()?;
         let frame_index = reader.u32()?;
         let first = reader.u32()?;
@@ -904,7 +904,7 @@ impl QueryRange {
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
-            pool: ObjectId::from_raw(reader.u32()?),
+            pool: crate::vulkan::command::read_object(reader)?,
             first: reader.u32()?,
             count: reader.u32()?,
         })

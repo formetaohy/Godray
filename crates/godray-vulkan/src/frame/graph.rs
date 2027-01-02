@@ -1173,6 +1173,7 @@ pub struct Event {
     pub draw: Option<DrawCall>,
     pub pass: Option<(usize, u32)>,
     pub render_pass: Option<ObjectId>,
+    pub framebuffer: Option<ObjectId>,
     pub device_event: Option<DeviceEvent>,
     pub optical_flow_regions: Option<Vec<godray_model::vulkan::Rect>>,
     pub command_end: u32,
@@ -3219,6 +3220,7 @@ impl<'a> Walker<'a> {
             draw: None,
             pass: self.pass_scope(),
             render_pass: None,
+            framebuffer: None,
             device_event: None,
             optical_flow_regions: None,
             command_end,
@@ -3556,6 +3558,7 @@ impl<'a> Walker<'a> {
                 let index = self.open_with(EventKind::Pass, label, Vec::new());
                 self.events[index].syncs = syncs;
                 self.events[index].render_pass = Some(*render_pass);
+                self.events[index].framebuffer = Some(*framebuffer);
                 let mut subpass = self.attachment_subpass_edges();
                 let loads = self.load_edges_for_subpass(0);
                 merge_edges_into(&mut subpass, loads);

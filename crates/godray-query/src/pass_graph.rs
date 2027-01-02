@@ -122,6 +122,7 @@ fn record_edges(
     writers: &mut BTreeMap<ObjectId, Writer>,
     edges: &mut BTreeMap<(Option<u32>, Option<u32>, ObjectId), Access>,
     outside_used: &mut bool,
+    closing: bool,
 ) {
     for entry in accesses {
         let access = entry.access;
@@ -147,7 +148,7 @@ fn record_edges(
                     event: event_id,
                     pass,
                     access,
-                    consumed: false,
+                    consumed: closing && reading,
                 },
             );
         }
@@ -202,6 +203,7 @@ fn analyze(frame: &Frame, passes: &PassesView) -> PassGraph {
                 writers,
                 edges,
                 outside_used,
+                true,
             );
         }
     };
@@ -228,6 +230,7 @@ fn analyze(frame: &Frame, passes: &PassesView) -> PassGraph {
             &mut writers,
             &mut edges,
             &mut outside_used,
+            false,
         );
     }
     flush_closing(
