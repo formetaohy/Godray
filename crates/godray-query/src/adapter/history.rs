@@ -429,7 +429,7 @@ pub(crate) fn candidate_variants(
         return Vec::new();
     };
     let mut variants = Vec::new();
-    if tests.depth_test {
+    if tests.depth_test && tests.depth_compare != 7 {
         variants.push(VariantKind::DepthTest);
     }
     if tests.stencil_test {

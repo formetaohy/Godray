@@ -298,7 +298,7 @@ pub fn expand_access_mask(mask: u64) -> u64 {
     if mask & bits::SHADER_READ != 0 {
         expanded |= bits::SHADER_READS | bits::RESOURCE_HEAP_READ | bits::SAMPLER_HEAP_READ;
     }
-    if mask & bits::SHADER_WRITE != 0 {
+    if mask & (bits::SHADER_WRITE | bits::SHADER_STORAGE_WRITE) != 0 {
         expanded |= bits::SHADER_WRITES;
     }
     if mask & bits::MEMORY_READ != 0 {
@@ -425,6 +425,16 @@ pub const CLEAR_TRANSFER_WRITE_DETAIL: AccessDetail =
 pub const AS_BUILD_READ_DETAIL: AccessDetail = AccessDetail::of(
     stage::ACCELERATION_STRUCTURE_BUILD,
     bits::ACCELERATION_STRUCTURE_READ,
+    bits::NONE,
+);
+pub const AS_BUILD_INPUT_READ_DETAIL: AccessDetail = AccessDetail::of(
+    stage::ACCELERATION_STRUCTURE_BUILD,
+    bits::SHADER_READ,
+    bits::NONE,
+);
+pub const AS_BUILD_INDIRECT_READ_DETAIL: AccessDetail = AccessDetail::of(
+    stage::ACCELERATION_STRUCTURE_BUILD,
+    bits::INDIRECT_COMMAND_READ,
     bits::NONE,
 );
 pub const AS_BUILD_WRITE_DETAIL: AccessDetail = AccessDetail::of(

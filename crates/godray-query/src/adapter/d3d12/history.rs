@@ -628,28 +628,37 @@ fn history_output(
             let keys: Vec<(u32, Vec<ObjectId>)> = keys.into_iter().collect();
             let batched = godray_direct3d::replay_history_probes(capture, frame, &keys)
                 .ok()
-                .flatten();
-            if let Some(values) = batched {
-                for (key, value) in keys.into_iter().zip(values) {
-                    replay_precomputed.insert(key, Ok(value));
+                .filter(|values| values.len() == keys.len())
+                .unwrap_or_else(|| (0..keys.len()).map(|_| None).collect());
+            let pending: Vec<usize> = batched
+                .iter()
+                .enumerate()
+                .filter_map(|(index, value)| value.is_none().then_some(index))
+                .collect();
+            for (key, value) in keys.iter().cloned().zip(batched) {
+                if let Some(value) = value {
+                    replay_precomputed
+                        .insert(key, Ok(value.into_iter().next().unwrap_or_default()));
                 }
-            } else {
+            }
+            if !pending.is_empty() {
                 let slots: Vec<OnceLock<ReplayContents>> =
-                    (0..keys.len()).map(|_| OnceLock::new()).collect();
+                    (0..pending.len()).map(|_| OnceLock::new()).collect();
                 let next = AtomicUsize::new(0);
                 let workers = std::thread::available_parallelism()
                     .map(|count| count.get())
                     .unwrap_or(1)
-                    .min(8)
-                    .min(keys.len());
+                    .min(3)
+                    .min(pending.len());
                 std::thread::scope(|scope| {
                     for _ in 0..workers {
                         scope.spawn(|| {
                             loop {
-                                let index = next.fetch_add(1, Ordering::Relaxed);
-                                if index >= keys.len() {
+                                let position = next.fetch_add(1, Ordering::Relaxed);
+                                if position >= pending.len() {
                                     break;
                                 }
+                                let index = pending[position];
                                 let (event, resources) = &keys[index];
                                 let result = godray_direct3d::replay(
                                     capture,
@@ -666,16 +675,16 @@ fn history_output(
                                 )
                                 .map(|outcome| outcome.readback)
                                 .map_err(|error| error.to_string());
-                                slots[index].set(result).unwrap_or_else(|_| {
+                                slots[position].set(result).unwrap_or_else(|_| {
                                     unreachable!("history probe recorded once")
                                 });
                             }
                         });
                     }
                 });
-                for (key, slot) in keys.into_iter().zip(slots) {
+                for (&index, slot) in pending.iter().zip(slots) {
                     if let Some(result) = slot.into_inner() {
-                        replay_precomputed.insert(key, result);
+                        replay_precomputed.insert(keys[index].clone(), result);
                     }
                 }
             }
@@ -783,7 +792,7 @@ fn history_output(
         let workers = std::thread::available_parallelism()
             .map(|count| count.get())
             .unwrap_or(1)
-            .min(8)
+            .min(3)
             .min(tasks.len());
         std::thread::scope(|scope| {
             for _ in 0..workers {

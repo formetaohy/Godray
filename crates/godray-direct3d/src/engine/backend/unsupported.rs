@@ -127,7 +127,7 @@ impl Runtime for Backend {
         _capture: &Capture,
         _frame: u32,
         _probes: &[(u32, Vec<ObjectId>)],
-    ) -> Result<Option<ReplayReadbacks>, Error> {
+    ) -> Result<Vec<Option<ReplayReadbacks>>, Error> {
         Err(unavailable(
             "Direct3D 12 replay is only available on Windows",
         ))

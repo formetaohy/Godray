@@ -4930,7 +4930,7 @@ impl<'a> Walker<'a> {
                                     slice.buffer,
                                     buffer_span(self.capture, slice.buffer, slice.offset, None)?,
                                 )
-                                .detailed(crate::frame::access::AS_BUILD_READ_DETAIL),
+                                .detailed(crate::frame::access::AS_BUILD_INPUT_READ_DETAIL),
                             );
                         }
                         if let BuildGeometry::Triangles {
@@ -4962,7 +4962,7 @@ impl<'a> Walker<'a> {
                                     Some(commands),
                                 )?,
                             )
-                            .detailed(crate::frame::access::AS_BUILD_READ_DETAIL),
+                            .detailed(crate::frame::access::AS_BUILD_INDIRECT_READ_DETAIL),
                         );
                     }
                     if let Some(source) = build.source.filter(|source| !source.is_none()) {
@@ -5550,7 +5550,7 @@ impl<'a> Walker<'a> {
                             *buffer,
                             buffer_span(self.capture, *buffer, *offset, Some(*size))?,
                         )
-                        .detailed(crate::frame::access::TRANSFER_WRITE_DETAIL),
+                        .detailed(crate::frame::access::CLEAR_TRANSFER_WRITE_DETAIL),
                     ],
                 );
             }
@@ -5573,7 +5573,7 @@ impl<'a> Walker<'a> {
                             *buffer,
                             buffer_span(self.capture, *buffer, *offset, Some(data.len() as u64))?,
                         )
-                        .detailed(crate::frame::access::TRANSFER_WRITE_DETAIL),
+                        .detailed(crate::frame::access::CLEAR_TRANSFER_WRITE_DETAIL),
                     ],
                 );
             }

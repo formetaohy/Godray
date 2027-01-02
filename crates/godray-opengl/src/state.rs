@@ -4608,9 +4608,91 @@ fn query_program_layout(gl: &Gl, name: u32, info: &mut md::ProgramInfo) {
                 &mut binding,
             );
         }
+        let mut data_size = 0i32;
+        unsafe {
+            (gl.get_active_uniform_block_iv)(
+                name,
+                index,
+                md::gl::UNIFORM_BLOCK_DATA_SIZE,
+                &mut data_size,
+            );
+        }
+        let mut member_count = 0i32;
+        unsafe {
+            (gl.get_active_uniform_block_iv)(
+                name,
+                index,
+                md::gl::UNIFORM_BLOCK_ACTIVE_UNIFORMS,
+                &mut member_count,
+            );
+        }
+        let member_count = member_count.max(0);
+        let mut members = Vec::new();
+        if member_count > 0 {
+            let mut indices = vec![0u32; member_count as usize];
+            unsafe {
+                (gl.get_active_uniform_block_iv)(
+                    name,
+                    index,
+                    md::gl::UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES,
+                    indices.as_mut_ptr().cast(),
+                );
+            }
+            let count = indices.len() as i32;
+            let mut offsets = vec![0i32; indices.len()];
+            let mut array_strides = vec![0i32; indices.len()];
+            let mut matrix_strides = vec![0i32; indices.len()];
+            let mut row_major = vec![0i32; indices.len()];
+            unsafe {
+                (gl.get_active_uniforms_iv)(
+                    name,
+                    count,
+                    indices.as_ptr(),
+                    md::gl::UNIFORM_OFFSET,
+                    offsets.as_mut_ptr(),
+                );
+                (gl.get_active_uniforms_iv)(
+                    name,
+                    count,
+                    indices.as_ptr(),
+                    md::gl::UNIFORM_ARRAY_STRIDE,
+                    array_strides.as_mut_ptr(),
+                );
+                (gl.get_active_uniforms_iv)(
+                    name,
+                    count,
+                    indices.as_ptr(),
+                    md::gl::UNIFORM_MATRIX_STRIDE,
+                    matrix_strides.as_mut_ptr(),
+                );
+                (gl.get_active_uniforms_iv)(
+                    name,
+                    count,
+                    indices.as_ptr(),
+                    md::gl::UNIFORM_IS_ROW_MAJOR,
+                    row_major.as_mut_ptr(),
+                );
+            }
+            for (slot, &uniform_index) in indices.iter().enumerate() {
+                let Some(uniform) = info.uniforms.get(uniform_index as usize) else {
+                    continue;
+                };
+                members.push(md::ProgramUniformBlockMember {
+                    name: uniform.name.clone(),
+                    offset: offsets[slot].max(0) as u32,
+                    size: uniform.size.max(0) as u32,
+                    kind: uniform.kind,
+                    array_stride: array_strides[slot].max(0) as u32,
+                    matrix_stride: matrix_strides[slot].max(0) as u32,
+                    row_major: row_major[slot] != 0,
+                });
+            }
+        }
         info.uniform_blocks.push(md::ProgramUniformBlock {
             name: block_name,
             binding: binding.max(0) as u32,
+            data_size: data_size.max(0) as u32,
+            members,
         });
     }
     let mut attribute_count = 0i32;

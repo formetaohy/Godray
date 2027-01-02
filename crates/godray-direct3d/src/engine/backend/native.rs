@@ -107,7 +107,7 @@ impl Runtime for Backend {
         capture: &Capture,
         frame: u32,
         probes: &[(u32, Vec<ObjectId>)],
-    ) -> Result<Option<ReplayReadbacks>, Error> {
+    ) -> Result<Vec<Option<ReplayReadbacks>>, Error> {
         crate::engine::replay::replay_history_probes(capture, frame, probes)
     }
 

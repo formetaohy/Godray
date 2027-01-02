@@ -4,7 +4,7 @@ use godray_core::ObjectId;
 use godray_model::ContentStage;
 use godray_model::opengl as md;
 use godray_opengl::Capture;
-use godray_shader::{LayoutType, ScalarKind, ScalarType, ShaderStage};
+use godray_shader::{LayoutMember, LayoutOrigin, LayoutType, ScalarKind, ScalarType, ShaderStage};
 
 use crate::adapter::Error;
 use crate::adapter::opengl::report::{GlState, UniformValue, apply_state_command};
@@ -152,6 +152,95 @@ fn inline_bytes(
     Some(data)
 }
 
+fn block_member_name<'a>(name: &'a str, block: &str) -> &'a str {
+    let name = name
+        .strip_prefix(block)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .unwrap_or(name);
+    name.strip_suffix("[0]").unwrap_or(name)
+}
+
+fn uniform_block_layout(block: &md::ProgramUniformBlock) -> Option<LayoutType> {
+    if block.members.is_empty() {
+        return None;
+    }
+    let mut members = Vec::with_capacity(block.members.len());
+    for member in &block.members {
+        let element = uniform_layout(member.kind)?;
+        let count = member.size.max(1);
+        let ty = match element {
+            LayoutType::Matrix {
+                scalar,
+                rows,
+                columns,
+                ..
+            } => {
+                let stride = if member.matrix_stride > 0 {
+                    member.matrix_stride
+                } else {
+                    rows.saturating_mul(4)
+                };
+                let matrix = LayoutType::Matrix {
+                    scalar,
+                    rows,
+                    columns,
+                    stride,
+                    row_major: member.row_major,
+                };
+                if count > 1 {
+                    let lines = if member.row_major { rows } else { columns };
+                    let array_stride = if member.array_stride > 0 {
+                        member.array_stride
+                    } else {
+                        stride.saturating_mul(lines)
+                    };
+                    LayoutType::Array {
+                        element: Box::new(matrix),
+                        length: Some(count),
+                        stride: array_stride,
+                    }
+                } else {
+                    matrix
+                }
+            }
+            other if count > 1 => {
+                let stride = if member.array_stride > 0 {
+                    member.array_stride
+                } else {
+                    other.size()
+                };
+                LayoutType::Array {
+                    element: Box::new(other),
+                    length: Some(count),
+                    stride,
+                }
+            }
+            other => other,
+        };
+        members.push(LayoutMember {
+            name: block_member_name(&member.name, &block.name).to_owned(),
+            offset: member.offset,
+            ty,
+            origin: LayoutOrigin::Declared,
+        });
+    }
+    if members.is_empty() {
+        return None;
+    }
+    let size = block.data_size.max(
+        members
+            .iter()
+            .map(|member| member.offset.saturating_add(member.ty.size()))
+            .max()
+            .unwrap_or(0),
+    );
+    Some(LayoutType::Struct {
+        name: block.name.clone(),
+        members,
+        size,
+    })
+}
+
 fn uniform_block_bytes(
     capture: &Capture,
     frame: u32,
@@ -293,12 +382,17 @@ pub fn constants_report_with_dynamic(
                     _ => None,
                 })
                 .unwrap_or(0);
-            let size = if bound.size > 0 {
+            let bound_size = if bound.size > 0 {
                 bound.size as u64
             } else {
                 buffer_size.saturating_sub(offset)
             };
+            let size = match block.data_size {
+                0 => bound_size,
+                data_size => u64::from(data_size).min(bound_size),
+            };
             let bytes = uniform_block_bytes(capture, frame, bound.buffer, offset, size);
+            let layout = uniform_block_layout(block);
             bindings.push(ConstantBinding {
                 stage: "all".to_owned(),
                 node: None,
@@ -310,7 +404,7 @@ pub fn constants_report_with_dynamic(
                 resource: Some(bound.buffer),
                 offset,
                 size,
-                layout: None,
+                layout,
                 bytes,
                 issue: None,
                 access: None,

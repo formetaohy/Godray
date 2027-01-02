@@ -187,15 +187,57 @@ impl ProgramUniform {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramUniformBlockMember {
+    pub name: String,
+    pub offset: u32,
+    pub size: u32,
+    pub kind: u32,
+    pub array_stride: u32,
+    pub matrix_stride: u32,
+    pub row_major: bool,
+}
+
+impl ProgramUniformBlockMember {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.string(&self.name)?;
+        writer.u32(self.offset);
+        writer.u32(self.size);
+        writer.u32(self.kind);
+        writer.u32(self.array_stride);
+        writer.u32(self.matrix_stride);
+        writer.bool(self.row_major);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            name: reader.string()?,
+            offset: reader.u32()?,
+            size: reader.u32()?,
+            kind: reader.u32()?,
+            array_stride: reader.u32()?,
+            matrix_stride: reader.u32()?,
+            row_major: reader.bool()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramUniformBlock {
     pub name: String,
     pub binding: u32,
+    pub data_size: u32,
+    pub members: Vec<ProgramUniformBlockMember>,
 }
 
 impl ProgramUniformBlock {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.string(&self.name)?;
         writer.u32(self.binding);
+        writer.u32(self.data_size);
+        put_vec(writer, &self.members, |writer, member| {
+            member.encode(writer)
+        })?;
         Ok(())
     }
 
@@ -203,6 +245,8 @@ impl ProgramUniformBlock {
         Ok(Self {
             name: reader.string()?,
             binding: reader.u32()?,
+            data_size: reader.u32()?,
+            members: get_vec(reader, ProgramUniformBlockMember::decode)?,
         })
     }
 }

@@ -84,7 +84,7 @@ pub trait Runtime {
         capture: &Capture,
         frame: u32,
         probes: &[(u32, Vec<ObjectId>)],
-    ) -> Result<Option<ReplayReadbacks>, Error>;
+    ) -> Result<Vec<Option<ReplayReadbacks>>, Error>;
 
     fn profile_d3d11(
         capture: &D3d11Capture,

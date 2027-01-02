@@ -14528,37 +14528,54 @@ fn history_batch_supported(frame_entry: &Frame) -> bool {
     !frame_entry.commands().any(|command| {
         matches!(
             command,
-            md::Command::BeginRenderPass { .. }
-                | md::Command::EndRenderPass
-                | md::Command::SetProgram { .. }
-                | md::Command::DispatchGraph { .. }
+            md::Command::SetProgram { .. } | md::Command::DispatchGraph { .. }
         )
     })
+}
+
+fn history_safe_boundaries(frame_entry: &Frame) -> Vec<bool> {
+    let mut safe = Vec::with_capacity(frame_entry.commands().count() + 1);
+    safe.push(true);
+    let mut inside_pass = false;
+    for command in frame_entry.commands() {
+        match command {
+            md::Command::BeginRenderPass { .. } => inside_pass = true,
+            md::Command::EndRenderPass => inside_pass = false,
+            _ => {}
+        }
+        safe.push(!inside_pass);
+    }
+    safe
 }
 
 pub fn replay_history_probes(
     capture: &Capture,
     frame: u32,
     probes: &[(u32, Vec<ObjectId>)],
-) -> Result<Option<ReplayReadbacks>, Error> {
+) -> Result<Vec<Option<ReplayReadbacks>>, Error> {
+    let mut results: Vec<Option<ReplayReadbacks>> = (0..probes.len()).map(|_| None).collect();
     if capture
         .event_edits
         .keys()
         .any(|(edit_frame, _, _)| *edit_frame == frame)
     {
-        return Ok(None);
+        return Ok(results);
     }
     let frame_ref = capture.check_replayable(frame)?;
     if !history_batch_supported(frame_ref) {
-        return Ok(None);
+        return Ok(results);
     }
+    let safe = history_safe_boundaries(frame_ref);
+    let mut order: Vec<usize> = (0..probes.len())
+        .filter(|&index| safe.get(probes[index].0 as usize).copied().unwrap_or(false))
+        .collect();
+    if order.is_empty() {
+        return Ok(results);
+    }
+    order.sort_by_key(|&index| probes[index].0);
     let mut state = ReplayState::create_with_state(capture, frame, false, &Default::default())?;
     initialize_frame_state(&mut state, capture, frame)?;
     upload_start(&mut state, capture, frame)?;
-    let mut order: Vec<usize> = (0..probes.len()).collect();
-    order.sort_by_key(|&index| probes[index].0);
-    let mut results: Vec<Option<BTreeMap<ObjectId, Vec<u8>>>> =
-        (0..probes.len()).map(|_| None).collect();
     let mut current = 0u32;
     let mut position = 0usize;
     while position < order.len() {
@@ -14593,15 +14610,10 @@ pub fn replay_history_probes(
                     probe.insert(*id, data.clone());
                 }
             }
-            results[index] = Some(probe);
+            results[index] = Some(vec![probe]);
         }
     }
-    Ok(Some(
-        results
-            .into_iter()
-            .map(|result| result.unwrap_or_default())
-            .collect(),
-    ))
+    Ok(results)
 }
 
 pub fn replay(

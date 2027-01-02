@@ -148,7 +148,7 @@ pub fn replay_history_probes(
     capture: &crate::d3d12::Capture,
     frame: u32,
     probes: &[(u32, Vec<godray_core::ObjectId>)],
-) -> Result<Option<ReplayReadbacks>, crate::Error> {
+) -> Result<Vec<Option<ReplayReadbacks>>, crate::Error> {
     backend::Backend::replay_history_probes(capture, frame, probes)
 }
 
