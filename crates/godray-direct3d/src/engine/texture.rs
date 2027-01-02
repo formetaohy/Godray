@@ -66,6 +66,11 @@ pub fn texture_layouts(
         }
         let mut windows_desc = resource_to_windows2(desc);
         windows_desc.flags &= !0x4;
+        if let godray_model::d3d12::ResourceKind::Texture(texture) = &desc.kind
+            && let Some(format) = copy_format(texture.format)
+        {
+            windows_desc.format = format as i32;
+        }
         unsafe {
             agility::get_copyable_footprints2(
                 raw,
@@ -84,7 +89,7 @@ pub fn texture_layouts(
         windows_desc.Flags =
             windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS(windows_desc.Flags.0 & !0x4);
         if let godray_model::d3d12::ResourceKind::Texture(texture) = &desc.kind
-            && let Some(format) = copy_format(desc, texture.format)
+            && let Some(format) = copy_format(texture.format)
         {
             windows_desc.Format =
                 windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32);
@@ -117,36 +122,7 @@ pub fn texture_layouts(
     Ok((layouts, total))
 }
 
-fn copy_format(desc: &ResourceDesc, format: u32) -> Option<u32> {
-    if !matches!(
-        format,
-        1 | 5
-            | 9
-            | 15
-            | 19
-            | 23
-            | 27
-            | 33
-            | 39
-            | 44
-            | 48
-            | 53
-            | 60
-            | 70
-            | 73
-            | 76
-            | 79
-            | 82
-            | 90
-            | 92
-            | 94
-            | 97
-    ) {
-        return None;
-    }
-    if let Some(format) = desc.castable_formats.first().copied() {
-        return Some(format);
-    }
+fn copy_format(format: u32) -> Option<u32> {
     Some(match format {
         1 => 2,
         5 => 6,
@@ -170,7 +146,7 @@ fn copy_format(desc: &ResourceDesc, format: u32) -> Option<u32> {
         92 => 88,
         94 => 95,
         97 => 98,
-        _ => format,
+        _ => return None,
     })
 }
 

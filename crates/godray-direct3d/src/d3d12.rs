@@ -334,6 +334,7 @@ pub struct Capture {
     pub frames: BTreeMap<u32, Frame>,
     pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
     pub sparse_contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<md::SparseContentChunk>>,
+    pub sparse_missing: BTreeMap<(u32, ObjectId, ContentStage), u64>,
     pub content_reuses_start: BTreeSet<(u32, ObjectId)>,
     pub content_reuses: godray_model::ContentReuseMap,
     pub content_part_reuses: godray_model::ContentPartReuseMap,
@@ -418,6 +419,7 @@ impl Capture {
             frames: BTreeMap::new(),
             contents: BTreeMap::new(),
             sparse_contents: BTreeMap::new(),
+            sparse_missing: BTreeMap::new(),
             content_reuses_start: BTreeSet::new(),
             content_reuses: godray_model::ContentReuseMap::new(),
             content_part_reuses: BTreeMap::new(),
@@ -878,6 +880,7 @@ impl Capture {
                     stage,
                     resource,
                     total,
+                    missing,
                     chunks,
                 } => {
                     let size = capture.resources.get(&resource).map(|entry| {
@@ -908,9 +911,21 @@ impl Capture {
                         }
                         end = chunk.offset + chunk.data.len() as u64;
                     }
+                    let captured: u64 = chunks.iter().map(|chunk| chunk.data.len() as u64).sum();
+                    if captured.saturating_add(missing) > total {
+                        return Err(Error::Windows(format!(
+                            "Direct3D 12 sparse content for resource {} exceeds its total size",
+                            resource.raw()
+                        )));
+                    }
                     capture
                         .sparse_contents
                         .insert((frame, resource, stage), chunks);
+                    if missing > 0 {
+                        capture
+                            .sparse_missing
+                            .insert((frame, resource, stage), missing);
+                    }
                 }
                 md::Record::ContentReuse(reuse) => {
                     if !capture.resources.contains_key(&reuse.resource) {
@@ -3347,6 +3362,13 @@ impl Capture {
         self.sparse_contents
             .get(&(frame, resource, stage))
             .map(Vec::as_slice)
+    }
+
+    pub fn sparse_missing(&self, frame: u32, resource: ObjectId, stage: ContentStage) -> u64 {
+        self.sparse_missing
+            .get(&(frame, resource, stage))
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn override_start_content(

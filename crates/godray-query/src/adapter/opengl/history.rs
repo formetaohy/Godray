@@ -1,15 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use godray_core::ObjectId;
 use godray_image::ImageAspect;
 use godray_model::ContentStage;
+use godray_model::replay::ReplayOptions;
 use godray_opengl::Capture;
 
+use crate::HistoryRequest;
 use crate::adapter::Error;
-use crate::adapter::history;
+use crate::adapter::history::{self, ProbePlan, ProbeTarget};
 use crate::adapter::opengl::sampling::{pixel_readings, sample_pixel};
 use crate::adapter::selection::{AspectChoice, Selection};
-use crate::{HistoryRequest, HistoryVariantResult};
 
 fn opengl_error(message: impl Into<String>) -> Error {
     Error::UnsupportedQuery(message.into())
@@ -88,33 +89,113 @@ fn history_output(
         y,
     )?;
     history.end = sample_pixel(capture, resource, ContentStage::End, frame, selection, x, y)?;
-    if let Some(snapshot) = capture
+    let initial_snapshot = capture
         .content(frame, resource, ContentStage::Start)
         .map(|data| {
             pixel_readings(capture, resource, data, selection, x, y)
                 .map(history::snapshot_from_readings)
         })
-        .transpose()?
-    {
-        let _ = snapshot;
-    }
+        .transpose()?;
     history::populate_unprobed(&mut history, events_limit);
-    for writer in &history.writers {
-        if let Some(event) = query.event(writer.event)
-            && let Some(detail) = event.dynamic_access(resource)
-        {
-            let _ = detail;
-        }
-    }
-    let entries: Vec<_> = history
+    let plans: Vec<ProbePlan> = history
         .entries
         .iter()
-        .map(|entry| HistoryVariantResult {
-            name: entry.outcome.name(),
-            wrote: entry.changed,
+        .map(|_| ProbePlan {
+            probes: vec![ProbeTarget { resource, aspect }],
+            ..ProbePlan::default()
         })
         .collect();
-    let _ = entries;
+    let mut keys: BTreeSet<(u32, Vec<ObjectId>)> = BTreeSet::new();
+    let mut before_known = initial_snapshot.is_some();
+    for (entry, plan) in history.entries.iter().zip(plans.iter()) {
+        if !entry.carries_value || !plan.blockers.is_empty() {
+            continue;
+        }
+        let event = entry.writer.event;
+        let resources = vec![resource];
+        if !before_known {
+            keys.insert((event.saturating_sub(1), resources.clone()));
+            before_known = true;
+        }
+        keys.insert((event, resources));
+    }
+    type Precomputed = BTreeMap<ObjectId, Vec<u8>>;
+    let mut precomputed: BTreeMap<(u32, Vec<ObjectId>), Result<Precomputed, String>> =
+        BTreeMap::new();
+    if !keys.is_empty() {
+        let requests: Vec<(u32, Vec<ObjectId>)> = keys.iter().cloned().collect();
+        match godray_opengl::history_probe(capture, frame, &requests) {
+            Ok(values) => {
+                for (key, value) in keys.iter().cloned().zip(values) {
+                    precomputed.insert(key, Ok(value));
+                }
+            }
+            Err(error) => {
+                for key in &keys {
+                    precomputed.insert(key.clone(), Err(error.to_string()));
+                }
+            }
+        }
+    }
+    let replay = move |event: u32, resources: &[ObjectId]| {
+        if let Some(result) = precomputed.remove(&(event, resources.to_vec())) {
+            return result.map_err(Error::UnsupportedQuery);
+        }
+        let outcome = godray_opengl::replay(
+            capture,
+            frame,
+            &ReplayOptions {
+                compare: false,
+                validate: false,
+                boundary: Some(event),
+                readback: resources.to_vec(),
+                variant: None,
+                state: Default::default(),
+                image_compare: None,
+            },
+        )?;
+        Ok(outcome.readback)
+    };
+    if let Err(error) = history::probe(
+        &mut history,
+        initial_snapshot,
+        &plans,
+        replay,
+        |probe_resource, probe_aspect, data| {
+            let selection = Selection {
+                mip_level: mip,
+                array_layer: layer,
+                sample: 0,
+                aspect: Some(AspectChoice::Aspect(probe_aspect)),
+                depth_slice: None,
+            };
+            pixel_readings(capture, probe_resource, data, selection, x, y).map(Some)
+        },
+    ) {
+        history
+            .notes
+            .push(format!("replay probe unavailable: {error}"));
+    }
+    if dynamic {
+        for writer in &mut history.writers {
+            if let Some(detail) = query
+                .event(writer.event)
+                .and_then(|event| event.dynamic_access(resource))
+            {
+                writer.elements = detail.elements.clone();
+                writer.ranges = detail.ranges.clone();
+            }
+        }
+        for entry in &mut history.entries {
+            if let Some(detail) = query
+                .event(entry.writer.event)
+                .and_then(|event| event.dynamic_access(resource))
+            {
+                entry.writer.elements = detail.elements.clone();
+                entry.writer.ranges = detail.ranges.clone();
+            }
+        }
+    }
     let mut out = if json {
         crate::serde_support::json(&history)?
     } else {
@@ -151,7 +232,6 @@ fn history_output(
             }
         }
     }
-    let _ = BTreeMap::<u32, u32>::new();
     Ok(out)
 }
 

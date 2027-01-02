@@ -504,20 +504,7 @@ pub(crate) fn dispatch(
                 }
                 GraphicsApi::OpenGL => {
                     let data = session.opengl(capture)?;
-                    requests
-                        .iter()
-                        .map(|request| {
-                            godray_opengl::overdraw(
-                                &data,
-                                index,
-                                request.event,
-                                request.width,
-                                request.height,
-                                *validate,
-                            )
-                            .map_err(|error| error.to_string())
-                        })
-                        .collect()
+                    godray_opengl::overdraw_batch(&data, index, &requests, *validate)
                 }
                 GraphicsApi::Vulkan => unreachable!("Vulkan overdraw uses the log probe batch"),
             };

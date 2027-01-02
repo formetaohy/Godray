@@ -627,6 +627,7 @@ struct ActiveFrame {
     created: BTreeSet<u32>,
     start: BTreeMap<u32, Vec<u8>>,
     start_sparse: BTreeMap<u32, Vec<md::SparseContentChunk>>,
+    start_sparse_missing: BTreeMap<u32, u64>,
     start_reused: BTreeMap<u32, ContentBaseline>,
     start_pending: BTreeSet<u32>,
     mapped_synced: BTreeSet<u32>,
@@ -15166,26 +15167,29 @@ fn apply_tile_operation_state(guard: &mut State, operation: &md::TileMappingOper
     }
 }
 
+const SPARSE_READ_BATCH_BYTES: u64 = 256 << 20;
+
 struct ReservedBufferRead {
     id: u32,
     inner: usize,
     device_inner: usize,
     state: u32,
     reads: Vec<(u64, u64)>,
+    missing: u64,
 }
 
-struct PendingReservedRead {
-    id: u32,
-    readback: Option<ID3D12Resource>,
-    ranges: Vec<(u64, u64)>,
+struct ReservedCapture {
+    chunks: BTreeMap<u32, Vec<md::SparseContentChunk>>,
+    missing: BTreeMap<u32, u64>,
 }
 
 fn collect_reserved_buffer_reads(
     guard: &State,
     filter: Option<&BTreeSet<u32>>,
+    budget: u64,
 ) -> Vec<ReservedBufferRead> {
     let mut reads = Vec::new();
-    let mut budget = 0u64;
+    let mut remaining = budget.min(MAX_FRAME_CONTENT_BYTES);
     for resource in guard.resources.values() {
         if resource.desc.placement != md::ResourcePlacement::Reserved {
             continue;
@@ -15202,19 +15206,39 @@ fn collect_reserved_buffer_reads(
             continue;
         };
         let ranges = map.byte_ranges(*size);
-        let total: u64 = ranges.iter().map(|(start, end)| end - start).sum();
-        if total > MAX_RESOURCE_CONTENT_BYTES
-            || budget.saturating_add(total) > MAX_FRAME_CONTENT_BYTES
-        {
+        if ranges.is_empty() {
             continue;
         }
-        budget = budget.saturating_add(total);
+        let mut selected = Vec::new();
+        let mut missing = 0u64;
+        for (start, end) in ranges {
+            let len = end - start;
+            if remaining == 0 {
+                missing = missing.saturating_add(len);
+                continue;
+            }
+            let take = if len <= remaining {
+                len
+            } else {
+                (remaining / BUFFER_TILE_BYTES) * BUFFER_TILE_BYTES
+            };
+            if take == 0 {
+                missing = missing.saturating_add(len);
+                continue;
+            }
+            selected.push((start, start + take));
+            remaining -= take;
+            if take < len {
+                missing = missing.saturating_add(len - take);
+            }
+        }
         reads.push(ReservedBufferRead {
             id: resource.id.raw(),
             inner: resource.inner,
             device_inner: resource.device_inner,
             state: resource.states.first().copied().unwrap_or(0),
-            reads: ranges,
+            reads: selected,
+            missing,
         });
     }
     reads
@@ -15223,8 +15247,11 @@ fn collect_reserved_buffer_reads(
 fn read_reserved_buffers(
     guard: &mut State,
     reads: &[ReservedBufferRead],
-) -> Result<BTreeMap<u32, Vec<md::SparseContentChunk>>, String> {
-    let mut results = BTreeMap::new();
+) -> Result<ReservedCapture, String> {
+    let mut capture = ReservedCapture {
+        chunks: BTreeMap::new(),
+        missing: BTreeMap::new(),
+    };
     let mut grouped: BTreeMap<usize, Vec<&ReservedBufferRead>> = BTreeMap::new();
     for read in reads {
         grouped.entry(read.device_inner).or_default().push(read);
@@ -15246,79 +15273,98 @@ fn read_reserved_buffers(
             )
         }
         .map_err(|error| format!("CreateCommandList for reserved read failed: {error}"))?;
+        if let Err(error) = unsafe { list.Close() } {
+            return Err(format!("Close reserved readback list failed: {error}"));
+        }
         let list_raw = Interface::as_raw(&list);
-        let mut needs_list = false;
-        let mut pending: Vec<PendingReservedRead> = Vec::new();
+        let queue = guard
+            .internal
+            .get(&device_inner)
+            .ok_or_else(|| "internal capture state is missing".to_owned())?
+            .queue
+            .clone();
+        let queue_raw = Interface::as_raw(&queue);
         for read in group {
-            let total: u64 = read.reads.iter().map(|(start, end)| end - start).sum();
-            let readback = if total == 0 {
-                None
-            } else {
-                Some(create_buffer(
+            let mut chunks = Vec::new();
+            let ranges = &read.reads;
+            let mut index = 0usize;
+            let mut offset_in_range = 0u64;
+            while index < ranges.len() {
+                let mut batch: Vec<(u64, u64)> = Vec::new();
+                let mut batch_bytes = 0u64;
+                while index < ranges.len() && batch_bytes < SPARSE_READ_BATCH_BYTES {
+                    let (start, end) = ranges[index];
+                    let current = start + offset_in_range;
+                    let room = SPARSE_READ_BATCH_BYTES - batch_bytes;
+                    let take = (end - current).min(room);
+                    if take == 0 {
+                        index += 1;
+                        offset_in_range = 0;
+                        continue;
+                    }
+                    batch.push((current, current + take));
+                    batch_bytes += take;
+                    if current + take == end {
+                        index += 1;
+                        offset_in_range = 0;
+                    } else {
+                        offset_in_range += take;
+                    }
+                }
+                if batch.is_empty() {
+                    break;
+                }
+                let readback = create_buffer(
                     &device,
                     md::HeapType::Readback,
-                    total,
+                    batch_bytes,
                     D3D12_RESOURCE_STATE_COPY_DEST,
-                )?)
-            };
-            if let Some(readback) = &readback {
-                needs_list = true;
-                let readback_raw = Interface::as_raw(readback);
+                )?;
+                let readback_raw = Interface::as_raw(&readback);
                 let source_raw = read.inner as *mut c_void;
                 let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+                if let Err(error) = unsafe { allocator.Reset() } {
+                    return Err(format!("Reset allocator for reserved read failed: {error}"));
+                }
+                if let Err(error) = unsafe { list.Reset(&allocator, None::<&ID3D12PipelineState>) }
+                {
+                    return Err(format!("Reset list for reserved read failed: {error}"));
+                }
                 if read.state != copy_source {
                     let barrier = transition_barrier(source_raw, 0, read.state, copy_source);
                     unsafe { list_barrier(list_raw, &barrier) };
                 }
-                let mut offset = 0u64;
-                for &(start, end) in &read.reads {
+                let mut destination = 0u64;
+                for &(start, end) in &batch {
                     let len = end - start;
                     unsafe {
-                        list_copy_buffer(list_raw, readback_raw, offset, source_raw, start, len);
+                        list_copy_buffer(
+                            list_raw,
+                            readback_raw,
+                            destination,
+                            source_raw,
+                            start,
+                            len,
+                        );
                     }
-                    offset += len;
+                    destination += len;
                 }
                 if read.state != copy_source {
                     let barrier = transition_barrier(source_raw, 0, copy_source, read.state);
                     unsafe { list_barrier(list_raw, &barrier) };
                 }
-            }
-            pending.push(PendingReservedRead {
-                id: read.id,
-                readback,
-                ranges: read.reads.clone(),
-            });
-        }
-        if let Err(error) = unsafe { list.Close() } {
-            return Err(format!("Close reserved readback list failed: {error}"));
-        }
-        if needs_list {
-            {
+                if let Err(error) = unsafe { list.Close() } {
+                    return Err(format!("Close reserved readback list failed: {error}"));
+                }
+                unsafe { execute_queue(queue_raw, &[list_raw]) };
                 let internal = guard
                     .internal
-                    .get(&device_inner)
+                    .get_mut(&device_inner)
                     .ok_or_else(|| "internal capture state is missing".to_owned())?;
-                let queue_raw = Interface::as_raw(&internal.queue);
-                unsafe { execute_queue(queue_raw, &[list_raw]) };
-            }
-            let internal = guard
-                .internal
-                .get_mut(&device_inner)
-                .ok_or_else(|| "internal capture state is missing".to_owned())?;
-            wait_internal_idle(internal)?;
-        }
-        for PendingReservedRead {
-            id,
-            readback,
-            ranges,
-        } in pending
-        {
-            let mut chunks = Vec::new();
-            let total: u64 = ranges.iter().map(|(start, end)| end - start).sum();
-            if let Some(readback) = readback {
-                let mapped = unsafe { map_read(Interface::as_raw(&readback), total)? };
+                wait_internal_idle(internal)?;
+                let mapped = unsafe { map_read(readback_raw, batch_bytes)? };
                 let mut cursor = 0usize;
-                for (start, end) in ranges {
+                for &(start, end) in &batch {
                     let len = usize::try_from(end - start)
                         .map_err(|_| "reserved read range exceeds this host".to_owned())?;
                     let slice = mapped
@@ -15331,10 +15377,15 @@ fn read_reserved_buffers(
                     cursor += len;
                 }
             }
-            results.insert(id, chunks);
+            if !chunks.is_empty() {
+                capture.chunks.insert(read.id, chunks);
+            }
+            if read.missing > 0 {
+                capture.missing.insert(read.id, read.missing);
+            }
         }
     }
-    Ok(results)
+    Ok(capture)
 }
 
 fn record_queue_tile_operation(
@@ -15376,7 +15427,29 @@ fn record_queue_tile_operation(
         guard
             .records
             .push(md::Record::Submission { frame, submission });
-    } else if guard.frames < guard.settings.last {
+    } else if guard.active.is_some()
+        && guard.frames >= guard.settings.first
+        && guard.frames <= guard.settings.last
+    {
+        let frame = guard.frames;
+        let submission = match operation {
+            md::TileMappingOperation::Update(update) => {
+                mark_active_write(guard, update.resource.raw());
+                if let Some(pool) = update.heap {
+                    mark_active_write(guard, pool.raw());
+                }
+                md::Submission::UpdateTileMappings { queue, update }
+            }
+            md::TileMappingOperation::Copy(copy) => {
+                mark_active_write(guard, copy.destination.raw());
+                mark_active_write(guard, copy.source.raw());
+                md::Submission::CopyTileMappings { queue, copy }
+            }
+        };
+        guard
+            .records
+            .push(md::Record::Submission { frame, submission });
+    } else {
         guard.records.push(md::Record::TileMapping {
             frame: guard.frames,
             operation,
@@ -16783,6 +16856,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         created: BTreeSet::new(),
         start: BTreeMap::new(),
         start_sparse: BTreeMap::new(),
+        start_sparse_missing: BTreeMap::new(),
         start_reused: BTreeMap::new(),
         start_pending: BTreeSet::new(),
         mapped_synced: BTreeSet::new(),
@@ -16796,16 +16870,19 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         layouts,
         queries: query::QueryCapture::default(),
     });
-    let reserved_reads = collect_reserved_buffer_reads(guard, None);
+    let reserved_budget = MAX_FRAME_CONTENT_BYTES;
+    let reserved_reads = collect_reserved_buffer_reads(guard, None, reserved_budget);
     if !reserved_reads.is_empty() {
-        let chunks = read_reserved_buffers(guard, &reserved_reads)?;
-        let bytes: u64 = chunks
+        let captured = read_reserved_buffers(guard, &reserved_reads)?;
+        let bytes: u64 = captured
+            .chunks
             .values()
             .flat_map(|chunks| chunks.iter())
             .map(|chunk| chunk.data.len() as u64)
             .sum();
         if let Some(active) = guard.active.as_mut() {
-            active.start_sparse = chunks;
+            active.start_sparse = captured.chunks;
+            active.start_sparse_missing = captured.missing;
             active.snapshot_bytes = active.snapshot_bytes.saturating_add(bytes);
         }
     }
@@ -17575,6 +17652,7 @@ fn finish_frame(
         live,
         mut start,
         mut start_sparse,
+        mut start_sparse_missing,
         mut start_reused,
         pending_readbacks,
         writes,
@@ -17605,11 +17683,13 @@ fn finish_frame(
         start.extend(batch.resolve()?);
     }
     let live_ids: BTreeSet<u32> = live.iter().map(|resource| resource.id).collect();
-    let end_reserved_reads = collect_reserved_buffer_reads(guard, Some(&live_ids));
-    let mut end_sparse = if end_reserved_reads.is_empty() {
-        BTreeMap::new()
+    let end_reserved_reads =
+        collect_reserved_buffer_reads(guard, Some(&live_ids), MAX_FRAME_CONTENT_BYTES);
+    let (mut end_sparse, mut end_sparse_missing) = if end_reserved_reads.is_empty() {
+        (BTreeMap::new(), BTreeMap::new())
     } else {
-        read_reserved_buffers(guard, &end_reserved_reads)?
+        let captured = read_reserved_buffers(guard, &end_reserved_reads)?;
+        (captured.chunks, captured.missing)
     };
     queries.capture_mapped(&guard.resources);
     query::capture_query_heaps(guard, &mut queries)?;
@@ -17656,11 +17736,12 @@ fn finish_frame(
                     .map(|baseline| baseline.bytes)
             })
             .or_else(|| {
-                start_sparse.get(&resource.id).map(|chunks| {
-                    chunks
+                start_sparse.get(&resource.id).and_then(|chunks| {
+                    let bytes = chunks
                         .iter()
                         .map(|chunk| chunk.data.len() as u64)
-                        .sum::<u64>()
+                        .sum::<u64>();
+                    (bytes > 0).then_some(bytes)
                 })
             });
         if let Some(bytes) = bytes {
@@ -17725,26 +17806,42 @@ fn finish_frame(
         let raw = resource.id;
         let id = ObjectId::from_raw(raw);
         let desc = &resource.desc;
-        if let Some(chunks) = start_sparse.remove(&raw)
-            && !chunks.is_empty()
-        {
+        let start_missing = start_sparse_missing.remove(&raw).unwrap_or(0);
+        let end_missing = end_sparse_missing.remove(&raw).unwrap_or(0);
+        let start_chunks = start_sparse.remove(&raw).unwrap_or_default();
+        let end_chunks = end_sparse.remove(&raw).unwrap_or_default();
+        if !start_chunks.is_empty() || start_missing > 0 {
+            if start_missing > 0 {
+                guard.records.push(md::Record::Warning(format!(
+                    "Direct3D 12 sparse content capture for resource #{} at frame {frame} start is missing {} byte(s) because the frame content budget was exhausted",
+                    id.raw(),
+                    start_missing
+                )));
+            }
             guard.records.push(md::Record::SparseContent {
                 frame,
                 stage: ContentStage::Start,
                 resource: id,
                 total: desc.buffer_size().unwrap_or(0),
-                chunks,
+                missing: start_missing,
+                chunks: start_chunks,
             });
         }
-        if let Some(chunks) = end_sparse.remove(&raw)
-            && !chunks.is_empty()
-        {
+        if !end_chunks.is_empty() || end_missing > 0 {
+            if end_missing > 0 {
+                guard.records.push(md::Record::Warning(format!(
+                    "Direct3D 12 sparse content capture for resource #{} at frame {frame} end is missing {} byte(s) because the frame content budget was exhausted",
+                    id.raw(),
+                    end_missing
+                )));
+            }
             guard.records.push(md::Record::SparseContent {
                 frame,
                 stage: ContentStage::End,
                 resource: id,
                 total: desc.buffer_size().unwrap_or(0),
-                chunks,
+                missing: end_missing,
+                chunks: end_chunks,
             });
         }
         let previous_baseline = guard.content_baselines.get(&raw).cloned();

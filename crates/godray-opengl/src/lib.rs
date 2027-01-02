@@ -71,6 +71,46 @@ pub fn overdraw(
     replay::overdraw(capture, frame, event, width, height, validate)
 }
 
+#[cfg(windows)]
+pub fn overdraw_batch(
+    capture: &Capture,
+    frame: u32,
+    requests: &[godray_model::OverdrawRequest],
+    validate: bool,
+) -> Vec<Result<godray_model::OverdrawSamples, String>> {
+    replay::overdraw_batch(capture, frame, requests, validate)
+}
+
+#[cfg(not(windows))]
+pub fn overdraw_batch(
+    _capture: &Capture,
+    _frame: u32,
+    _requests: &[godray_model::OverdrawRequest],
+    _validate: bool,
+) -> Vec<Result<godray_model::OverdrawSamples, String>> {
+    Vec::new()
+}
+
+#[cfg(windows)]
+pub fn history_probe(
+    capture: &Capture,
+    frame: u32,
+    probes: &[(u32, Vec<godray_core::ObjectId>)],
+) -> Result<Vec<std::collections::BTreeMap<godray_core::ObjectId, Vec<u8>>>, Error> {
+    replay::history_probe(capture, frame, probes)
+}
+
+#[cfg(not(windows))]
+pub fn history_probe(
+    _capture: &Capture,
+    _frame: u32,
+    _probes: &[(u32, Vec<godray_core::ObjectId>)],
+) -> Result<Vec<std::collections::BTreeMap<godray_core::ObjectId, Vec<u8>>>, Error> {
+    Err(Error::Windows(
+        "OpenGL history probing is only available on Windows".to_owned(),
+    ))
+}
+
 #[cfg(not(windows))]
 pub fn overdraw(
     _capture: &Capture,

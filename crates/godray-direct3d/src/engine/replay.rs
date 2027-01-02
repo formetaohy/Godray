@@ -5808,6 +5808,8 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
     Ok(())
 }
 
+const SPARSE_UPLOAD_BATCH_BYTES: u64 = 128 << 20;
+
 fn upload_sparse_start(
     state: &mut ReplayState,
     capture: &Capture,
@@ -5828,47 +5830,70 @@ fn upload_sparse_start(
     if entries.is_empty() {
         return Ok(());
     }
-    state.internal.begin()?;
-    let list = state.internal.list.clone();
-    let mut keep = Vec::new();
     for (id, chunks) in entries {
-        let entry = state.resources.get(&id).expect("replay resource exists");
-        let total: u64 = chunks.iter().map(|chunk| chunk.data.len() as u64).sum();
-        let staging = create_buffer(
-            &state.device,
-            md::HeapType::Upload,
-            total,
-            D3D12_RESOURCE_STATE_GENERIC_READ,
-        )?;
-        let mut packed = Vec::with_capacity(total as usize);
-        for chunk in chunks {
-            packed.extend_from_slice(&chunk.data);
-        }
-        map_write(&staging, &packed)?;
-        let raw = Interface::as_raw(&entry.resource);
-        let current = entry.states.first().copied().unwrap_or(0);
+        let (resource, current) = {
+            let entry = state.resources.get(&id).expect("replay resource exists");
+            (
+                entry.resource.clone(),
+                entry.states.first().copied().unwrap_or(0),
+            )
+        };
+        let raw = Interface::as_raw(&resource);
         let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
-        if current != copy_dest {
-            let barrier = transition_barrier(raw, 0, current, copy_dest, 0);
-            unsafe { list.ResourceBarrier(&[barrier]) };
-        }
-        let mut offset = 0u64;
-        for chunk in chunks {
-            let len = chunk.data.len() as u64;
-            unsafe {
-                list.CopyBufferRegion(&entry.resource, chunk.offset, &staging, offset, len);
+        let mut start = 0usize;
+        while start < chunks.len() {
+            let mut end = start;
+            let mut total = 0u64;
+            while end < chunks.len() {
+                let len = chunks[end].data.len() as u64;
+                if end > start && total.saturating_add(len) > SPARSE_UPLOAD_BATCH_BYTES {
+                    break;
+                }
+                total = total.saturating_add(len);
+                end += 1;
+                if total >= SPARSE_UPLOAD_BATCH_BYTES {
+                    break;
+                }
             }
-            offset += len;
+            if total == 0 {
+                start = end.max(start + 1);
+                continue;
+            }
+            let staging = create_buffer(
+                &state.device,
+                md::HeapType::Upload,
+                total,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            )?;
+            let mut packed = Vec::with_capacity(total as usize);
+            for chunk in &chunks[start..end] {
+                packed.extend_from_slice(&chunk.data);
+            }
+            map_write(&staging, &packed)?;
+            state.internal.begin()?;
+            let list = state.internal.list.clone();
+            if current != copy_dest {
+                let barrier = transition_barrier(raw, 0, current, copy_dest, 0);
+                unsafe { list.ResourceBarrier(&[barrier]) };
+            }
+            let mut offset = 0u64;
+            for chunk in &chunks[start..end] {
+                let len = chunk.data.len() as u64;
+                unsafe {
+                    list.CopyBufferRegion(&resource, chunk.offset, &staging, offset, len);
+                }
+                offset += len;
+            }
+            if current != copy_dest {
+                let barrier = transition_barrier(raw, 0, copy_dest, current, 0);
+                unsafe { list.ResourceBarrier(&[barrier]) };
+            }
+            state.internal.close()?;
+            state.internal.finish()?;
+            drop(staging);
+            start = end;
         }
-        if current != copy_dest {
-            let barrier = transition_barrier(raw, 0, copy_dest, current, 0);
-            unsafe { list.ResourceBarrier(&[barrier]) };
-        }
-        keep.push(staging);
     }
-    state.internal.close()?;
-    state.internal.finish()?;
-    drop(keep);
     Ok(())
 }
 
@@ -14058,6 +14083,96 @@ fn read_contents(
     Ok(actual)
 }
 
+fn compare_sparse_content(
+    state: &mut ReplayState,
+    capture: &Capture,
+    frame: u32,
+    comparison: &mut Comparison,
+) -> Result<(), Error> {
+    let entries: Vec<(ObjectId, &[md::SparseContentChunk])> = capture
+        .sparse_contents
+        .iter()
+        .filter(|((entry_frame, _, stage), chunks)| {
+            *entry_frame == frame && *stage == ContentStage::End && !chunks.is_empty()
+        })
+        .map(|((_, resource, _), chunks)| (*resource, chunks.as_slice()))
+        .collect();
+    for (resource, chunks) in entries {
+        let Some(entry) = state.resources.get(&resource) else {
+            continue;
+        };
+        if state.discarded.contains(&resource) {
+            continue;
+        }
+        let resource_handle = entry.resource.clone();
+        let current = entry.states.first().copied().unwrap_or(0);
+        let raw = Interface::as_raw(&resource_handle);
+        let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+        let total: u64 = chunks.iter().map(|chunk| chunk.data.len() as u64).sum();
+        if total == 0 {
+            continue;
+        }
+        comparison.resources += 1;
+        comparison.bytes += total;
+        let mut differing = 0u64;
+        let mut max_difference = 0u8;
+        let mut first_difference = None;
+        let mut compared = 0u64;
+        for chunk in chunks {
+            let len = chunk.data.len() as u64;
+            if len == 0 {
+                continue;
+            }
+            let readback = create_buffer(
+                &state.device,
+                md::HeapType::Readback,
+                len,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )?;
+            state.internal.begin()?;
+            let list = state.internal.list.clone();
+            if current != copy_source {
+                let barrier = transition_barrier(raw, 0, current, copy_source, 0);
+                unsafe { list.ResourceBarrier(&[barrier]) };
+            }
+            unsafe {
+                list.CopyBufferRegion(&readback, 0, &resource_handle, chunk.offset, len);
+            }
+            if current != copy_source {
+                let barrier = transition_barrier(raw, 0, copy_source, current, 0);
+                unsafe { list.ResourceBarrier(&[barrier]) };
+            }
+            state.internal.close()?;
+            state.internal.finish()?;
+            let actual = map_read(&readback, len)?;
+            compared += len;
+            for (index, (left, right)) in actual.iter().zip(chunk.data.iter()).enumerate() {
+                if left != right {
+                    let index = index as u64;
+                    differing += 1;
+                    max_difference = max_difference.max(left.abs_diff(*right));
+                    if first_difference.is_none() {
+                        first_difference = Some(chunk.offset + index);
+                    }
+                }
+            }
+        }
+        if differing > 0 {
+            comparison.differing += differing;
+            comparison.differing_resources.push(resource.raw());
+            comparison.differences.push(ComparisonDifference {
+                resource: resource.raw(),
+                differing,
+                compared,
+                max_difference,
+                within_atomic_tolerance: false,
+                first_difference: first_difference.unwrap_or(0),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn finish_pending(
     state: &mut ReplayState,
     pending: Vec<PendingRead>,
@@ -14514,6 +14629,16 @@ pub fn replay(
     let frame_ref = capture.check_replayable(frame)?;
     let mut state =
         ReplayState::create_with_state(capture, frame, options.validate, &options.state)?;
+    for ((missing_frame, resource, stage), missing) in &capture.sparse_missing {
+        if *missing_frame == frame && *missing > 0 {
+            state.warnings.push(format!(
+                "resource #{} sparse {} content is missing {} byte(s) because capture limits skipped those ranges",
+                resource.raw(),
+                stage.name(),
+                missing
+            ));
+        }
+    }
     initialize_frame_state(&mut state, capture, frame)?;
     upload_start(&mut state, capture, frame)?;
     let aliased = if options.compare {
@@ -14691,6 +14816,7 @@ pub fn replay(
                     }
                 }
             }
+            compare_sparse_content(&mut state, capture, frame, &mut comparison)?;
             comparison.proven = comparison.resources > 0 && comparison.bytes > 0;
             comparison.identical = comparison.proven && comparison.differing == 0;
             if excluded_spans > 0 {

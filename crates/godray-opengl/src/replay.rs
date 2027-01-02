@@ -3700,6 +3700,7 @@ fn discard_fragment_source(source: &[u8]) -> Option<Vec<u8>> {
         out.push('\n');
     }
     out.push_str("#extension GL_ARB_shader_image_load_store : require\n");
+    out.push_str("layout(early_fragment_tests) in;\n");
     out.push_str("#define main godray_overdraw_original_main\n");
     out.push_str(&text[version_end..]);
     if !out.ends_with('\n') {
@@ -3734,6 +3735,7 @@ fn compile_shader_source(
     unsafe { (gl.get_shaderiv)(shader, md::gl::COMPILE_STATUS, &mut compiled) };
     if compiled == 0 {
         let log = engine.shader_log(shader);
+        unsafe { (gl.delete_shader)(shader) };
         return Err(opengl_error(format!(
             "OpenGL {what} shader failed to compile: {log}"
         )));
@@ -4858,53 +4860,145 @@ pub fn overdraw(
     unsafe {
         (gl.draw_buffers)(1, attachments.as_ptr());
     }
+    let pixel_format = requested_pixel_format(capture);
     let mut depth_renderbuffer = 0u32;
+    let mut stencil_renderbuffer = 0u32;
     if default_framebuffer {
+        let depth = pixel_format.depth_bits > 0;
+        let stencil = pixel_format.stencil_bits > 0;
         unsafe {
             (gl.gen_renderbuffers)(1, &mut depth_renderbuffer);
             let mut previous = 0i32;
             (gl.get_integerv)(md::gl::RENDERBUFFER_BINDING, &mut previous);
             (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, depth_renderbuffer);
-            (gl.renderbuffer_storage)(
-                md::gl::RENDERBUFFER,
-                md::gl::DEPTH_COMPONENT24,
-                width as i32,
-                height as i32,
-            );
-            (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, previous as u32);
-            (gl.framebuffer_renderbuffer)(
-                md::gl::DRAW_FRAMEBUFFER,
-                md::gl::DEPTH_ATTACHMENT,
-                md::gl::RENDERBUFFER,
-                depth_renderbuffer,
-            );
+            if depth && stencil {
+                (gl.renderbuffer_storage)(
+                    md::gl::RENDERBUFFER,
+                    md::gl::DEPTH24_STENCIL8,
+                    width as i32,
+                    height as i32,
+                );
+                (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, previous as u32);
+                (gl.framebuffer_renderbuffer)(
+                    md::gl::DRAW_FRAMEBUFFER,
+                    md::gl::DEPTH_STENCIL_ATTACHMENT,
+                    md::gl::RENDERBUFFER,
+                    depth_renderbuffer,
+                );
+            } else if depth {
+                (gl.renderbuffer_storage)(
+                    md::gl::RENDERBUFFER,
+                    md::gl::DEPTH_COMPONENT24,
+                    width as i32,
+                    height as i32,
+                );
+                (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, previous as u32);
+                (gl.framebuffer_renderbuffer)(
+                    md::gl::DRAW_FRAMEBUFFER,
+                    md::gl::DEPTH_ATTACHMENT,
+                    md::gl::RENDERBUFFER,
+                    depth_renderbuffer,
+                );
+            } else {
+                (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, previous as u32);
+            }
+        }
+        if stencil && !(depth && stencil) && !stencil_fallback {
+            unsafe {
+                let mut previous = 0i32;
+                (gl.get_integerv)(md::gl::RENDERBUFFER_BINDING, &mut previous);
+                (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, depth_renderbuffer);
+                (gl.renderbuffer_storage)(
+                    md::gl::RENDERBUFFER,
+                    md::gl::STENCIL_INDEX8,
+                    width as i32,
+                    height as i32,
+                );
+                (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, previous as u32);
+                (gl.framebuffer_renderbuffer)(
+                    md::gl::DRAW_FRAMEBUFFER,
+                    md::gl::STENCIL_ATTACHMENT,
+                    md::gl::RENDERBUFFER,
+                    depth_renderbuffer,
+                );
+            }
+        }
+        let mut blit_mask = 0u32;
+        if depth {
+            blit_mask |= md::gl::DEPTH_BUFFER_BIT;
+        }
+        if stencil {
+            blit_mask |= md::gl::STENCIL_BUFFER_BIT;
+        }
+        if blit_mask != 0 {
+            unsafe {
+                (gl.bind_framebuffer)(md::gl::READ_FRAMEBUFFER, 0);
+                (gl.read_buffer)(if pixel_format.double_buffer {
+                    md::gl::BACK
+                } else {
+                    md::gl::FRONT
+                });
+                (gl.bind_framebuffer)(md::gl::DRAW_FRAMEBUFFER, probe_fbo);
+                (gl.blit_framebuffer)(
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                    blit_mask,
+                    md::gl::NEAREST,
+                );
+            }
+        }
+        if stencil_fallback && !(depth && stencil) {
+            unsafe {
+                (gl.gen_renderbuffers)(1, &mut stencil_renderbuffer);
+                let mut previous = 0i32;
+                (gl.get_integerv)(md::gl::RENDERBUFFER_BINDING, &mut previous);
+                (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, stencil_renderbuffer);
+                (gl.renderbuffer_storage)(
+                    md::gl::RENDERBUFFER,
+                    md::gl::STENCIL_INDEX8,
+                    width as i32,
+                    height as i32,
+                );
+                (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, previous as u32);
+                (gl.framebuffer_renderbuffer)(
+                    md::gl::DRAW_FRAMEBUFFER,
+                    md::gl::STENCIL_ATTACHMENT,
+                    md::gl::RENDERBUFFER,
+                    stencil_renderbuffer,
+                );
+            }
         }
     } else {
         attach_probe(&gl, md::gl::DEPTH_ATTACHMENT, &depth_attachment);
-    }
-    let mut stencil_renderbuffer = 0u32;
-    if stencil_fallback && matches!(stencil_attachment, ProbeAttachment::None) {
-        unsafe {
-            (gl.gen_renderbuffers)(1, &mut stencil_renderbuffer);
-            let mut previous = 0i32;
-            (gl.get_integerv)(md::gl::RENDERBUFFER_BINDING, &mut previous);
-            (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, stencil_renderbuffer);
-            (gl.renderbuffer_storage)(
-                md::gl::RENDERBUFFER,
-                md::gl::STENCIL_INDEX8,
-                width as i32,
-                height as i32,
-            );
-            (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, previous as u32);
-            (gl.framebuffer_renderbuffer)(
-                md::gl::DRAW_FRAMEBUFFER,
-                md::gl::STENCIL_ATTACHMENT,
-                md::gl::RENDERBUFFER,
-                stencil_renderbuffer,
-            );
+        if stencil_fallback && matches!(stencil_attachment, ProbeAttachment::None) {
+            unsafe {
+                (gl.gen_renderbuffers)(1, &mut stencil_renderbuffer);
+                let mut previous = 0i32;
+                (gl.get_integerv)(md::gl::RENDERBUFFER_BINDING, &mut previous);
+                (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, stencil_renderbuffer);
+                (gl.renderbuffer_storage)(
+                    md::gl::RENDERBUFFER,
+                    md::gl::STENCIL_INDEX8,
+                    width as i32,
+                    height as i32,
+                );
+                (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, previous as u32);
+                (gl.framebuffer_renderbuffer)(
+                    md::gl::DRAW_FRAMEBUFFER,
+                    md::gl::STENCIL_ATTACHMENT,
+                    md::gl::RENDERBUFFER,
+                    stencil_renderbuffer,
+                );
+            }
+        } else {
+            attach_probe(&gl, md::gl::STENCIL_ATTACHMENT, &stencil_attachment);
         }
-    } else {
-        attach_probe(&gl, md::gl::STENCIL_ATTACHMENT, &stencil_attachment);
     }
     let status = unsafe { (gl.check_framebuffer_status)(md::gl::DRAW_FRAMEBUFFER) };
     if status != md::gl::FRAMEBUFFER_COMPLETE {
@@ -5067,10 +5161,1087 @@ pub fn overdraw(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ProbeAttachment {
     None,
     Texture { name: u32, face: u32, level: i32 },
     Renderbuffer(u32),
+}
+
+const GL_IMAGE_BINDING_NAME: u32 = 0x8F3A;
+const GL_IMAGE_BINDING_LEVEL: u32 = 0x8F3B;
+const GL_IMAGE_BINDING_LAYERED: u32 = 0x8F3C;
+const GL_IMAGE_BINDING_LAYER: u32 = 0x8F3D;
+const GL_IMAGE_BINDING_ACCESS: u32 = 0x8F3E;
+const GL_IMAGE_BINDING_FORMAT: u32 = 0x906E;
+const GL_MAX_IMAGE_UNITS: u32 = 0x8F38;
+const GL_COLOR_WRITEMASK: u32 = 0x0C23;
+
+struct ProbeProgram {
+    name: u32,
+    uniform_names: BTreeMap<i32, String>,
+}
+
+#[derive(Clone, Copy)]
+struct ProbeTarget {
+    fbo: u32,
+    aux_fbo: u32,
+    color_texture: u32,
+    counter_texture: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CopyKey {
+    width: u32,
+    height: u32,
+    depth_internal: u32,
+    stencil_internal: u32,
+    combined: bool,
+}
+
+struct CopyBuffers {
+    depth_rb: u32,
+    stencil_rb: u32,
+    has_depth: bool,
+    has_stencil: bool,
+}
+
+struct ProbeStore {
+    gl: Gl,
+    targets: BTreeMap<(u32, u32), ProbeTarget>,
+    copies: BTreeMap<CopyKey, CopyBuffers>,
+    programs: Vec<u32>,
+}
+
+impl ProbeStore {
+    fn new(gl: Gl) -> Self {
+        Self {
+            gl,
+            targets: BTreeMap::new(),
+            copies: BTreeMap::new(),
+            programs: Vec::new(),
+        }
+    }
+}
+
+impl Drop for ProbeStore {
+    fn drop(&mut self) {
+        let gl = self.gl;
+        for program in &self.programs {
+            unsafe { (gl.delete_program)(*program) };
+        }
+        for target in self.targets.values() {
+            let mut textures = vec![target.color_texture];
+            if target.counter_texture != 0 {
+                textures.push(target.counter_texture);
+            }
+            textures.retain(|name| *name != 0);
+            if !textures.is_empty() {
+                unsafe { (gl.delete_textures)(textures.len() as i32, textures.as_ptr()) };
+            }
+            let framebuffers = [target.fbo, target.aux_fbo];
+            unsafe { (gl.delete_framebuffers)(2, framebuffers.as_ptr()) };
+        }
+        for copy in self.copies.values() {
+            let mut renderbuffers = Vec::new();
+            if copy.depth_rb != 0 {
+                renderbuffers.push(copy.depth_rb);
+            }
+            if copy.stencil_rb != 0 {
+                renderbuffers.push(copy.stencil_rb);
+            }
+            if !renderbuffers.is_empty() {
+                unsafe {
+                    (gl.delete_renderbuffers)(renderbuffers.len() as i32, renderbuffers.as_ptr());
+                }
+            }
+        }
+    }
+}
+
+fn ensure_probe_target(
+    gl: Gl,
+    store: &mut ProbeStore,
+    width: u32,
+    height: u32,
+) -> Result<(), Error> {
+    let key = (width, height);
+    if store.targets.contains_key(&key) {
+        return Ok(());
+    }
+    let mut fbo = 0u32;
+    let mut aux_fbo = 0u32;
+    let mut color_texture = 0u32;
+    unsafe {
+        (gl.gen_textures)(1, &mut color_texture);
+        (gl.active_texture)(md::gl::TEXTURE0);
+        (gl.bind_texture)(md::gl::TEXTURE_2D, color_texture);
+        (gl.tex_parameter_i)(
+            md::gl::TEXTURE_2D,
+            md::gl::TEXTURE_MIN_FILTER,
+            md::gl::NEAREST as i32,
+        );
+        (gl.tex_parameter_i)(
+            md::gl::TEXTURE_2D,
+            md::gl::TEXTURE_MAG_FILTER,
+            md::gl::NEAREST as i32,
+        );
+        (gl.tex_storage_2d)(
+            md::gl::TEXTURE_2D,
+            1,
+            md::gl::R32F,
+            width as i32,
+            height as i32,
+        );
+        (gl.bind_texture)(md::gl::TEXTURE_2D, 0);
+        (gl.gen_framebuffers)(1, &mut fbo);
+        (gl.bind_framebuffer)(md::gl::DRAW_FRAMEBUFFER, fbo);
+        (gl.framebuffer_texture_2d)(
+            md::gl::DRAW_FRAMEBUFFER,
+            md::gl::COLOR_ATTACHMENT0,
+            md::gl::TEXTURE_2D,
+            color_texture,
+            0,
+        );
+        let attachments = [md::gl::COLOR_ATTACHMENT0];
+        (gl.draw_buffers)(1, attachments.as_ptr());
+        (gl.gen_framebuffers)(1, &mut aux_fbo);
+        (gl.bind_framebuffer)(md::gl::DRAW_FRAMEBUFFER, aux_fbo);
+        (gl.draw_buffers)(1, attachments.as_ptr());
+    }
+    store.targets.insert(
+        key,
+        ProbeTarget {
+            fbo,
+            aux_fbo,
+            color_texture,
+            counter_texture: 0,
+        },
+    );
+    Ok(())
+}
+
+fn ensure_counter_texture(
+    gl: Gl,
+    store: &mut ProbeStore,
+    width: u32,
+    height: u32,
+) -> Result<u32, Error> {
+    if let Some(target) = store.targets.get_mut(&(width, height))
+        && target.counter_texture != 0
+    {
+        return Ok(target.counter_texture);
+    }
+    let mut texture = 0u32;
+    unsafe {
+        (gl.gen_textures)(1, &mut texture);
+        (gl.active_texture)(md::gl::TEXTURE0);
+        (gl.bind_texture)(md::gl::TEXTURE_2D, texture);
+        (gl.tex_storage_2d)(
+            md::gl::TEXTURE_2D,
+            1,
+            md::gl::R32UI,
+            width as i32,
+            height as i32,
+        );
+        (gl.bind_texture)(md::gl::TEXTURE_2D, 0);
+    }
+    let target = store
+        .targets
+        .get_mut(&(width, height))
+        .expect("probe target exists");
+    target.counter_texture = texture;
+    Ok(texture)
+}
+
+struct OverdrawState {
+    read: ReadState,
+    draw_framebuffer: i32,
+    program: i32,
+    renderbuffer: i32,
+    color_mask: [u8; 4],
+    blend: u8,
+    logic_op: u8,
+    alpha_to_coverage: u8,
+    sample_coverage: u8,
+    scissor: u8,
+    image_name: i32,
+    image_level: i32,
+    image_layered: u8,
+    image_layer: i32,
+    image_access: i32,
+    image_format: i32,
+}
+
+fn save_overdraw_state(gl: &Gl, image_unit: u32) -> OverdrawState {
+    let read = save_read_state(gl);
+    let mut draw_framebuffer = 0i32;
+    let mut program = 0i32;
+    let mut renderbuffer = 0i32;
+    let mut color_mask = [0u8; 4];
+    let mut image_name = 0i32;
+    let mut image_level = 0i32;
+    let mut image_layered = [0u8; 1];
+    let mut image_layer = 0i32;
+    let mut image_access = 0i32;
+    let mut image_format = 0i32;
+    unsafe {
+        (gl.get_integerv)(md::gl::DRAW_FRAMEBUFFER_BINDING, &mut draw_framebuffer);
+        (gl.get_integerv)(md::gl::CURRENT_PROGRAM, &mut program);
+        (gl.get_integerv)(md::gl::RENDERBUFFER_BINDING, &mut renderbuffer);
+        (gl.get_booleanv)(GL_COLOR_WRITEMASK, color_mask.as_mut_ptr());
+        (gl.get_integeri_v)(GL_IMAGE_BINDING_NAME, image_unit, &mut image_name);
+        (gl.get_integeri_v)(GL_IMAGE_BINDING_LEVEL, image_unit, &mut image_level);
+        (gl.get_booleani_v)(
+            GL_IMAGE_BINDING_LAYERED,
+            image_unit,
+            image_layered.as_mut_ptr(),
+        );
+        (gl.get_integeri_v)(GL_IMAGE_BINDING_LAYER, image_unit, &mut image_layer);
+        (gl.get_integeri_v)(GL_IMAGE_BINDING_ACCESS, image_unit, &mut image_access);
+        (gl.get_integeri_v)(GL_IMAGE_BINDING_FORMAT, image_unit, &mut image_format);
+    }
+    OverdrawState {
+        read,
+        draw_framebuffer,
+        program,
+        renderbuffer,
+        color_mask,
+        blend: unsafe { (gl.is_enabled)(md::gl::BLEND) },
+        logic_op: unsafe { (gl.is_enabled)(md::gl::COLOR_LOGIC_OP) },
+        alpha_to_coverage: unsafe { (gl.is_enabled)(md::gl::SAMPLE_ALPHA_TO_COVERAGE) },
+        sample_coverage: unsafe { (gl.is_enabled)(md::gl::SAMPLE_COVERAGE) },
+        scissor: unsafe { (gl.is_enabled)(md::gl::SCISSOR_TEST) },
+        image_name,
+        image_level,
+        image_layered: image_layered[0],
+        image_layer,
+        image_access,
+        image_format,
+    }
+}
+
+fn restore_overdraw_state(gl: &Gl, state: &OverdrawState, image_unit: u32) {
+    unsafe {
+        (gl.use_program)(state.program as u32);
+        (gl.color_mask)(
+            state.color_mask[0],
+            state.color_mask[1],
+            state.color_mask[2],
+            state.color_mask[3],
+        );
+        for (enabled, cap) in [
+            (state.blend != 0, md::gl::BLEND),
+            (state.logic_op != 0, md::gl::COLOR_LOGIC_OP),
+            (
+                state.alpha_to_coverage != 0,
+                md::gl::SAMPLE_ALPHA_TO_COVERAGE,
+            ),
+            (state.sample_coverage != 0, md::gl::SAMPLE_COVERAGE),
+            (state.scissor != 0, md::gl::SCISSOR_TEST),
+        ] {
+            if enabled {
+                (gl.enable)(cap);
+            } else {
+                (gl.disable)(cap);
+            }
+        }
+        (gl.bind_image_texture)(
+            image_unit,
+            state.image_name as u32,
+            state.image_level,
+            state.image_layered,
+            state.image_layer,
+            state.image_access as u32,
+            state.image_format as u32,
+        );
+        (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, state.renderbuffer as u32);
+        (gl.bind_framebuffer)(md::gl::DRAW_FRAMEBUFFER, state.draw_framebuffer as u32);
+    }
+    restore_read_state(gl, &state.read);
+}
+
+fn probe_program_uniform_names(info: &md::ProgramInfo) -> BTreeMap<i32, String> {
+    let mut names = BTreeMap::new();
+    for uniform in &info.uniforms {
+        if uniform.size <= 1 {
+            names.insert(uniform.location, uniform.name.clone());
+            continue;
+        }
+        let base = uniform
+            .name
+            .strip_suffix("[0]")
+            .unwrap_or(uniform.name.as_str());
+        for index in 0..uniform.size {
+            names.insert(uniform.location + index, format!("{base}[{index}]"));
+        }
+    }
+    names
+}
+
+fn build_probe_program(
+    capture: &Capture,
+    engine: &Engine,
+    gl: &Gl,
+    program_id: ObjectId,
+    program_name: u32,
+    cache: &mut BTreeMap<ObjectId, ProbeProgram>,
+    store: &mut ProbeStore,
+) -> Result<u32, Error> {
+    if let Some(program) = cache.get(&program_id) {
+        return Ok(program.name);
+    }
+    let info = capture
+        .programs
+        .get(&program_id)
+        .ok_or_else(|| opengl_error("OpenGL overdraw is missing the bound program layout"))?;
+    let fragment_source = info
+        .shaders
+        .iter()
+        .find_map(|id| {
+            let record = capture.shaders.get(id)?;
+            (record.stage == md::ShaderStage::Fragment).then_some(record.source.as_slice())
+        })
+        .ok_or_else(|| opengl_error("OpenGL overdraw is missing the fragment shader source"))?;
+    let source = discard_fragment_source(fragment_source)
+        .ok_or_else(|| opengl_error("OpenGL overdraw cannot instrument the fragment shader"))?;
+    let mut attached_count = 0i32;
+    unsafe { (gl.get_programiv)(program_name, md::gl::ATTACHED_SHADERS, &mut attached_count) };
+    let mut attached = vec![0u32; attached_count.max(0) as usize];
+    let mut written = 0i32;
+    if attached_count > 0 {
+        unsafe {
+            (gl.get_attached_shaders)(
+                program_name,
+                attached_count,
+                &mut written,
+                attached.as_mut_ptr(),
+            );
+        }
+        attached.truncate(written.max(0) as usize);
+    }
+    let mut shader_names = Vec::new();
+    for shader in attached {
+        let mut kind = 0i32;
+        unsafe { (gl.get_shaderiv)(shader, md::gl::SHADER_TYPE, &mut kind) };
+        if kind as u32 != md::gl::FRAGMENT_SHADER {
+            shader_names.push(shader);
+        }
+    }
+    if shader_names.is_empty() {
+        for shader_id in &info.shaders {
+            let Some(record) = capture.shaders.get(shader_id) else {
+                continue;
+            };
+            if record.stage == md::ShaderStage::Fragment {
+                continue;
+            }
+            let name = engine.shader_name(*shader_id);
+            if name != 0 {
+                shader_names.push(name);
+            }
+        }
+    }
+    if shader_names.is_empty() {
+        return Err(opengl_error(
+            "OpenGL overdraw could not resolve non-fragment stages of the bound program",
+        ));
+    }
+    let fragment = compile_overdraw_fragment(gl, engine, &source)?;
+    let program = unsafe { (gl.create_program)() };
+    unsafe {
+        for shader in &shader_names {
+            (gl.attach_shader)(program, *shader);
+        }
+        (gl.attach_shader)(program, fragment);
+    }
+    for attribute in &info.attributes {
+        if attribute.location < 0 {
+            continue;
+        }
+        if let Ok(text) = CString::new(attribute.name.as_str()) {
+            unsafe {
+                (gl.bind_attrib_location)(program, attribute.location as u32, text.as_ptr());
+            }
+        }
+    }
+    for (name, location) in &info.attribute_bindings {
+        if let Ok(text) = CString::new(name.as_str()) {
+            unsafe { (gl.bind_attrib_location)(program, *location, text.as_ptr()) };
+        }
+    }
+    if !info.transform_feedback_varyings.is_empty() {
+        let texts: Vec<CString> = info
+            .transform_feedback_varyings
+            .iter()
+            .filter_map(|name| CString::new(name.as_str()).ok())
+            .collect();
+        let pointers: Vec<*const i8> = texts.iter().map(|text| text.as_ptr()).collect();
+        let mode = if info.transform_feedback_mode == 0 {
+            md::gl::INTERLEAVED_ATTRIBS
+        } else {
+            info.transform_feedback_mode
+        };
+        unsafe {
+            (gl.transform_feedback_varyings)(
+                program,
+                pointers.len() as i32,
+                pointers.as_ptr(),
+                mode,
+            );
+        }
+    }
+    unsafe { (gl.link_program)(program) };
+    let mut linked = 0i32;
+    unsafe { (gl.get_programiv)(program, md::gl::LINK_STATUS, &mut linked) };
+    if linked == 0 {
+        let log = engine.program_log(program);
+        unsafe {
+            (gl.detach_shader)(program, fragment);
+            (gl.delete_shader)(fragment);
+            (gl.delete_program)(program);
+        }
+        return Err(opengl_error(format!(
+            "OpenGL overdraw program failed to link: {log}"
+        )));
+    }
+    unsafe {
+        (gl.detach_shader)(program, fragment);
+        (gl.delete_shader)(fragment);
+    }
+    for block in &info.uniform_blocks {
+        if let Ok(text) = CString::new(block.name.as_str()) {
+            let index = unsafe { (gl.get_uniform_block_index)(program, text.as_ptr()) };
+            if index != u32::MAX {
+                unsafe { (gl.uniform_block_binding)(program, index, block.binding) };
+            }
+        }
+    }
+    store.programs.push(program);
+    cache.insert(
+        program_id,
+        ProbeProgram {
+            name: program,
+            uniform_names: probe_program_uniform_names(info),
+        },
+    );
+    Ok(program)
+}
+
+fn attachment_internal_format(
+    engine: &Engine,
+    capture: &Capture,
+    attachment: &ProbeAttachment,
+) -> Option<u32> {
+    match attachment {
+        ProbeAttachment::None => None,
+        ProbeAttachment::Renderbuffer(name) => {
+            engine.renderbuffer.iter().find_map(|(id, &gl_name)| {
+                if gl_name != *name {
+                    return None;
+                }
+                match &capture.resources.get(id)?.resource.kind {
+                    md::ResourceKind::Renderbuffer(desc) => Some(desc.internal_format),
+                    _ => None,
+                }
+            })
+        }
+        ProbeAttachment::Texture { name, .. } => engine.tex.iter().find_map(|(id, &gl_name)| {
+            if gl_name != *name {
+                return None;
+            }
+            match &capture.resources.get(id)?.resource.kind {
+                md::ResourceKind::Texture(desc) => Some(desc.internal_format),
+                _ => None,
+            }
+        }),
+    }
+}
+
+fn depth_stencil_format(format: u32) -> bool {
+    matches!(format, md::gl::DEPTH24_STENCIL8 | md::gl::DEPTH32F_STENCIL8)
+}
+
+fn probe_copy_buffers(
+    gl: &Gl,
+    store: &mut ProbeStore,
+    width: u32,
+    height: u32,
+    depth_internal: u32,
+    stencil_internal: u32,
+    combined: bool,
+) -> Result<(u32, u32, bool, bool), Error> {
+    let key = CopyKey {
+        width,
+        height,
+        depth_internal,
+        stencil_internal,
+        combined,
+    };
+    if let Some(copy) = store.copies.get(&key) {
+        return Ok((
+            copy.depth_rb,
+            copy.stencil_rb,
+            copy.has_depth,
+            copy.has_stencil,
+        ));
+    }
+    let mut depth_rb = 0u32;
+    let mut stencil_rb = 0u32;
+    unsafe {
+        if depth_internal != 0 {
+            (gl.gen_renderbuffers)(1, &mut depth_rb);
+            let mut previous = 0i32;
+            (gl.get_integerv)(md::gl::RENDERBUFFER_BINDING, &mut previous);
+            (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, depth_rb);
+            (gl.renderbuffer_storage)(
+                md::gl::RENDERBUFFER,
+                depth_internal,
+                width as i32,
+                height as i32,
+            );
+            (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, previous as u32);
+        }
+        if !combined && stencil_internal != 0 {
+            (gl.gen_renderbuffers)(1, &mut stencil_rb);
+            let mut previous = 0i32;
+            (gl.get_integerv)(md::gl::RENDERBUFFER_BINDING, &mut previous);
+            (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, stencil_rb);
+            (gl.renderbuffer_storage)(
+                md::gl::RENDERBUFFER,
+                stencil_internal,
+                width as i32,
+                height as i32,
+            );
+            (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, previous as u32);
+        }
+    }
+    let has_depth = depth_internal != 0;
+    let has_stencil = (combined && has_depth) || (!combined && stencil_internal != 0);
+    store.copies.insert(
+        key,
+        CopyBuffers {
+            depth_rb,
+            stencil_rb,
+            has_depth,
+            has_stencil,
+        },
+    );
+    Ok((depth_rb, stencil_rb, has_depth, has_stencil))
+}
+
+fn prepare_probe_framebuffer(
+    gl: &Gl,
+    capture: &Capture,
+    engine: &Engine,
+    store: &mut ProbeStore,
+    width: u32,
+    height: u32,
+    original_draw_framebuffer: i32,
+    pixel_format: md::PixelFormat,
+) -> Result<(), Error> {
+    let mut depth_internal = 0u32;
+    let mut stencil_internal = 0u32;
+    let mut combined = false;
+    let mut blit_mask = 0u32;
+    if original_draw_framebuffer == 0 {
+        let depth = pixel_format.depth_bits > 0;
+        let stencil = pixel_format.stencil_bits > 0;
+        if depth && stencil {
+            depth_internal = if pixel_format.depth_bits >= 32 {
+                md::gl::DEPTH32F_STENCIL8
+            } else {
+                md::gl::DEPTH24_STENCIL8
+            };
+            combined = true;
+            blit_mask = md::gl::DEPTH_BUFFER_BIT | md::gl::STENCIL_BUFFER_BIT;
+        } else if depth {
+            depth_internal = if pixel_format.depth_bits >= 32 {
+                md::gl::DEPTH_COMPONENT32F
+            } else {
+                md::gl::DEPTH_COMPONENT24
+            };
+            blit_mask = md::gl::DEPTH_BUFFER_BIT;
+        } else if stencil {
+            stencil_internal = md::gl::STENCIL_INDEX8;
+            blit_mask = md::gl::STENCIL_BUFFER_BIT;
+        }
+    } else {
+        unsafe {
+            (gl.bind_framebuffer)(md::gl::DRAW_FRAMEBUFFER, original_draw_framebuffer as u32);
+        }
+        let combined_attachment = query_attachment(gl, md::gl::DEPTH_STENCIL_ATTACHMENT);
+        if matches!(combined_attachment, ProbeAttachment::None) {
+            let depth = query_attachment(gl, md::gl::DEPTH_ATTACHMENT);
+            let stencil = query_attachment(gl, md::gl::STENCIL_ATTACHMENT);
+            if !matches!(depth, ProbeAttachment::None) && depth == stencil {
+                depth_internal =
+                    attachment_internal_format(engine, capture, &depth).ok_or_else(|| {
+                        opengl_error("OpenGL overdraw could not resolve depth format")
+                    })?;
+                if depth_stencil_format(depth_internal) {
+                    combined = true;
+                    blit_mask = md::gl::DEPTH_BUFFER_BIT | md::gl::STENCIL_BUFFER_BIT;
+                } else {
+                    blit_mask = md::gl::DEPTH_BUFFER_BIT;
+                }
+            } else {
+                if !matches!(depth, ProbeAttachment::None) {
+                    depth_internal = attachment_internal_format(engine, capture, &depth)
+                        .ok_or_else(|| {
+                            opengl_error("OpenGL overdraw could not resolve depth format")
+                        })?;
+                    blit_mask |= md::gl::DEPTH_BUFFER_BIT;
+                }
+                if !matches!(stencil, ProbeAttachment::None) {
+                    stencil_internal = attachment_internal_format(engine, capture, &stencil)
+                        .ok_or_else(|| {
+                            opengl_error("OpenGL overdraw could not resolve stencil format")
+                        })?;
+                    blit_mask |= md::gl::STENCIL_BUFFER_BIT;
+                }
+            }
+        } else {
+            depth_internal = attachment_internal_format(engine, capture, &combined_attachment)
+                .ok_or_else(|| opengl_error("OpenGL overdraw could not resolve depth format"))?;
+            if depth_stencil_format(depth_internal) {
+                combined = true;
+                blit_mask = md::gl::DEPTH_BUFFER_BIT | md::gl::STENCIL_BUFFER_BIT;
+            } else {
+                blit_mask = md::gl::DEPTH_BUFFER_BIT;
+            }
+        }
+    }
+    let (depth_rb, stencil_rb, has_depth, has_stencil) = probe_copy_buffers(
+        gl,
+        store,
+        width,
+        height,
+        depth_internal,
+        stencil_internal,
+        combined,
+    )?;
+    let target = *store
+        .targets
+        .get(&(width, height))
+        .ok_or_else(|| opengl_error("OpenGL overdraw probe target is missing"))?;
+    unsafe {
+        (gl.bind_framebuffer)(md::gl::DRAW_FRAMEBUFFER, target.fbo);
+        for attachment in [
+            md::gl::DEPTH_STENCIL_ATTACHMENT,
+            md::gl::DEPTH_ATTACHMENT,
+            md::gl::STENCIL_ATTACHMENT,
+        ] {
+            (gl.framebuffer_texture_2d)(
+                md::gl::DRAW_FRAMEBUFFER,
+                attachment,
+                md::gl::TEXTURE_2D,
+                0,
+                0,
+            );
+        }
+        if combined && has_depth && depth_rb != 0 {
+            (gl.framebuffer_renderbuffer)(
+                md::gl::DRAW_FRAMEBUFFER,
+                md::gl::DEPTH_STENCIL_ATTACHMENT,
+                md::gl::RENDERBUFFER,
+                depth_rb,
+            );
+        } else if has_depth && depth_rb != 0 {
+            (gl.framebuffer_renderbuffer)(
+                md::gl::DRAW_FRAMEBUFFER,
+                md::gl::DEPTH_ATTACHMENT,
+                md::gl::RENDERBUFFER,
+                depth_rb,
+            );
+        }
+        if !combined && has_stencil && stencil_rb != 0 {
+            (gl.framebuffer_renderbuffer)(
+                md::gl::DRAW_FRAMEBUFFER,
+                md::gl::STENCIL_ATTACHMENT,
+                md::gl::RENDERBUFFER,
+                stencil_rb,
+            );
+        }
+        if original_draw_framebuffer == 0 {
+            (gl.bind_framebuffer)(md::gl::READ_FRAMEBUFFER, 0);
+            (gl.read_buffer)(if pixel_format.double_buffer {
+                md::gl::BACK
+            } else {
+                md::gl::FRONT
+            });
+        } else {
+            (gl.bind_framebuffer)(md::gl::READ_FRAMEBUFFER, original_draw_framebuffer as u32);
+        }
+        if blit_mask != 0 {
+            (gl.bind_framebuffer)(md::gl::DRAW_FRAMEBUFFER, target.fbo);
+            (gl.blit_framebuffer)(
+                0,
+                0,
+                width as i32,
+                height as i32,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                blit_mask,
+                md::gl::NEAREST,
+            );
+        }
+        let status = (gl.check_framebuffer_status)(md::gl::DRAW_FRAMEBUFFER);
+        if status != md::gl::FRAMEBUFFER_COMPLETE {
+            return Err(opengl_error(format!(
+                "OpenGL overdraw probe framebuffer is incomplete: 0x{status:x}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn counts_samples(width: u32, height: u32, counts: Vec<u32>) -> godray_model::OverdrawSamples {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels <= 4 * 1024 * 1024 {
+        godray_model::OverdrawSamples::Dense(godray_model::OverdrawCoverage::new(
+            width, height, counts,
+        ))
+    } else {
+        let sparse = counts
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, count)| (count > 0).then_some((index as u32, count)))
+            .collect();
+        godray_model::OverdrawSamples::Sparse(godray_model::OverdrawSparse::new(
+            width, height, sparse,
+        ))
+    }
+}
+
+fn probe_overdraw_event(
+    capture: &Capture,
+    engine: &mut Engine,
+    store: &mut ProbeStore,
+    probe_programs: &mut BTreeMap<ObjectId, ProbeProgram>,
+    uniforms: &BTreeMap<(ObjectId, i32), (md::UniformKind, u32, Vec<u8>)>,
+    tracked_program: ObjectId,
+    command: &md::Command,
+    width: u32,
+    height: u32,
+    pixel_format: md::PixelFormat,
+    validate: bool,
+) -> Result<godray_model::OverdrawSamples, Error> {
+    if !matches!(
+        command,
+        md::Command::DrawArrays { .. } | md::Command::DrawElements { .. }
+    ) {
+        return Err(opengl_error(
+            "OpenGL overdraw requires a draw-arrays or draw-elements event",
+        ));
+    }
+    let gl = engine.gl;
+    let mut max_image_units = 0i32;
+    unsafe { (gl.get_integerv)(GL_MAX_IMAGE_UNITS, &mut max_image_units) };
+    if max_image_units <= 0 {
+        return Err(opengl_error(
+            "OpenGL overdraw shader image counters are unavailable",
+        ));
+    }
+    let image_unit = (max_image_units - 1) as u32;
+    let state = save_overdraw_state(&gl, image_unit);
+    let outcome = (|| -> Result<godray_model::OverdrawSamples, Error> {
+        unsafe { (gl.active_texture)(md::gl::TEXTURE0) };
+        let mut program_name = 0i32;
+        unsafe { (gl.get_integerv)(md::gl::CURRENT_PROGRAM, &mut program_name) };
+        if program_name == 0 {
+            return Err(opengl_error(
+                "OpenGL overdraw requires a bound shader program",
+            ));
+        }
+        let program_name = program_name as u32;
+        let program_id =
+            if !tracked_program.is_none() && engine.program_name(tracked_program) == program_name {
+                tracked_program
+            } else {
+                engine
+                    .program
+                    .iter()
+                    .find_map(|(id, &name)| (name == program_name).then_some(*id))
+                    .ok_or_else(|| {
+                        opengl_error("OpenGL overdraw could not resolve the bound program")
+                    })?
+            };
+        let probe_name = build_probe_program(
+            capture,
+            engine,
+            &gl,
+            program_id,
+            program_name,
+            probe_programs,
+            store,
+        )?;
+        ensure_probe_target(gl, store, width, height)?;
+        let counter_texture = ensure_counter_texture(gl, store, width, height)?;
+        prepare_probe_framebuffer(
+            &gl,
+            capture,
+            engine,
+            store,
+            width,
+            height,
+            state.draw_framebuffer,
+            pixel_format,
+        )?;
+        let target = *store
+            .targets
+            .get(&(width, height))
+            .ok_or_else(|| opengl_error("OpenGL overdraw probe target is missing"))?;
+        let probe = probe_programs
+            .get(&program_id)
+            .ok_or_else(|| opengl_error("OpenGL overdraw probe program is missing"))?;
+        unsafe {
+            (gl.bind_framebuffer)(md::gl::DRAW_FRAMEBUFFER, target.aux_fbo);
+            (gl.framebuffer_texture_2d)(
+                md::gl::DRAW_FRAMEBUFFER,
+                md::gl::COLOR_ATTACHMENT0,
+                md::gl::TEXTURE_2D,
+                counter_texture,
+                0,
+            );
+            (gl.disable)(md::gl::SCISSOR_TEST);
+            (gl.color_mask)(1, 1, 1, 1);
+            let zero = [0u32; 4];
+            (gl.clear_buffer_uiv)(md::gl::COLOR, 0, zero.as_ptr());
+            if state.scissor != 0 {
+                (gl.enable)(md::gl::SCISSOR_TEST);
+            }
+            (gl.bind_framebuffer)(md::gl::DRAW_FRAMEBUFFER, target.fbo);
+            (gl.use_program)(probe_name);
+        }
+        for ((program, location), (kind, count, data)) in uniforms {
+            if *program != program_id {
+                continue;
+            }
+            let Some(name) = probe.uniform_names.get(location) else {
+                continue;
+            };
+            let Ok(text) = CString::new(name.as_str()) else {
+                continue;
+            };
+            let current = unsafe { (gl.get_uniform_location)(probe_name, text.as_ptr()) };
+            if current >= 0 {
+                unsafe { apply_uniform(&gl, current, *kind, *count, data) };
+            }
+        }
+        let image_uniform = CString::new("godray_overdraw_image").expect("constant uniform name");
+        let image_location =
+            unsafe { (gl.get_uniform_location)(probe_name, image_uniform.as_ptr()) };
+        if image_location < 0 {
+            return Err(opengl_error(
+                "OpenGL overdraw shader image counter uniform is missing",
+            ));
+        }
+        unsafe {
+            let unit = image_unit as i32;
+            (gl.uniform_1iv)(image_location, 1, &unit);
+            (gl.bind_image_texture)(
+                image_unit,
+                counter_texture,
+                0,
+                0,
+                0,
+                md::gl::WRITE_ONLY,
+                md::gl::R32UI,
+            );
+            (gl.disable)(md::gl::BLEND);
+            (gl.disable)(md::gl::COLOR_LOGIC_OP);
+            (gl.disable)(md::gl::SAMPLE_ALPHA_TO_COVERAGE);
+            (gl.disable)(md::gl::SAMPLE_COVERAGE);
+            (gl.color_mask)(0, 0, 0, 0);
+        }
+        engine.current_event = 0;
+        engine.execute(command, None)?;
+        unsafe {
+            (gl.memory_barrier)(md::gl::SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            (gl.finish)();
+            (gl.bind_framebuffer)(md::gl::READ_FRAMEBUFFER, target.aux_fbo);
+            (gl.read_buffer)(md::gl::COLOR_ATTACHMENT0);
+            (gl.pixel_store_i)(md::gl::PACK_ALIGNMENT, 4);
+        }
+        let mut packed = vec![0u32; (width as usize) * (height as usize)];
+        unsafe {
+            (gl.read_pixels)(
+                0,
+                0,
+                width as i32,
+                height as i32,
+                md::gl::RED_INTEGER,
+                md::gl::UNSIGNED_INT,
+                packed.as_mut_ptr().cast(),
+            );
+        }
+        if let Some(error) = gl_error(&gl) {
+            return Err(opengl_error(format!(
+                "OpenGL overdraw readback failed with glGetError 0x{error:x}"
+            )));
+        }
+        let mut counts = vec![0u32; packed.len()];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let flipped = (height as usize - 1 - y) * width as usize + x;
+                counts[flipped] = packed[y * width as usize + x];
+            }
+        }
+        let _ = validate;
+        Ok(counts_samples(width, height, counts))
+    })();
+    restore_overdraw_state(&gl, &state, image_unit);
+    outcome
+}
+
+pub fn overdraw_batch(
+    capture: &Capture,
+    frame: u32,
+    requests: &[godray_model::OverdrawRequest],
+    validate: bool,
+) -> Vec<Result<godray_model::OverdrawSamples, String>> {
+    let mut results: Vec<Option<Result<godray_model::OverdrawSamples, String>>> =
+        (0..requests.len()).map(|_| None).collect();
+    if requests.is_empty() {
+        return Vec::new();
+    }
+    let entry = match capture.check_replayable(frame) {
+        Ok(entry) => entry,
+        Err(_) => {
+            return requests
+                .iter()
+                .map(|request| {
+                    overdraw(
+                        capture,
+                        frame,
+                        request.event,
+                        request.width,
+                        request.height,
+                        validate,
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .collect();
+        }
+    };
+    let mut groups: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (index, request) in requests.iter().enumerate() {
+        groups.entry(request.event).or_default().push(index);
+    }
+    let max_event = groups.keys().next_back().copied().unwrap_or(0);
+    let pixel_format = requested_pixel_format(capture);
+    let (width, height) = present_size(capture, frame);
+    let desired = requested_context(capture);
+    let batch = (|| -> Result<(), Error> {
+        let window = ContextLease::acquire(width, height, desired, pixel_format)?;
+        let gl = unsafe { Gl::load(window.context().module_ptr()).map_err(opengl_error)? };
+        if window.reused() {
+            reset_replay_context(&gl);
+        }
+        let mut engine = Engine::new(capture, frame, gl, (width, height))?;
+        drain_errors(&gl);
+        let mut store = ProbeStore::new(gl);
+        let mut probe_programs: BTreeMap<ObjectId, ProbeProgram> = BTreeMap::new();
+        let mut uniforms: BTreeMap<(ObjectId, i32), (md::UniformKind, u32, Vec<u8>)> =
+            BTreeMap::new();
+        let mut tracked_program = ObjectId::NONE;
+        let mut validation = ValidationReport::default();
+        let limit = (max_event as usize).min(entry.commands.len());
+        for (index, command) in entry.commands.iter().take(limit).enumerate() {
+            let event = index as u32 + 1;
+            if let Some(edits) = capture.edits.get(&event) {
+                for edit in edits {
+                    engine.apply_content_edit(edit.resource, &edit.data)?;
+                }
+            }
+            if let Some(indices) = groups.get(&event) {
+                for &request_index in indices {
+                    let request = &requests[request_index];
+                    let outcome = probe_overdraw_event(
+                        capture,
+                        &mut engine,
+                        &mut store,
+                        &mut probe_programs,
+                        &uniforms,
+                        tracked_program,
+                        command,
+                        request.width,
+                        request.height,
+                        pixel_format,
+                        validate,
+                    );
+                    if let Ok(samples) = outcome {
+                        if validate && validation.errors > 0 {
+                            results[request_index] = Some(Err(format!(
+                                "OpenGL overdraw validation reported {} error(s): {}",
+                                validation.errors,
+                                validation.messages.first().cloned().unwrap_or_default()
+                            )));
+                        } else {
+                            results[request_index] = Some(Ok(samples));
+                        }
+                    }
+                }
+            }
+            match command {
+                md::Command::UseProgram { program } => tracked_program = *program,
+                md::Command::Uniform {
+                    program,
+                    location,
+                    kind,
+                    count,
+                    data,
+                } => {
+                    uniforms.insert((*program, *location), (*kind, *count, data.clone()));
+                }
+                md::Command::ShaderSource { .. }
+                | md::Command::AttachShader { .. }
+                | md::Command::LinkProgram { .. } => {
+                    probe_programs.clear();
+                }
+                _ => {}
+            }
+            engine.current_event = event;
+            engine.execute(command, validate.then_some(&mut validation))?;
+        }
+        if validate && validation.errors > 0 {
+            for result in results.iter_mut() {
+                if result.as_ref().is_some_and(Result::is_ok) {
+                    *result = Some(Err(format!(
+                        "OpenGL overdraw validation reported {} error(s): {}",
+                        validation.errors,
+                        validation.messages.first().cloned().unwrap_or_default()
+                    )));
+                }
+            }
+        }
+        drop(store);
+        Ok(())
+    })();
+    let _ = batch;
+    for (index, result) in results.iter_mut().enumerate() {
+        if result.is_none() {
+            let request = &requests[index];
+            *result = Some(
+                overdraw(
+                    capture,
+                    frame,
+                    request.event,
+                    request.width,
+                    request.height,
+                    validate,
+                )
+                .map_err(|error| error.to_string()),
+            );
+        }
+    }
+    results
+        .into_iter()
+        .map(|result| result.expect("every overdraw request resolved"))
+        .collect()
 }
 
 fn query_attachment(gl: &Gl, attachment: u32) -> ProbeAttachment {
@@ -5144,6 +6315,167 @@ fn attach_probe(gl: &Gl, attachment: u32, source: &ProbeAttachment) {
             (gl.framebuffer_texture_2d)(md::gl::DRAW_FRAMEBUFFER, attachment, *face, *name, *level);
         },
     }
+}
+
+struct ReadState {
+    active_texture: i32,
+    texture_bindings: Vec<(u32, i32)>,
+    pixel_pack_buffer: i32,
+    copy_read_buffer: i32,
+    read_framebuffer: i32,
+    read_buffer: i32,
+    pack: Vec<(u32, i32)>,
+}
+
+const PACK_STATES: [u32; 8] = [
+    md::gl::PACK_ALIGNMENT,
+    md::gl::PACK_ROW_LENGTH,
+    md::gl::PACK_SKIP_ROWS,
+    md::gl::PACK_SKIP_PIXELS,
+    md::gl::PACK_IMAGE_HEIGHT,
+    md::gl::PACK_SKIP_IMAGES,
+    md::gl::PACK_SWAP_BYTES,
+    md::gl::PACK_LSB_FIRST,
+];
+
+const TEXTURE_TARGETS: [u32; 11] = [
+    md::gl::TEXTURE_1D,
+    md::gl::TEXTURE_2D,
+    md::gl::TEXTURE_3D,
+    md::gl::TEXTURE_RECTANGLE,
+    md::gl::TEXTURE_CUBE_MAP,
+    md::gl::TEXTURE_1D_ARRAY,
+    md::gl::TEXTURE_2D_ARRAY,
+    md::gl::TEXTURE_CUBE_MAP_ARRAY,
+    md::gl::TEXTURE_2D_MULTISAMPLE,
+    md::gl::TEXTURE_2D_MULTISAMPLE_ARRAY,
+    md::gl::TEXTURE_BUFFER,
+];
+
+fn save_read_state(gl: &Gl) -> ReadState {
+    let mut active_texture = 0i32;
+    unsafe { (gl.get_integerv)(md::gl::ACTIVE_TEXTURE, &mut active_texture) };
+    let mut texture_bindings = Vec::with_capacity(TEXTURE_TARGETS.len());
+    unsafe { (gl.active_texture)(md::gl::TEXTURE0) };
+    for target in TEXTURE_TARGETS {
+        let mut binding = 0i32;
+        unsafe { (gl.get_integerv)(texture_binding_pname(target), &mut binding) };
+        texture_bindings.push((target, binding));
+    }
+    unsafe { (gl.active_texture)(active_texture as u32) };
+    let mut pixel_pack_buffer = 0i32;
+    let mut copy_read_buffer = 0i32;
+    let mut read_framebuffer = 0i32;
+    let mut read_buffer = 0i32;
+    let mut pack = Vec::with_capacity(PACK_STATES.len());
+    unsafe {
+        (gl.get_integerv)(md::gl::PIXEL_PACK_BUFFER_BINDING, &mut pixel_pack_buffer);
+        (gl.get_integerv)(md::gl::COPY_READ_BUFFER_BINDING, &mut copy_read_buffer);
+        (gl.get_integerv)(md::gl::READ_FRAMEBUFFER_BINDING, &mut read_framebuffer);
+        (gl.get_integerv)(md::gl::READ_BUFFER, &mut read_buffer);
+        for pname in PACK_STATES {
+            let mut value = 0i32;
+            (gl.get_integerv)(pname, &mut value);
+            pack.push((pname, value));
+        }
+    }
+    ReadState {
+        active_texture,
+        texture_bindings,
+        pixel_pack_buffer,
+        copy_read_buffer,
+        read_framebuffer,
+        read_buffer,
+        pack,
+    }
+}
+
+fn restore_read_state(gl: &Gl, state: &ReadState) {
+    unsafe {
+        (gl.active_texture)(md::gl::TEXTURE0);
+        for (target, binding) in &state.texture_bindings {
+            (gl.bind_texture)(*target, *binding as u32);
+        }
+        (gl.active_texture)(state.active_texture as u32);
+        (gl.bind_buffer)(md::gl::PIXEL_PACK_BUFFER, state.pixel_pack_buffer as u32);
+        (gl.bind_buffer)(md::gl::COPY_READ_BUFFER, state.copy_read_buffer as u32);
+        for (pname, value) in &state.pack {
+            (gl.pixel_store_i)(*pname, *value);
+        }
+        (gl.bind_framebuffer)(md::gl::READ_FRAMEBUFFER, state.read_framebuffer as u32);
+        (gl.read_buffer)(state.read_buffer as u32);
+    }
+}
+
+pub fn history_probe(
+    capture: &Capture,
+    frame: u32,
+    probes: &[(u32, Vec<ObjectId>)],
+) -> Result<Vec<BTreeMap<ObjectId, Vec<u8>>>, GlError> {
+    let entry = capture.check_replayable(frame)?;
+    let (width, height) = present_size(capture, frame);
+    let desired = requested_context(capture);
+    let window = ContextLease::acquire(width, height, desired, requested_pixel_format(capture))?;
+    let gl = unsafe { Gl::load(window.context().module_ptr()).map_err(opengl_error)? };
+    if window.reused() {
+        reset_replay_context(&gl);
+    }
+    let mut engine = Engine::new(capture, frame, gl, (width, height))?;
+    drain_errors(&gl);
+    let mut by_event: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (index, (event, _)) in probes.iter().enumerate() {
+        by_event.entry(*event).or_default().push(index);
+    }
+    let mut results: Vec<Option<BTreeMap<ObjectId, Vec<u8>>>> =
+        (0..probes.len()).map(|_| None).collect();
+    let mut read_group = |engine: &Engine<'_>, indices: &[usize]| -> Result<(), GlError> {
+        let state = save_read_state(&engine.gl);
+        let mut group = BTreeMap::new();
+        for &index in indices {
+            for &resource in &probes[index].1 {
+                let data = engine.read_resource(resource)?.ok_or_else(|| {
+                    opengl_error(format!(
+                        "OpenGL history probe could not read resource {}",
+                        resource.raw()
+                    ))
+                })?;
+                group.insert(resource, data);
+            }
+        }
+        restore_read_state(&engine.gl, &state);
+        for &index in indices {
+            let mut probe = BTreeMap::new();
+            for &resource in &probes[index].1 {
+                if let Some(data) = group.get(&resource) {
+                    probe.insert(resource, data.clone());
+                }
+            }
+            results[index] = Some(probe);
+        }
+        Ok(())
+    };
+    if let Some(indices) = by_event.remove(&0) {
+        read_group(&engine, &indices)?;
+    }
+    for (index, command) in entry.commands.iter().enumerate() {
+        let event = index as u32 + 1;
+        if let Some(edits) = capture.edits.get(&event) {
+            for edit in edits {
+                engine.apply_content_edit(edit.resource, &edit.data)?;
+            }
+        }
+        engine.current_event = event;
+        engine.execute(command, None)?;
+        if let Some(indices) = by_event.remove(&event) {
+            read_group(&engine, &indices)?;
+        }
+        if by_event.is_empty() {
+            break;
+        }
+    }
+    drop(read_group);
+    unsafe { (gl.finish)() };
+    Ok(results.into_iter().map(Option::unwrap_or_default).collect())
 }
 
 fn present_size(capture: &Capture, frame: u32) -> (u32, u32) {

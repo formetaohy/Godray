@@ -316,6 +316,7 @@ pub enum Record {
         stage: ContentStage,
         resource: ObjectId,
         total: u64,
+        missing: u64,
         chunks: Vec<SparseContentChunk>,
     },
     ContentReuse(crate::ContentReuse),
@@ -660,12 +661,14 @@ impl Record {
                 stage,
                 resource,
                 total,
+                missing,
                 chunks,
             } => {
                 writer.u32(*frame);
                 stage.encode(&mut writer);
                 writer.u32(resource.raw());
                 writer.u64(*total);
+                writer.u64(*missing);
                 writer.count(chunks.len())?;
                 for chunk in chunks {
                     writer.u64(chunk.offset);
@@ -986,6 +989,7 @@ impl Record {
             let stage = ContentStage::decode(&mut reader)?;
             let resource = ObjectId::from_raw(reader.u32()?);
             let total = reader.u64()?;
+            let missing = reader.u64()?;
             let count = reader.count()?;
             let mut chunks = Vec::with_capacity(count.min(1 << 20));
             for _ in 0..count {
@@ -1000,6 +1004,7 @@ impl Record {
                 stage,
                 resource,
                 total,
+                missing,
                 chunks,
             }
         } else if id == ids::CONTENT_REUSE {

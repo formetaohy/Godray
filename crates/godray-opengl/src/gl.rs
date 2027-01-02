@@ -65,6 +65,9 @@ unsafe fn resolve(module: *mut c_void, name: &'static str) -> Option<*const c_vo
 gl_table! {
     get_string => "glGetString" : fn(u32) -> *const i8;
     get_integerv => "glGetIntegerv" : fn(u32, *mut i32) -> ();
+    get_booleanv => "glGetBooleanv" : fn(u32, *mut u8) -> ();
+    get_booleani_v => "glGetBooleani_v" : fn(u32, u32, *mut u8) -> ();
+    get_integeri_v => "glGetIntegeri_v" : fn(u32, u32, *mut i32) -> ();
     get_error => "glGetError" : fn() -> u32;
     get_tex_image => "glGetTexImage" : fn(u32, i32, u32, u32, *mut c_void) -> ();
     get_compressed_tex_image => "glGetCompressedTexImage" : fn(u32, i32, *mut c_void) -> ();
