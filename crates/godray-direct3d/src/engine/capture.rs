@@ -36,7 +36,10 @@ use crate::engine::agility::{self, ClearData};
 use crate::engine::barrier as barrier_state;
 use crate::engine::multisample::{self, ExtractSrvSet, MsaaPlan, Multisampler, layout_sync_access};
 use crate::engine::root_signature;
-use crate::engine::texture::{pack_canonical, texture_layouts};
+use crate::engine::texture::{
+    TextureTileLayout, canonical_subresource_bytes, compact_layouts, pack_canonical,
+    query_texture_tile_layout_raw, texture_layouts,
+};
 use crate::engine::translate::{pipeline, raytracing, resource, signature, state_object, view};
 use crate::engine::write;
 
@@ -385,14 +388,13 @@ struct MappedSubresource {
 const BUFFER_TILE_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Debug)]
-struct BufferTileMapping {
+struct TileMapping {
     tiles: usize,
     mapped: Vec<u64>,
 }
 
-impl BufferTileMapping {
-    fn new(size: u64) -> Self {
-        let tiles = usize::try_from(size.div_ceil(BUFFER_TILE_BYTES)).unwrap_or(0);
+impl TileMapping {
+    fn new(tiles: usize) -> Self {
         Self {
             tiles,
             mapped: vec![0; tiles.div_ceil(64)],
@@ -449,7 +451,8 @@ struct LiveResource {
     resident: bool,
     protected: bool,
     mapped: BTreeMap<u32, MappedSubresource>,
-    tile_mapping: Option<BufferTileMapping>,
+    tile_mapping: Option<TileMapping>,
+    texture_tiling: Option<TextureTileLayout>,
     _owned: ID3D12Resource,
 }
 
@@ -628,6 +631,7 @@ struct ActiveFrame {
     start: BTreeMap<u32, Vec<u8>>,
     start_sparse: BTreeMap<u32, Vec<md::SparseContentChunk>>,
     start_sparse_missing: BTreeMap<u32, u64>,
+    start_sparse_texture: BTreeMap<u32, md::SparseTextureContent>,
     start_reused: BTreeMap<u32, ContentBaseline>,
     start_pending: BTreeSet<u32>,
     mapped_synced: BTreeSet<u32>,
@@ -8366,6 +8370,33 @@ unsafe fn register_resource(
         md::ResourceKind::Buffer { size } => Some((gpu_base, *size)),
         md::ResourceKind::Texture(_) => None,
     };
+    let (tile_mapping, texture_tiling) = if model_desc.placement == md::ResourcePlacement::Reserved
+    {
+        match model_desc.kind {
+            md::ResourceKind::Buffer { size } => (
+                Some(TileMapping::new(
+                    usize::try_from(size.div_ceil(BUFFER_TILE_BYTES)).unwrap_or(0),
+                )),
+                None,
+            ),
+            md::ResourceKind::Texture(_) => {
+                let tiling = match query_texture_tile_layout_raw(
+                    device_inner as *mut c_void,
+                    raw,
+                    &model_desc,
+                ) {
+                    Ok(tiling) => tiling,
+                    Err(message) => abort_capture(&message),
+                };
+                (
+                    Some(TileMapping::new(tiling.total_tiles as usize)),
+                    Some(tiling),
+                )
+            }
+        }
+    } else {
+        (None, None)
+    };
     guard.resources.insert(
         id,
         LiveResource {
@@ -8379,14 +8410,8 @@ unsafe fn register_resource(
             resident,
             protected,
             mapped: BTreeMap::new(),
-            tile_mapping: if model_desc.placement == md::ResourcePlacement::Reserved {
-                match model_desc.kind {
-                    md::ResourceKind::Buffer { size } => Some(BufferTileMapping::new(size)),
-                    md::ResourceKind::Texture(_) => None,
-                }
-            } else {
-                None
-            },
+            tile_mapping,
+            texture_tiling,
             _owned: owned,
         },
     );
@@ -15080,6 +15105,53 @@ fn tile_coordinate_from_windows(
     }
 }
 
+fn tile_region_indices(
+    resource: &LiveResource,
+    start: md::TileCoordinate,
+    region: md::TileRegionSize,
+) -> Vec<u32> {
+    if resource.desc.is_buffer() {
+        let count = if region.use_box {
+            region
+                .width
+                .saturating_mul(u32::from(region.height))
+                .saturating_mul(u32::from(region.depth))
+        } else {
+            region.num_tiles
+        };
+        let total = resource.tile_mapping.as_ref().map_or(0, |map| map.tiles);
+        return (0..count)
+            .map(|offset| start.x.saturating_add(offset))
+            .filter(|tile| (*tile as usize) < total)
+            .collect();
+    }
+    resource
+        .texture_tiling
+        .as_ref()
+        .map(|tiling| tiling.region_tiles(start, region))
+        .unwrap_or_default()
+}
+
+fn apply_tile_mapping_update(map: &mut TileMapping, tiles: &[u32], update: &md::TileMappingUpdate) {
+    let mut cursor = 0usize;
+    for range in &update.ranges {
+        let count = range.tile_count as usize;
+        let flag = range.flags & 0xF;
+        for _ in 0..count {
+            let Some(&tile) = tiles.get(cursor) else {
+                return;
+            };
+            cursor += 1;
+            match flag {
+                1 => map.set(tile as usize, false),
+                2 => {}
+                4 => map.set(tile as usize, true),
+                _ => map.set(tile as usize, update.heap.is_some()),
+            }
+        }
+    }
+}
+
 fn apply_tile_operation_state(guard: &mut State, operation: &md::TileMappingOperation) {
     match operation {
         md::TileMappingOperation::Update(update) => {
@@ -15089,78 +15161,54 @@ fn apply_tile_operation_state(guard: &mut State, operation: &md::TileMappingOper
             if resource.desc.placement != md::ResourcePlacement::Reserved {
                 return;
             }
-            if !resource.desc.is_buffer() {
-                return;
-            }
+            let total_tiles = resource.tile_mapping.as_ref().map_or(0, |map| map.tiles);
+            let tiles: Vec<u32> = if update.whole_resource {
+                (0..total_tiles as u32).collect()
+            } else {
+                let mut tiles = Vec::new();
+                for region in &update.regions {
+                    tiles.extend(tile_region_indices(resource, region.start, region.size));
+                }
+                tiles
+            };
             let Some(map) = resource.tile_mapping.as_mut() else {
                 return;
             };
-            let total = map.tiles;
-            let mut tiles: Vec<usize> = Vec::new();
-            if update.whole_resource {
-                tiles.extend(0..total);
-            } else {
-                for region in &update.regions {
-                    let count = if region.size.use_box {
-                        (region.size.width as usize)
-                            .saturating_mul(region.size.height as usize)
-                            .saturating_mul(region.size.depth as usize)
-                    } else {
-                        region.size.num_tiles as usize
-                    };
-                    let start = region.start.x as usize;
-                    for index in 0..count {
-                        if start.saturating_add(index) < total {
-                            tiles.push(start + index);
-                        }
-                    }
-                }
-            }
-            let mut cursor = 0usize;
-            for range in &update.ranges {
-                let count = range.tile_count as usize;
-                let flag = range.flags & 0xF;
-                for _ in 0..count {
-                    let Some(&tile) = tiles.get(cursor) else {
-                        break;
-                    };
-                    cursor += 1;
-                    match flag {
-                        1 => map.set(tile, false),
-                        2 => {}
-                        4 => map.set(tile, true),
-                        _ => map.set(tile, update.heap.is_some()),
-                    }
-                }
-            }
+            apply_tile_mapping_update(map, &tiles, update);
         }
         md::TileMappingOperation::Copy(copy) => {
-            let count = if copy.region_size.use_box {
-                (copy.region_size.width as usize)
-                    .saturating_mul(copy.region_size.height as usize)
-                    .saturating_mul(copy.region_size.depth as usize)
-            } else {
-                copy.region_size.num_tiles as usize
-            };
-            let source_start = copy.source_coordinate.x as usize;
-            let destination_start = copy.destination_coordinate.x as usize;
+            let source_tiles = guard
+                .resources
+                .get(&copy.source.raw())
+                .map(|resource| {
+                    tile_region_indices(resource, copy.source_coordinate, copy.region_size)
+                })
+                .unwrap_or_default();
             let source_bits: Vec<bool> = guard
                 .resources
                 .get(&copy.source.raw())
                 .and_then(|resource| resource.tile_mapping.as_ref())
                 .map(|map| {
-                    (0..count)
-                        .map(|index| map.get(source_start.saturating_add(index)))
+                    source_tiles
+                        .iter()
+                        .map(|tile| map.get(*tile as usize))
                         .collect()
                 })
-                .unwrap_or_else(|| vec![false; count]);
+                .unwrap_or_default();
+            let destination_tiles = guard
+                .resources
+                .get(&copy.destination.raw())
+                .map(|resource| {
+                    tile_region_indices(resource, copy.destination_coordinate, copy.region_size)
+                })
+                .unwrap_or_default();
             if let Some(map) = guard
                 .resources
                 .get_mut(&copy.destination.raw())
                 .and_then(|resource| resource.tile_mapping.as_mut())
             {
-                for (index, mapped) in source_bits.into_iter().enumerate() {
-                    map.set(destination_start.saturating_add(index), mapped);
+                for (tile, mapped) in destination_tiles.into_iter().zip(source_bits) {
+                    map.set(tile as usize, mapped);
                 }
             }
         }
@@ -15382,6 +15430,360 @@ fn read_reserved_buffers(
             }
             if read.missing > 0 {
                 capture.missing.insert(read.id, read.missing);
+            }
+        }
+    }
+    Ok(capture)
+}
+
+struct ReservedTextureRead {
+    id: u32,
+    inner: usize,
+    device_inner: usize,
+    desc: md::ResourceDesc,
+    tiling: TextureTileLayout,
+    states: Vec<u32>,
+    layouts: Vec<Option<u32>>,
+    tiles: Vec<u32>,
+    subresources: Vec<u32>,
+    missing: u64,
+}
+
+struct ReservedTextureCapture {
+    contents: BTreeMap<u32, md::SparseTextureContent>,
+}
+
+fn collect_reserved_texture_reads(
+    guard: &State,
+    filter: Option<&BTreeSet<u32>>,
+    budget: u64,
+    frame_states: Option<&BTreeMap<u32, Vec<u32>>>,
+    frame_layouts: Option<&BTreeMap<u32, Vec<Option<u32>>>>,
+) -> Result<Vec<ReservedTextureRead>, String> {
+    let mut reads = Vec::new();
+    let mut remaining = budget.min(MAX_FRAME_CONTENT_BYTES);
+    for resource in guard.resources.values() {
+        if resource.desc.placement != md::ResourcePlacement::Reserved || resource.desc.is_buffer() {
+            continue;
+        }
+        if let Some(filter) = filter
+            && !filter.contains(&resource.id.raw())
+        {
+            continue;
+        }
+        let Some(map) = resource.tile_mapping.as_ref() else {
+            continue;
+        };
+        let Some(tiling) = resource.texture_tiling.as_ref() else {
+            continue;
+        };
+        let mut mapped_tiles = Vec::new();
+        for subresource in 0..tiling.subresource_count() {
+            let Some((start, count)) = tiling.standard_tiles(subresource) else {
+                continue;
+            };
+            for local in 0..count {
+                let tile = start.saturating_add(local);
+                if map.get(tile as usize) {
+                    mapped_tiles.push(tile);
+                }
+            }
+        }
+        mapped_tiles.sort_unstable();
+        let mut selected_tiles = Vec::new();
+        let mut missing = 0u64;
+        for tile in mapped_tiles {
+            if remaining >= BUFFER_TILE_BYTES {
+                selected_tiles.push(tile);
+                remaining -= BUFFER_TILE_BYTES;
+            } else {
+                missing = missing.saturating_add(BUFFER_TILE_BYTES);
+            }
+        }
+        let mut packed_candidates = Vec::new();
+        for subresource in 0..tiling.subresource_count() {
+            if !tiling.is_packed(subresource) {
+                continue;
+            }
+            let Some(base) = tiling.packed_slice_start(subresource) else {
+                continue;
+            };
+            if tiling.packed_tiles == 0 {
+                continue;
+            }
+            let mapped = (0..tiling.packed_tiles)
+                .all(|offset| map.get(base.saturating_add(offset) as usize));
+            if mapped {
+                packed_candidates.push(subresource);
+            }
+        }
+        let mut packed_subresources = Vec::new();
+        if !packed_candidates.is_empty() {
+            let device = unsafe {
+                ManuallyDrop::new(ID3D12Device::from_raw(resource.device_inner as *mut c_void))
+            };
+            let (layouts, _) = texture_layouts(&device, &resource.desc)?;
+            for subresource in packed_candidates {
+                let Some(layout) = layouts.get(subresource as usize) else {
+                    continue;
+                };
+                let bytes = canonical_subresource_bytes(layout)?;
+                if remaining >= bytes {
+                    packed_subresources.push(subresource);
+                    remaining -= bytes;
+                } else {
+                    missing = missing.saturating_add(bytes);
+                }
+            }
+        }
+        if selected_tiles.is_empty() && packed_subresources.is_empty() && missing == 0 {
+            continue;
+        }
+        let states = frame_states
+            .and_then(|states| states.get(&resource.id.raw()))
+            .cloned()
+            .unwrap_or_else(|| resource.states.clone());
+        let layouts = frame_layouts
+            .and_then(|layouts| layouts.get(&resource.id.raw()))
+            .cloned()
+            .unwrap_or_else(|| resource.layouts.clone());
+        reads.push(ReservedTextureRead {
+            id: resource.id.raw(),
+            inner: resource.inner,
+            device_inner: resource.device_inner,
+            desc: resource.desc.clone(),
+            tiling: tiling.clone(),
+            states,
+            layouts,
+            tiles: selected_tiles,
+            subresources: packed_subresources,
+            missing,
+        });
+    }
+    Ok(reads)
+}
+
+fn read_reserved_textures(
+    guard: &mut State,
+    reads: &[ReservedTextureRead],
+) -> Result<ReservedTextureCapture, String> {
+    const TILE_BATCH: usize = (SPARSE_READ_BATCH_BYTES / BUFFER_TILE_BYTES) as usize;
+    let mut capture = ReservedTextureCapture {
+        contents: BTreeMap::new(),
+    };
+    let mut grouped: BTreeMap<usize, Vec<&ReservedTextureRead>> = BTreeMap::new();
+    for read in reads {
+        grouped.entry(read.device_inner).or_default().push(read);
+    }
+    for (device_inner, group) in grouped {
+        ensure_internal(guard, device_inner)?;
+        let device =
+            unsafe { ManuallyDrop::new(ID3D12Device::from_raw(device_inner as *mut c_void)) };
+        let allocator: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.map_err(
+                |error| format!("CreateCommandAllocator for reserved texture read failed: {error}"),
+            )?;
+        let list: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &allocator,
+                None::<&ID3D12PipelineState>,
+            )
+        }
+        .map_err(|error| format!("CreateCommandList for reserved texture read failed: {error}"))?;
+        if let Err(error) = unsafe { list.Close() } {
+            return Err(format!("Close reserved texture read list failed: {error}"));
+        }
+        let list_raw = Interface::as_raw(&list);
+        let enhanced = list.cast::<ID3D12GraphicsCommandList7>().ok();
+        let queue = guard
+            .internal
+            .get(&device_inner)
+            .ok_or_else(|| "internal capture state is missing".to_owned())?
+            .queue
+            .clone();
+        let queue_raw = Interface::as_raw(&queue);
+        for read in group {
+            let request = ReadRequest {
+                id: read.id,
+                inner: read.inner,
+                desc: read.desc.clone(),
+                device_inner,
+                states: read.states.clone(),
+                layouts: read.layouts.clone(),
+                protected: false,
+            };
+            let source_raw = read.inner as *mut c_void;
+            let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+            let mut content = md::SparseTextureContent {
+                missing: read.missing,
+                ..Default::default()
+            };
+            for chunk in read.tiles.chunks(TILE_BATCH) {
+                let total = (chunk.len() as u64).saturating_mul(BUFFER_TILE_BYTES);
+                let readback = create_buffer(
+                    &device,
+                    md::HeapType::Readback,
+                    total,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )?;
+                let readback_raw = Interface::as_raw(&readback);
+                if let Err(error) = unsafe { allocator.Reset() } {
+                    return Err(format!(
+                        "Reset allocator for reserved texture read failed: {error}"
+                    ));
+                }
+                if let Err(error) = unsafe { list.Reset(&allocator, None::<&ID3D12PipelineState>) }
+                {
+                    return Err(format!(
+                        "Reset list for reserved texture read failed: {error}"
+                    ));
+                }
+                record_request_access(
+                    list_raw,
+                    enhanced.as_ref(),
+                    &request,
+                    source_raw,
+                    copy_source,
+                    7,
+                )?;
+                for (index, &tile) in chunk.iter().enumerate() {
+                    let coordinate = read.tiling.tile_coordinate(tile)?;
+                    let region = D3D12_TILE_REGION_SIZE {
+                        NumTiles: 1,
+                        UseBox: windows::core::BOOL(0),
+                        Width: 0,
+                        Height: 0,
+                        Depth: 0,
+                    };
+                    unsafe {
+                        (list_vtable(list_raw).CopyTiles)(
+                            list_raw,
+                            source_raw,
+                            &coordinate,
+                            &region,
+                            readback_raw,
+                            index as u64 * BUFFER_TILE_BYTES,
+                            D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER,
+                        );
+                    }
+                }
+                record_request_restore(
+                    list_raw,
+                    enhanced.as_ref(),
+                    &request,
+                    source_raw,
+                    copy_source,
+                    7,
+                )?;
+                if let Err(error) = unsafe { list.Close() } {
+                    return Err(format!("Close reserved texture read list failed: {error}"));
+                }
+                unsafe { execute_queue(queue_raw, &[list_raw]) };
+                let internal = guard
+                    .internal
+                    .get_mut(&device_inner)
+                    .ok_or_else(|| "internal capture state is missing".to_owned())?;
+                wait_internal_idle(internal)?;
+                let mapped = unsafe { map_read(readback_raw, total)? };
+                for (index, &tile) in chunk.iter().enumerate() {
+                    let start = index * BUFFER_TILE_BYTES as usize;
+                    let end = start + BUFFER_TILE_BYTES as usize;
+                    let data = mapped
+                        .get(start..end)
+                        .ok_or_else(|| "reserved texture readback is truncated".to_owned())?
+                        .to_vec();
+                    content.tiles.push(md::SparseTextureTile { tile, data });
+                }
+            }
+            if !read.subresources.is_empty() {
+                let (full_layouts, _) = texture_layouts(&device, &read.desc)?;
+                let (compact, total) = compact_layouts(&full_layouts, &read.subresources)?;
+                if total > 0 {
+                    let readback = create_buffer(
+                        &device,
+                        md::HeapType::Readback,
+                        total,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )?;
+                    let readback_raw = Interface::as_raw(&readback);
+                    if let Err(error) = unsafe { allocator.Reset() } {
+                        return Err(format!(
+                            "Reset allocator for reserved texture read failed: {error}"
+                        ));
+                    }
+                    if let Err(error) =
+                        unsafe { list.Reset(&allocator, None::<&ID3D12PipelineState>) }
+                    {
+                        return Err(format!(
+                            "Reset list for reserved texture read failed: {error}"
+                        ));
+                    }
+                    record_request_access(
+                        list_raw,
+                        enhanced.as_ref(),
+                        &request,
+                        source_raw,
+                        copy_source,
+                        7,
+                    )?;
+                    for (index, &subresource) in read.subresources.iter().enumerate() {
+                        let layout = &compact[index];
+                        let destination = placed_location(
+                            readback_raw,
+                            layout.offset,
+                            layout.footprint.Footprint,
+                        );
+                        let source = subresource_location(source_raw, subresource);
+                        unsafe { list_copy_texture(list_raw, &destination, &source) };
+                    }
+                    record_request_restore(
+                        list_raw,
+                        enhanced.as_ref(),
+                        &request,
+                        source_raw,
+                        copy_source,
+                        7,
+                    )?;
+                    if let Err(error) = unsafe { list.Close() } {
+                        return Err(format!("Close reserved texture read list failed: {error}"));
+                    }
+                    unsafe { execute_queue(queue_raw, &[list_raw]) };
+                    let internal = guard
+                        .internal
+                        .get_mut(&device_inner)
+                        .ok_or_else(|| "internal capture state is missing".to_owned())?;
+                    wait_internal_idle(internal)?;
+                    let mapped = unsafe { map_read(readback_raw, total)? };
+                    let packed = pack_canonical(&mapped, &compact)?;
+                    let mut cursor = 0usize;
+                    for (index, &subresource) in read.subresources.iter().enumerate() {
+                        let len = usize::try_from(canonical_subresource_bytes(
+                            &full_layouts[subresource as usize],
+                        )?)
+                        .map_err(|_| {
+                            "reserved texture subresource size exceeds this host".to_owned()
+                        })?;
+                        let end = cursor
+                            .checked_add(len)
+                            .ok_or_else(|| "reserved texture canonical size overflow".to_owned())?;
+                        let data = packed
+                            .get(cursor..end)
+                            .ok_or_else(|| {
+                                "reserved texture canonical data is truncated".to_owned()
+                            })?
+                            .to_vec();
+                        cursor = end;
+                        content
+                            .subresources
+                            .push(md::SparseTextureSubresource { subresource, data });
+                        let _ = index;
+                    }
+                }
+            }
+            if !content.is_empty() || content.missing > 0 {
+                capture.contents.insert(read.id, content);
             }
         }
     }
@@ -16857,6 +17259,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         start: BTreeMap::new(),
         start_sparse: BTreeMap::new(),
         start_sparse_missing: BTreeMap::new(),
+        start_sparse_texture: BTreeMap::new(),
         start_reused: BTreeMap::new(),
         start_pending: BTreeSet::new(),
         mapped_synced: BTreeSet::new(),
@@ -16872,6 +17275,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     });
     let reserved_budget = MAX_FRAME_CONTENT_BYTES;
     let reserved_reads = collect_reserved_buffer_reads(guard, None, reserved_budget);
+    let mut reserved_used = 0u64;
     if !reserved_reads.is_empty() {
         let captured = read_reserved_buffers(guard, &reserved_reads)?;
         let bytes: u64 = captured
@@ -16880,9 +17284,29 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
             .flat_map(|chunks| chunks.iter())
             .map(|chunk| chunk.data.len() as u64)
             .sum();
+        reserved_used = bytes;
         if let Some(active) = guard.active.as_mut() {
             active.start_sparse = captured.chunks;
             active.start_sparse_missing = captured.missing;
+            active.snapshot_bytes = active.snapshot_bytes.saturating_add(bytes);
+        }
+    }
+    let texture_reads = collect_reserved_texture_reads(
+        guard,
+        None,
+        reserved_budget.saturating_sub(reserved_used),
+        None,
+        None,
+    )?;
+    if !texture_reads.is_empty() {
+        let captured = read_reserved_textures(guard, &texture_reads)?;
+        let bytes: u64 = captured
+            .contents
+            .values()
+            .map(md::SparseTextureContent::data_bytes)
+            .sum();
+        if let Some(active) = guard.active.as_mut() {
+            active.start_sparse_texture = captured.contents;
             active.snapshot_bytes = active.snapshot_bytes.saturating_add(bytes);
         }
     }
@@ -17358,8 +17782,8 @@ fn collect_start_requests(
             continue;
         };
         if active.start_sparse.contains_key(&id)
-            || (snapshot.desc.placement == md::ResourcePlacement::Reserved
-                && snapshot.desc.is_buffer())
+            || active.start_sparse_texture.contains_key(&id)
+            || snapshot.desc.placement == md::ResourcePlacement::Reserved
         {
             continue;
         }
@@ -17653,6 +18077,7 @@ fn finish_frame(
         mut start,
         mut start_sparse,
         mut start_sparse_missing,
+        mut start_sparse_texture,
         mut start_reused,
         pending_readbacks,
         writes,
@@ -17690,6 +18115,23 @@ fn finish_frame(
     } else {
         let captured = read_reserved_buffers(guard, &end_reserved_reads)?;
         (captured.chunks, captured.missing)
+    };
+    let end_reserved_used: u64 = end_sparse
+        .values()
+        .flat_map(|chunks| chunks.iter())
+        .map(|chunk| chunk.data.len() as u64)
+        .sum();
+    let end_texture_reads = collect_reserved_texture_reads(
+        guard,
+        Some(&live_ids),
+        MAX_FRAME_CONTENT_BYTES.saturating_sub(end_reserved_used),
+        Some(&states),
+        Some(&layouts),
+    )?;
+    let mut end_sparse_texture = if end_texture_reads.is_empty() {
+        BTreeMap::new()
+    } else {
+        read_reserved_textures(guard, &end_texture_reads)?.contents
     };
     queries.capture_mapped(&guard.resources);
     query::capture_query_heaps(guard, &mut queries)?;
@@ -17743,6 +18185,12 @@ fn finish_frame(
                         .sum::<u64>();
                     (bytes > 0).then_some(bytes)
                 })
+            })
+            .or_else(|| {
+                start_sparse_texture
+                    .get(&resource.id)
+                    .map(md::SparseTextureContent::data_bytes)
+                    .filter(|bytes| *bytes > 0)
             });
         if let Some(bytes) = bytes {
             capture_stats.captured = capture_stats.captured.saturating_add(1);
@@ -17842,6 +18290,28 @@ fn finish_frame(
                 total: desc.buffer_size().unwrap_or(0),
                 missing: end_missing,
                 chunks: end_chunks,
+            });
+        }
+        for (stage, content) in [
+            (ContentStage::Start, start_sparse_texture.remove(&raw)),
+            (ContentStage::End, end_sparse_texture.remove(&raw)),
+        ] {
+            let Some(content) = content else {
+                continue;
+            };
+            if content.missing > 0 {
+                guard.records.push(md::Record::Warning(format!(
+                    "Direct3D 12 sparse texture content capture for resource #{} at frame {frame} {} is missing {} byte(s) because the frame content budget was exhausted",
+                    id.raw(),
+                    stage.name(),
+                    content.missing
+                )));
+            }
+            guard.records.push(md::Record::SparseTexture {
+                frame,
+                stage,
+                resource: id,
+                content,
             });
         }
         let previous_baseline = guard.content_baselines.get(&raw).cloned();

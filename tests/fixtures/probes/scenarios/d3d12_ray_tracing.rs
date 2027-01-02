@@ -191,6 +191,7 @@ fn shader_identifier(
 struct Acceleration {
     _vertex: ID3D12Resource,
     blas: ID3D12Resource,
+    compact_blas: ID3D12Resource,
     _instances: ID3D12Resource,
     tlas: ID3D12Resource,
     scratch: ID3D12Resource,
@@ -230,7 +231,8 @@ fn create_acceleration(device: &ID3D12Device) -> Result<Acceleration, String> {
     let blas_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
         Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
-            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0
+                | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0,
         ),
         NumDescs: 1,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
@@ -251,14 +253,23 @@ fn create_acceleration(device: &ID3D12Device) -> Result<Acceleration, String> {
         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         "probe-blas",
     )?;
-    let blas_address = unsafe { blas.GetGPUVirtualAddress() };
+    let compact_blas = create_buffer(
+        device,
+        D3D12_HEAP_TYPE_DEFAULT,
+        blas_info.ResultDataMaxSizeInBytes,
+        D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE
+            | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        "probe-compact-blas",
+    )?;
+    let compact_blas_address = unsafe { compact_blas.GetGPUVirtualAddress() };
     let transform =
         |x: f32| -> [f32; 12] { [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] };
     let instance = |x: f32, id: u32, offset: u32| D3D12_RAYTRACING_INSTANCE_DESC {
         Transform: transform(x),
         _bitfield1: id | (0xff << 24),
         _bitfield2: offset & 0x00ff_ffff,
-        AccelerationStructure: blas_address,
+        AccelerationStructure: compact_blas_address,
     };
     let instances = [instance(-1.5, 0, 0), instance(1.5, 1, 1)];
     let instance_bytes = unsafe {
@@ -307,6 +318,7 @@ fn create_acceleration(device: &ID3D12Device) -> Result<Acceleration, String> {
     Ok(Acceleration {
         _vertex: vertex,
         blas,
+        compact_blas,
         _instances: instance_buffer,
         tlas,
         scratch,
@@ -519,7 +531,8 @@ fn run() -> Result<(), String> {
                 let blas_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                     Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
                     Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
-                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0,
+                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0
+                            | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0,
                     ),
                     NumDescs: 1,
                     DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
@@ -538,6 +551,12 @@ fn run() -> Result<(), String> {
                     uav_barrier(&acceleration.blas),
                     uav_barrier(&acceleration.scratch),
                 ]);
+                list4.CopyRaytracingAccelerationStructure(
+                    acceleration.compact_blas.GetGPUVirtualAddress(),
+                    acceleration.blas.GetGPUVirtualAddress(),
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+                );
+                list.ResourceBarrier(&[uav_barrier(&acceleration.compact_blas)]);
                 let tlas_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: acceleration.tlas.GetGPUVirtualAddress(),
                     Inputs: acceleration.tlas_inputs,

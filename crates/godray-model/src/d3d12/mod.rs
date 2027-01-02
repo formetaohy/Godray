@@ -240,6 +240,43 @@ pub struct SparseContentChunk {
     pub data: Vec<u8>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SparseTextureTile {
+    pub tile: u32,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SparseTextureSubresource {
+    pub subresource: u32,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SparseTextureContent {
+    pub missing: u64,
+    pub tiles: Vec<SparseTextureTile>,
+    pub subresources: Vec<SparseTextureSubresource>,
+}
+
+impl SparseTextureContent {
+    pub fn data_bytes(&self) -> u64 {
+        self.tiles
+            .iter()
+            .map(|tile| tile.data.len() as u64)
+            .chain(
+                self.subresources
+                    .iter()
+                    .map(|entry| entry.data.len() as u64),
+            )
+            .sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty() && self.subresources.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AccelerationContent {
     pub resource: ObjectId,
@@ -318,6 +355,12 @@ pub enum Record {
         total: u64,
         missing: u64,
         chunks: Vec<SparseContentChunk>,
+    },
+    SparseTexture {
+        frame: u32,
+        stage: ContentStage,
+        resource: ObjectId,
+        content: SparseTextureContent,
     },
     ContentReuse(crate::ContentReuse),
     ContentPartReuse(crate::ContentPartReuse),
@@ -479,6 +522,7 @@ impl Record {
             Self::ContentPart { .. } => ids::D3D_CONTENT_PART,
             Self::ContentPartBlocks { .. } => ids::D3D_CONTENT_PART_BLOCKS,
             Self::SparseContent { .. } => ids::D3D_CONTENT_SPARSE,
+            Self::SparseTexture { .. } => ids::D3D_CONTENT_SPARSE_TEXTURE,
             Self::ContentReuse(_) => ids::CONTENT_REUSE,
             Self::ContentPartReuse(_) => ids::CONTENT_PART_REUSE,
             Self::ContentStats { .. } => ids::CONTENT_STATS,
@@ -539,6 +583,7 @@ impl Record {
             | Self::ContentPart { .. }
             | Self::ContentPartBlocks { .. }
             | Self::SparseContent { .. }
+            | Self::SparseTexture { .. }
             | Self::AccelerationContent { .. } => godray_format::Category::Texture,
             _ => godray_format::Category::Metadata,
         }
@@ -674,6 +719,29 @@ impl Record {
                     writer.u64(chunk.offset);
                     writer.count(chunk.data.len())?;
                     writer.bytes(&chunk.data);
+                }
+            }
+            Self::SparseTexture {
+                frame,
+                stage,
+                resource,
+                content,
+            } => {
+                writer.u32(*frame);
+                stage.encode(&mut writer);
+                writer.u32(resource.raw());
+                writer.u64(content.missing);
+                writer.count(content.tiles.len())?;
+                for tile in &content.tiles {
+                    writer.u32(tile.tile);
+                    writer.count(tile.data.len())?;
+                    writer.bytes(&tile.data);
+                }
+                writer.count(content.subresources.len())?;
+                for entry in &content.subresources {
+                    writer.u32(entry.subresource);
+                    writer.count(entry.data.len())?;
+                    writer.bytes(&entry.data);
                 }
             }
             Self::ContentReuse(reuse) => reuse.encode(&mut writer),
@@ -1006,6 +1074,39 @@ impl Record {
                 total,
                 missing,
                 chunks,
+            }
+        } else if id == ids::D3D_CONTENT_SPARSE_TEXTURE {
+            let frame = reader.u32()?;
+            let stage = ContentStage::decode(&mut reader)?;
+            let resource = ObjectId::from_raw(reader.u32()?);
+            let missing = reader.u64()?;
+            let tile_count = reader.count()?;
+            let mut tiles = Vec::with_capacity(tile_count.min(1 << 20));
+            for _ in 0..tile_count {
+                let tile = reader.u32()?;
+                tiles.push(SparseTextureTile {
+                    tile,
+                    data: reader.bytes()?,
+                });
+            }
+            let subresource_count = reader.count()?;
+            let mut subresources = Vec::with_capacity(subresource_count.min(1 << 20));
+            for _ in 0..subresource_count {
+                let subresource = reader.u32()?;
+                subresources.push(SparseTextureSubresource {
+                    subresource,
+                    data: reader.bytes()?,
+                });
+            }
+            Self::SparseTexture {
+                frame,
+                stage,
+                resource,
+                content: SparseTextureContent {
+                    missing,
+                    tiles,
+                    subresources,
+                },
             }
         } else if id == ids::CONTENT_REUSE {
             Self::ContentReuse(crate::ContentReuse::decode(&mut reader)?)

@@ -348,7 +348,10 @@ pub(super) fn kept_content_keys(
                 kept.insert(key);
             }
             reuses.entry(key).or_default().push(reuse.source);
-        } else if chunk.id == ids::D3D_CONTENT_SPARSE {
+        } else if matches!(
+            chunk.id,
+            ids::D3D_CONTENT_SPARSE | ids::D3D_CONTENT_SPARSE_TEXTURE
+        ) {
             let mut reader = godray_core::binary::Reader::new(&payload);
             let candidate = reader.u32()?;
             let stage = ContentStage::decode(&mut reader)?;

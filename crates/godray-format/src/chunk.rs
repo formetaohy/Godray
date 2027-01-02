@@ -121,6 +121,7 @@ pub mod ids {
     pub const D3D_CONTENT_PART: ChunkId = chunk_id(b"D3CP");
     pub const D3D_CONTENT_PART_BLOCKS: ChunkId = chunk_id(b"D3CQ");
     pub const D3D_CONTENT_SPARSE: ChunkId = chunk_id(b"D3CX");
+    pub const D3D_CONTENT_SPARSE_TEXTURE: ChunkId = chunk_id(b"D3XT");
     pub const D3D_BLOCKER: ChunkId = chunk_id(b"D3DB");
     pub const D3D_WARNING: ChunkId = chunk_id(b"D3DW");
     pub const D3D_QUEUE: ChunkId = chunk_id(b"D3Q ");
@@ -214,7 +215,7 @@ pub mod ids {
     pub const GL_BLOCKER: ChunkId = chunk_id(b"GLDB");
     pub const GL_QUERY_RESULT: ChunkId = chunk_id(b"GLQR");
 
-    pub const KNOWN: [ChunkId; 171] = [
+    pub const KNOWN: [ChunkId; 172] = [
         CAPTURE_INFO,
         CAPTURE_ENVIRONMENT,
         INSTANCE,
@@ -294,6 +295,7 @@ pub mod ids {
         D3D_CONTENT_PART,
         D3D_CONTENT_PART_BLOCKS,
         D3D_CONTENT_SPARSE,
+        D3D_CONTENT_SPARSE_TEXTURE,
         D3D_BLOCKER,
         D3D_WARNING,
         D3D_QUEUE,

@@ -335,6 +335,7 @@ pub struct Capture {
     pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
     pub sparse_contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<md::SparseContentChunk>>,
     pub sparse_missing: BTreeMap<(u32, ObjectId, ContentStage), u64>,
+    pub sparse_texture_contents: BTreeMap<(u32, ObjectId, ContentStage), md::SparseTextureContent>,
     pub content_reuses_start: BTreeSet<(u32, ObjectId)>,
     pub content_reuses: godray_model::ContentReuseMap,
     pub content_part_reuses: godray_model::ContentPartReuseMap,
@@ -420,6 +421,7 @@ impl Capture {
             contents: BTreeMap::new(),
             sparse_contents: BTreeMap::new(),
             sparse_missing: BTreeMap::new(),
+            sparse_texture_contents: BTreeMap::new(),
             content_reuses_start: BTreeSet::new(),
             content_reuses: godray_model::ContentReuseMap::new(),
             content_part_reuses: BTreeMap::new(),
@@ -926,6 +928,68 @@ impl Capture {
                             .sparse_missing
                             .insert((frame, resource, stage), missing);
                     }
+                }
+                md::Record::SparseTexture {
+                    frame,
+                    stage,
+                    resource,
+                    content,
+                } => {
+                    capture.require_resource(resource)?;
+                    let entry = capture
+                        .resources
+                        .get(&resource)
+                        .expect("required resource exists");
+                    if !entry.resource.is_texture()
+                        || entry.resource.placement != md::ResourcePlacement::Reserved
+                    {
+                        return Err(Error::Windows(format!(
+                            "Direct3D 12 sparse texture content targets resource {}, which is not a reserved texture",
+                            resource.raw()
+                        )));
+                    }
+                    let mut previous_tile = None;
+                    for tile in &content.tiles {
+                        if tile.data.len() as u64 != 64 * 1024 {
+                            return Err(Error::Windows(format!(
+                                "Direct3D 12 sparse texture content for resource {} has tile {} with {} bytes, expected 65536",
+                                resource.raw(),
+                                tile.tile,
+                                tile.data.len()
+                            )));
+                        }
+                        if previous_tile.is_some_and(|previous| tile.tile <= previous) {
+                            return Err(Error::Windows(format!(
+                                "Direct3D 12 sparse texture content for resource {} has unordered tile {}",
+                                resource.raw(),
+                                tile.tile
+                            )));
+                        }
+                        previous_tile = Some(tile.tile);
+                    }
+                    let mut previous_subresource = None;
+                    for subresource in &content.subresources {
+                        if subresource.data.is_empty() {
+                            return Err(Error::Windows(format!(
+                                "Direct3D 12 sparse texture content for resource {} has empty subresource {}",
+                                resource.raw(),
+                                subresource.subresource
+                            )));
+                        }
+                        if previous_subresource
+                            .is_some_and(|previous| subresource.subresource <= previous)
+                        {
+                            return Err(Error::Windows(format!(
+                                "Direct3D 12 sparse texture content for resource {} has unordered subresource {}",
+                                resource.raw(),
+                                subresource.subresource
+                            )));
+                        }
+                        previous_subresource = Some(subresource.subresource);
+                    }
+                    capture
+                        .sparse_texture_contents
+                        .insert((frame, resource, stage), content);
                 }
                 md::Record::ContentReuse(reuse) => {
                     if !capture.resources.contains_key(&reuse.resource) {
@@ -3371,6 +3435,15 @@ impl Capture {
             .unwrap_or(0)
     }
 
+    pub fn sparse_texture_content(
+        &self,
+        frame: u32,
+        resource: ObjectId,
+        stage: ContentStage,
+    ) -> Option<&md::SparseTextureContent> {
+        self.sparse_texture_contents.get(&(frame, resource, stage))
+    }
+
     pub fn override_start_content(
         &mut self,
         frame: u32,
@@ -3786,7 +3859,9 @@ pub fn write_limited(
                 let payload = record.encode()?;
                 let spool = match record {
                     md::Record::ContentReuse(_) | md::Record::ContentPartReuse(_) => &mut contents,
-                    md::Record::SparseContent { .. } => &mut contents,
+                    md::Record::SparseContent { .. } | md::Record::SparseTexture { .. } => {
+                        &mut contents
+                    }
                     md::Record::Submission { .. } | md::Record::Present { .. } => &mut recordings,
                     md::Record::FrameBegin(_) | md::Record::FrameEnd(_) => &mut frames,
                     _ => &mut objects,

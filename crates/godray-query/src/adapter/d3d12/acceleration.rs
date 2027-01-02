@@ -17,6 +17,8 @@ use crate::adapter::Error;
 use crate::adapter::acceleration::Selection;
 
 const ELEMENTS_LAYOUT_ARRAY_OF_POINTERS: u32 = 1;
+const ACCELERATION_COPY_CLONE: u32 = 0;
+const ACCELERATION_COPY_COMPACT: u32 = 1;
 const DXGI_FORMAT_R8_UINT: u32 = 62;
 const DXGI_FORMAT_R16_UINT: u32 = 57;
 const DXGI_FORMAT_R32_UINT: u32 = 42;
@@ -985,6 +987,30 @@ fn partitioned_tlas_structure_input(
     }))
 }
 
+fn structure_address(capture: &Capture, key: StructureKey) -> Option<u64> {
+    capture
+        .buffer_addresses
+        .get(&key.id)
+        .and_then(|base| base.checked_add(key.offset))
+}
+
+fn copied_structure_input(
+    event: u32,
+    key: StructureKey,
+    source: &StructureInput,
+) -> StructureInput {
+    StructureInput {
+        event,
+        key,
+        kind: source.kind,
+        flags: source.flags,
+        geometries: source.geometries.clone(),
+        instances: source.instances.clone(),
+        source: Some(source.key),
+        restored: source.restored,
+    }
+}
+
 fn scene_input(
     capture: &Capture,
     frame: u32,
@@ -1020,32 +1046,73 @@ fn scene_input(
     let mut frame_keys: std::collections::BTreeSet<StructureKey> =
         std::collections::BTreeSet::new();
     for command in entry.commands() {
-        if let md::Command::BuildRaytracingAccelerationStructure { build } = command {
-            frame_keys.insert(StructureKey {
-                id: build.destination.resource,
-                offset: build.destination.offset,
-            });
+        match command {
+            md::Command::BuildRaytracingAccelerationStructure { build } => {
+                frame_keys.insert(StructureKey {
+                    id: build.destination.resource,
+                    offset: build.destination.offset,
+                });
+            }
+            md::Command::CopyRaytracingAccelerationStructure { copy }
+                if matches!(
+                    copy.mode,
+                    ACCELERATION_COPY_CLONE | ACCELERATION_COPY_COMPACT
+                ) =>
+            {
+                frame_keys.insert(StructureKey {
+                    id: copy.destination.resource,
+                    offset: copy.destination.offset,
+                });
+            }
+            _ => {}
         }
     }
     for command in capture.acceleration_prestate.iter() {
-        let md::Command::BuildRaytracingAccelerationStructure { build } = command else {
-            continue;
-        };
-        let key = StructureKey {
-            id: build.destination.resource,
-            offset: build.destination.offset,
-        };
-        if let Some(base) = capture.buffer_addresses.get(&key.id)
-            && let Some(address) = base.checked_add(key.offset)
-        {
-            input.references.insert(address, key);
+        match command {
+            md::Command::BuildRaytracingAccelerationStructure { build } => {
+                let key = StructureKey {
+                    id: build.destination.resource,
+                    offset: build.destination.offset,
+                };
+                if let Some(address) = structure_address(capture, key) {
+                    input.references.insert(address, key);
+                }
+                if frame_keys.contains(&key) {
+                    continue;
+                }
+                let structure = structure_input(0, key, build)?;
+                latest.insert(key, structure.clone());
+                structures.entry(key).or_default().push(structure);
+            }
+            md::Command::CopyRaytracingAccelerationStructure { copy }
+                if matches!(
+                    copy.mode,
+                    ACCELERATION_COPY_CLONE | ACCELERATION_COPY_COMPACT
+                ) =>
+            {
+                let key = StructureKey {
+                    id: copy.destination.resource,
+                    offset: copy.destination.offset,
+                };
+                if let Some(address) = structure_address(capture, key) {
+                    input.references.insert(address, key);
+                }
+                if frame_keys.contains(&key) {
+                    continue;
+                }
+                let source = StructureKey {
+                    id: copy.source.resource,
+                    offset: copy.source.offset,
+                };
+                let Some(source_input) = latest.get(&source).cloned() else {
+                    continue;
+                };
+                let structure = copied_structure_input(0, key, &source_input);
+                latest.insert(key, structure.clone());
+                structures.entry(key).or_default().push(structure);
+            }
+            _ => {}
         }
-        if frame_keys.contains(&key) {
-            continue;
-        }
-        let structure = structure_input(0, key, build)?;
-        latest.insert(key, structure.clone());
-        structures.entry(key).or_default().push(structure);
     }
     for (index, command) in entry.commands().enumerate() {
         let event = u32::try_from(index + 1)
@@ -1056,12 +1123,34 @@ fn scene_input(
                     id: build.destination.resource,
                     offset: build.destination.offset,
                 };
-                if let Some(base) = capture.buffer_addresses.get(&key.id)
-                    && let Some(address) = base.checked_add(key.offset)
-                {
+                if let Some(address) = structure_address(capture, key) {
                     input.references.insert(address, key);
                 }
                 let structure = structure_input(event, key, build)?;
+                latest.insert(key, structure.clone());
+                structures.entry(key).or_default().push(structure);
+            }
+            md::Command::CopyRaytracingAccelerationStructure { copy }
+                if matches!(
+                    copy.mode,
+                    ACCELERATION_COPY_CLONE | ACCELERATION_COPY_COMPACT
+                ) =>
+            {
+                let key = StructureKey {
+                    id: copy.destination.resource,
+                    offset: copy.destination.offset,
+                };
+                if let Some(address) = structure_address(capture, key) {
+                    input.references.insert(address, key);
+                }
+                let source = StructureKey {
+                    id: copy.source.resource,
+                    offset: copy.source.offset,
+                };
+                let Some(source_input) = latest.get(&source).cloned() else {
+                    continue;
+                };
+                let structure = copied_structure_input(event, key, &source_input);
                 latest.insert(key, structure.clone());
                 structures.entry(key).or_default().push(structure);
             }
@@ -1110,9 +1199,7 @@ fn scene_input(
             if latest.contains_key(&key) {
                 continue;
             }
-            if let Some(base) = capture.buffer_addresses.get(&key.id)
-                && let Some(address) = base.checked_add(key.offset)
-            {
+            if let Some(address) = structure_address(capture, key) {
                 input.references.insert(address, key);
             }
             let structure = StructureInput {

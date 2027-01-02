@@ -549,6 +549,19 @@ fn direct3d12_ray_tracing_probe_reports_sbt_and_overlap_hardware() {
         overlap.contains("structures=1") && overlap.contains("instances=2"),
         "overlap omits the Direct3D 12 top level instances:\n{overlap}"
     );
+    let acceleration = support::run_ok(
+        &registry,
+        &["acceleration", &capture_arg],
+        "Direct3D 12 acceleration structures",
+    );
+    assert!(
+        acceleration.contains("structures 3")
+            && acceleration.matches("kind bottom ").count() >= 2
+            && acceleration.matches("geometry 0 triangles").count() >= 2
+            && acceleration.contains("source ")
+            && !acceleration.contains("restored from captured backing content"),
+        "acceleration query does not resolve the compacted bottom level structure:\n{acceleration}"
+    );
     let unused = support::run_ok(&registry, &["unused", &capture_arg], "Direct3D 12 unused");
     assert!(
         !unused.contains("probe-blas"),
@@ -563,6 +576,115 @@ fn direct3d12_ray_tracing_probe_reports_sbt_and_overlap_hardware() {
             && !audit.contains("category=frame-warning")
             && !audit.contains("severity=error"),
         "Direct3D 12 ray tracing audit reports false positives:\n{audit}"
+    );
+}
+
+fn sparse_texture_pattern_at(seed: u32, start: usize, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|offset| (((start + offset).wrapping_mul(17) + seed as usize * 131 + 7) % 251) as u8)
+        .collect()
+}
+
+fn sparse_texture_pattern(seed: u32, len: usize) -> Vec<u8> {
+    sparse_texture_pattern_at(seed, 0, len)
+}
+
+#[test]
+fn direct3d12_sparse_texture_probe_captures_replays_hardware() {
+    let directory = support::TempDir::new("direct3d12-sparse-texture");
+    let registry = directory.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let Some(target) = support::launch_or_skip(
+        &registry,
+        "direct3d",
+        "sparse-texture-probe",
+        "d3d12_sparse",
+        &[],
+        &[],
+    ) else {
+        return;
+    };
+    let capture_path = directory.path().join("sparse.godray");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    if !target.capture_skip_or_skip(&capture_path, 2, 1, 30) {
+        return;
+    }
+    drop(target);
+    let capture =
+        godray_direct3d::d3d12::Capture::load(&capture_path, godray_format::Verification::Complete)
+            .expect("sparse texture capture loads");
+    let frame = capture.select_frame(None).unwrap();
+    let find = |name: &str| {
+        capture
+            .resources
+            .values()
+            .find(|entry| entry.name == name)
+            .map(|entry| entry.id)
+            .unwrap_or_else(|| panic!("captured resource {name} is missing"))
+    };
+    let main = find("sparse-main");
+    let mips = find("sparse-mips");
+    let main_start = capture
+        .sparse_texture_content(frame, main, ContentStage::Start)
+        .expect("sparse main texture start content");
+    let main_end = capture
+        .sparse_texture_content(frame, main, ContentStage::End)
+        .expect("sparse main texture end content");
+    assert_eq!(
+        main_start.tiles.len(),
+        8,
+        "only mapped main tiles are captured"
+    );
+    assert_eq!(
+        main_end.tiles.len(),
+        8,
+        "mapped main tiles captured at frame end"
+    );
+    assert_eq!(
+        main_start
+            .tiles
+            .iter()
+            .map(|tile| tile.tile)
+            .collect::<Vec<_>>(),
+        (0..8).collect::<Vec<_>>()
+    );
+    let first = sparse_texture_pattern_at(1, 64 * 1024, 64 * 1024);
+    assert_eq!(main_start.tiles[1].data, first);
+    assert_eq!(main_end.tiles[1].data, first);
+    let frame_patterns = [
+        sparse_texture_pattern(2, 64 * 1024),
+        sparse_texture_pattern(5, 64 * 1024),
+    ];
+    assert!(frame_patterns.contains(&main_start.tiles[0].data));
+    assert!(frame_patterns.contains(&main_end.tiles[0].data));
+    assert_ne!(
+        main_start.tiles[0].data, main_end.tiles[0].data,
+        "frame tile copy is captured across start and end snapshots"
+    );
+    let mip_start = capture
+        .sparse_texture_content(frame, mips, ContentStage::Start)
+        .expect("sparse mip texture start content");
+    let mip_end = capture
+        .sparse_texture_content(frame, mips, ContentStage::End)
+        .expect("sparse mip texture end content");
+    assert_eq!(mip_start.tiles.len(), 21, "standard mip tiles are captured");
+    assert_eq!(
+        mip_start
+            .subresources
+            .iter()
+            .map(|entry| (entry.subresource, entry.data.len()))
+            .collect::<Vec<_>>(),
+        vec![(3, 64 * 64 * 4), (4, 32 * 32 * 4)]
+    );
+    assert_eq!(mip_end.subresources, mip_start.subresources);
+    let replay = support::run_ok(
+        &registry,
+        &["replay", &capture_arg],
+        "sparse texture replay",
+    );
+    assert!(
+        replay.contains("compare identical"),
+        "sparse texture replay did not compare identical:\n{replay}"
     );
 }
 

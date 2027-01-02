@@ -20,6 +20,7 @@ mod d3d12_omm;
 mod d3d12_query;
 mod d3d12_ray_tracing;
 mod d3d12_sm610;
+mod d3d12_sparse;
 mod d3d12_state;
 mod d3d12_swizzle;
 mod d3d12_trace;
@@ -91,6 +92,7 @@ const PROBES: &[Probe] = &[
     ("d3d12_ray_tracing", d3d12_ray_tracing::main),
     ("d3d12_sm610", d3d12_sm610::main),
     ("d3d12_state", d3d12_state::main),
+    ("d3d12_sparse", d3d12_sparse::main),
     ("d3d12_swizzle", d3d12_swizzle::main),
     ("d3d12_trace", d3d12_trace::main),
     ("d3d12_video_decode", d3d12_video_decode::main),

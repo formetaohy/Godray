@@ -27,7 +27,10 @@ use crate::engine::barrier as barrier_state;
 use crate::engine::com::validate_access_stage;
 use crate::engine::multisample::{self, ExtractSrvSet, MsaaPlan, Multisampler, layout_sync_access};
 use crate::engine::root_signature;
-use crate::engine::texture::{canonical_size, pack_canonical, texture_layouts, unpack_canonical};
+use crate::engine::texture::{
+    TextureTileLayout, canonical_size, compact_layouts, pack_canonical, texture_layouts,
+    unpack_canonical,
+};
 use crate::engine::trace as d3d_trace;
 use crate::engine::translate::{pipeline, resource, signature, state_object, view};
 use crate::engine::{
@@ -5793,6 +5796,7 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
         .collect();
     upload_contents(state, &contents)?;
     upload_sparse_start(state, capture, frame)?;
+    upload_sparse_texture_start(state, capture, frame)?;
     restore_acceleration_contents(state, capture, frame)?;
     if !state.acceleration_prestate_applied {
         state.acceleration_prestate_applied = true;
@@ -5892,6 +5896,187 @@ fn upload_sparse_start(
             state.internal.finish()?;
             drop(staging);
             start = end;
+        }
+    }
+    Ok(())
+}
+
+fn upload_sparse_texture_start(
+    state: &mut ReplayState,
+    capture: &Capture,
+    frame: u32,
+) -> Result<(), Error> {
+    const TILE_BYTES: u64 = 64 * 1024;
+    let ids: Vec<ObjectId> = state.resources.keys().copied().collect();
+    for id in ids {
+        let Some(content) = capture.sparse_texture_content(frame, id, ContentStage::Start) else {
+            continue;
+        };
+        if content.is_empty() {
+            continue;
+        }
+        let (resource, desc, states, layouts) = {
+            let entry = state.resources.get(&id).expect("replay resource exists");
+            if entry.desc.placement != md::ResourcePlacement::Reserved || entry.desc.is_buffer() {
+                return Err(Error::Windows(format!(
+                    "sparse texture content targets resource #{}, which is not a reserved texture",
+                    id.raw()
+                )));
+            }
+            (
+                entry.resource.clone(),
+                entry.desc.clone(),
+                entry.states.clone(),
+                entry.layouts.clone(),
+            )
+        };
+        let raw = Interface::as_raw(&resource);
+        let tiling = TextureTileLayout::from_resource(&state.device, &resource, &desc)
+            .map_err(Error::Windows)?;
+        let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
+        let copy_dest_layout = 8u32;
+        let batch_tiles = usize::try_from(SPARSE_UPLOAD_BATCH_BYTES / TILE_BYTES)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        for batch in content.tiles.chunks(batch_tiles) {
+            let total = (batch.len() as u64)
+                .checked_mul(TILE_BYTES)
+                .ok_or_else(|| Error::Windows("sparse texture upload size overflow".to_owned()))?;
+            let staging = create_buffer(
+                &state.device,
+                md::HeapType::Upload,
+                total,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            )?;
+            let mut packed = Vec::with_capacity(total as usize);
+            for tile in batch {
+                if tile.data.len() as u64 != TILE_BYTES {
+                    return Err(Error::Windows(format!(
+                        "sparse texture tile {} has {} bytes, expected {TILE_BYTES}",
+                        tile.tile,
+                        tile.data.len()
+                    )));
+                }
+                packed.extend_from_slice(&tile.data);
+            }
+            map_write(&staging, &packed)?;
+            state.internal.begin()?;
+            let list = state.internal.list.clone();
+            let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+            record_resource_transition(
+                &list,
+                list7.as_ref(),
+                raw,
+                &desc,
+                &states,
+                &layouts,
+                copy_dest,
+                copy_dest_layout,
+                true,
+            )?;
+            for (index, tile) in batch.iter().enumerate() {
+                let coordinate = tiling.tile_coordinate(tile.tile).map_err(Error::Windows)?;
+                let region = D3D12_TILE_REGION_SIZE {
+                    NumTiles: 1,
+                    UseBox: windows::core::BOOL(0),
+                    Width: 0,
+                    Height: 0,
+                    Depth: 0,
+                };
+                unsafe {
+                    list.CopyTiles(
+                        &resource,
+                        &coordinate,
+                        &region,
+                        &staging,
+                        index as u64 * TILE_BYTES,
+                        D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE,
+                    );
+                }
+            }
+            record_resource_transition(
+                &list,
+                list7.as_ref(),
+                raw,
+                &desc,
+                &states,
+                &layouts,
+                copy_dest,
+                copy_dest_layout,
+                false,
+            )?;
+            state.internal.close()?;
+            state.internal.finish()?;
+            drop(staging);
+        }
+        if !content.subresources.is_empty() {
+            let (full_layouts, _) =
+                texture_layouts(&state.device, &desc).map_err(Error::Windows)?;
+            let selected: Vec<u32> = content
+                .subresources
+                .iter()
+                .map(|entry| entry.subresource)
+                .collect();
+            let (compact, total) =
+                compact_layouts(&full_layouts, &selected).map_err(Error::Windows)?;
+            if total > 0 {
+                let mut canonical = Vec::new();
+                for entry in &content.subresources {
+                    canonical.extend_from_slice(&entry.data);
+                }
+                let image =
+                    unpack_canonical(&canonical, &compact, total).map_err(Error::Windows)?;
+                let staging = create_buffer(
+                    &state.device,
+                    md::HeapType::Upload,
+                    total,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                )?;
+                map_write(&staging, &image)?;
+                state.internal.begin()?;
+                let list = state.internal.list.clone();
+                let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+                record_resource_transition(
+                    &list,
+                    list7.as_ref(),
+                    raw,
+                    &desc,
+                    &states,
+                    &layouts,
+                    copy_dest,
+                    copy_dest_layout,
+                    true,
+                )?;
+                for (index, entry) in content.subresources.iter().enumerate() {
+                    let mut destination = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: unsafe { resource_option(raw) },
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        ..Default::default()
+                    };
+                    destination.Anonymous.SubresourceIndex = entry.subresource;
+                    let mut source = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: unsafe { resource_option(Interface::as_raw(&staging)) },
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        ..Default::default()
+                    };
+                    source.Anonymous.PlacedFootprint = compact[index].footprint;
+                    unsafe { list.CopyTextureRegion(&destination, 0, 0, 0, &source, None) };
+                }
+                record_resource_transition(
+                    &list,
+                    list7.as_ref(),
+                    raw,
+                    &desc,
+                    &states,
+                    &layouts,
+                    copy_dest,
+                    copy_dest_layout,
+                    false,
+                )?;
+                state.internal.close()?;
+                state.internal.finish()?;
+                drop(staging);
+            }
         }
     }
     Ok(())
@@ -14173,6 +14358,226 @@ fn compare_sparse_content(
     Ok(())
 }
 
+fn compare_sparse_texture_content(
+    state: &mut ReplayState,
+    capture: &Capture,
+    frame: u32,
+    comparison: &mut Comparison,
+) -> Result<(), Error> {
+    const TILE_BYTES: u64 = 64 * 1024;
+    const TILE_BATCH: usize = 4096;
+    let entries: Vec<(ObjectId, &md::SparseTextureContent)> = capture
+        .sparse_texture_contents
+        .iter()
+        .filter(|((entry_frame, _, stage), content)| {
+            *entry_frame == frame && *stage == ContentStage::End && !content.is_empty()
+        })
+        .map(|((_, resource, _), content)| (*resource, content))
+        .collect();
+    for (resource, content) in entries {
+        let Some(entry) = state.resources.get(&resource) else {
+            continue;
+        };
+        if state.discarded.contains(&resource) {
+            continue;
+        }
+        let resource_handle = entry.resource.clone();
+        let desc = entry.desc.clone();
+        let states = entry.states.clone();
+        let layouts = entry.layouts.clone();
+        let raw = Interface::as_raw(&resource_handle);
+        let tiling = TextureTileLayout::from_resource(&state.device, &resource_handle, &desc)
+            .map_err(Error::Windows)?;
+        let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+        let copy_source_layout = 7u32;
+        let mut compared = 0u64;
+        let mut differing = 0u64;
+        let mut max_difference = 0u8;
+        let mut first_difference = None;
+        for batch in content.tiles.chunks(TILE_BATCH) {
+            let total = (batch.len() as u64)
+                .checked_mul(TILE_BYTES)
+                .ok_or_else(|| {
+                    Error::Windows("sparse texture comparison size overflow".to_owned())
+                })?;
+            let readback = create_buffer(
+                &state.device,
+                md::HeapType::Readback,
+                total,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )?;
+            state.internal.begin()?;
+            let list = state.internal.list.clone();
+            let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+            record_resource_transition(
+                &list,
+                list7.as_ref(),
+                raw,
+                &desc,
+                &states,
+                &layouts,
+                copy_source,
+                copy_source_layout,
+                true,
+            )?;
+            for (index, tile) in batch.iter().enumerate() {
+                let coordinate = tiling.tile_coordinate(tile.tile).map_err(Error::Windows)?;
+                let region = D3D12_TILE_REGION_SIZE {
+                    NumTiles: 1,
+                    UseBox: windows::core::BOOL(0),
+                    Width: 0,
+                    Height: 0,
+                    Depth: 0,
+                };
+                unsafe {
+                    list.CopyTiles(
+                        &resource_handle,
+                        &coordinate,
+                        &region,
+                        &readback,
+                        index as u64 * TILE_BYTES,
+                        D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER,
+                    );
+                }
+            }
+            record_resource_transition(
+                &list,
+                list7.as_ref(),
+                raw,
+                &desc,
+                &states,
+                &layouts,
+                copy_source,
+                copy_source_layout,
+                false,
+            )?;
+            state.internal.close()?;
+            state.internal.finish()?;
+            let actual = map_read(&readback, total)?;
+            for (index, tile) in batch.iter().enumerate() {
+                let start = index * TILE_BYTES as usize;
+                let end = start + TILE_BYTES as usize;
+                let slice = actual.get(start..end).ok_or_else(|| {
+                    Error::Windows("sparse texture readback is truncated".to_owned())
+                })?;
+                compared = compared.saturating_add(TILE_BYTES);
+                for (offset, (left, right)) in slice.iter().zip(tile.data.iter()).enumerate() {
+                    if left != right {
+                        differing = differing.saturating_add(1);
+                        max_difference = max_difference.max(left.abs_diff(*right));
+                        if first_difference.is_none() {
+                            first_difference =
+                                Some(u64::from(tile.tile) * TILE_BYTES + offset as u64);
+                        }
+                    }
+                }
+            }
+        }
+        if !content.subresources.is_empty() {
+            let (full_layouts, _) =
+                texture_layouts(&state.device, &desc).map_err(Error::Windows)?;
+            let selected: Vec<u32> = content
+                .subresources
+                .iter()
+                .map(|entry| entry.subresource)
+                .collect();
+            let (compact, total) =
+                compact_layouts(&full_layouts, &selected).map_err(Error::Windows)?;
+            if total > 0 {
+                let readback = create_buffer(
+                    &state.device,
+                    md::HeapType::Readback,
+                    total,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )?;
+                let readback_raw = Interface::as_raw(&readback);
+                state.internal.begin()?;
+                let list = state.internal.list.clone();
+                let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+                record_resource_transition(
+                    &list,
+                    list7.as_ref(),
+                    raw,
+                    &desc,
+                    &states,
+                    &layouts,
+                    copy_source,
+                    copy_source_layout,
+                    true,
+                )?;
+                for (index, entry) in content.subresources.iter().enumerate() {
+                    let layout = &compact[index];
+                    let mut destination = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: unsafe { resource_option(readback_raw) },
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        ..Default::default()
+                    };
+                    destination.Anonymous.PlacedFootprint = layout.footprint;
+                    let mut source = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: unsafe { resource_option(raw) },
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        ..Default::default()
+                    };
+                    source.Anonymous.SubresourceIndex = entry.subresource;
+                    unsafe { list.CopyTextureRegion(&destination, 0, 0, 0, &source, None) };
+                }
+                record_resource_transition(
+                    &list,
+                    list7.as_ref(),
+                    raw,
+                    &desc,
+                    &states,
+                    &layouts,
+                    copy_source,
+                    copy_source_layout,
+                    false,
+                )?;
+                state.internal.close()?;
+                state.internal.finish()?;
+                let actual = map_read(&readback, total)?;
+                let packed = pack_canonical(&actual, &compact).map_err(Error::Windows)?;
+                let tile_base = content.tiles.len() as u64 * TILE_BYTES;
+                let mut cursor = 0usize;
+                for entry in &content.subresources {
+                    let len = entry.data.len();
+                    let end = cursor.checked_add(len).ok_or_else(|| {
+                        Error::Windows("sparse texture compare overflow".to_owned())
+                    })?;
+                    let slice = packed.get(cursor..end).ok_or_else(|| {
+                        Error::Windows("sparse texture compare data is truncated".to_owned())
+                    })?;
+                    compared = compared.saturating_add(len as u64);
+                    for (offset, (left, right)) in slice.iter().zip(entry.data.iter()).enumerate() {
+                        if left != right {
+                            differing = differing.saturating_add(1);
+                            max_difference = max_difference.max(left.abs_diff(*right));
+                            if first_difference.is_none() {
+                                first_difference = Some(tile_base + cursor as u64 + offset as u64);
+                            }
+                        }
+                    }
+                    cursor = end;
+                }
+            }
+        }
+        comparison.resources += 1;
+        comparison.bytes += compared;
+        if differing > 0 {
+            comparison.differing += differing;
+            comparison.differing_resources.push(resource.raw());
+            comparison.differences.push(ComparisonDifference {
+                resource: resource.raw(),
+                differing,
+                compared,
+                max_difference,
+                within_atomic_tolerance: false,
+                first_difference: first_difference.unwrap_or(0),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn finish_pending(
     state: &mut ReplayState,
     pending: Vec<PendingRead>,
@@ -14651,6 +15056,16 @@ pub fn replay(
             ));
         }
     }
+    for ((missing_frame, resource, stage), content) in &capture.sparse_texture_contents {
+        if *missing_frame == frame && content.missing > 0 {
+            state.warnings.push(format!(
+                "resource #{} sparse texture {} content is missing {} byte(s) because capture limits skipped those ranges",
+                resource.raw(),
+                stage.name(),
+                content.missing
+            ));
+        }
+    }
     initialize_frame_state(&mut state, capture, frame)?;
     upload_start(&mut state, capture, frame)?;
     let aliased = if options.compare {
@@ -14829,6 +15244,7 @@ pub fn replay(
                 }
             }
             compare_sparse_content(&mut state, capture, frame, &mut comparison)?;
+            compare_sparse_texture_content(&mut state, capture, frame, &mut comparison)?;
             comparison.proven = comparison.resources > 0 && comparison.bytes > 0;
             comparison.identical = comparison.proven && comparison.differing == 0;
             if excluded_spans > 0 {
