@@ -2854,6 +2854,23 @@ impl CaptureState {
                                         .map(|chunk| i32::from_le_bytes(*chunk))
                                 })
                                 .or_else(|| {
+                                    program
+                                        .uniforms
+                                        .get(&(uniform.location + offset as i32))
+                                        .filter(|value| {
+                                            value.kind == md::UniformKind::Int
+                                                && value.data.len() >= 4
+                                        })
+                                        .and_then(|value| {
+                                            value
+                                                .data
+                                                .as_chunks::<4>()
+                                                .0
+                                                .first()
+                                                .map(|chunk| i32::from_le_bytes(*chunk))
+                                        })
+                                })
+                                .or_else(|| {
                                     uniform.sampler_units.get(offset).map(|unit| *unit as i32)
                                 });
                             if let Some(unit) = unit
@@ -3784,10 +3801,18 @@ impl CaptureState {
     pub fn begin_frame(&mut self, frame: u32) {
         let commands = self.snapshot_state();
         self.records.push(md::Record::FrameBegin(frame));
+        let mut start = BTreeMap::new();
+        let size = self.current_present_size();
+        if size.0 > 0 && size.1 > 0 {
+            self.present_size = size;
+            if let Some(data) = self.read_present(size) {
+                start.insert(self.present_image, data);
+            }
+        }
         self.active = Some(ActiveFrame {
             frame,
             commands,
-            start: BTreeMap::new(),
+            start,
             attempted: BTreeSet::new(),
             touched: BTreeSet::new(),
             queries: BTreeSet::new(),
@@ -4241,10 +4266,10 @@ impl CaptureState {
         for (&program, state) in &self.program_states {
             for (&location, uniform) in &state.uniforms {
                 if let Some(info) = &state.info
-                    && let Some(declared) = info
-                        .uniforms
-                        .iter()
-                        .find(|declared| declared.location == location)
+                    && let Some(declared) = info.uniforms.iter().find(|declared| {
+                        declared.location <= location
+                            && location < declared.location.saturating_add(declared.size.max(1))
+                    })
                     && !uniform_kind_matches(declared.kind, uniform.kind)
                 {
                     continue;

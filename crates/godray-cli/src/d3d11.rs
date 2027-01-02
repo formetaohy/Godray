@@ -575,33 +575,45 @@ pub(crate) fn dispatch(
                     index,
                     &candidates,
                 );
+                let blend = godray_query::adapter::d3d11::additive_blend_written_resources(
+                    data,
+                    index,
+                    &candidates,
+                );
+                let derived_atomic =
+                    godray_query::adapter::d3d11::atomic_derived_resources(data, index);
+                let derived_blend =
+                    godray_query::adapter::d3d11::additive_blend_derived_resources(data, index);
                 let mut protected: std::collections::BTreeSet<ObjectId> =
                     target.into_iter().collect();
                 protected.extend(data.presented_image(index));
-                let derived = if candidates
-                    .iter()
-                    .any(|candidate| !atomic.contains(candidate))
-                {
-                    godray_query::adapter::d3d11::atomic_derived_resources(data, index)
-                } else {
-                    std::collections::BTreeSet::new()
-                };
-                let mut excluded_direct = 0u64;
-                let mut excluded_derived = 0u64;
-                let mut tolerated_derived = 0u64;
-                let mut direct_resources = Vec::new();
-                let mut derived_resources = Vec::new();
+                let mut excluded_atomic_direct = 0u64;
+                let mut excluded_blend_direct = 0u64;
+                let mut excluded_atomic_derived = 0u64;
+                let mut excluded_blend_derived = 0u64;
+                let mut tolerated_atomic = 0u64;
+                let mut tolerated_blend = 0u64;
+                let mut atomic_direct = Vec::new();
+                let mut blend_direct = Vec::new();
+                let mut atomic_derived = Vec::new();
+                let mut blend_derived = Vec::new();
                 let presented = data.presented_image(index).map(ObjectId::raw);
-                let frame_derived = !derived.is_empty();
+                let atomic_space = !derived_atomic.is_empty();
                 outcome.comparison.differences.retain(|difference| {
                     let resource = ObjectId::from_raw(difference.resource);
-                    if atomic.contains(&resource) {
-                        excluded_direct += difference.differing;
-                        direct_resources.push(resource);
+                    if atomic.contains(&resource) || blend.contains(&resource) {
+                        if atomic.contains(&resource) {
+                            excluded_atomic_direct += difference.differing;
+                            atomic_direct.push(resource);
+                        } else {
+                            excluded_blend_direct += difference.differing;
+                            blend_direct.push(resource);
+                        }
                         return false;
                     }
-                    if derived.contains(&resource)
-                        || (Some(difference.resource) == presented && frame_derived)
+                    if derived_atomic.contains(&resource)
+                        || derived_blend.contains(&resource)
+                        || (Some(difference.resource) == presented && atomic_space)
                     {
                         if protected.contains(&resource) {
                             if image.is_none()
@@ -609,36 +621,58 @@ pub(crate) fn dispatch(
                                 && Some(difference.resource) == presented
                                 && difference.within_atomic_tolerance
                             {
-                                tolerated_derived += difference.differing;
+                                if derived_blend.contains(&resource) {
+                                    tolerated_blend += difference.differing;
+                                } else {
+                                    tolerated_atomic += difference.differing;
+                                }
                             }
                             return true;
                         }
-                        excluded_derived += difference.differing;
-                        derived_resources.push(resource);
+                        if derived_atomic.contains(&resource) {
+                            excluded_atomic_derived += difference.differing;
+                            atomic_derived.push(resource);
+                        } else {
+                            excluded_blend_derived += difference.differing;
+                            blend_derived.push(resource);
+                        }
                         return false;
                     }
-                    if frame_derived
+                    if atomic_space
                         && image.is_none()
                         && boundary.is_none()
                         && difference.within_atomic_tolerance
                     {
-                        tolerated_derived += difference.differing;
+                        tolerated_atomic += difference.differing;
                         return true;
                     }
                     true
                 });
                 let unordered: std::collections::BTreeSet<ObjectId> = atomic
                     .iter()
-                    .chain(derived.iter().filter(|id| !protected.contains(id)))
+                    .chain(blend.iter())
+                    .chain(
+                        derived_atomic
+                            .iter()
+                            .chain(derived_blend.iter())
+                            .filter(|id| !protected.contains(id)),
+                    )
                     .copied()
                     .collect();
-                if tolerated_derived > 0 {
+                if tolerated_atomic > 0 {
                     outcome.comparison.tolerated = outcome
                         .comparison
                         .tolerated
-                        .saturating_add(tolerated_derived);
+                        .saturating_add(tolerated_atomic);
                     outcome.comparison.warnings.push(format!(
-                        "tolerated {tolerated_derived} differing byte(s) in resources depending on data written using atomic operations whose ordering can change between capture and replay, within 16 levels or 1/255 relative error on at least 99% of compared data"
+                        "tolerated {tolerated_atomic} differing byte(s) in resources depending on data written using atomic operations whose ordering can change between capture and replay, within 16 levels or 1/255 relative error on at least 99% of compared data"
+                    ));
+                }
+                if tolerated_blend > 0 {
+                    outcome.comparison.tolerated =
+                        outcome.comparison.tolerated.saturating_add(tolerated_blend);
+                    outcome.comparison.warnings.push(format!(
+                        "tolerated {tolerated_blend} differing byte(s) in resources depending on additive floating-point blending whose fragment accumulation order can vary between capture and replay, within 16 levels or 1/255 relative error on at least 99% of compared data"
                     ));
                 }
                 if !unordered.is_empty() {
@@ -646,30 +680,57 @@ pub(crate) fn dispatch(
                         .comparison
                         .differing_resources
                         .retain(|id| !unordered.contains(&ObjectId::from_raw(*id)));
-                    let excluded = excluded_direct + excluded_derived;
+                    let excluded = excluded_atomic_direct
+                        + excluded_blend_direct
+                        + excluded_atomic_derived
+                        + excluded_blend_derived;
                     outcome.comparison.differing =
                         outcome.comparison.differing.saturating_sub(excluded);
                     if outcome.comparison.differing == 0 && outcome.comparison.proven {
                         outcome.comparison.identical = true;
                     }
-                    if excluded_direct > 0 {
-                        direct_resources.sort_unstable();
+                    if excluded_atomic_direct > 0 {
+                        atomic_direct.sort_unstable();
                         outcome.comparison.warnings.push(format!(
                             "excluded {} byte(s) in resource(s) {} from content comparison because their writing shader performs unordered atomic operations that can change memory ordering between capture and replay",
-                            excluded_direct,
-                            direct_resources
+                            excluded_atomic_direct,
+                            atomic_direct
                                 .iter()
                                 .map(|id| format!("#{id}"))
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         ));
                     }
-                    if excluded_derived > 0 {
-                        derived_resources.sort_unstable();
+                    if excluded_blend_direct > 0 {
+                        blend_direct.sort_unstable();
+                        outcome.comparison.warnings.push(format!(
+                            "excluded {} byte(s) in resource(s) {} from content comparison because they are written through additive floating-point blending whose fragment accumulation order can vary between capture and replay",
+                            excluded_blend_direct,
+                            blend_direct
+                                .iter()
+                                .map(|id| format!("#{id}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                    if excluded_atomic_derived > 0 {
+                        atomic_derived.sort_unstable();
                         outcome.comparison.warnings.push(format!(
                             "excluded {} byte(s) in resource(s) {} from content comparison because they depend on data written using atomic operations whose ordering can change between capture and replay",
-                            excluded_derived,
-                            derived_resources
+                            excluded_atomic_derived,
+                            atomic_derived
+                                .iter()
+                                .map(|id| format!("#{id}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                    if excluded_blend_derived > 0 {
+                        blend_derived.sort_unstable();
+                        outcome.comparison.warnings.push(format!(
+                            "excluded {} byte(s) in resource(s) {} from content comparison because they depend on data written through additive floating-point blending whose fragment accumulation order can vary between capture and replay",
+                            excluded_blend_derived,
+                            blend_derived
                                 .iter()
                                 .map(|id| format!("#{id}"))
                                 .collect::<Vec<_>>()

@@ -394,6 +394,175 @@ pub fn atomic_derived_resources(capture: &Capture, frame: u32) -> BTreeSet<Objec
     tainted
 }
 
+fn additive_blend_source(factor: u32) -> bool {
+    !matches!(factor, 1 | 7 | 8 | 9 | 10)
+}
+
+fn additive_blend_target(blend: &md::BlendDesc, slot: usize) -> bool {
+    let target = if blend.independent_blend_enable {
+        blend.render_targets.get(slot)
+    } else {
+        blend.render_targets.first()
+    };
+    let Some(target) = target else {
+        return false;
+    };
+    if !target.blend_enable || target.logic_op_enable {
+        return false;
+    }
+    let color = target.render_target_write_mask & 0x7 != 0
+        && target.blend_op == 1
+        && target.dest_blend == 2
+        && additive_blend_source(target.src_blend);
+    let alpha = target.render_target_write_mask & 0x8 != 0
+        && target.blend_op_alpha == 1
+        && target.dest_blend_alpha == 2
+        && additive_blend_source(target.src_blend_alpha);
+    color || alpha
+}
+
+fn additive_blend_draw_targets(
+    capture: &Capture,
+    state: &D3d11DrawState,
+    result: &mut BTreeSet<ObjectId>,
+) {
+    if state.sample_mask == 0 {
+        return;
+    }
+    let blend = d3d11_blend_desc(capture, state);
+    for (slot, view) in state.render_targets.iter().enumerate() {
+        let Some(view) = view else {
+            continue;
+        };
+        if !additive_blend_target(&blend, slot) {
+            continue;
+        }
+        let Some(entry) = capture.views.get(view) else {
+            continue;
+        };
+        let Some(resource) = capture.resources.get(&entry.resource) else {
+            continue;
+        };
+        let Some(format) = resource_format(&resource.resource.kind) else {
+            continue;
+        };
+        if format.numeric_class() == Some(godray_image::NumericClass::Float) {
+            result.insert(entry.resource);
+        }
+    }
+}
+
+fn scan_additive_blend_list(
+    capture: &Capture,
+    commands: &[md::Command],
+    state: &mut D3d11DrawState,
+    result: &mut BTreeSet<ObjectId>,
+) {
+    *state = md::walk_command_state(commands, state.clone(), |_, command, state| {
+        if is_graphics_draw_command(command) {
+            additive_blend_draw_targets(capture, state, result);
+        } else if let md::Command::ExecuteCommandList {
+            list,
+            restore_state,
+        } = command
+        {
+            if let Some(inner) = capture.command_lists.get(list) {
+                let mut inner_state = state.clone();
+                scan_additive_blend_list(capture, &inner.commands, &mut inner_state, result);
+                if !*restore_state {
+                    *state = inner_state;
+                }
+            }
+        } else {
+            apply_state_command(capture, state, command, 0);
+        }
+    });
+}
+
+fn additive_blend_events(capture: &Capture, frame: u32) -> BTreeMap<u32, BTreeSet<ObjectId>> {
+    let mut result = BTreeMap::new();
+    let Some(entry) = capture.frames.get(&frame) else {
+        return result;
+    };
+    md::walk_command_state(
+        &entry.commands,
+        D3d11DrawState::default(),
+        |index, command, state| {
+            let mut targets = BTreeSet::new();
+            if is_graphics_draw_command(command) {
+                additive_blend_draw_targets(capture, state, &mut targets);
+            } else if let md::Command::ExecuteCommandList {
+                list,
+                restore_state,
+            } = command
+            {
+                if let Some(inner) = capture.command_lists.get(list) {
+                    let mut inner_state = state.clone();
+                    scan_additive_blend_list(
+                        capture,
+                        &inner.commands,
+                        &mut inner_state,
+                        &mut targets,
+                    );
+                    if !*restore_state {
+                        *state = inner_state;
+                    }
+                }
+            } else {
+                apply_state_command(capture, state, command, 0);
+            }
+            if !targets.is_empty() {
+                result.insert(index as u32 + 1, targets);
+            }
+        },
+    );
+    result
+}
+
+pub fn additive_blend_written_resources(
+    capture: &Capture,
+    frame: u32,
+    candidates: &BTreeSet<ObjectId>,
+) -> BTreeSet<ObjectId> {
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut result = BTreeSet::new();
+    for targets in additive_blend_events(capture, frame).into_values() {
+        for id in targets {
+            if candidates.contains(&id) {
+                result.insert(id);
+            }
+        }
+    }
+    result
+}
+
+pub fn additive_blend_derived_resources(capture: &Capture, frame: u32) -> BTreeSet<ObjectId> {
+    let mut direct = additive_blend_events(capture, frame);
+    if direct.is_empty() {
+        return BTreeSet::new();
+    }
+    let query = query_frame(capture, frame);
+    let mut tainted = BTreeSet::new();
+    for event in &query.events {
+        let sources = direct.remove(&event.id).unwrap_or_default();
+        let reads_tainted = event.accesses.iter().any(|access| {
+            matches!(access.access, Access::Read | Access::ReadWrite)
+                && tainted.contains(&access.resource)
+        });
+        tainted.extend(sources);
+        if reads_tainted {
+            for access in &event.accesses {
+                if access.access.is_write() {
+                    tainted.insert(access.resource);
+                }
+            }
+        }
+    }
+    tainted
+}
+
 fn direct_draw_parameters(command: &md::Command) -> Option<DrawParameters> {
     match command {
         md::Command::Draw {

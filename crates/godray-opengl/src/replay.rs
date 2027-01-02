@@ -1,6 +1,6 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CString, c_void};
-use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use godray_core::ObjectId;
@@ -417,21 +417,11 @@ impl ContextKey {
     }
 }
 
-struct SendWindow(WindowContext);
-
-unsafe impl Send for SendWindow {}
-
-struct ContextPool {
-    contexts: Mutex<HashMap<ContextKey, Vec<SendWindow>>>,
-}
-
 const CONTEXT_POOL_LIMIT: usize = 8;
 
-fn context_pool() -> &'static ContextPool {
-    static POOL: OnceLock<ContextPool> = OnceLock::new();
-    POOL.get_or_init(|| ContextPool {
-        contexts: Mutex::new(HashMap::new()),
-    })
+thread_local! {
+    static CONTEXT_POOL: RefCell<HashMap<ContextKey, Vec<WindowContext>>> =
+        RefCell::new(HashMap::new());
 }
 
 struct ContextLease {
@@ -448,13 +438,7 @@ impl ContextLease {
         pixel_format: md::PixelFormat,
     ) -> Result<Self, GlError> {
         let key = ContextKey::of(width, height, desired, pixel_format);
-        let pooled = context_pool()
-            .contexts
-            .lock()
-            .expect("OpenGL replay context pool lock poisoned")
-            .get_mut(&key)
-            .and_then(Vec::pop)
-            .map(|window| window.0);
+        let pooled = CONTEXT_POOL.with(|pool| pool.borrow_mut().get_mut(&key).and_then(Vec::pop));
         let (context, reused) = match pooled {
             Some(context) => {
                 context.make_current()?;
@@ -489,14 +473,13 @@ impl Drop for ContextLease {
             return;
         };
         context.release_current();
-        let mut pool = context_pool()
-            .contexts
-            .lock()
-            .expect("OpenGL replay context pool lock poisoned");
-        let entries = pool.entry(self.key).or_default();
-        if entries.len() < CONTEXT_POOL_LIMIT {
-            entries.push(SendWindow(context));
-        }
+        CONTEXT_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            let entries = pool.entry(self.key).or_default();
+            if entries.len() < CONTEXT_POOL_LIMIT {
+                entries.push(context);
+            }
+        });
     }
 }
 
@@ -667,6 +650,8 @@ struct Engine<'a> {
     renderbuffer: BTreeMap<ObjectId, u32>,
     shader: BTreeMap<ObjectId, u32>,
     program: BTreeMap<ObjectId, u32>,
+    uniform_locations: BTreeMap<(ObjectId, i32), i32>,
+    uniform_block_indices: BTreeMap<(ObjectId, u32), u32>,
     vao: BTreeMap<ObjectId, u32>,
     framebuffer: BTreeMap<ObjectId, u32>,
     sampler: BTreeMap<ObjectId, u32>,
@@ -748,6 +733,8 @@ impl<'a> Engine<'a> {
             renderbuffer: BTreeMap::new(),
             shader: BTreeMap::new(),
             program: BTreeMap::new(),
+            uniform_locations: BTreeMap::new(),
+            uniform_block_indices: BTreeMap::new(),
             vao: BTreeMap::new(),
             framebuffer: BTreeMap::new(),
             sampler: BTreeMap::new(),
@@ -760,7 +747,124 @@ impl<'a> Engine<'a> {
             state_override: godray_model::StateOverride::default(),
         };
         engine.create_resources(present_size)?;
+        engine.upload_present_start()?;
         Ok(engine)
+    }
+
+    fn upload_present_start(&self) -> Result<(), GlError> {
+        let Some(present_image) = self.present_image else {
+            return Ok(());
+        };
+        let Some(content) = self
+            .capture
+            .content(self.frame, present_image, ContentStage::Start)
+        else {
+            return Ok(());
+        };
+        let Some(present) = self
+            .capture
+            .frames
+            .get(&self.frame)
+            .and_then(|entry| entry.present)
+        else {
+            return Ok(());
+        };
+        let width = present.width as i32;
+        let height = present.height as i32;
+        if width <= 0 || height <= 0 || content.len() != width as usize * height as usize * 4 {
+            return Ok(());
+        }
+        let gl = &self.gl;
+        let mut texture = 0u32;
+        let mut framebuffer = 0u32;
+        unsafe {
+            (gl.gen_textures)(1, &mut texture);
+            (gl.active_texture)(md::gl::TEXTURE0);
+            (gl.bind_texture)(md::gl::TEXTURE_2D, texture);
+            (gl.tex_parameter_i)(
+                md::gl::TEXTURE_2D,
+                md::gl::TEXTURE_MIN_FILTER,
+                md::gl::NEAREST as i32,
+            );
+            (gl.tex_parameter_i)(
+                md::gl::TEXTURE_2D,
+                md::gl::TEXTURE_MAG_FILTER,
+                md::gl::NEAREST as i32,
+            );
+            for pname in [
+                md::gl::UNPACK_ALIGNMENT,
+                md::gl::UNPACK_ROW_LENGTH,
+                md::gl::UNPACK_SKIP_ROWS,
+                md::gl::UNPACK_SKIP_PIXELS,
+                md::gl::UNPACK_IMAGE_HEIGHT,
+                md::gl::UNPACK_SKIP_IMAGES,
+                md::gl::UNPACK_SWAP_BYTES,
+                md::gl::UNPACK_LSB_FIRST,
+            ] {
+                let value = if pname == md::gl::UNPACK_ALIGNMENT {
+                    1
+                } else {
+                    0
+                };
+                (gl.pixel_store_i)(pname, value);
+            }
+            (gl.bind_buffer)(md::gl::PIXEL_UNPACK_BUFFER, 0);
+            (gl.tex_storage_2d)(md::gl::TEXTURE_2D, 1, md::gl::RGBA8, width, height);
+            (gl.tex_sub_image_2d)(
+                md::gl::TEXTURE_2D,
+                0,
+                0,
+                0,
+                width,
+                height,
+                md::gl::RGBA,
+                md::gl::UNSIGNED_BYTE,
+                content.as_ptr().cast(),
+            );
+            (gl.gen_framebuffers)(1, &mut framebuffer);
+            (gl.bind_framebuffer)(md::gl::READ_FRAMEBUFFER, framebuffer);
+            (gl.framebuffer_texture_2d)(
+                md::gl::READ_FRAMEBUFFER,
+                md::gl::COLOR_ATTACHMENT0,
+                md::gl::TEXTURE_2D,
+                texture,
+                0,
+            );
+            (gl.read_buffer)(md::gl::COLOR_ATTACHMENT0);
+            (gl.bind_framebuffer)(md::gl::DRAW_FRAMEBUFFER, 0);
+            let back = md::gl::BACK;
+            (gl.draw_buffers)(1, &back);
+            (gl.disable)(md::gl::SCISSOR_TEST);
+            (gl.disable)(md::gl::FRAMEBUFFER_SRGB);
+            (gl.color_mask)(1, 1, 1, 1);
+            (gl.blit_framebuffer)(
+                0,
+                0,
+                width,
+                height,
+                0,
+                height,
+                width,
+                0,
+                md::gl::COLOR_BUFFER_BIT,
+                md::gl::NEAREST,
+            );
+            (gl.bind_framebuffer)(md::gl::READ_FRAMEBUFFER, 0);
+            (gl.bind_framebuffer)(md::gl::DRAW_FRAMEBUFFER, 0);
+            (gl.bind_framebuffer)(md::gl::FRAMEBUFFER, 0);
+            (gl.bind_texture)(md::gl::TEXTURE_2D, 0);
+            (gl.delete_framebuffers)(1, &framebuffer);
+            (gl.delete_textures)(1, &texture);
+            (gl.pixel_store_i)(md::gl::UNPACK_ALIGNMENT, 4);
+            (gl.pixel_store_i)(md::gl::UNPACK_ROW_LENGTH, 0);
+            (gl.pixel_store_i)(md::gl::UNPACK_SKIP_ROWS, 0);
+            (gl.pixel_store_i)(md::gl::UNPACK_SKIP_PIXELS, 0);
+            (gl.pixel_store_i)(md::gl::UNPACK_IMAGE_HEIGHT, 0);
+            (gl.pixel_store_i)(md::gl::UNPACK_SKIP_IMAGES, 0);
+            (gl.pixel_store_i)(md::gl::UNPACK_SWAP_BYTES, 0);
+            (gl.pixel_store_i)(md::gl::UNPACK_LSB_FIRST, 0);
+        }
+        Ok(())
     }
 
     fn texture_name(&self, id: ObjectId) -> u32 {
@@ -1400,6 +1504,7 @@ impl<'a> Engine<'a> {
                         id.raw()
                     )));
                 }
+                self.map_program_interface(id, &info, name);
                 continue;
             }
             for shader_id in &info.shaders {
@@ -1462,8 +1567,38 @@ impl<'a> Engine<'a> {
                     id.raw()
                 )));
             }
+            self.map_program_interface(id, &info, name);
         }
         Ok(())
+    }
+
+    fn map_program_interface(&mut self, id: ObjectId, info: &md::ProgramInfo, name: u32) {
+        let gl = self.gl;
+        for uniform in &info.uniforms {
+            let Ok(text) = CString::new(uniform.name.as_str()) else {
+                continue;
+            };
+            let actual = unsafe { (gl.get_uniform_location)(name, text.as_ptr()) };
+            if actual < 0 {
+                continue;
+            }
+            for offset in 0..uniform.size.max(1) {
+                if actual != uniform.location {
+                    self.uniform_locations
+                        .insert((id, uniform.location + offset), actual + offset);
+                }
+            }
+        }
+        for (index, block) in info.uniform_blocks.iter().enumerate() {
+            let Ok(text) = CString::new(block.name.as_str()) else {
+                continue;
+            };
+            let actual = unsafe { (gl.get_uniform_block_index)(name, text.as_ptr()) };
+            if actual != u32::MAX && actual != index as u32 {
+                self.uniform_block_indices
+                    .insert((id, index as u32), actual);
+            }
+        }
     }
 
     fn bind_client_arrays(&mut self, arrays: &[md::ClientArray]) {
@@ -2035,11 +2170,16 @@ impl<'a> Engine<'a> {
                 count,
                 data,
             } => unsafe {
+                let actual = self
+                    .uniform_locations
+                    .get(&(*program, *location))
+                    .copied()
+                    .unwrap_or(*location);
                 let mut previous = 0i32;
                 (gl.get_integerv)(0x8B8D, &mut previous);
                 let target = self.program_name(*program);
                 (gl.use_program)(target);
-                apply_uniform(&gl, *location, *kind, *count, data);
+                apply_uniform(&gl, actual, *kind, *count, data);
                 (gl.use_program)(previous as u32);
             },
             md::Command::UniformBlockBinding {
@@ -2047,7 +2187,12 @@ impl<'a> Engine<'a> {
                 index,
                 binding,
             } => unsafe {
-                (gl.uniform_block_binding)(self.program_name(*program), *index, *binding);
+                let actual = self
+                    .uniform_block_indices
+                    .get(&(*program, *index))
+                    .copied()
+                    .unwrap_or(*index);
+                (gl.uniform_block_binding)(self.program_name(*program), actual, *binding);
             },
             md::Command::ShaderSource { shader, source } => {
                 let name = self.shader_name(*shader);

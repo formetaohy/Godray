@@ -957,6 +957,40 @@ fn sampler_texture_target(kind: u32) -> Option<u32> {
     })
 }
 
+fn explicit_sampler_unit(
+    state: &GlState,
+    program: ObjectId,
+    uniform: &md::ProgramUniform,
+    offset: usize,
+) -> Option<i32> {
+    let at = |location: i32| {
+        state
+            .uniforms
+            .get(&(program, location))
+            .filter(|value| value.kind == md::UniformKind::Int && value.data.len() >= 4)
+    };
+    at(uniform.location)
+        .and_then(|value| {
+            value
+                .data
+                .as_chunks::<4>()
+                .0
+                .get(offset)
+                .map(|chunk| i32::from_le_bytes(*chunk))
+        })
+        .or_else(|| {
+            at(uniform.location + offset as i32).and_then(|value| {
+                value
+                    .data
+                    .as_chunks::<4>()
+                    .0
+                    .first()
+                    .map(|chunk| i32::from_le_bytes(*chunk))
+            })
+        })
+        .or_else(|| uniform.sampler_units.get(offset).map(|unit| *unit as i32))
+}
+
 fn sampler_units(capture: &Capture, state: &GlState) -> Vec<(u32, i32, String, u32)> {
     let program = state.current_program;
     if program.is_none() {
@@ -973,20 +1007,11 @@ fn sampler_units(capture: &Capture, state: &GlState) -> Vec<(u32, i32, String, u
         let Some(target) = sampler_texture_target(uniform.kind) else {
             continue;
         };
-        let explicit = state.uniforms.get(&(program, uniform.location));
         let count = uniform.size.max(1) as usize;
         for offset in 0..count {
-            let unit = explicit
-                .and_then(|value| {
-                    value
-                        .data
-                        .as_chunks::<4>()
-                        .0
-                        .get(offset)
-                        .map(|chunk| i32::from_le_bytes(*chunk))
-                })
-                .or_else(|| uniform.sampler_units.get(offset).map(|unit| *unit as i32));
-            let Some(unit) = unit.filter(|unit| *unit >= 0) else {
+            let Some(unit) =
+                explicit_sampler_unit(state, program, uniform, offset).filter(|unit| *unit >= 0)
+            else {
                 continue;
             };
             units.push((
@@ -1892,13 +1917,7 @@ pub(crate) fn draw_report_with_state(
         for uniform in &info.uniforms {
             let type_name = md::names::uniform_type_name(uniform.kind);
             if md::names::is_sampler_type(uniform.kind) {
-                let unit = state
-                    .uniforms
-                    .get(&(program, uniform.location))
-                    .and_then(|value| value.data.as_chunks::<4>().0.first())
-                    .map(|chunk| i32::from_le_bytes(*chunk))
-                    .or_else(|| uniform.sampler_units.first().map(|unit| *unit as i32))
-                    .unwrap_or(0);
+                let unit = explicit_sampler_unit(state, program, uniform, 0).unwrap_or(0);
                 let resource = (unit >= 0)
                     .then(|| {
                         bound_texture_for_unit(
