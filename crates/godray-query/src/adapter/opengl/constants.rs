@@ -1,12 +1,173 @@
 use std::path::PathBuf;
 
+use godray_core::ObjectId;
+use godray_model::ContentStage;
 use godray_model::opengl as md;
 use godray_opengl::Capture;
-use godray_shader::ShaderStage;
+use godray_shader::{LayoutType, ScalarKind, ScalarType, ShaderStage};
 
 use crate::adapter::Error;
-use crate::adapter::opengl::report::{GlState, apply_state_command};
+use crate::adapter::opengl::report::{GlState, UniformValue, apply_state_command};
 use crate::constants::{ConstantBinding, ConstantKind, Constants};
+
+fn uniform_layout(kind: u32) -> Option<LayoutType> {
+    let float = ScalarType {
+        kind: ScalarKind::Float,
+        width: 32,
+    };
+    match kind {
+        md::gl::FLOAT => Some(LayoutType::Scalar(float)),
+        md::gl::FLOAT_VEC2 | md::gl::FLOAT_VEC3 | md::gl::FLOAT_VEC4 => {
+            let count = match kind {
+                md::gl::FLOAT_VEC2 => 2,
+                md::gl::FLOAT_VEC3 => 3,
+                _ => 4,
+            };
+            Some(LayoutType::Vector {
+                scalar: float,
+                count,
+            })
+        }
+        md::gl::INT => Some(LayoutType::Scalar(ScalarType {
+            kind: ScalarKind::SignedInt,
+            width: 32,
+        })),
+        md::gl::INT_VEC2 | md::gl::INT_VEC3 | md::gl::INT_VEC4 => {
+            let count = match kind {
+                md::gl::INT_VEC2 => 2,
+                md::gl::INT_VEC3 => 3,
+                _ => 4,
+            };
+            Some(LayoutType::Vector {
+                scalar: ScalarType {
+                    kind: ScalarKind::SignedInt,
+                    width: 32,
+                },
+                count,
+            })
+        }
+        md::gl::UNSIGNED_INT => Some(LayoutType::Scalar(ScalarType {
+            kind: ScalarKind::UnsignedInt,
+            width: 32,
+        })),
+        md::gl::UNSIGNED_INT_VEC2 | md::gl::UNSIGNED_INT_VEC3 | md::gl::UNSIGNED_INT_VEC4 => {
+            let count = match kind {
+                md::gl::UNSIGNED_INT_VEC2 => 2,
+                md::gl::UNSIGNED_INT_VEC3 => 3,
+                _ => 4,
+            };
+            Some(LayoutType::Vector {
+                scalar: ScalarType {
+                    kind: ScalarKind::UnsignedInt,
+                    width: 32,
+                },
+                count,
+            })
+        }
+        md::gl::BOOL => Some(LayoutType::Scalar(ScalarType {
+            kind: ScalarKind::Bool,
+            width: 32,
+        })),
+        md::gl::BOOL_VEC2 | md::gl::BOOL_VEC3 | md::gl::BOOL_VEC4 => {
+            let count = match kind {
+                md::gl::BOOL_VEC2 => 2,
+                md::gl::BOOL_VEC3 => 3,
+                _ => 4,
+            };
+            Some(LayoutType::Vector {
+                scalar: ScalarType {
+                    kind: ScalarKind::Bool,
+                    width: 32,
+                },
+                count,
+            })
+        }
+        md::gl::FLOAT_MAT2
+        | md::gl::FLOAT_MAT3
+        | md::gl::FLOAT_MAT4
+        | md::gl::FLOAT_MAT2X3
+        | md::gl::FLOAT_MAT2X4
+        | md::gl::FLOAT_MAT3X2
+        | md::gl::FLOAT_MAT3X4
+        | md::gl::FLOAT_MAT4X2
+        | md::gl::FLOAT_MAT4X3 => {
+            let (rows, columns) = match kind {
+                md::gl::FLOAT_MAT2 => (2, 2),
+                md::gl::FLOAT_MAT3 => (3, 3),
+                md::gl::FLOAT_MAT4 => (4, 4),
+                md::gl::FLOAT_MAT2X3 => (3, 2),
+                md::gl::FLOAT_MAT2X4 => (4, 2),
+                md::gl::FLOAT_MAT3X2 => (2, 3),
+                md::gl::FLOAT_MAT3X4 => (4, 3),
+                md::gl::FLOAT_MAT4X2 => (2, 4),
+                _ => (3, 4),
+            };
+            Some(LayoutType::Matrix {
+                scalar: float,
+                rows,
+                columns,
+                stride: rows * 4,
+                row_major: false,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn inline_layout(uniform: &md::ProgramUniform, value: &UniformValue) -> Option<LayoutType> {
+    let element = uniform_layout(uniform.kind)?;
+    let count = if value.count > 1 {
+        value.count
+    } else if uniform.size > 1 {
+        uniform.size as u32
+    } else {
+        1
+    };
+    if count <= 1 {
+        Some(element)
+    } else {
+        let stride = element.size();
+        Some(LayoutType::Array {
+            element: Box::new(element),
+            length: Some(count),
+            stride,
+        })
+    }
+}
+
+fn inline_bytes(
+    state: &GlState,
+    program: ObjectId,
+    uniform: &md::ProgramUniform,
+    value: &UniformValue,
+) -> Option<Vec<u8>> {
+    if value.count > 1 || uniform.size <= 1 {
+        return Some(value.data.clone());
+    }
+    let mut data = Vec::new();
+    for offset in 0..uniform.size.max(0) {
+        let entry = state.uniforms.get(&(program, uniform.location + offset))?;
+        data.extend_from_slice(&entry.data);
+    }
+    Some(data)
+}
+
+fn uniform_block_bytes(
+    capture: &Capture,
+    frame: u32,
+    buffer: ObjectId,
+    offset: u64,
+    size: u64,
+) -> Option<Vec<u8>> {
+    let content = capture
+        .content(frame, buffer, ContentStage::End)
+        .or_else(|| capture.content(frame, buffer, ContentStage::Start))?;
+    let start = usize::try_from(offset).ok()?;
+    let length = usize::try_from(size).ok()?;
+    content
+        .get(start..start.checked_add(length)?)
+        .map(<[u8]>::to_vec)
+}
 
 pub fn constants_text(
     capture: &Capture,
@@ -79,6 +240,21 @@ pub fn constants_report_with_dynamic(
             let Some(value) = state.uniforms.get(&(program, uniform.location)) else {
                 continue;
             };
+            let layout = if md::names::is_sampler_type(uniform.kind) {
+                None
+            } else {
+                inline_layout(uniform, value)
+            };
+            let bytes = layout
+                .as_ref()
+                .and_then(|_| inline_bytes(&state, program, uniform, value));
+            if bytes.as_ref().is_some_and(|data| {
+                layout
+                    .as_ref()
+                    .is_some_and(|layout| data.len() < layout.size() as usize)
+            }) {
+                continue;
+            }
             let type_name = md::names::uniform_type_name(uniform.kind);
             bindings.push(ConstantBinding {
                 stage: "all".to_owned(),
@@ -91,9 +267,52 @@ pub fn constants_report_with_dynamic(
                 resource: None,
                 offset: 0,
                 size: value.data.len() as u64,
+                layout,
+                bytes,
+                issue: md::names::is_sampler_type(uniform.kind)
+                    .then(|| format!("{type_name} count {}", value.count)),
+                access: None,
+            });
+        }
+        for block in &info.uniform_blocks {
+            let Some(bound) = state
+                .indexed_buffers
+                .get(&(md::gl::UNIFORM_BUFFER, block.binding))
+            else {
+                continue;
+            };
+            if bound.buffer.is_none() {
+                continue;
+            }
+            let offset = bound.offset.max(0) as u64;
+            let buffer_size = capture
+                .resources
+                .get(&bound.buffer)
+                .and_then(|resource| match &resource.resource.kind {
+                    md::ResourceKind::Buffer(buffer) => Some(buffer.size),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let size = if bound.size > 0 {
+                bound.size as u64
+            } else {
+                buffer_size.saturating_sub(offset)
+            };
+            let bytes = uniform_block_bytes(capture, frame, bound.buffer, offset, size);
+            bindings.push(ConstantBinding {
+                stage: "all".to_owned(),
+                node: None,
+                kind: ConstantKind::ConstantBuffer,
+                set: Some(0),
+                binding: Some(block.binding),
+                bank: None,
+                name: block.name.clone(),
+                resource: Some(bound.buffer),
+                offset,
+                size,
                 layout: None,
-                bytes: Some(value.data.clone()),
-                issue: Some(format!("{type_name} count {}", value.count)),
+                bytes,
+                issue: None,
                 access: None,
             });
         }

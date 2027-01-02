@@ -715,7 +715,12 @@ fn execute_core_with(
     verify_acceleration_structures(capture, &scan, &prestate)?;
     trace("create federation");
     let federation = match provided_federation {
-        Some(federation) => federation,
+        Some(federation) => {
+            if let Some(validation) = &federation.validation {
+                validation.clear();
+            }
+            federation
+        }
         None => Arc::new(crate::federation::Federation::create_with_active(
             capture,
             options.validate,

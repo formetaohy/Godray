@@ -4696,9 +4696,14 @@ pub fn overdraw(
                 "OpenGL overdraw program failed to link: {log}"
             )));
         }
-        for (index, block) in info.uniform_blocks.iter().enumerate() {
-            unsafe {
-                (gl.uniform_block_binding)(program_name, index as u32, block.binding);
+        for block in &info.uniform_blocks {
+            if let Ok(text) = CString::new(block.name.as_str()) {
+                let index = unsafe { (gl.get_uniform_block_index)(program_name, text.as_ptr()) };
+                if index != u32::MAX {
+                    unsafe {
+                        (gl.uniform_block_binding)(program_name, index, block.binding);
+                    }
+                }
             }
         }
         let uniform_names: BTreeMap<i32, String> = info
@@ -5770,45 +5775,31 @@ fn prepare_probe_framebuffer(
         unsafe {
             (gl.bind_framebuffer)(md::gl::DRAW_FRAMEBUFFER, original_draw_framebuffer as u32);
         }
-        let combined_attachment = query_attachment(gl, md::gl::DEPTH_STENCIL_ATTACHMENT);
-        if matches!(combined_attachment, ProbeAttachment::None) {
-            let depth = query_attachment(gl, md::gl::DEPTH_ATTACHMENT);
-            let stencil = query_attachment(gl, md::gl::STENCIL_ATTACHMENT);
-            if !matches!(depth, ProbeAttachment::None) && depth == stencil {
-                depth_internal =
-                    attachment_internal_format(engine, capture, &depth).ok_or_else(|| {
-                        opengl_error("OpenGL overdraw could not resolve depth format")
-                    })?;
-                if depth_stencil_format(depth_internal) {
-                    combined = true;
-                    blit_mask = md::gl::DEPTH_BUFFER_BIT | md::gl::STENCIL_BUFFER_BIT;
-                } else {
-                    blit_mask = md::gl::DEPTH_BUFFER_BIT;
-                }
-            } else {
-                if !matches!(depth, ProbeAttachment::None) {
-                    depth_internal = attachment_internal_format(engine, capture, &depth)
-                        .ok_or_else(|| {
-                            opengl_error("OpenGL overdraw could not resolve depth format")
-                        })?;
-                    blit_mask |= md::gl::DEPTH_BUFFER_BIT;
-                }
-                if !matches!(stencil, ProbeAttachment::None) {
-                    stencil_internal = attachment_internal_format(engine, capture, &stencil)
-                        .ok_or_else(|| {
-                            opengl_error("OpenGL overdraw could not resolve stencil format")
-                        })?;
-                    blit_mask |= md::gl::STENCIL_BUFFER_BIT;
-                }
-            }
-        } else {
-            depth_internal = attachment_internal_format(engine, capture, &combined_attachment)
+        let depth = query_attachment(gl, md::gl::DEPTH_ATTACHMENT);
+        let stencil = query_attachment(gl, md::gl::STENCIL_ATTACHMENT);
+        if !matches!(depth, ProbeAttachment::None) && depth == stencil {
+            depth_internal = attachment_internal_format(engine, capture, &depth)
                 .ok_or_else(|| opengl_error("OpenGL overdraw could not resolve depth format"))?;
             if depth_stencil_format(depth_internal) {
                 combined = true;
                 blit_mask = md::gl::DEPTH_BUFFER_BIT | md::gl::STENCIL_BUFFER_BIT;
             } else {
                 blit_mask = md::gl::DEPTH_BUFFER_BIT;
+            }
+        } else {
+            if !matches!(depth, ProbeAttachment::None) {
+                depth_internal =
+                    attachment_internal_format(engine, capture, &depth).ok_or_else(|| {
+                        opengl_error("OpenGL overdraw could not resolve depth format")
+                    })?;
+                blit_mask |= md::gl::DEPTH_BUFFER_BIT;
+            }
+            if !matches!(stencil, ProbeAttachment::None) {
+                stencil_internal = attachment_internal_format(engine, capture, &stencil)
+                    .ok_or_else(|| {
+                        opengl_error("OpenGL overdraw could not resolve stencil format")
+                    })?;
+                blit_mask |= md::gl::STENCIL_BUFFER_BIT;
             }
         }
     }

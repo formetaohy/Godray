@@ -35,6 +35,13 @@ impl Validation {
             Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
+
+    pub fn clear(&self) {
+        match self.messages.lock() {
+            Ok(mut messages) => messages.clear(),
+            Err(poisoned) => poisoned.into_inner().clear(),
+        }
+    }
 }
 
 unsafe extern "system" fn validation_message(
@@ -55,7 +62,11 @@ unsafe extern "system" fn validation_message(
             .to_string_lossy()
             .into_owned()
     };
-    let severity = if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+    let duplicate_notice =
+        text.contains("has now been reported") && text.contains("duplicate_message_limit");
+    let severity = if duplicate_notice {
+        "warning"
+    } else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
         "error"
     } else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING) {
         "warning"

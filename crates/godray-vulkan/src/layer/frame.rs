@@ -1463,7 +1463,7 @@ impl Layer {
                     for (aspect, layout) in aspects {
                         let mut device = Vec::new();
                         let mut host = Vec::new();
-                        let mut host_unreachable = false;
+                        let host_unreachable = false;
                         if sampled_migration.is_some() {
                             for range in layouts.runs(
                                 aspect_flag(aspect),
@@ -1497,15 +1497,11 @@ impl Layer {
                                         == vk::ImageLayout::PREINITIALIZED.as_raw() as u32;
                                 if !initial {
                                     device.push(range);
-                                } else if range.layout == UNDEFINED_LAYOUT {
+                                } else if range.layout == UNDEFINED_LAYOUT || host_memory.is_none()
+                                {
                                     continue;
-                                } else if host_memory.is_some() {
+                                } else {
                                     host.push(range);
-                                } else if !host_unreachable {
-                                    host_unreachable = true;
-                                    warnings.push(format!(
-                                        "image #{id} holds host written content that godray can only read from host visible linear memory, so it was captured without content"
-                                    ));
                                 }
                             }
                         }

@@ -3010,7 +3010,11 @@ impl CaptureState {
         };
         let mut arrays = Vec::new();
         for (&index, attrib) in &vao.attribs {
-            if !attrib.enabled || !attrib.buffer.is_none() || attrib.offset == 0 {
+            if !attrib.enabled
+                || attrib.bound_storage
+                || !attrib.buffer.is_none()
+                || attrib.offset == 0
+            {
                 continue;
             }
             let count = if attrib.divisor == 0 {
