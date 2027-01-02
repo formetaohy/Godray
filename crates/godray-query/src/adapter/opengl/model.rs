@@ -282,6 +282,26 @@ pub fn command_description(command: &md::Command) -> String {
             md::names::blend_equation_name(*alpha)
                 .map_or_else(|| format!("{alpha:#x}"), |name| name.to_owned())
         ),
+        md::Command::BlendFuncSeparateIndexed {
+            buffer,
+            source_rgb,
+            destination_rgb,
+            source_alpha,
+            destination_alpha,
+        } => format!(
+            "blend-func-separate-indexed buffer {buffer} rgb {} {} alpha {} {}",
+            blend_factor(*source_rgb),
+            blend_factor(*destination_rgb),
+            blend_factor(*source_alpha),
+            blend_factor(*destination_alpha)
+        ),
+        md::Command::BlendEquationSeparateIndexed { buffer, rgb, alpha } => format!(
+            "blend-equation-separate-indexed buffer {buffer} rgb {} alpha {}",
+            md::names::blend_equation_name(*rgb)
+                .map_or_else(|| format!("{rgb:#x}"), |name| name.to_owned()),
+            md::names::blend_equation_name(*alpha)
+                .map_or_else(|| format!("{alpha:#x}"), |name| name.to_owned())
+        ),
         md::Command::BlendColor { rgba } => format!(
             "blend-color {} {} {} {}",
             f32_text(rgba[0]),

@@ -184,6 +184,16 @@ pub enum GlAttribConstant {
     Uint([u32; 4]),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct GlBlendTarget {
+    pub source_rgb: u32,
+    pub destination_rgb: u32,
+    pub source_alpha: u32,
+    pub destination_alpha: u32,
+    pub equation_rgb: u32,
+    pub equation_alpha: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct GlState {
     pub default_framebuffer: ObjectId,
@@ -213,6 +223,7 @@ pub struct GlState {
     pub blend_destination_alpha: u32,
     pub blend_equation_rgb: u32,
     pub blend_equation_alpha: u32,
+    pub blend_targets: BTreeMap<u32, GlBlendTarget>,
     pub blend_color: [f32; 4],
     pub color_mask: [bool; 4],
     pub cull_face: u32,
@@ -279,6 +290,7 @@ impl GlState {
             blend_destination_alpha: md::gl::ZERO,
             blend_equation_rgb: md::gl::FUNC_ADD,
             blend_equation_alpha: md::gl::FUNC_ADD,
+            blend_targets: BTreeMap::new(),
             blend_color: [0.0; 4],
             color_mask: [true; 4],
             cull_face: md::gl::BACK,
@@ -451,10 +463,46 @@ pub fn apply_state_command(_capture: &Capture, state: &mut GlState, command: &md
             state.blend_destination_rgb = *destination_rgb;
             state.blend_source_alpha = *source_alpha;
             state.blend_destination_alpha = *destination_alpha;
+            state.blend_targets.clear();
         }
         md::Command::BlendEquationSeparate { rgb, alpha } => {
             state.blend_equation_rgb = *rgb;
             state.blend_equation_alpha = *alpha;
+            state.blend_targets.clear();
+        }
+        md::Command::BlendFuncSeparateIndexed {
+            buffer,
+            source_rgb,
+            destination_rgb,
+            source_alpha,
+            destination_alpha,
+        } => {
+            let fallback = GlBlendTarget {
+                source_rgb: state.blend_source_rgb,
+                destination_rgb: state.blend_destination_rgb,
+                source_alpha: state.blend_source_alpha,
+                destination_alpha: state.blend_destination_alpha,
+                equation_rgb: state.blend_equation_rgb,
+                equation_alpha: state.blend_equation_alpha,
+            };
+            let target = state.blend_targets.entry(*buffer).or_insert(fallback);
+            target.source_rgb = *source_rgb;
+            target.destination_rgb = *destination_rgb;
+            target.source_alpha = *source_alpha;
+            target.destination_alpha = *destination_alpha;
+        }
+        md::Command::BlendEquationSeparateIndexed { buffer, rgb, alpha } => {
+            let fallback = GlBlendTarget {
+                source_rgb: state.blend_source_rgb,
+                destination_rgb: state.blend_destination_rgb,
+                source_alpha: state.blend_source_alpha,
+                destination_alpha: state.blend_destination_alpha,
+                equation_rgb: state.blend_equation_rgb,
+                equation_alpha: state.blend_equation_alpha,
+            };
+            let target = state.blend_targets.entry(*buffer).or_insert(fallback);
+            target.equation_rgb = *rgb;
+            target.equation_alpha = *alpha;
         }
         md::Command::BlendColor { rgba } => state.blend_color = *rgba,
         md::Command::ColorMask {
@@ -1735,29 +1783,51 @@ pub(crate) fn draw_report_with_state(
         | (u64::from(state.color_mask[1]) << 1)
         | (u64::from(state.color_mask[2]) << 2)
         | (u64::from(state.color_mask[3]) << 3);
+    let global_blend = GlBlendTarget {
+        source_rgb: state.blend_source_rgb,
+        destination_rgb: state.blend_destination_rgb,
+        source_alpha: state.blend_source_alpha,
+        destination_alpha: state.blend_destination_alpha,
+        equation_rgb: state.blend_equation_rgb,
+        equation_alpha: state.blend_equation_alpha,
+    };
+    let mut blend_indices: BTreeSet<u32> = state.blend_targets.keys().copied().collect();
+    if blend_indices.is_empty() {
+        blend_indices.insert(0);
+    }
     report.blend = Some(BlendStateReport {
         alpha_to_coverage: state.enabled(md::gl::SAMPLE_ALPHA_TO_COVERAGE),
-        independent: None,
+        independent: (!state.blend_targets.is_empty()).then_some(true),
         sample_mask: Some(state.sample_mask),
-        targets: vec![BlendTargetReport {
-            index: 0,
-            enabled: state.enabled(md::gl::BLEND),
-            logic_op_enabled: state.enabled(md::gl::COLOR_LOGIC_OP),
-            src_color: blend_factor(state.blend_source_rgb),
-            dst_color: blend_factor(state.blend_destination_rgb),
-            color_op: md::names::blend_equation_name(state.blend_equation_rgb)
-                .unwrap_or("?")
-                .to_owned(),
-            src_alpha: blend_factor(state.blend_source_alpha),
-            dst_alpha: blend_factor(state.blend_destination_alpha),
-            alpha_op: md::names::blend_equation_name(state.blend_equation_alpha)
-                .unwrap_or("?")
-                .to_owned(),
-            write_mask,
-            logic_op: md::names::logic_op_name(state.logic_op)
-                .unwrap_or("?")
-                .to_owned(),
-        }],
+        targets: blend_indices
+            .into_iter()
+            .map(|index| {
+                let target = state
+                    .blend_targets
+                    .get(&index)
+                    .copied()
+                    .unwrap_or(global_blend);
+                BlendTargetReport {
+                    index,
+                    enabled: state.enabled(md::gl::BLEND),
+                    logic_op_enabled: state.enabled(md::gl::COLOR_LOGIC_OP),
+                    src_color: blend_factor(target.source_rgb),
+                    dst_color: blend_factor(target.destination_rgb),
+                    color_op: md::names::blend_equation_name(target.equation_rgb)
+                        .unwrap_or("?")
+                        .to_owned(),
+                    src_alpha: blend_factor(target.source_alpha),
+                    dst_alpha: blend_factor(target.destination_alpha),
+                    alpha_op: md::names::blend_equation_name(target.equation_alpha)
+                        .unwrap_or("?")
+                        .to_owned(),
+                    write_mask,
+                    logic_op: md::names::logic_op_name(state.logic_op)
+                        .unwrap_or("?")
+                        .to_owned(),
+                }
+            })
+            .collect(),
     });
     report.depth_stencil = Some(DepthStencilStateReport {
         depth_test: state.enabled(md::gl::DEPTH_TEST),
@@ -1781,7 +1851,7 @@ pub(crate) fn draw_report_with_state(
                     .get(&(program, uniform.location))
                     .and_then(|value| value.data.as_chunks::<4>().0.first())
                     .map(|chunk| i32::from_le_bytes(*chunk))
-                    .unwrap_or(-1);
+                    .unwrap_or(0);
                 let resource = (unit >= 0)
                     .then(|| bound_texture_for_unit(state, unit as u32))
                     .flatten();

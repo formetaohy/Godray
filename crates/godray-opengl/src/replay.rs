@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CString, c_void};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use godray_core::ObjectId;
@@ -363,6 +364,222 @@ impl WindowContext {
     fn module_ptr(&self) -> *mut c_void {
         self.module.0
     }
+
+    fn make_current(&self) -> Result<(), GlError> {
+        unsafe { wglMakeCurrent(self.dc, self.context) }
+            .map_err(|error| opengl_error(format!("wglMakeCurrent failed: {error}")))
+    }
+
+    fn release_current(&self) {
+        unsafe {
+            let _ = wglMakeCurrent(self.dc, windows::Win32::Graphics::OpenGL::HGLRC::default());
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ContextKey {
+    width: u32,
+    height: u32,
+    major: i32,
+    minor: i32,
+    profile: Option<i32>,
+    flags: i32,
+    color_bits: u32,
+    alpha_bits: u32,
+    depth_bits: u32,
+    stencil_bits: u32,
+    double_buffer: bool,
+    samples: u32,
+}
+
+impl ContextKey {
+    fn of(
+        width: u32,
+        height: u32,
+        desired: (i32, i32, Option<i32>, i32),
+        pixel_format: md::PixelFormat,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            major: desired.0,
+            minor: desired.1,
+            profile: desired.2,
+            flags: desired.3,
+            color_bits: pixel_format.color_bits,
+            alpha_bits: pixel_format.alpha_bits,
+            depth_bits: pixel_format.depth_bits,
+            stencil_bits: pixel_format.stencil_bits,
+            double_buffer: pixel_format.double_buffer,
+            samples: pixel_format.samples,
+        }
+    }
+}
+
+struct SendWindow(WindowContext);
+
+unsafe impl Send for SendWindow {}
+
+struct ContextPool {
+    contexts: Mutex<HashMap<ContextKey, Vec<SendWindow>>>,
+}
+
+const CONTEXT_POOL_LIMIT: usize = 8;
+
+fn context_pool() -> &'static ContextPool {
+    static POOL: OnceLock<ContextPool> = OnceLock::new();
+    POOL.get_or_init(|| ContextPool {
+        contexts: Mutex::new(HashMap::new()),
+    })
+}
+
+struct ContextLease {
+    key: ContextKey,
+    context: Option<WindowContext>,
+    reused: bool,
+}
+
+impl ContextLease {
+    fn acquire(
+        width: u32,
+        height: u32,
+        desired: (i32, i32, Option<i32>, i32),
+        pixel_format: md::PixelFormat,
+    ) -> Result<Self, GlError> {
+        let key = ContextKey::of(width, height, desired, pixel_format);
+        let pooled = context_pool()
+            .contexts
+            .lock()
+            .expect("OpenGL replay context pool lock poisoned")
+            .get_mut(&key)
+            .and_then(Vec::pop)
+            .map(|window| window.0);
+        let (context, reused) = match pooled {
+            Some(context) => {
+                context.make_current()?;
+                (context, true)
+            }
+            None => (
+                WindowContext::create(width, height, desired, pixel_format)?,
+                false,
+            ),
+        };
+        Ok(Self {
+            key,
+            context: Some(context),
+            reused,
+        })
+    }
+
+    fn context(&self) -> &WindowContext {
+        self.context
+            .as_ref()
+            .expect("OpenGL replay context lease holds a context")
+    }
+
+    fn reused(&self) -> bool {
+        self.reused
+    }
+}
+
+impl Drop for ContextLease {
+    fn drop(&mut self) {
+        let Some(context) = self.context.take() else {
+            return;
+        };
+        context.release_current();
+        let mut pool = context_pool()
+            .contexts
+            .lock()
+            .expect("OpenGL replay context pool lock poisoned");
+        let entries = pool.entry(self.key).or_default();
+        if entries.len() < CONTEXT_POOL_LIMIT {
+            entries.push(SendWindow(context));
+        }
+    }
+}
+
+fn reset_replay_context(gl: &Gl) {
+    unsafe {
+        let mut max_units = 0i32;
+        (gl.get_integerv)(md::gl::MAX_TEXTURE_IMAGE_UNITS, &mut max_units);
+        let max_units = max_units.max(1) as u32;
+        (gl.use_program)(0);
+        (gl.bind_vertex_array)(0);
+        (gl.bind_framebuffer)(md::gl::FRAMEBUFFER, 0);
+        (gl.bind_framebuffer)(md::gl::READ_FRAMEBUFFER, 0);
+        (gl.bind_framebuffer)(md::gl::DRAW_FRAMEBUFFER, 0);
+        (gl.bind_renderbuffer)(md::gl::RENDERBUFFER, 0);
+        for (pname, value) in [
+            (md::gl::PACK_ALIGNMENT, 4),
+            (md::gl::PACK_ROW_LENGTH, 0),
+            (md::gl::PACK_SKIP_ROWS, 0),
+            (md::gl::PACK_SKIP_PIXELS, 0),
+            (md::gl::PACK_IMAGE_HEIGHT, 0),
+            (md::gl::PACK_SKIP_IMAGES, 0),
+            (md::gl::PACK_SWAP_BYTES, 0),
+            (md::gl::PACK_LSB_FIRST, 0),
+            (md::gl::UNPACK_ALIGNMENT, 4),
+            (md::gl::UNPACK_ROW_LENGTH, 0),
+            (md::gl::UNPACK_SKIP_ROWS, 0),
+            (md::gl::UNPACK_SKIP_PIXELS, 0),
+            (md::gl::UNPACK_IMAGE_HEIGHT, 0),
+            (md::gl::UNPACK_SKIP_IMAGES, 0),
+            (md::gl::UNPACK_SWAP_BYTES, 0),
+            (md::gl::UNPACK_LSB_FIRST, 0),
+        ] {
+            (gl.pixel_store_i)(pname, value);
+        }
+        for target in [
+            md::gl::ARRAY_BUFFER,
+            md::gl::PIXEL_PACK_BUFFER,
+            md::gl::PIXEL_UNPACK_BUFFER,
+            md::gl::UNIFORM_BUFFER,
+            md::gl::COPY_READ_BUFFER,
+            md::gl::COPY_WRITE_BUFFER,
+            md::gl::DRAW_INDIRECT_BUFFER,
+            md::gl::SHADER_STORAGE_BUFFER,
+            md::gl::DISPATCH_INDIRECT_BUFFER,
+            md::gl::QUERY_BUFFER,
+            md::gl::ATOMIC_COUNTER_BUFFER,
+            md::gl::TRANSFORM_FEEDBACK_BUFFER,
+            md::gl::PARAMETER_BUFFER,
+        ] {
+            (gl.bind_buffer)(target, 0);
+        }
+        for unit in 0..max_units {
+            (gl.active_texture)(md::gl::TEXTURE0 + unit);
+            for target in [
+                md::gl::TEXTURE_1D,
+                md::gl::TEXTURE_2D,
+                md::gl::TEXTURE_3D,
+                md::gl::TEXTURE_RECTANGLE,
+                md::gl::TEXTURE_CUBE_MAP,
+                md::gl::TEXTURE_1D_ARRAY,
+                md::gl::TEXTURE_2D_ARRAY,
+                md::gl::TEXTURE_CUBE_MAP_ARRAY,
+                md::gl::TEXTURE_2D_MULTISAMPLE,
+                md::gl::TEXTURE_2D_MULTISAMPLE_ARRAY,
+                md::gl::TEXTURE_BUFFER,
+            ] {
+                (gl.bind_texture)(target, 0);
+            }
+            (gl.bind_sampler)(unit, 0);
+            (gl.bind_image_texture)(unit, 0, 0, 0, 0, md::gl::READ_WRITE, 0);
+        }
+        (gl.active_texture)(md::gl::TEXTURE0);
+        (gl.disable)(md::gl::SCISSOR_TEST);
+        (gl.color_mask)(1, 1, 1, 1);
+        (gl.depth_mask)(1);
+        (gl.stencil_mask_separate)(md::gl::FRONT_AND_BACK, u32::MAX);
+        (gl.clear_color)(0.0, 0.0, 0.0, 0.0);
+        (gl.clear_depth)(1.0);
+        (gl.clear_stencil)(0);
+        (gl.clear)(
+            md::gl::COLOR_BUFFER_BIT | md::gl::DEPTH_BUFFER_BIT | md::gl::STENCIL_BUFFER_BIT,
+        );
+    }
 }
 
 impl Drop for WindowContext {
@@ -462,6 +679,44 @@ struct Engine<'a> {
     state_override: godray_model::StateOverride,
 }
 
+impl Drop for Engine<'_> {
+    fn drop(&mut self) {
+        let gl = self.gl;
+        unsafe {
+            Self::delete_names(self.tex.values().copied(), |count, names| {
+                (gl.delete_textures)(count, names)
+            });
+            Self::delete_names(self.buf.values().copied(), |count, names| {
+                (gl.delete_buffers)(count, names)
+            });
+            Self::delete_names(self.renderbuffer.values().copied(), |count, names| {
+                (gl.delete_renderbuffers)(count, names)
+            });
+            Self::delete_names(self.framebuffer.values().copied(), |count, names| {
+                (gl.delete_framebuffers)(count, names)
+            });
+            Self::delete_names(self.vao.values().copied(), |count, names| {
+                (gl.delete_vertex_arrays)(count, names)
+            });
+            Self::delete_names(self.sampler.values().copied(), |count, names| {
+                (gl.delete_samplers)(count, names)
+            });
+            Self::delete_names(self.query.values().copied(), |count, names| {
+                (gl.delete_queries)(count, names)
+            });
+            for &program in self.program.values() {
+                (gl.delete_program)(program);
+            }
+            for &shader in self.shader.values() {
+                (gl.delete_shader)(shader);
+            }
+            for &sync in self.sync.values() {
+                (gl.delete_sync)(sync as *mut c_void);
+            }
+        }
+    }
+}
+
 impl<'a> Engine<'a> {
     fn new(
         capture: &'a Capture,
@@ -510,6 +765,13 @@ impl<'a> Engine<'a> {
 
     fn texture_name(&self, id: ObjectId) -> u32 {
         self.tex.get(&id).copied().unwrap_or(0)
+    }
+
+    fn delete_names(names: impl IntoIterator<Item = u32>, delete: impl Fn(i32, *const u32)) {
+        let names: Vec<u32> = names.into_iter().filter(|name| *name != 0).collect();
+        if !names.is_empty() {
+            delete(names.len() as i32, names.as_ptr());
+        }
     }
 
     fn buffer_name(&self, id: ObjectId) -> u32 {
@@ -1532,6 +1794,62 @@ impl<'a> Engine<'a> {
                     .map(blend_op_gl)
                     .unwrap_or(*alpha);
                 unsafe { (gl.blend_equation_separate)(rgb, alpha) };
+            }
+            md::Command::BlendFuncSeparateIndexed {
+                buffer,
+                source_rgb,
+                destination_rgb,
+                source_alpha,
+                destination_alpha,
+            } => {
+                let source_rgb = self
+                    .state_override
+                    .blend_src_color
+                    .resolved(*buffer)
+                    .map(blend_factor_gl)
+                    .unwrap_or(*source_rgb);
+                let destination_rgb = self
+                    .state_override
+                    .blend_dst_color
+                    .resolved(*buffer)
+                    .map(blend_factor_gl)
+                    .unwrap_or(*destination_rgb);
+                let source_alpha = self
+                    .state_override
+                    .blend_src_alpha
+                    .resolved(*buffer)
+                    .map(blend_factor_gl)
+                    .unwrap_or(*source_alpha);
+                let destination_alpha = self
+                    .state_override
+                    .blend_dst_alpha
+                    .resolved(*buffer)
+                    .map(blend_factor_gl)
+                    .unwrap_or(*destination_alpha);
+                unsafe {
+                    (gl.blend_func_separate_i)(
+                        *buffer,
+                        source_rgb,
+                        destination_rgb,
+                        source_alpha,
+                        destination_alpha,
+                    );
+                }
+            }
+            md::Command::BlendEquationSeparateIndexed { buffer, rgb, alpha } => {
+                let rgb = self
+                    .state_override
+                    .blend_color_op
+                    .resolved(*buffer)
+                    .map(blend_op_gl)
+                    .unwrap_or(*rgb);
+                let alpha = self
+                    .state_override
+                    .blend_alpha_op
+                    .resolved(*buffer)
+                    .map(blend_op_gl)
+                    .unwrap_or(*alpha);
+                unsafe { (gl.blend_equation_separate_i)(*buffer, rgb, alpha) };
             }
             md::Command::BlendColor { rgba } => {
                 let rgba = self.state_override.blend_constants.unwrap_or(*rgba);
@@ -4704,8 +5022,11 @@ pub fn replay(
     let entry = capture.check_replayable(frame)?;
     let (width, height) = present_size(capture, frame);
     let desired = requested_context(capture);
-    let _window = WindowContext::create(width, height, desired, requested_pixel_format(capture))?;
-    let gl = unsafe { Gl::load(_window.module_ptr()).map_err(opengl_error)? };
+    let window = ContextLease::acquire(width, height, desired, requested_pixel_format(capture))?;
+    let gl = unsafe { Gl::load(window.context().module_ptr()).map_err(opengl_error)? };
+    if window.reused() {
+        reset_replay_context(&gl);
+    }
     let mut engine = Engine::new(capture, frame, gl, (width, height))?;
     engine.state_override = options.state.clone();
     drain_errors(&gl);
@@ -4801,8 +5122,11 @@ pub fn profile(
     let (width, height) = present_size(capture, frame);
     let setup_start = Instant::now();
     let desired = requested_context(capture);
-    let _window = WindowContext::create(width, height, desired, requested_pixel_format(capture))?;
-    let gl = unsafe { Gl::load(_window.module_ptr()).map_err(opengl_error)? };
+    let window = ContextLease::acquire(width, height, desired, requested_pixel_format(capture))?;
+    let gl = unsafe { Gl::load(window.context().module_ptr()).map_err(opengl_error)? };
+    if window.reused() {
+        reset_replay_context(&gl);
+    }
     let mut engine = Engine::new(capture, frame, gl, (width, height))?;
     drain_errors(&gl);
     let setup_nanos = setup_start.elapsed().as_nanos() as u64;

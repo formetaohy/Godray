@@ -101,6 +101,8 @@ gl_table! {
     clear => "glClear" : fn(u32) -> ();
     blend_func_separate => "glBlendFuncSeparate" : fn(u32, u32, u32, u32) -> ();
     blend_equation_separate => "glBlendEquationSeparate" : fn(u32, u32) -> ();
+    blend_func_separate_i => "glBlendFuncSeparatei" : fn(u32, u32, u32, u32, u32) -> ();
+    blend_equation_separate_i => "glBlendEquationSeparatei" : fn(u32, u32, u32) -> ();
     blend_color => "glBlendColor" : fn(f32, f32, f32, f32) -> ();
     color_mask => "glColorMask" : fn(u8, u8, u8, u8) -> ();
     cull_face => "glCullFace" : fn(u32) -> ();
@@ -130,6 +132,7 @@ gl_table! {
     memory_barrier => "glMemoryBarrier" : fn(u32) -> ();
     texture_barrier => "glTextureBarrier" : fn() -> ();
     gen_textures => "glGenTextures" : fn(i32, *mut u32) -> ();
+    delete_textures => "glDeleteTextures" : fn(i32, *const u32) -> ();
     bind_texture => "glBindTexture" : fn(u32, u32) -> ();
     active_texture => "glActiveTexture" : fn(u32) -> ();
     tex_parameter_i => "glTexParameteri" : fn(u32, u32, i32) -> ();
@@ -150,6 +153,7 @@ gl_table! {
     tex_buffer => "glTexBuffer" : fn(u32, u32, u32) -> ();
     copy_tex_sub_image_2d => "glCopyTexSubImage2D" : fn(u32, i32, i32, i32, i32, i32, i32, i32) -> ();
     gen_buffers => "glGenBuffers" : fn(i32, *mut u32) -> ();
+    delete_buffers => "glDeleteBuffers" : fn(i32, *const u32) -> ();
     bind_buffer => "glBindBuffer" : fn(u32, u32) -> ();
     bind_buffer_base => "glBindBufferBase" : fn(u32, u32, u32) -> ();
     bind_buffer_range => "glBindBufferRange" : fn(u32, u32, u32, isize, isize) -> ();
@@ -158,6 +162,7 @@ gl_table! {
     buffer_storage => "glBufferStorage" : fn(u32, isize, *const c_void, u32) -> ();
     copy_buffer_sub_data => "glCopyBufferSubData" : fn(u32, u32, isize, isize, isize) -> ();
     gen_vertex_arrays => "glGenVertexArrays" : fn(i32, *mut u32) -> ();
+    delete_vertex_arrays => "glDeleteVertexArrays" : fn(i32, *const u32) -> ();
     bind_vertex_array => "glBindVertexArray" : fn(u32) -> ();
     enable_vertex_attrib_array => "glEnableVertexAttribArray" : fn(u32) -> ();
     disable_vertex_attrib_array => "glDisableVertexAttribArray" : fn(u32) -> ();
@@ -173,13 +178,16 @@ gl_table! {
     bind_vertex_buffer => "glBindVertexBuffer" : fn(u32, u32, isize, i32) -> ();
     vertex_binding_divisor => "glVertexBindingDivisor" : fn(u32, u32) -> ();
     gen_framebuffers => "glGenFramebuffers" : fn(i32, *mut u32) -> ();
+    delete_framebuffers => "glDeleteFramebuffers" : fn(i32, *const u32) -> ();
     bind_framebuffer => "glBindFramebuffer" : fn(u32, u32) -> ();
     framebuffer_texture_2d => "glFramebufferTexture2D" : fn(u32, u32, u32, u32, i32) -> ();
     framebuffer_texture_layer => "glFramebufferTextureLayer" : fn(u32, u32, u32, i32, i32) -> ();
     framebuffer_renderbuffer => "glFramebufferRenderbuffer" : fn(u32, u32, u32, u32) -> ();
     framebuffer_parameter_i => "glFramebufferParameteri" : fn(u32, u32, i32) -> ();
     gen_renderbuffers => "glGenRenderbuffers" : fn(i32, *mut u32) -> ();
+    delete_renderbuffers => "glDeleteRenderbuffers" : fn(i32, *const u32) -> ();
     gen_queries => "glGenQueries" : fn(i32, *mut u32) -> ();
+    delete_queries => "glDeleteQueries" : fn(i32, *const u32) -> ();
     bind_renderbuffer => "glBindRenderbuffer" : fn(u32, u32) -> ();
     renderbuffer_storage => "glRenderbufferStorage" : fn(u32, u32, i32, i32) -> ();
     renderbuffer_storage_multisample => "glRenderbufferStorageMultisample" : fn(u32, i32, u32, i32, i32) -> ();
@@ -189,6 +197,7 @@ gl_table! {
     shader_source => "glShaderSource" : fn(u32, i32, *const *const i8, *const i32) -> ();
     compile_shader => "glCompileShader" : fn(u32) -> ();
     create_program => "glCreateProgram" : fn() -> u32;
+    delete_program => "glDeleteProgram" : fn(u32) -> ();
     attach_shader => "glAttachShader" : fn(u32, u32) -> ();
     link_program => "glLinkProgram" : fn(u32) -> ();
     program_binary => "glProgramBinary" : fn(u32, u32, *const c_void, i32) -> ();
@@ -225,7 +234,9 @@ gl_table! {
     end_query => "glEndQuery" : fn(u32) -> ();
     query_counter => "glQueryCounter" : fn(u32, u32) -> ();
     fence_sync => "glFenceSync" : fn(u32, u32) -> *mut c_void;
+    delete_sync => "glDeleteSync" : fn(*mut c_void) -> ();
     gen_samplers => "glGenSamplers" : fn(i32, *mut u32) -> ();
+    delete_samplers => "glDeleteSamplers" : fn(i32, *const u32) -> ();
     bind_sampler => "glBindSampler" : fn(u32, u32) -> ();
     sampler_parameter_i => "glSamplerParameteri" : fn(u32, u32, i32) -> ();
     sampler_parameter_f => "glSamplerParameterf" : fn(u32, u32, f32) -> ();

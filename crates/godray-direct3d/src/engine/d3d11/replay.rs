@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CString, c_void};
 use std::mem::ManuallyDrop;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use godray_core::{GraphicsApi, ObjectId};
@@ -1535,6 +1536,70 @@ pub(super) struct Scene {
     pub(super) vertex_mirror: Option<SceneVertexMirror>,
     pub(super) statistics: Option<SceneStatistics>,
     profile: Option<SceneProfile>,
+    _device_lease: Option<D3d11DeviceLease>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct D3d11DeviceKey {
+    feature_level: u32,
+    validate: bool,
+    adapter_luid: Option<u64>,
+}
+
+struct SendD3d11Device {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+}
+
+unsafe impl Send for SendD3d11Device {}
+
+struct D3d11DevicePool {
+    devices: Mutex<HashMap<D3d11DeviceKey, Vec<SendD3d11Device>>>,
+}
+
+const D3D11_POOL_LIMIT_PER_KEY: usize = 8;
+const D3D11_POOL_KEY_LIMIT: usize = 32;
+
+fn d3d11_device_pool() -> &'static D3d11DevicePool {
+    static POOL: OnceLock<D3d11DevicePool> = OnceLock::new();
+    POOL.get_or_init(|| D3d11DevicePool {
+        devices: Mutex::new(HashMap::new()),
+    })
+}
+
+fn take_d3d11_device(key: &D3d11DeviceKey) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+    d3d11_device_pool()
+        .devices
+        .lock()
+        .expect("Direct3D 11 replay device pool lock poisoned")
+        .get_mut(key)
+        .and_then(Vec::pop)
+        .map(|entry| (entry.device, entry.context))
+}
+
+struct D3d11DeviceLease {
+    key: D3d11DeviceKey,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+}
+
+impl Drop for D3d11DeviceLease {
+    fn drop(&mut self) {
+        let mut pool = d3d11_device_pool()
+            .devices
+            .lock()
+            .expect("Direct3D 11 replay device pool lock poisoned");
+        if pool.len() >= D3D11_POOL_KEY_LIMIT && !pool.contains_key(&self.key) {
+            pool.clear();
+        }
+        let devices = pool.entry(self.key.clone()).or_default();
+        if devices.len() < D3D11_POOL_LIMIT_PER_KEY {
+            devices.push(SendD3d11Device {
+                device: self.device.clone(),
+                context: self.context.clone(),
+            });
+        }
+    }
 }
 
 impl Scene {
@@ -1564,10 +1629,31 @@ impl Scene {
         };
         let preferred =
             minimum_feature_level.map_or(feature_level, |minimum| feature_level.max(minimum));
-        let (device, context) = match create_device(capture, preferred, flags) {
-            Ok(pair) => pair,
-            Err(error) if preferred == feature_level => return Err(error),
-            Err(_) => create_device(capture, feature_level, flags)?,
+        let key = D3d11DeviceKey {
+            feature_level: preferred,
+            validate,
+            adapter_luid: capture.device.as_ref().map(|device| device.adapter_luid),
+        };
+        let (device, context, lease) = if let Some((device, context)) = take_d3d11_device(&key) {
+            unsafe { context.ClearState() };
+            let lease = D3d11DeviceLease {
+                key,
+                device: device.clone(),
+                context: context.clone(),
+            };
+            (device, context, Some(lease))
+        } else {
+            let (device, context) = match create_device(capture, preferred, flags) {
+                Ok(pair) => pair,
+                Err(error) if preferred == feature_level => return Err(error),
+                Err(_) => create_device(capture, feature_level, flags)?,
+            };
+            let lease = D3d11DeviceLease {
+                key,
+                device: device.clone(),
+                context: context.clone(),
+            };
+            (device, context, Some(lease))
         };
         let info_queue = if validate {
             let queue = device.cast::<ID3D11InfoQueue>().map_err(|error| {
@@ -1640,6 +1726,7 @@ impl Scene {
             vertex_mirror: None,
             statistics: None,
             profile: None,
+            _device_lease: lease,
         };
         scene.create_resources(capture)?;
         scene.create_class_linkages(capture)?;

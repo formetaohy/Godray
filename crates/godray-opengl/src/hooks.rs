@@ -172,6 +172,12 @@ gl_hooks! {
     "glBlendEquationSeparate": ORIG_BLEND_EQUATION_SEPARATE, hook_blend_equation_separate : fn(rgb: u32, alpha: u32) -> () {
         |s| s.blend_equation_separate(rgb, alpha)
     }
+    "glBlendFuncSeparatei": ORIG_BLEND_FUNC_SEPARATE_I, hook_blend_func_separate_i : fn(buffer: u32, source_rgb: u32, destination_rgb: u32, source_alpha: u32, destination_alpha: u32) -> () {
+        |s| s.blend_func_separate_indexed(buffer, source_rgb, destination_rgb, source_alpha, destination_alpha)
+    }
+    "glBlendEquationSeparatei": ORIG_BLEND_EQUATION_SEPARATE_I, hook_blend_equation_separate_i : fn(buffer: u32, rgb: u32, alpha: u32) -> () {
+        |s| s.blend_equation_separate_indexed(buffer, rgb, alpha)
+    }
     "glBlendColor": ORIG_BLEND_COLOR, hook_blend_color : fn(r: f32, g: f32, b: f32, a: f32) -> () {
         |s| s.blend_color(r, g, b, a)
     }
@@ -853,6 +859,26 @@ gl_hooks! {
             for index in 0..drawcount as usize {
                 s.draw_elements(mode, count[index], kind, indices[index], 1, 0, 0);
             }
+        }
+    }
+    "glMultiDrawArraysIndirect": ORIG_MULTI_DRAW_ARRAYS_INDIRECT, hook_multi_draw_arrays_indirect : fn(mode: u32, indirect: *const c_void, drawcount: i32, stride: i32) -> () {
+        |s| if drawcount > 0 {
+            s.multi_draw_arrays_indirect(mode, indirect, drawcount as u32, stride.max(0) as u32);
+        }
+    }
+    "glMultiDrawElementsIndirect": ORIG_MULTI_DRAW_ELEMENTS_INDIRECT, hook_multi_draw_elements_indirect : fn(mode: u32, kind: u32, indirect: *const c_void, drawcount: i32, stride: i32) -> () {
+        |s| if drawcount > 0 {
+            s.multi_draw_elements_indirect(mode, kind, indirect, drawcount as u32, stride.max(0) as u32);
+        }
+    }
+    "glMultiDrawArraysIndirectCount": ORIG_MULTI_DRAW_ARRAYS_INDIRECT_COUNT, hook_multi_draw_arrays_indirect_count : fn(mode: u32, indirect: *const c_void, drawcount: isize, maxdrawcount: i32, stride: i32) -> () {
+        |s| if drawcount >= 0 && maxdrawcount > 0 {
+            s.multi_draw_arrays_indirect_count(mode, indirect, drawcount as u64, maxdrawcount as u32, stride.max(0) as u32);
+        }
+    }
+    "glMultiDrawElementsIndirectCount": ORIG_MULTI_DRAW_ELEMENTS_INDIRECT_COUNT, hook_multi_draw_elements_indirect_count : fn(mode: u32, kind: u32, indirect: *const c_void, drawcount: isize, maxdrawcount: i32, stride: i32) -> () {
+        |s| if drawcount >= 0 && maxdrawcount > 0 {
+            s.multi_draw_elements_indirect_count(mode, kind, indirect, drawcount as u64, maxdrawcount as u32, stride.max(0) as u32);
         }
     }
 }

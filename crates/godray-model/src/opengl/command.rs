@@ -452,6 +452,18 @@ pub enum Command {
         rgb: u32,
         alpha: u32,
     },
+    BlendFuncSeparateIndexed {
+        buffer: u32,
+        source_rgb: u32,
+        destination_rgb: u32,
+        source_alpha: u32,
+        destination_alpha: u32,
+    },
+    BlendEquationSeparateIndexed {
+        buffer: u32,
+        rgb: u32,
+        alpha: u32,
+    },
     BlendColor {
         rgba: [f32; 4],
     },
@@ -1036,6 +1048,26 @@ impl Command {
             }
             Self::BlendEquationSeparate { rgb, alpha } => {
                 writer.u8(20);
+                writer.u32(*rgb);
+                writer.u32(*alpha);
+            }
+            Self::BlendFuncSeparateIndexed {
+                buffer,
+                source_rgb,
+                destination_rgb,
+                source_alpha,
+                destination_alpha,
+            } => {
+                writer.u8(101);
+                writer.u32(*buffer);
+                writer.u32(*source_rgb);
+                writer.u32(*destination_rgb);
+                writer.u32(*source_alpha);
+                writer.u32(*destination_alpha);
+            }
+            Self::BlendEquationSeparateIndexed { buffer, rgb, alpha } => {
+                writer.u8(102);
+                writer.u32(*buffer);
                 writer.u32(*rgb);
                 writer.u32(*alpha);
             }
@@ -2357,6 +2389,18 @@ impl Command {
                 program: get_object(reader)?,
                 index: reader.u32()?,
                 binding: reader.u32()?,
+            },
+            101 => Self::BlendFuncSeparateIndexed {
+                buffer: reader.u32()?,
+                source_rgb: reader.u32()?,
+                destination_rgb: reader.u32()?,
+                source_alpha: reader.u32()?,
+                destination_alpha: reader.u32()?,
+            },
+            102 => Self::BlendEquationSeparateIndexed {
+                buffer: reader.u32()?,
+                rgb: reader.u32()?,
+                alpha: reader.u32()?,
             },
             value => {
                 return Err(Error::UnknownTag {

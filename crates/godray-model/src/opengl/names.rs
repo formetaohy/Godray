@@ -309,6 +309,12 @@ const FORMATS: &[FormatInfo] = &[
         gl::UNSIGNED_INT_10F_11F_11F_REV,
     ),
     color(
+        gl::RGB9_E5,
+        PixelFormat::E5B9G9R9UfloatPack32,
+        gl::RGB,
+        gl::UNSIGNED_INT_5_9_9_9_REV,
+    ),
+    color(
         gl::RGB10_A2,
         PixelFormat::A2B10G10R10UnormPack32,
         gl::RGBA,

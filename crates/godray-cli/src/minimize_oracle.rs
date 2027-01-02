@@ -56,6 +56,32 @@ pub(crate) fn oracle(
                     },
                 ),
             })
+        } else if matches!(
+            api,
+            godray_core::GraphicsApi::Direct3D12
+                | godray_core::GraphicsApi::Direct3D11
+                | godray_core::GraphicsApi::OpenGL
+        ) {
+            Ok(godray_minimize::OracleKind::InProcess {
+                property,
+                validate,
+                frame,
+                runner: Box::new(
+                    move |candidate, validate, frame| match std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            run_direct_probe(api, candidate, validate, frame)
+                        }),
+                    ) {
+                        Ok(run) => Some(run),
+                        Err(_) => Some(godray_minimize::ReplayRun {
+                            code: Some(101),
+                            stdout: Vec::new(),
+                            stderr: format!("error {} replay oracle panicked\n", api.name())
+                                .into_bytes(),
+                        }),
+                    },
+                ),
+            })
         } else {
             Ok(godray_minimize::OracleKind::Replay {
                 property,
@@ -63,6 +89,58 @@ pub(crate) fn oracle(
                 validate,
                 frame,
             })
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn run_direct_probe(
+    api: godray_core::GraphicsApi,
+    candidate: &std::path::Path,
+    validate: bool,
+    frame: Option<u32>,
+) -> godray_minimize::ReplayRun {
+    let command = crate::Command::Replay {
+        frame: crate::FrameArg { frame },
+        capture: candidate.to_path_buf(),
+        out: None,
+        force: false,
+        no_compare: false,
+        validate,
+        event: None,
+        image: None,
+        shader: Vec::new(),
+        shader_source: Vec::new(),
+        content: Vec::new(),
+        edit: Vec::new(),
+        state: Vec::new(),
+        image_compare: crate::ImageCompareArgs::default(),
+        target: crate::ReplayTargetArgs::default(),
+    };
+    let mut session = crate::session::Session::default();
+    let result = match api {
+        godray_core::GraphicsApi::Direct3D12 => {
+            crate::d3d12::dispatch(&command, frame, &mut session)
+        }
+        godray_core::GraphicsApi::Direct3D11 => {
+            crate::d3d11::dispatch(&command, frame, &mut session)
+        }
+        godray_core::GraphicsApi::OpenGL => crate::opengl::dispatch(&command, frame, &mut session),
+        _ => unreachable!("direct replay probes only cover Direct3D and OpenGL"),
+    };
+    match result {
+        Ok(text) => godray_minimize::ReplayRun {
+            code: Some(0),
+            stdout: text.unwrap_or_default().into_bytes(),
+            stderr: Vec::new(),
+        },
+        Err(error) => {
+            let (error, output) = error.split_output();
+            godray_minimize::ReplayRun {
+                code: Some(error.exit_code()),
+                stdout: output.into_bytes(),
+                stderr: format!("error {error}\n").into_bytes(),
+            }
         }
     }
 }

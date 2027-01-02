@@ -1,8 +1,9 @@
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::ManuallyDrop;
+use std::sync::{Mutex, OnceLock};
 
 use godray_core::{GraphicsApi, ObjectId};
 use godray_model::ContentStage;
@@ -1064,6 +1065,128 @@ struct ReplayState {
     capabilities: Vec<CapabilityDiagnostic>,
     state_override: godray_model::StateOverride,
     _runtime_factory: Option<agility::DeviceFactory>,
+    _device_lease: Option<DeviceLease>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct IdentityKey {
+    executable: String,
+    name: String,
+    version: u64,
+    engine: String,
+    engine_version: u64,
+    app_id: [u8; 16],
+}
+
+impl IdentityKey {
+    fn of(identity: &md::ApplicationIdentity) -> Self {
+        Self {
+            executable: identity.executable.clone(),
+            name: identity.name.clone(),
+            version: identity.version,
+            engine: identity.engine.clone(),
+            engine_version: identity.engine_version,
+            app_id: identity.app_id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DeviceKey {
+    runtime_version: u32,
+    runtime_directory: Option<String>,
+    validate: bool,
+    driver_messages: Option<bool>,
+    feature_level: u32,
+    adapter_luid: Option<u64>,
+    annotation_mode: Option<u32>,
+    application_identity: Option<IdentityKey>,
+}
+
+impl DeviceKey {
+    fn of(
+        capture: &Capture,
+        runtime: Option<&crate::engine::runtime::SelectedRuntime>,
+        validate: bool,
+        feature_level: u32,
+    ) -> Self {
+        Self {
+            runtime_version: runtime.map_or(0, |runtime| runtime.sdk_version),
+            runtime_directory: runtime.map(|runtime| runtime.directory.clone()),
+            validate,
+            driver_messages: capture.driver_messages,
+            feature_level,
+            adapter_luid: capture.device.as_ref().map(|device| device.adapter_luid),
+            annotation_mode: capture.annotation_mode,
+            application_identity: capture.application_identity.as_ref().map(IdentityKey::of),
+        }
+    }
+}
+
+struct SendDevice(ID3D12Device);
+
+unsafe impl Send for SendDevice {}
+
+struct DevicePool {
+    devices: Mutex<HashMap<DeviceKey, Vec<SendDevice>>>,
+}
+
+const POOL_LIMIT_PER_KEY: usize = 8;
+const POOL_KEY_LIMIT: usize = 32;
+
+fn device_pool() -> &'static DevicePool {
+    static POOL: OnceLock<DevicePool> = OnceLock::new();
+    POOL.get_or_init(|| DevicePool {
+        devices: Mutex::new(HashMap::new()),
+    })
+}
+
+fn take_pooled_device(key: &DeviceKey) -> Option<ID3D12Device> {
+    device_pool()
+        .devices
+        .lock()
+        .expect("Direct3D 12 replay device pool lock poisoned")
+        .get_mut(key)
+        .and_then(Vec::pop)
+        .map(|device| device.0)
+}
+
+struct DeviceLease {
+    key: DeviceKey,
+    device: ID3D12Device,
+}
+
+impl Drop for DeviceLease {
+    fn drop(&mut self) {
+        let mut pool = device_pool()
+            .devices
+            .lock()
+            .expect("Direct3D 12 replay device pool lock poisoned");
+        if pool.len() >= POOL_KEY_LIMIT && !pool.contains_key(&self.key) {
+            pool.clear();
+        }
+        let devices = pool.entry(self.key.clone()).or_default();
+        if devices.len() < POOL_LIMIT_PER_KEY {
+            devices.push(SendDevice(self.device.clone()));
+        }
+    }
+}
+
+fn reset_default_psdb(device: &ID3D12Device) -> Result<(), Error> {
+    let raw = Interface::as_raw(device);
+    if !unsafe { agility::supports_interface(raw, &agility::IID_DEVICE17) } {
+        return Ok(());
+    }
+    let result = unsafe {
+        agility::set_default_precompiled_shader_cache_session(raw, std::ptr::null_mut(), 0)
+    };
+    if result.0 < 0 {
+        return Err(Error::Windows(format!(
+            "SetDefaultPrecompiledShaderCacheSession failed: 0x{:08x}",
+            result.0
+        )));
+    }
+    Ok(())
 }
 
 fn view_descriptor_resource(descriptor: &md::Descriptor) -> Option<ObjectId> {
@@ -2216,15 +2339,36 @@ impl ReplayState {
             .map(|runtime| agility::DeviceFactory::create(runtime.sdk_version, &runtime.directory))
             .transpose()
             .map_err(Error::Windows)?;
-        if validate {
-            enable_debug_layer(factory.as_ref(), capture.driver_messages)?;
-        }
-        apply_application_identity(factory.as_ref(), capture.application_identity.as_ref())?;
         let feature = capture
             .info
             .as_ref()
             .map_or(0xc000, |info| info.feature_level);
-        let device = create_replay_device(factory.as_ref(), capture, feature)?;
+        let key = DeviceKey::of(capture, runtime.as_ref(), validate, feature);
+        let poolable = capture.dump_file.is_none();
+        let cached = if poolable {
+            take_pooled_device(&key)
+        } else {
+            None
+        };
+        let (device, lease) = if let Some(device) = cached {
+            reset_default_psdb(&device)?;
+            let lease = DeviceLease {
+                key,
+                device: device.clone(),
+            };
+            (device, Some(lease))
+        } else {
+            if validate {
+                enable_debug_layer(factory.as_ref(), capture.driver_messages)?;
+            }
+            apply_application_identity(factory.as_ref(), capture.application_identity.as_ref())?;
+            let device = create_replay_device(factory.as_ref(), capture, feature)?;
+            let lease = poolable.then(|| DeviceLease {
+                key,
+                device: device.clone(),
+            });
+            (device, lease)
+        };
         let mut feature_options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
         let feature_ok = unsafe {
             device.CheckFeatureSupport(
@@ -2252,6 +2396,7 @@ impl ReplayState {
                 queue
                     .SetMessageCountLimit(100_000)
                     .map_err(windows_error("SetMessageCountLimit"))?;
+                queue.ClearStoredMessages();
             }
             Some(queue)
         } else {
@@ -2319,6 +2464,7 @@ impl ReplayState {
             capabilities: Vec::new(),
             state_override: state_override.clone(),
             _runtime_factory: factory,
+            _device_lease: lease,
         };
         let frame_ref = capture.frames.get(&frame);
         let sessions = create_shader_cache_sessions(&state.device, &capture.shader_cache_sessions)?;
@@ -13818,16 +13964,23 @@ fn invert_readback(
     }
 }
 
+const READBACK_CHUNK_BYTES: u64 = 256 << 20;
+
 fn read_contents(
     state: &mut ReplayState,
     ids: &[ObjectId],
 ) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
-    let mut direct = BTreeMap::new();
+    let mut actual = BTreeMap::new();
     let mut pending = Vec::new();
+    let mut pending_bytes = 0u64;
     let mut seen = BTreeSet::new();
     for &id in ids {
         if !seen.insert(id) {
             continue;
+        }
+        if pending_bytes >= READBACK_CHUNK_BYTES && !pending.is_empty() {
+            finish_pending(state, std::mem::take(&mut pending), &mut actual)?;
+            pending_bytes = 0;
         }
         let entry = state
             .resources
@@ -13840,11 +13993,11 @@ fn read_contents(
             let size = entry.desc.buffer_size().unwrap_or(0);
             if entry.desc.heap.is_cpu_accessible() {
                 let data = map_read(&entry.resource, size)?;
-                direct.insert(id, data);
+                actual.insert(id, data);
                 continue;
             }
             if size == 0 {
-                direct.insert(id, Vec::new());
+                actual.insert(id, Vec::new());
                 continue;
             }
             let readback = create_buffer(
@@ -13853,6 +14006,7 @@ fn read_contents(
                 size,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )?;
+            pending_bytes = pending_bytes.saturating_add(size);
             pending.push(PendingRead::Buffer { id, readback, size });
         } else if entry.desc.sample_count() > 1 {
             let plan = multisample::plan(&entry.desc).map_err(Error::Windows)?;
@@ -13873,6 +14027,7 @@ fn read_contents(
                 total,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )?;
+            pending_bytes = pending_bytes.saturating_add(total.saturating_mul(3));
             pending.push(PendingRead::Msaa {
                 id,
                 readback,
@@ -13890,6 +14045,7 @@ fn read_contents(
                 total,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )?;
+            pending_bytes = pending_bytes.saturating_add(total);
             pending.push(PendingRead::Texture {
                 id,
                 readback,
@@ -13898,7 +14054,19 @@ fn read_contents(
             });
         }
     }
-    if !pending.is_empty() {
+    finish_pending(state, pending, &mut actual)?;
+    Ok(actual)
+}
+
+fn finish_pending(
+    state: &mut ReplayState,
+    pending: Vec<PendingRead>,
+    actual: &mut BTreeMap<ObjectId, Vec<u8>>,
+) -> Result<(), Error> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    {
         state.internal.begin()?;
         let list = state.internal.list.clone();
         let device = state.device.clone();
@@ -14130,7 +14298,6 @@ fn read_contents(
         state.internal.close()?;
         state.internal.finish()?;
     }
-    let mut actual = direct;
     for item in pending {
         match item {
             PendingRead::Buffer { id, readback, size } => {
@@ -14156,7 +14323,7 @@ fn read_contents(
             }
         }
     }
-    Ok(actual)
+    Ok(())
 }
 
 fn aliased_resource_ids(capture: &Capture, device: &ID3D12Device) -> BTreeSet<ObjectId> {

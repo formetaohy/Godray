@@ -220,6 +220,16 @@ pub enum VertexAttribConstant {
 }
 
 #[derive(Clone, Copy, Default)]
+pub struct BlendTargetState {
+    pub source_rgb: u32,
+    pub destination_rgb: u32,
+    pub source_alpha: u32,
+    pub destination_alpha: u32,
+    pub equation_rgb: u32,
+    pub equation_alpha: u32,
+}
+
+#[derive(Clone, Copy, Default)]
 pub struct StencilFace {
     pub function: u32,
     pub reference: i32,
@@ -246,6 +256,7 @@ pub struct ShadowState {
     pub blend_destination_alpha: u32,
     pub blend_equation_rgb: u32,
     pub blend_equation_alpha: u32,
+    pub blend_targets: BTreeMap<u32, BlendTargetState>,
     pub blend_color: [f32; 4],
     pub color_mask: [bool; 4],
     pub cull_face: u32,
@@ -310,6 +321,7 @@ impl ShadowState {
             blend_destination_alpha: md::gl::ZERO,
             blend_equation_rgb: md::gl::FUNC_ADD,
             blend_equation_alpha: md::gl::FUNC_ADD,
+            blend_targets: BTreeMap::new(),
             blend_color: [0.0; 4],
             color_mask: [true; 4],
             cull_face: md::gl::BACK,
@@ -1244,6 +1256,7 @@ impl CaptureState {
         self.shadow.blend_destination_rgb = destination;
         self.shadow.blend_source_alpha = source;
         self.shadow.blend_destination_alpha = destination;
+        self.shadow.blend_targets.clear();
         self.push(md::Command::BlendFuncSeparate {
             source_rgb: source,
             destination_rgb: destination,
@@ -1263,6 +1276,7 @@ impl CaptureState {
         self.shadow.blend_destination_rgb = destination_rgb;
         self.shadow.blend_source_alpha = source_alpha;
         self.shadow.blend_destination_alpha = destination_alpha;
+        self.shadow.blend_targets.clear();
         self.push(md::Command::BlendFuncSeparate {
             source_rgb,
             destination_rgb,
@@ -1274,6 +1288,7 @@ impl CaptureState {
     pub fn blend_equation(&mut self, equation: u32) {
         self.shadow.blend_equation_rgb = equation;
         self.shadow.blend_equation_alpha = equation;
+        self.shadow.blend_targets.clear();
         self.push(md::Command::BlendEquationSeparate {
             rgb: equation,
             alpha: equation,
@@ -1283,7 +1298,50 @@ impl CaptureState {
     pub fn blend_equation_separate(&mut self, rgb: u32, alpha: u32) {
         self.shadow.blend_equation_rgb = rgb;
         self.shadow.blend_equation_alpha = alpha;
+        self.shadow.blend_targets.clear();
         self.push(md::Command::BlendEquationSeparate { rgb, alpha });
+    }
+
+    fn blend_target(&mut self, buffer: u32) -> &mut BlendTargetState {
+        let shadow = &self.shadow;
+        let fallback = BlendTargetState {
+            source_rgb: shadow.blend_source_rgb,
+            destination_rgb: shadow.blend_destination_rgb,
+            source_alpha: shadow.blend_source_alpha,
+            destination_alpha: shadow.blend_destination_alpha,
+            equation_rgb: shadow.blend_equation_rgb,
+            equation_alpha: shadow.blend_equation_alpha,
+        };
+        self.shadow.blend_targets.entry(buffer).or_insert(fallback)
+    }
+
+    pub fn blend_func_separate_indexed(
+        &mut self,
+        buffer: u32,
+        source_rgb: u32,
+        destination_rgb: u32,
+        source_alpha: u32,
+        destination_alpha: u32,
+    ) {
+        let target = self.blend_target(buffer);
+        target.source_rgb = source_rgb;
+        target.destination_rgb = destination_rgb;
+        target.source_alpha = source_alpha;
+        target.destination_alpha = destination_alpha;
+        self.push(md::Command::BlendFuncSeparateIndexed {
+            buffer,
+            source_rgb,
+            destination_rgb,
+            source_alpha,
+            destination_alpha,
+        });
+    }
+
+    pub fn blend_equation_separate_indexed(&mut self, buffer: u32, rgb: u32, alpha: u32) {
+        let target = self.blend_target(buffer);
+        target.equation_rgb = rgb;
+        target.equation_alpha = alpha;
+        self.push(md::Command::BlendEquationSeparateIndexed { buffer, rgb, alpha });
     }
 
     pub fn blend_color(&mut self, r: f32, g: f32, b: f32, a: f32) {
@@ -3024,6 +3082,147 @@ impl CaptureState {
         });
     }
 
+    pub fn multi_draw_arrays_indirect(
+        &mut self,
+        mode: u32,
+        pointer: *const std::ffi::c_void,
+        drawcount: u32,
+        stride: u32,
+    ) {
+        self.multi_draw_indirect(mode, false, 0, pointer, drawcount, stride, None);
+    }
+
+    pub fn multi_draw_elements_indirect(
+        &mut self,
+        mode: u32,
+        kind: u32,
+        pointer: *const std::ffi::c_void,
+        drawcount: u32,
+        stride: u32,
+    ) {
+        self.multi_draw_indirect(mode, true, kind, pointer, drawcount, stride, None);
+    }
+
+    pub fn multi_draw_arrays_indirect_count(
+        &mut self,
+        mode: u32,
+        pointer: *const std::ffi::c_void,
+        drawcount: u64,
+        maxdrawcount: u32,
+        stride: u32,
+    ) {
+        self.multi_draw_indirect(
+            mode,
+            false,
+            0,
+            pointer,
+            maxdrawcount,
+            stride,
+            Some(drawcount),
+        );
+    }
+
+    pub fn multi_draw_elements_indirect_count(
+        &mut self,
+        mode: u32,
+        kind: u32,
+        pointer: *const std::ffi::c_void,
+        drawcount: u64,
+        maxdrawcount: u32,
+        stride: u32,
+    ) {
+        self.multi_draw_indirect(
+            mode,
+            true,
+            kind,
+            pointer,
+            maxdrawcount,
+            stride,
+            Some(drawcount),
+        );
+    }
+
+    fn multi_draw_indirect(
+        &mut self,
+        mode: u32,
+        indexed: bool,
+        kind: u32,
+        pointer: *const std::ffi::c_void,
+        drawcount: u32,
+        stride: u32,
+        count_offset: Option<u64>,
+    ) {
+        if self.active.is_none() {
+            return;
+        }
+        let count = match count_offset {
+            Some(offset) => {
+                let count_buffer = self.bound_buffer(md::gl::PARAMETER_BUFFER);
+                if count_buffer.is_none() {
+                    return;
+                }
+                self.touch(count_buffer);
+                let Some(data) = self.read_element_buffer(count_buffer, offset, 4) else {
+                    return;
+                };
+                u32::from_le_bytes([data[0], data[1], data[2], data[3]]).min(drawcount)
+            }
+            None => drawcount,
+        };
+        if count == 0 {
+            return;
+        }
+        let buffer = self.bound_buffer(md::gl::DRAW_INDIRECT_BUFFER);
+        self.touch(buffer);
+        self.touch_draw_resources();
+        let command_size = if indexed { 20u64 } else { 16u64 };
+        let stride = if stride == 0 {
+            command_size
+        } else {
+            u64::from(stride)
+        };
+        let base = pointer as usize as u64;
+        let total = stride
+            .saturating_mul(u64::from(count).saturating_sub(1))
+            .saturating_add(command_size);
+        let bytes = usize::try_from(total)
+            .ok()
+            .and_then(|total| self.read_element_buffer(buffer, base, total));
+        for index in 0..u64::from(count) {
+            let offset = base.saturating_add(index.saturating_mul(stride));
+            if let Some(bytes) = &bytes {
+                let start = (index.saturating_mul(stride)) as usize;
+                let field = |offset: usize| {
+                    u32::from_le_bytes([
+                        bytes[start + offset],
+                        bytes[start + offset + 1],
+                        bytes[start + offset + 2],
+                        bytes[start + offset + 3],
+                    ])
+                };
+                if field(0) == 0 || field(4) == 0 {
+                    continue;
+                }
+            }
+            self.push(if indexed {
+                md::Command::DrawElementsIndirect {
+                    mode,
+                    kind,
+                    buffer,
+                    offset,
+                    count: 1,
+                }
+            } else {
+                md::Command::DrawArraysIndirect {
+                    mode,
+                    buffer,
+                    offset,
+                    count: 1,
+                }
+            });
+        }
+    }
+
     pub fn dispatch_compute(&mut self, x: u32, y: u32, z: u32) {
         self.touch_draw_resources();
         self.push(md::Command::DispatchCompute { x, y, z });
@@ -3671,6 +3870,20 @@ impl CaptureState {
             rgb: self.shadow.blend_equation_rgb,
             alpha: self.shadow.blend_equation_alpha,
         });
+        for (&buffer, target) in &self.shadow.blend_targets {
+            commands.push(md::Command::BlendFuncSeparateIndexed {
+                buffer,
+                source_rgb: target.source_rgb,
+                destination_rgb: target.destination_rgb,
+                source_alpha: target.source_alpha,
+                destination_alpha: target.destination_alpha,
+            });
+            commands.push(md::Command::BlendEquationSeparateIndexed {
+                buffer,
+                rgb: target.equation_rgb,
+                alpha: target.equation_alpha,
+            });
+        }
         commands.push(md::Command::BlendColor {
             rgba: self.shadow.blend_color,
         });
